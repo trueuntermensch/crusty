@@ -230,7 +230,125 @@ impl Parser {
         }
         let mut idx = 0;
         self.globals.retain(|_| { let k = keep[idx]; idx += 1; k });
+        self.check_program()?;
         Ok(())
+    }
+
+    /// Reject member accesses on a fully-known struct/union that name a
+    /// nonexistent field. Without this the compiler silently used offset 0.
+    fn check_program(&self) -> Result<(), String> {
+        for f in &self.funcs {
+            if !self.syms[f.sym].defined {
+                continue;
+            }
+            for s in &f.body {
+                self.check_stmt(s)?;
+            }
+        }
+        for g in &self.globals {
+            if let Some(init) = &g.init {
+                self.check_expr(init)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_stmt(&self, s: &Stmt) -> Result<(), String> {
+        match s {
+            Stmt::Empty | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } => Ok(()),
+            Stmt::Block(v) => { for s in v { self.check_stmt(s)?; } Ok(()) }
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => self.check_expr(e),
+            Stmt::Return(None) => Ok(()),
+            Stmt::Decl(vars) => {
+                for v in vars {
+                    if let Some(init) = &v.init { self.check_expr(init)?; }
+                }
+                Ok(())
+            }
+            Stmt::If { cond, then, els } => {
+                self.check_expr(cond)?;
+                self.check_stmt(then)?;
+                if let Some(e) = els { self.check_stmt(e)?; }
+                Ok(())
+            }
+            Stmt::While { cond, body } => { self.check_expr(cond)?; self.check_stmt(body) }
+            Stmt::DoWhile { body, cond } => { self.check_stmt(body)?; self.check_expr(cond) }
+            Stmt::For { init, cond, step, body } => {
+                if let Some(i) = init { self.check_stmt(i)?; }
+                if let Some(c) = cond { self.check_expr(c)?; }
+                if let Some(st) = step { self.check_expr(st)?; }
+                self.check_stmt(body)
+            }
+            Stmt::Switch { tag, cases } => {
+                self.check_expr(tag)?;
+                for c in cases {
+                    for e in &c.exprs { self.check_expr(e)?; }
+                    self.check_stmt(&c.body)?;
+                }
+                Ok(())
+            }
+            Stmt::Label { body, .. } => self.check_stmt(body),
+            Stmt::Vla { size, .. } => self.check_expr(size),
+        }
+    }
+
+    fn check_expr(&self, e: &Expr) -> Result<(), String> {
+        match e {
+            Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) | Expr::Char(_)
+            | Expr::Str(_) | Expr::Ident(_) | Expr::VaEnd(_) => Ok(()),
+            Expr::Call { callee, args, .. } => {
+                self.check_expr(callee)?;
+                for a in args { self.check_expr(a)?; }
+                Ok(())
+            }
+            Expr::BinOp(_, a, b) => { self.check_expr(a)?; self.check_expr(b) }
+            Expr::UnaryOp(_, a) => self.check_expr(a),
+            Expr::IncDec { e, .. } => self.check_expr(e),
+            Expr::Assign(_, l, r) => { self.check_expr(l)?; self.check_expr(r) }
+            Expr::Cast(_, a) => self.check_expr(a),
+            Expr::Cond(a, b, c) => {
+                self.check_expr(a)?; self.check_expr(b)?; self.check_expr(c)
+            }
+            Expr::Sizeof { e, .. } => {
+                if let Some(e) = e { self.check_expr(e)?; }
+                Ok(())
+            }
+            Expr::Index(a, b) => { self.check_expr(a)?; self.check_expr(b) }
+            Expr::Field(base, name) | Expr::PtrField(base, name) => {
+                self.check_expr(base)?;
+                let bt = self.expr_type(base);
+                let st = match &bt {
+                    Type::Struct { .. } => Some(bt.clone()),
+                    Type::Ptr(inner) if matches!(inner.as_ref(), Type::Struct { .. }) =>
+                        Some((**inner).clone()),
+                    _ => None,
+                };
+                if let Some(st) = st {
+                    if self.resolve_struct(&st).is_some()
+                        && self.find_field(&st, name).is_none()
+                    {
+                        return Err(format!(
+                            "no member named '{}' in '{}'",
+                            name, ty_label(&st)
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Expr::Comma(v) => {
+                for e in v { self.check_expr(e)?; }
+                Ok(())
+            }
+            Expr::InitList(entries) | Expr::CompoundLit { entries, .. } => {
+                for ent in entries { self.check_expr(&ent.value)?; }
+                Ok(())
+            }
+            Expr::VaStart { ap, .. } => self.check_expr(ap),
+            Expr::VaArg(a, _) => self.check_expr(a),
+            Expr::VaCopy { dst, src, .. } => {
+                self.check_expr(dst)?; self.check_expr(src)
+            }
+        }
     }
 
     fn parse_item(&mut self) -> Result<(), String> {
@@ -1837,4 +1955,20 @@ fn complete_array(ty: Type, init: &Expr) -> Type {
 
 fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}
+
+/// Human-readable type name for diagnostics.
+fn ty_label(ty: &Type) -> String {
+    match ty {
+        Type::Struct { name: Some(n), is_union: true, .. } => format!("union {}", n),
+        Type::Struct { name: Some(n), .. } => format!("struct {}", n),
+        Type::Struct { is_union: true, .. } => "union".to_string(),
+        Type::Struct { .. } => "struct".to_string(),
+        Type::Ptr(e) => format!("{} *", ty_label(e)),
+        Type::Array(e, n) => match n {
+            Some(n) => format!("{}[{}]", ty_label(e), n),
+            None => format!("{}[]", ty_label(e)),
+        },
+        other => format!("{:?}", other).to_lowercase(),
+    }
 }
