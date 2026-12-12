@@ -76,7 +76,8 @@ generated code close to `gcc -O0`.
 - ternary `?:`, comma, casts (including pointer casts), `sizeof`, `_Alignof`
 - arithmetic, bitwise, logical, comparison, assignment and compound assignment
 - integer and floating-point arithmetic, mixed int/double promotion
-- struct arguments; struct returns of any size (sret for >8 bytes)
+- struct arguments and returns of any size: SysV eightbyte classification
+  (integer/SSE registers for <=16 bytes, memory beyond; sret for >8-byte returns)
 - bitfields, `goto`, `_Alignas(N)`, `static` locals, VLA `int a[n]` (`alloca`)
 - calling libc directly (declare it yourself, e.g. `int printf(const char*, ...);`)
 
@@ -123,8 +124,6 @@ Missing: `#embed` `prefix`/`suffix`/`limit` parameters.
   struct-level `_Alignas` before `struct` is not honored
 - bitfields: packed with self-consistent layout; signed bitfields
   sign-extend; brace and designated initializers pack bits correctly
-- passing structs larger than 8 bytes **by value** as arguments
-  (return them, or pass a pointer)
 - variadic function definitions use the standard SysV x86-64 `va_list`
   (24-byte state, 176-byte register save area); AArch64/ARM32 `va_list`
   layouts are emitted but not validated at runtime

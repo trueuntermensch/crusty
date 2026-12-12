@@ -1,5 +1,5 @@
 // src/backend/x86_64.rs - x86-64 System V backend (AT&T syntax)
-use super::{is_sse, Backend};
+use super::{is_sse, Arg, Backend};
 use crate::ast::*;
 
 const REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
@@ -11,7 +11,7 @@ struct Plan {
     nstack: usize,
 }
 
-fn plan(args: &[Type]) -> Plan {
+fn plan(args: &[Arg]) -> Plan {
     let n = args.len();
     let mut p = Plan {
         int: vec![None; n],
@@ -21,7 +21,10 @@ fn plan(args: &[Type]) -> Plan {
     };
     let (mut ic, mut sc, mut st) = (0usize, 0usize, 0usize);
     for i in 0..n {
-        if is_sse(&args[i]) {
+        if args[i].mem {
+            p.stack[i] = Some(st);
+            st += 1;
+        } else if is_sse(&args[i].ty) {
             if sc < 8 {
                 p.sse[i] = Some(sc);
                 sc += 1;
@@ -41,7 +44,7 @@ fn plan(args: &[Type]) -> Plan {
     p
 }
 
-fn reserved(args: &[Type]) -> usize {
+fn reserved(args: &[Arg]) -> usize {
     let s = plan(args).nstack;
     s * 8 + if s % 2 == 1 { 8 } else { 0 }
 }
@@ -448,18 +451,23 @@ impl Backend for X86_64 {
         self.e(format!(".size {}, .-{}", name, name));
     }
 
-    fn params(&mut self, params: &[(usize, Type)], _varargs: bool) {
-        let (mut ii, mut si) = (0usize, 0usize);
-        for (slot, ty) in params {
-            if is_sse(ty) {
-                self.e(format!("movq %xmm{}, %rax", si));
-                si += 1;
-            } else if ii < 6 {
+    fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
+        let (mut ii, mut si, mut st) = (0usize, 0usize, 0usize);
+        for (slot, arg) in params {
+            if !arg.mem && is_sse(&arg.ty) {
+                if si < 8 {
+                    self.e(format!("movq %xmm{}, %rax", si));
+                    si += 1;
+                } else {
+                    self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
+                    st += 1;
+                }
+            } else if !arg.mem && ii < 6 {
                 self.e(format!("movq %{}, %rax", REGS[ii]));
                 ii += 1;
             } else {
-                self.e(format!("movq {}(%rbp), %rax", 16 + 8 * (ii - 6)));
-                ii += 1;
+                self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
+                st += 1;
             }
             self.e(format!("movq %rax, -{}(%rbp)", slot));
         }
@@ -923,7 +931,7 @@ impl Backend for X86_64 {
         self.e(format!("jne {}", l));
     }
 
-    fn call_pre(&mut self, args: &[Type], sp_off: usize, _varargs: bool, _indirect: bool) -> usize {
+    fn call_pre(&mut self, args: &[Arg], sp_off: usize, _varargs: bool, _indirect: bool) -> usize {
         let stack = plan(args).nstack * 8;
         // `sp_off` counts bytes already pushed by enclosing expressions/calls
         // (e.g. an earlier argument of an outer call). Reserve the outgoing
@@ -938,7 +946,7 @@ impl Backend for X86_64 {
         r
     }
 
-    fn call_direct(&mut self, name: &str, args: &[Type], _varargs: bool) {
+    fn call_direct(&mut self, name: &str, args: &[Arg], _varargs: bool) {
         let p = plan(args);
         let n = args.len();
         for i in 0..n {
@@ -966,7 +974,7 @@ impl Backend for X86_64 {
         }
     }
 
-    fn call_indirect(&mut self, args: &[Type], _varargs: bool) {
+    fn call_indirect(&mut self, args: &[Arg], _varargs: bool) {
         let p = plan(args);
         let n = args.len();
         for i in 0..n {

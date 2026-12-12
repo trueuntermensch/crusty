@@ -1,6 +1,6 @@
 // src/codegen.rs - target-independent AST walker over a stack-machine model
 use crate::ast::*;
-use crate::backend::{is_sse, Backend, Target};
+use crate::backend::{is_sse, Arg, Backend, Target};
 use crate::parser::Parser;
 use std::collections::{BTreeMap, HashSet};
 
@@ -668,16 +668,31 @@ impl<'a> CodeGen<'a> {
         if let Some(slot) = self.cur_sret {
             params.insert(0, (slot, Type::Ptr(std::rc::Rc::new(func.ret.clone()))));
         }
+        // A struct passed by value arrives as one eightbyte per slot.
+        let mut lane_params: Vec<(usize, Arg)> = Vec::new();
+        for (slot, ty) in &params {
+            let n = arg_lanes(ty);
+            let mem = is_big_struct(ty) && type_size(ty) > 16;
+            for k in 0..n {
+                lane_params.push((
+                    slot.saturating_sub(8 * k),
+                    Arg {
+                        ty: if n > 1 { self.lane_class(ty, k) } else { ty.clone() },
+                        mem,
+                    },
+                ));
+            }
+        }
         let varargs = matches!(
             self.parser.syms[func.sym].ty,
             Type::Func { varargs: true, .. }
         );
-        self.b.params(&params, varargs);
+        self.b.params(&lane_params, varargs);
         self.va_info = None;
         if let Some(area_sym) = func.va_area {
             let area = self.sym_slot(area_sym);
-            let gp = params.iter().filter(|(_, t)| !is_sse(t)).count().min(6) as u32;
-            let fp = params.iter().filter(|(_, t)| is_sse(t)).count().min(8) as u32;
+            let gp = lane_params.iter().filter(|(_, a)| !is_sse(&a.ty)).count().min(6) as u32;
+            let fp = lane_params.iter().filter(|(_, a)| is_sse(&a.ty)).count().min(8) as u32;
             self.b.va_save_regs(area);
             self.va_info = Some((area, gp, fp));
         }
@@ -704,6 +719,54 @@ impl<'a> CodeGen<'a> {
             && !s.is_global
             && !taken.contains(&sym)
             && matches!(s.ty, Type::F64)
+    }
+
+    /// SysV eightbyte class of a struct: all-float chunks travel in an XMM
+    /// register, everything else in an integer register.
+    fn lane_class(&self, ty: &Type, k: usize) -> Type {
+        if self.chunk_is_float(ty, k) { Type::F64 } else { Type::I64 }
+    }
+
+    fn chunk_is_float(&self, ty: &Type, k: usize) -> bool {
+        let fields = match self.parser.resolve_struct(ty) {
+            Some(f) => f,
+            None => return false,
+        };
+        let is_union = matches!(ty, Type::Struct { is_union: true, .. });
+        let (lo, hi) = (8 * k, 8 * k + 8);
+        let mut touched = false;
+        for l in compute_layout(&fields, is_union) {
+            if l.bit.is_some() {
+                return false;
+            }
+            let sz = type_size(&l.ty);
+            let (a, b) = (l.byte_off, l.byte_off + sz);
+            if a >= hi || b <= lo || sz == 0 {
+                continue;
+            }
+            touched = true;
+            match &l.ty {
+                Type::Struct { .. } => {
+                    for j in 0..(sz + 7) / 8 {
+                        let (sa, sb) = (a + 8 * j, a + 8 * j + 8);
+                        if sa >= hi || sb <= lo {
+                            continue;
+                        }
+                        if !self.chunk_is_float(&l.ty, j) {
+                            return false;
+                        }
+                    }
+                }
+                Type::Array(e, Some(n)) => {
+                    if !matches!(e.as_ref(), Type::F64 | Type::F32) || *n == 0 {
+                        return false;
+                    }
+                }
+                Type::F64 | Type::F32 => {}
+                _ => return false,
+            }
+        }
+        touched
     }
 
     fn reg_candidate(&self, sym: SymId, taken: &HashSet<SymId>) -> bool {
@@ -1495,6 +1558,19 @@ impl<'a> CodeGen<'a> {
         if sret.is_some() {
             types.insert(0, Type::Ptr(std::rc::Rc::new(ret.clone())));
         }
+        // Arguments are passed one eightbyte per slot; a struct larger than a
+        // slot occupies several consecutive slots (lower address = first).
+        let mut lane_types: Vec<Arg> = Vec::new();
+        for t in &types {
+            let n = arg_lanes(t);
+            let mem = is_big_struct(t) && type_size(t) > 16;
+            for k in 0..n {
+                lane_types.push(Arg {
+                    ty: if n > 1 { self.lane_class(t, k) } else { t.clone() },
+                    mem,
+                });
+            }
+        }
         let direct = if let Expr::Ident(sym) = callee {
             if matches!(self.parser.syms[*sym].ty, Type::Func { .. }) {
                 Some(self.parser.syms[*sym].name.clone())
@@ -1508,7 +1584,7 @@ impl<'a> CodeGen<'a> {
             self.eval(callee);
             self.push();
         }
-        let r = self.b.call_pre(&types, self.sp_off, varargs, direct.is_none());
+        let r = self.b.call_pre(&lane_types, self.sp_off, varargs, direct.is_none());
         self.sp_off += r;
         if let Some(buf) = sret {
             if let Some(slot) = self.parser.syms[buf].slot {
@@ -1517,8 +1593,20 @@ impl<'a> CodeGen<'a> {
             }
         }
         for (i, arg) in args.iter().enumerate() {
-            self.eval(arg);
             let from = self.parser.expr_type(arg);
+            if arg_lanes(&targets[i]) > 1 {
+                // Pass the struct by value: copy each eightbyte into its own
+                // outgoing slot. Parameter copies in the callee land at the
+                // same offsets, so member addresses stay correct.
+                self.eval_lvalue(arg);
+                self.b.emit("movq %rax, %r10".into());
+                for k in 0..arg_lanes(&targets[i]) {
+                    self.b.emit(format!("movq {}(%r10), %rax", 8 * k));
+                    self.push();
+                }
+                continue;
+            }
+            self.eval(arg);
             let to = &targets[i];
             let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t);
             if from != *to && numeric(&from) && numeric(to) {
@@ -1526,17 +1614,17 @@ impl<'a> CodeGen<'a> {
             }
             self.push();
         }
-        let n_pushed = args.len() + sret.map(|_| 1).unwrap_or(0);
+        let n_pushed = lane_types.len();
         // XMM regs are caller-saved; spill/reload allocated `double`s.
         let fp_spills: Vec<(usize, usize)> = self.fp_syms.clone();
         for (i, slot) in &fp_spills {
             self.b.freg_save(*i, *slot);
         }
         if let Some(name) = direct {
-            self.b.call_direct(&name, &types, varargs);
+            self.b.call_direct(&name, &lane_types, varargs);
             self.sp_off -= r + n_pushed * self.b.slot();
         } else {
-            self.b.call_indirect(&types, varargs);
+            self.b.call_indirect(&lane_types, varargs);
             self.sp_off -= r + n_pushed * self.b.slot() + self.b.slot();
         }
         for (i, slot) in &fp_spills {
@@ -1832,4 +1920,14 @@ fn quote_c(s: &str) -> String {
 
 fn is_aggregate(ty: &Type) -> bool {
     matches!(ty, Type::Array(..) | Type::Struct { .. })
+}
+
+/// Number of eightbyte slots an argument occupies. Only structs larger than
+/// one slot are split; everything else is a single slot.
+fn arg_lanes(ty: &Type) -> usize {
+    if is_big_struct(ty) {
+        (type_size(ty) + 7) / 8
+    } else {
+        1
+    }
 }

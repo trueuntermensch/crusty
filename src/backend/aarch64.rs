@@ -1,5 +1,5 @@
 // src/backend/aarch64.rs - AArch64 (ARM64) backend, GNU assembler syntax
-use super::{is_sse, Backend};
+use super::{is_sse, Arg, Backend};
 use crate::ast::*;
 
 struct Plan {
@@ -9,7 +9,7 @@ struct Plan {
     nstack: usize,
 }
 
-fn plan(args: &[Type]) -> Plan {
+fn plan(args: &[Arg]) -> Plan {
     let n = args.len();
     let mut p = Plan {
         int: vec![None; n],
@@ -19,7 +19,10 @@ fn plan(args: &[Type]) -> Plan {
     };
     let (mut ic, mut dc, mut st) = (0usize, 0usize, 0usize);
     for i in 0..n {
-        if is_sse(&args[i]) {
+        if args[i].mem {
+            p.stack[i] = Some(st);
+            st += 1;
+        } else if is_sse(&args[i].ty) {
             if dc < 8 {
                 p.dbl[i] = Some(dc);
                 dc += 1;
@@ -39,7 +42,7 @@ fn plan(args: &[Type]) -> Plan {
     p
 }
 
-fn reserved(args: &[Type]) -> usize {
+fn reserved(args: &[Arg]) -> usize {
     let s = plan(args).nstack;
     let r = s * 8;
     if r % 16 != 0 {
@@ -149,11 +152,12 @@ impl Backend for Aarch64 {
         self.e(format!(".size {}, .-{}", name, name));
     }
 
-    fn params(&mut self, params: &[(usize, Type)], _varargs: bool) {
+    fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
         let (mut ii, mut di, mut si) = (0usize, 0usize, 0usize);
-        for (slot, ty) in params {
+        for (slot, arg) in params {
             let off = 16 + slot;
-            if is_sse(ty) {
+            let ty = &arg.ty;
+            if !arg.mem && is_sse(ty) {
                 if di < 8 {
                     self.off_reg("x9", off);
                     self.e(format!("str d{}, [x9]", di));
@@ -164,7 +168,7 @@ impl Backend for Aarch64 {
                     self.e("str d0, [x9]");
                     si += 1;
                 }
-            } else if ii < 8 {
+            } else if !arg.mem && ii < 8 {
                 self.off_reg("x9", off);
                 self.e(format!("str x{}, [x9]", ii));
                 ii += 1;
@@ -476,7 +480,7 @@ impl Backend for Aarch64 {
         self.e(format!("cbnz x0, {}", l));
     }
 
-    fn call_pre(&mut self, args: &[Type], _sp_off: usize, _varargs: bool, _indirect: bool) -> usize {
+    fn call_pre(&mut self, args: &[Arg], _sp_off: usize, _varargs: bool, _indirect: bool) -> usize {
         let r = reserved(args);
         if r > 0 {
             if r <= 4095 {
@@ -489,7 +493,7 @@ impl Backend for Aarch64 {
         r
     }
 
-    fn call_direct(&mut self, name: &str, args: &[Type], _varargs: bool) {
+    fn call_direct(&mut self, name: &str, args: &[Arg], _varargs: bool) {
         let p = plan(args);
         let n = args.len();
         for i in 0..n {
@@ -511,7 +515,7 @@ impl Backend for Aarch64 {
         self.add_sp(r);
     }
 
-    fn call_indirect(&mut self, args: &[Type], _varargs: bool) {
+    fn call_indirect(&mut self, args: &[Arg], _varargs: bool) {
         let p = plan(args);
         let n = args.len();
         for i in 0..n {

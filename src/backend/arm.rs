@@ -4,7 +4,7 @@
 // (low word in r0). The second operand of a binary operation is the pair
 // r2:r3. Doubles use the same pair representation; VFP is used for
 // arithmetic and for named double arguments.
-use super::Backend;
+use super::{Arg, Backend};
 use crate::ast::*;
 
 #[derive(Clone, Copy)]
@@ -33,14 +33,20 @@ fn align8(v: usize) -> usize {
 
 // AAPCS32 argument layout. `varargs` selects the base standard for
 // floating-point arguments (passed in core register pairs).
-fn plan(args: &[Type], varargs: bool) -> Plan {
+fn plan(args: &[Arg], varargs: bool) -> Plan {
     let n = args.len();
     let mut p = Plan { loc: vec![Loc::Stack(0); n], width: vec![1; n], stack_bytes: 0 };
     let (mut core, mut vfp, mut st) = (0usize, 0usize, 0usize);
     for i in 0..n {
-        let w = width_of(&args[i]);
+        let w = width_of(&args[i].ty);
         p.width[i] = w;
-        if matches!(args[i], Type::F64) && !varargs {
+        if args[i].mem {
+            st = align8(st);
+            p.loc[i] = Loc::Stack(st);
+            st += 8;
+            continue;
+        }
+        if matches!(args[i].ty, Type::F64) && !varargs {
             if vfp < 8 {
                 p.loc[i] = Loc::Vfp(vfp);
                 vfp += 1;
@@ -245,7 +251,7 @@ impl Arm {
         }
     }
 
-    fn setup_call(&mut self, args: &[Type], varargs: bool) -> (usize, usize) {
+    fn setup_call(&mut self, args: &[Arg], varargs: bool) -> (usize, usize) {
         let p = plan(args, varargs);
         let n = args.len();
         let base = 8 * n;
@@ -380,13 +386,13 @@ impl Backend for Arm {
         self.e(format!(".size {}, .-{}", name, name));
     }
 
-    fn params(&mut self, params: &[(usize, Type)], varargs: bool) {
-        let types: Vec<Type> = params.iter().map(|(_, t)| t.clone()).collect();
-        let p = plan(&types, varargs);
+    fn params(&mut self, params: &[(usize, Arg)], varargs: bool) {
+        let p = plan(params.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>().as_slice(), varargs);
         // Reverse order: the widening of 32-bit parameters uses r0/r1 as
         // scratch, and an earlier parameter may still live there.
         for i in (0..params.len()).rev() {
-            let (slot, ty) = &params[i];
+            let (slot, arg) = &params[i];
+            let ty = &arg.ty;
             let off = *slot;
             match p.loc[i] {
                 Loc::Vfp(k) => {
@@ -886,20 +892,20 @@ impl Backend for Arm {
         self.e(format!("bne {}", l));
     }
 
-    fn call_pre(&mut self, args: &[Type], _sp_off: usize, varargs: bool, _indirect: bool) -> usize {
+    fn call_pre(&mut self, args: &[Arg], _sp_off: usize, varargs: bool, _indirect: bool) -> usize {
         let r = reserved(&plan(args, varargs));
         self.sub_sp(r);
         r
     }
 
-    fn call_direct(&mut self, name: &str, args: &[Type], varargs: bool) {
+    fn call_direct(&mut self, name: &str, args: &[Arg], varargs: bool) {
         let (base, r) = self.setup_call(args, varargs);
         self.add_sp(base);
         self.e(format!("bl {}", name));
         self.add_sp(r);
     }
 
-    fn call_indirect(&mut self, args: &[Type], varargs: bool) {
+    fn call_indirect(&mut self, args: &[Arg], varargs: bool) {
         let (base, r) = self.setup_call(args, varargs);
         self.add_sp(base);
         self.e(format!("ldr r12, [sp, #{}]", r));

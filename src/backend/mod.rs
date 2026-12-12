@@ -41,6 +41,14 @@ pub fn is_sse(ty: &Type) -> bool {
     matches!(ty, Type::F64)
 }
 
+/// One eightbyte of an argument list. `mem` forces the value onto the stack
+/// (structs larger than 16 bytes are passed in memory per the SysV ABI).
+#[derive(Debug, Clone)]
+pub struct Arg {
+    pub ty: Type,
+    pub mem: bool,
+}
+
 pub trait Backend {
     fn emit(&mut self, s: String);
     fn asm(&self) -> &Vec<String>;
@@ -52,7 +60,7 @@ pub trait Backend {
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool);
     fn func_end(&mut self, name: &str);
-    fn params(&mut self, params: &[(usize, Type)], varargs: bool);
+    fn params(&mut self, params: &[(usize, Arg)], varargs: bool);
 
     /// Spill incoming argument registers into the 176-byte SysV register save
     /// area at local slot `area` (variadic function prologue).
@@ -155,10 +163,10 @@ pub trait Backend {
     fn jump_if_nonzero(&mut self, l: &str);
 
     /// Reserve stack space for outgoing stack arguments. Returns reserved bytes.
-    fn call_pre(&mut self, args: &[Type], sp_off: usize, varargs: bool, indirect: bool) -> usize;
-    fn call_direct(&mut self, name: &str, args: &[Type], varargs: bool);
+    fn call_pre(&mut self, args: &[Arg], sp_off: usize, varargs: bool, indirect: bool) -> usize;
+    fn call_direct(&mut self, name: &str, args: &[Arg], varargs: bool);
     /// Callee value was pushed before call_pre().
-    fn call_indirect(&mut self, args: &[Type], varargs: bool);
+    fn call_indirect(&mut self, args: &[Arg], varargs: bool);
     fn after_call(&mut self, ret: &Type);
     fn ret(&mut self, ret: &Type);
     fn finish(&mut self) {}

@@ -73,7 +73,9 @@ completa ni inlining.
 - `?:`, coma, casts (incluidos punteros), `sizeof`, `_Alignof`
 - aritmética, bitwise, lógica, comparación, asignación y asignación compuesta
 - aritmética entera y de coma flotante, promoción mixta int/double
-- argumentos struct; retorno de struct de cualquier tamaño (sret >8 bytes)
+- argumentos y retorno de struct de cualquier tamaño: clasificación SysV por
+  octetos (registros integer/SSE hasta 16 bytes, memoria a partir de ahí;
+  retorno >8 bytes mediante sret)
 - llamadas directas a libc (declarar a mano, p. ej. `int printf(const char*, ...);`)
 
 C11/C23: `_Bool`/`bool` (normalización 0/1), `_Static_assert` (verificado),
@@ -117,8 +119,6 @@ Falta: parámetros `prefix`/`suffix`/`limit` de `#embed`.
 - bitfields: empaquetados con layout autoconsistente; los signed se
   extienden con signo; los inicializadores con llaves y designados empaquetan
   los bits correctamente
-- pasar structs mayores de 8 bytes **por valor** como argumento
-  (devolverlos, o pasar un puntero)
 - las definiciones de funciones variádicas usan el `va_list` estándar de
   SysV x86-64 (estado de 24 bytes, register save area de 176 bytes); en
   AArch64/ARM32 se emite pero no se ha validado en ejecución
