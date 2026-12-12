@@ -138,7 +138,7 @@ Missing: `#embed` `prefix`/`suffix`/`limit` parameters.
 ## Benchmarks
 
 Machine: Intel Core i5-13400F, Artix Linux, gcc 16.2.1, clang 23.1.5,
-binutils 2.47, Rust 1.100.0. `tmp/bench_big.c` has 300 functions / 333 lines.
+binutils 2.47, Rust 1.100.0. `tests/bench_big.c` has 300 functions / 333 lines.
 
 ### Compile speed
 
@@ -168,7 +168,7 @@ the accumulator model and there is no FP-native optimization.
 
 ## Correctness tests
 
-`tmp/run_tests.sh` runs 30 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 30 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer). It also runs 20 known-gap probes (all now pass), 2 negative
@@ -177,7 +177,7 @@ program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 
 - x86-64: 30/30 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
-  double programs match `gcc -O0` (`tmp/fuzz.py`, `tmp/fuzz_float.py`).
+  double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
 - AArch64 and ARM32: all 30 tests compile and their assembly is accepted by
   `clang --target=...`; runtime execution was not possible in this environment
   (no qemu-user or cross sysroot installed).
@@ -187,53 +187,21 @@ Gap probes cover initializers, bitfields, `goto`, VLAs, static locals,
 initializers, global/string array initializers, large struct returns,
 `_Alignas` layout, and `float` precision.
 
-### Real-world build: `wi`
-
-`crusty` builds the `wi` Wikipedia reader (`wi.c`, libcurl + POSIX.1-2008)
-against the system glibc headers:
-
-```sh
-cd tmp/wi
-/home/darling/crusty/target/release/crusty wi.c -o wi-crusty -lcurl
-```
-
-`-v`, `-h`, no arguments, `-z`, `-q`, `-i`, `-w 40`, `-l en|de`, and a live
-`-l en London` network fetch all produce byte-identical output and exit codes
-to the `cc -O2` reference binary. This required fixing, among others:
-`long int`/`size_t` width, `extern` declarations (no local storage for
-`stdin`/`stdout`/`stderr`), array-parameter decay (`char *argv[]`), struct
-string-member initializers, and the ternary common type.
-
 ### Real-world build: FFmpeg 9.1
 
-All seven FFmpeg 9.1 static libraries build with `crusty` on x86-64:
+All seven static libraries (`libavutil`, `libavcodec`, `libavformat`,
+`libavfilter`, `libavdevice`, `libswresample`, `libswscale`) build with
+`crusty`: 245 translation units, `make -j1` exits 0.
 
-```
-libavutil.a  libavcodec.a  libavformat.a  libavfilter.a
-libavdevice.a  libswresample.a  libswscale.a
-```
+A small program linked against them opens a WAV file, probes the format, reads
+packets, finds and opens the `pcm_s16le` decoder, and decodes all samples. Its
+output matches the same program built with GCC: both decode 4 frames / 2000
+samples with identical checksums.
 
-245 translation units, `make -j1` exits 0. A program linked against them runs:
-
-```sh
-crusty -I build -I ffmpeg-9.1 demo.c \
-  -Lbuild/libavformat ... -lavformat -lavcodec -lavfilter \
-  -lswscale -lswresample -lavutil -lm -o demo && ./demo
-```
-
-The full demux/decode path works at runtime: `avformat_open_input` (auto-detect
-and explicit `wav`), `avformat_find_stream_info`, `av_read_frame` (4 packets /
-4000 bytes of the sample), `avcodec_find_decoder` + `avcodec_open2` with
-`pcm_s16le`, and `avcodec_send_packet`/`avcodec_receive_frame` (4 frames, 2000
-samples). `av_log`, `av_strerror`, `av_fifo_*`, `av_dict_*`, `av_strdup`,
-`avio_*`, the probe API, and the version functions were checked too. Configure
-is invoked with `--disable-asm --disable-inline-asm --disable-x86asm
---disable-pthreads --disable-everything`; the CLI programs are not built.
-Fixing this required `-P` in the driver (FFmpeg's `test_cpp` checks),
-parenthesized function-type typedefs, tentative-definition merging, `__func__`,
-`.globl` for non-static data, 16-byte stack alignment on indirect calls,
-resolving `sizeof` for forward-declared structs, and packed bitfield
-initializers.
+Limitations: the FFmpeg CLI tools were not built, the build uses
+`--disable-asm --disable-inline-asm --disable-x86asm --disable-pthreads`, and
+only the WAV/PCM path was exercised at runtime. In short: the libraries work;
+the full command-line toolchain is untested.
 
 ### musl / GNU-free
 
@@ -248,4 +216,4 @@ is `-I /path/to/musl/include` plus linking against musl (e.g. `musl-gcc`, or
 
 ## License
 
-MIT
+ISC. See `LICENSE`.

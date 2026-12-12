@@ -132,7 +132,7 @@ Falta: parámetros `prefix`/`suffix`/`limit` de `#embed`.
 ## Benchmarks
 
 Máquina: Intel Core i5-13400F, Artix Linux, gcc 16.2.1, clang 23.1.5,
-binutils 2.47, Rust 1.100.0. `tmp/bench_big.c` tiene 300 funciones / 333 líneas.
+binutils 2.47, Rust 1.100.0. `tests/bench_big.c` tiene 300 funciones / 333 líneas.
 
 ### Velocidad de compilación
 
@@ -162,7 +162,7 @@ modelo de acumulador y no hay optimización FP nativa.
 
 ## Pruebas de corrección
 
-`tmp/run_tests.sh` ejecuta 30 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 30 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
 matriz, capa C++). También ejecuta 20 sondas de gaps conocidos (todas pasan ya),
@@ -171,7 +171,7 @@ programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
 
 - x86-64: 30/30 regresiones pasan y coinciden con `gcc`/`g++`.
 - Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
-  double coinciden con `gcc -O0` (`tmp/fuzz.py`, `tmp/fuzz_float.py`).
+  double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
 - AArch64 y ARM32: los 30 tests compilan y `clang --target=...` acepta el
   ensamblador; no se pudo ejecutar en este entorno (sin qemu-user ni sysroot
   cruzado instalado).
@@ -181,57 +181,21 @@ Las sondas cubren inicializadores, bitfields, `goto`, VLA, locales `static`,
 designados, arrays globales/strings, retorno de structs grandes, layout de
 `_Alignas` y precisión de `float`.
 
-### Compilación real: `wi`
-
-`crusty` compila el lector de Wikipedia `wi` (`wi.c`, libcurl + POSIX.1-2008)
-contra las cabeceras glibc del sistema:
-
-```sh
-cd tmp/wi
-/home/darling/crusty/target/release/crusty wi.c -o wi-crusty -lcurl
-```
-
-`-v`, `-h`, sin argumentos, `-z`, `-q`, `-i`, `-w 40`, `-l en|de` y una
-petición de red real `-l en London` producen salida y códigos de retorno
-idénticos byte a byte a los del binario de referencia `cc -O2`. Para ello se
-corrigieron, entre otros: el ancho de `long int`/`size_t`, las declaraciones
-`extern` (sin almacenamiento local para `stdin`/`stdout`/`stderr`), el decay de
-arrays-parámetro (`char *argv[]`), los inicializadores de miembros struct de
-tipo string y el tipo común del operador ternario.
-
 ### Compilación real: FFmpeg 9.1
 
-Las siete bibliotecas estáticas de FFmpeg 9.1 se compilan con `crusty` en
-x86-64:
+Las siete bibliotecas estáticas (`libavutil`, `libavcodec`, `libavformat`,
+`libavfilter`, `libavdevice`, `libswresample`, `libswscale`) se compilan con
+`crusty`: 245 unidades de traducción, `make -j1` termina con código 0.
 
-```
-libavutil.a  libavcodec.a  libavformat.a  libavfilter.a
-libavdevice.a  libswresample.a  libswscale.a
-```
+Un programa pequeño enlazado contra ellas abre un WAV, detecta el formato, lee
+paquetes, encuentra y abre el decodificador `pcm_s16le` y decodifica todas las
+muestras. Su salida coincide con la del mismo programa compilado con GCC: ambos
+decodifican 4 fotogramas / 2000 muestras con sumas de control idénticas.
 
-245 unidades de traducción, `make -j1` termina con código 0. Un programa
-enlazado contra ellas funciona:
-
-```sh
-crusty -I build -I ffmpeg-9.1 demo.c \
-  -Lbuild/libavformat ... -lavformat -lavcodec -lavfilter \
-  -lswscale -lswresample -lavutil -lm -o demo && ./demo
-```
-
-En ejecución funciona la ruta completa de demux/decodificación:
-`avformat_open_input` (auto-detección y `wav` explícito),
-`avformat_find_stream_info`, `av_read_frame` (4 paquetes / 4000 bytes de la
-muestra), `avcodec_find_decoder` + `avcodec_open2` con `pcm_s16le` y
-`avcodec_send_packet`/`avcodec_receive_frame` (4 fotogramas, 2000 muestras).
-También se comprobaron `av_log`, `av_strerror`, `av_fifo_*`, `av_dict_*`,
-`av_strdup`, `avio_*`, la API de probe y las funciones de versión. Configure se
-ejecuta con `--disable-asm --disable-inline-asm --disable-x86asm
---disable-pthreads --disable-everything`; los programas CLI no se compilan.
-Para lograrlo hicieron falta `-P` en el driver (pruebas `test_cpp` de FFmpeg),
-typedefs de función entre paréntesis, fusión de definiciones tentativas,
-`__func__`, `.globl` correcto para datos no estáticos, alineación de pila de 16
-bytes en llamadas indirectas, `sizeof` para structs declarados antes de su
-definición e inicializadores de bitfield empaquetados.
+Limitaciones: las herramientas CLI de FFmpeg no se compilaron, la compilación
+usa `--disable-asm --disable-inline-asm --disable-x86asm --disable-pthreads` y
+en ejecución solo se probó la ruta WAV/PCM. En resumen: las bibliotecas
+funcionan; la cadena de herramientas de consola completa no está probada.
 
 ### musl / libre de GNU
 
@@ -246,4 +210,4 @@ este entorno, así que no se verificó empíricamente; la ruta prevista es
 
 ## Licencia
 
-MIT. Ver `LICENSE`.
+ISC. Ver `LICENSE`.

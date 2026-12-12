@@ -1,32 +1,6 @@
 # Rust build output
 /target/
 
-# Test/build artifacts
-/tmp/testout/
-/tmp/wi/
-/tmp/*.o
-/tmp/*.s
-
-# Compiled probes and smoke tests
-/tmp/cpptest
-/tmp/s1
-/tmp/s2
-/tmp/smoke
-/tmp/smoke_c23
-/tmp/s.out
-/tmp/probe_A
-/tmp/probe_B
-/tmp/probe_C
-/tmp/probe_D
-/tmp/probe_float
-/tmp/probe_gen
-/tmp/probe_gen2
-/tmp/probe_many
-/tmp/probe_ptr
-/tmp/probe_shift
-/tmp/probe_td
-/tmp/probe_td3
-/tmp/wi/wi
-/tmp/wi/wi-crusty
-/tmp/wi/wi-crusty-new
-/tmp/wi/wi-ref
+# Local scratch/test artifacts
+/tmp/
+/tests/testout/

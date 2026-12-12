@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# tmp/run_tests.sh — regression + gap suite for crusty.
-# Usage: tmp/run_tests.sh [--bench]
+# tests/run_tests.sh — regression + gap suite for crusty.
+# Usage: tests/run_tests.sh [--bench]
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 CRUSTY=${CRUSTY:-target/release/crusty}
-OUT=tmp/testout
+OUT=tests/testout
 mkdir -p "$OUT"
 
 pass=0; fail=0; gap=0; gap_fixed=0; negok=0; negfail=0
@@ -15,10 +15,10 @@ green() { printf '\033[32m%s\033[0m' "$1"; }
 yellow(){ printf '\033[33m%s\033[0m' "$1"; }
 
 echo "== regression tests (crusty must compile, run, match expected) =="
-for src in tmp/tests/*.c tmp/tests/*.cpp; do
+for src in tests/cases/*.c tests/cases/*.cpp; do
     [ -e "$src" ] || continue
     name=$(basename "$src"); name=${name%.*}
-    exp="tmp/tests/$name.expected"
+    exp="tests/cases/$name.expected"
     exe="$OUT/$name"
     log="$OUT/$name.compile.log"
     if ! "$CRUSTY" "$src" -o "$exe" >"$log" 2>&1; then
@@ -42,10 +42,10 @@ done
 echo
 echo "== reference: gcc/g++ output vs expected (sanity of expectations) =="
 refbad=0
-for src in tmp/tests/*.c tmp/tests/*.cpp; do
+for src in tests/cases/*.c tests/cases/*.cpp; do
     [ -e "$src" ] || continue
     name=$(basename "$src"); name=${name%.*}
-    exp="tmp/tests/$name.expected"
+    exp="tests/cases/$name.expected"
     ref="$OUT/$name.ref"
     case "$src" in
         *.cpp) cc="g++ -std=c++17" ;;
@@ -64,10 +64,10 @@ done
 
 echo
 echo "== known gaps (expected to fail or differ) =="
-for src in tmp/gaps/g*.c; do
+for src in tests/gaps/g*.c; do
     [ -e "$src" ] || continue
     name=$(basename "$src"); name=${name%.*}
-    exp="tmp/gaps/$name.expected"
+    exp="tests/gaps/$name.expected"
     exe="$OUT/$name"
     log="$OUT/$name.compile.log"
     if ! "$CRUSTY" "$src" -o "$exe" >"$log" 2>&1; then
@@ -90,7 +90,7 @@ done
 
 echo
 echo "== negative tests (must be rejected) =="
-for src in tmp/neg_*.c; do
+for src in tests/neg_*.c; do
     [ -e "$src" ] || continue
     name=$(basename "$src" .c)
     if "$CRUSTY" "$src" -o "$OUT/$name" >"$OUT/$name.log" 2>&1; then
@@ -103,27 +103,27 @@ done
 echo
 echo "== -S/--keep-asm for three targets (assemble with host toolchain) =="
 asm_ok=0; asm_bad=0
-"$CRUSTY" --target=x86_64 -S --keep-asm tmp/tests/t01_arith.c -o "$OUT/asm_x86" >/dev/null 2>&1 \
+"$CRUSTY" --target=x86_64 -S --keep-asm tests/cases/t01_arith.c -o "$OUT/asm_x86.s" >/dev/null 2>&1 \
     && gcc -c "$OUT/asm_x86.s" -o "$OUT/asm_x86.o" >/dev/null 2>&1 \
     && { asm_ok=$((asm_ok+1)); echo "  $(green OK) x86_64"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) x86_64"; }
-"$CRUSTY" --target=aarch64 -S --keep-asm tmp/tests/t01_arith.c -o "$OUT/asm_a64" >/dev/null 2>&1 \
+"$CRUSTY" --target=aarch64 -S --keep-asm tests/cases/t01_arith.c -o "$OUT/asm_a64.s" >/dev/null 2>&1 \
     && clang --target=aarch64-linux-gnu -c "$OUT/asm_a64.s" -o "$OUT/asm_a64.o" >/dev/null 2>&1 \
     && { asm_ok=$((asm_ok+1)); echo "  $(green OK) aarch64"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) aarch64"; }
-"$CRUSTY" --target=arm -S --keep-asm tmp/tests/t01_arith.c -o "$OUT/asm_arm" >/dev/null 2>&1 \
+"$CRUSTY" --target=arm -S --keep-asm tests/cases/t01_arith.c -o "$OUT/asm_arm.s" >/dev/null 2>&1 \
     && clang --target=arm-linux-gnueabihf -c "$OUT/asm_arm.s" -o "$OUT/asm_arm.o" >/dev/null 2>&1 \
     && { asm_ok=$((asm_ok+1)); echo "  $(green OK) arm32"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) arm32"; }
 
 echo
 echo "== freestanding link (no libc, no gcc; as+ld or clang+lld) =="
 fs_ok=0; fs_bad=0
-"$CRUSTY" -S tmp/freestanding/free.c -o "$OUT/free" >/dev/null 2>&1
-if as tmp/freestanding/start.s -o "$OUT/start.o" >/dev/null 2>&1 \
+"$CRUSTY" -S tests/freestanding/free.c -o "$OUT/free.s" >/dev/null 2>&1
+if as tests/freestanding/start.s -o "$OUT/start.o" >/dev/null 2>&1 \
    && as "$OUT/free.s" -o "$OUT/free.o" >/dev/null 2>&1 \
    && ld "$OUT/start.o" "$OUT/free.o" -o "$OUT/free_ld" >/dev/null 2>&1; then
     "$OUT/free_ld"; rc=$?
 else rc=255; fi
 if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) as+ld (exit 16)"; else fs_bad=$((fs_bad+1)); echo "  $(red FAIL) as+ld (exit $rc)"; fi
-if clang -c tmp/freestanding/start.s -o "$OUT/start_c.o" >/dev/null 2>&1 \
+if clang -c tests/freestanding/start.s -o "$OUT/start_c.o" >/dev/null 2>&1 \
    && clang -c "$OUT/free.s" -o "$OUT/free_c.o" >/dev/null 2>&1 \
    && ld.lld "$OUT/start_c.o" "$OUT/free_c.o" -o "$OUT/free_lld" >/dev/null 2>&1; then
     "$OUT/free_lld"; rc=$?
@@ -141,7 +141,7 @@ printf '  freestanding: %s ok, %s failed\n' "$(green $fs_ok)" "$(red $fs_bad)"
 if [ "${1:-}" = "--bench" ]; then
     echo
     echo "== compile-time benchmark (10 runs each, ms) =="
-    for src in tmp/tests/t01_arith.c tmp/tests/t18_sort.c; do
+    for src in tests/cases/t01_arith.c tests/cases/t18_sort.c; do
         name=$(basename "$src")
         for cc in "$CRUSTY" "gcc -O0" "gcc -O2" "clang -O0"; do
             t0=$(date +%s%N)

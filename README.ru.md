@@ -130,7 +130,7 @@ function-like макросы с hide-set-рекурсией, prescan аргум�
 ## Бенчмарки
 
 Машина: Intel Core i5-13400F, Artix Linux, gcc 16.2.1, clang 23.1.5,
-binutils 2.47, Rust 1.100.0. `tmp/bench_big.c` — 300 функций / 333 строки.
+binutils 2.47, Rust 1.100.0. `tests/bench_big.c` — 300 функций / 333 строки.
 
 ### Скорость компиляции
 
@@ -160,7 +160,7 @@ FP-циклы медленнее: операции `float`/`double` идут ч�
 
 ## Тесты корректности
 
-`tmp/run_tests.sh` запускает 30 регрессионных программ (арифметика,
+`tests/run_tests.sh` запускает 30 регрессионных программ (арифметика,
 управление, указатели, массивы, struct/union, typedef/указатели на функции,
 глобальные, препроцессор, C11/C23, variadic, связный список,
 сортировка/решето/матрица, слой C++). Также 20 проб известных пробелов (все
@@ -170,8 +170,8 @@ FP-циклы медленнее: операции `float`/`double` идут ч�
 
 - x86-64: 30/30 регрессий проходят и совпадают с эталоном `gcc`/`g++`.
 - Дифференциальный фаззинг: 100/100 случайных целочисленных программ и
-  50/50 программ с double совпадают с `gcc -O0` (`tmp/fuzz.py`,
-  `tmp/fuzz_float.py`).
+  50/50 программ с double совпадают с `gcc -O0` (`tests/fuzz.py`,
+  `tests/fuzz_float.py`).
 - AArch64 и ARM32: все 30 тестов компилируются, `clang --target=...`
   принимает ассемблер; запуск в этом окружении невозможен (нет qemu-user и
   кросс-sysroot).
@@ -181,54 +181,21 @@ FP-циклы медленнее: операции `float`/`double` идут ч�
 глобальные массивы/строки, возврат больших struct, layout `_Alignas` и
 точность `float`.
 
-### Реальная сборка: `wi`
-
-`crusty` собирает читалку Wikipedia `wi` (`wi.c`, libcurl + POSIX.1-2008) с
-системными заголовками glibc:
-
-```sh
-cd tmp/wi
-/home/darling/crusty/target/release/crusty wi.c -o wi-crusty -lcurl
-```
-
-`-v`, `-h`, без аргументов, `-z`, `-q`, `-i`, `-w 40`, `-l en|de` и живой
-сетевой запрос `-l en London` дают побайтово тот же вывод и коды возврата, что
-и эталон `cc -O2`. По пути исправлены, среди прочего: ширина `long int`/
-`size_t`, `extern`-объявления (без локального хранилища для
-`stdin`/`stdout`/`stderr`), decay массивов-параметров (`char *argv[]`),
-инициализация строковых членов struct и общий тип тернарного оператора.
-
 ### Реальная сборка: FFmpeg 9.1
 
-Все семь статических библиотек FFmpeg 9.1 собираются `crusty` на x86-64:
+Все семь статических библиотек (`libavutil`, `libavcodec`, `libavformat`,
+`libavfilter`, `libavdevice`, `libswresample`, `libswscale`) собираются
+`crusty`: 245 единиц трансляции, `make -j1` завершается с кодом 0.
 
-```
-libavutil.a  libavcodec.a  libavformat.a  libavfilter.a
-libavdevice.a  libswresample.a  libswscale.a
-```
+Небольшая программа, слинкованная с ними, открывает WAV-файл, определяет
+формат, читает пакеты, находит и открывает декодер `pcm_s16le` и декодирует
+все сэмплы. Её вывод совпадает с той же программой, собранной GCC: обе
+декодируют 4 кадра / 2000 сэмплов с одинаковыми контрольными суммами.
 
-245 единиц трансляции, `make -j1` завершается с кодом 0. Слинкованная с ними
-программа работает:
-
-```sh
-crusty -I build -I ffmpeg-9.1 demo.c \
-  -Lbuild/libavformat ... -lavformat -lavcodec -lavfilter \
-  -lswscale -lswresample -lavutil -lm -o demo && ./demo
-```
-
-В рантайме проверен полный путь демуксинга и декодирования:
-`avformat_open_input` (auto-detect и явный `wav`), `avformat_find_stream_info`,
-`av_read_frame` (4 пакета / 4000 байт сэмпла), `avcodec_find_decoder` +
-`avcodec_open2` для `pcm_s16le`, `avcodec_send_packet`/`avcodec_receive_frame`
-(4 кадра, 2000 сэмплов). Также проверены `av_log`, `av_strerror`, `av_fifo_*`,
-`av_dict_*`, `av_strdup`, `avio_*`, probe-API и функции версий. Configure
-запускается с `--disable-asm --disable-inline-asm --disable-x86asm
---disable-pthreads --disable-everything`; CLI-программы не собираются. Для
-этого потребовались `-P` в драйвере (проверки FFmpeg `test_cpp`), typedef-ы
-функций в скобках, объединение tentative-определений, `__func__`, корректный
-`.globl` для нестатических данных, 16-байтовое выравнивание стека при
-косвенных вызовах, `sizeof` для forward-объявленных структур и упаковка
-инициализаторов bitfield.
+Ограничения: CLI-программы FFmpeg не собирались, сборка идёт с
+`--disable-asm --disable-inline-asm --disable-x86asm --disable-pthreads`,
+а в рантайме проверен только путь WAV/PCM. Коротко: библиотеки работают,
+полный набор консольных инструментов не проверен.
 
 ### musl / GNU-free
 
@@ -242,4 +209,4 @@ hosted-программ всё равно нужны C-библиотека и �
 
 ## Лицензия
 
-MIT. См. `LICENSE`.
+ISC. См. `LICENSE`.
