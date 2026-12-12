@@ -1,0 +1,573 @@
+// src/backend/aarch64.rs - AArch64 (ARM64) backend, GNU assembler syntax
+use super::{is_sse, Backend};
+use crate::ast::*;
+
+struct Plan {
+    int: Vec<Option<usize>>,
+    dbl: Vec<Option<usize>>,
+    stack: Vec<Option<usize>>,
+    nstack: usize,
+}
+
+fn plan(args: &[Type]) -> Plan {
+    let n = args.len();
+    let mut p = Plan {
+        int: vec![None; n],
+        dbl: vec![None; n],
+        stack: vec![None; n],
+        nstack: 0,
+    };
+    let (mut ic, mut dc, mut st) = (0usize, 0usize, 0usize);
+    for i in 0..n {
+        if is_sse(&args[i]) {
+            if dc < 8 {
+                p.dbl[i] = Some(dc);
+                dc += 1;
+            } else {
+                p.stack[i] = Some(st);
+                st += 1;
+            }
+        } else if ic < 8 {
+            p.int[i] = Some(ic);
+            ic += 1;
+        } else {
+            p.stack[i] = Some(st);
+            st += 1;
+        }
+    }
+    p.nstack = st;
+    p
+}
+
+fn reserved(args: &[Type]) -> usize {
+    let s = plan(args).nstack;
+    let r = s * 8;
+    if r % 16 != 0 {
+        r + 8
+    } else {
+        r
+    }
+}
+
+pub struct Aarch64 {
+    pub asm: Vec<String>,
+}
+
+impl Aarch64 {
+    pub fn new() -> Self {
+        Aarch64 { asm: vec![] }
+    }
+    fn e(&mut self, s: impl Into<String>) {
+        self.asm.push(s.into());
+    }
+    fn load_imm_reg(&mut self, reg: &str, v: u64) {
+        if v <= 0xffff {
+            self.e(format!("movz {}, #{}", reg, v));
+            return;
+        }
+        self.e(format!("movz {}, #{}", reg, v & 0xffff));
+        for sh in [16u32, 32, 48] {
+            let part = (v >> sh) & 0xffff;
+            if part != 0 {
+                self.e(format!("movk {}, #{}, lsl #{}", reg, part, sh));
+            }
+        }
+    }
+    fn off_reg(&mut self, reg: &str, off: usize) {
+        if off <= 4095 {
+            self.e(format!("sub {}, x29, #{}", reg, off));
+        } else {
+            self.load_imm_reg("x9", off as u64);
+            self.e(format!("sub {}, x29, x9", reg));
+        }
+    }
+    fn add_sp(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if bytes <= 4095 {
+            self.e(format!("add sp, sp, #{}", bytes));
+        } else {
+            self.load_imm_reg("x9", bytes as u64);
+            self.e("add sp, sp, x9");
+        }
+    }
+    fn arith(&mut self, op: BinOp, ty: &Type) -> String {
+        let signed = is_signed_ty(ty);
+        match op {
+            BinOp::Add => "add x0, x1, x0".into(),
+            BinOp::Sub => "sub x0, x1, x0".into(),
+            BinOp::Mul => "mul x0, x1, x0".into(),
+            BinOp::Div => format!("{} x0, x1, x0", if signed { "sdiv" } else { "udiv" }),
+            BinOp::Mod => format!(
+                "sdiv x2, x1, x0\n    {} x0, x2, x0, x1",
+                if signed { "msub" } else { "msub" }
+            ),
+            BinOp::BitAnd => "and x0, x1, x0".into(),
+            BinOp::BitOr => "orr x0, x1, x0".into(),
+            BinOp::BitXor => "eor x0, x1, x0".into(),
+            BinOp::Shl => "lsl x0, x1, x0".into(),
+            BinOp::Shr => format!("{} x0, x1, x0", if signed { "asr" } else { "lsr" }),
+            _ => "nop".into(),
+        }
+    }
+}
+
+impl Backend for Aarch64 {
+    fn emit(&mut self, s: String) {
+        self.asm.push(s);
+    }
+    fn asm(&self) -> &Vec<String> {
+        &self.asm
+    }
+    fn slot(&self) -> usize {
+        16
+    }
+    fn frame_align(&self) -> usize {
+        16
+    }
+
+    fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
+        if !is_static { self.e(".globl ".to_string() + name); }
+        self.e(format!(".type {}, %function", name));
+        self.e(format!("{}:", name));
+        self.e("stp x29, x30, [sp, #-16]!");
+        self.e("mov x29, sp");
+        // locals live at x29-(16+slot); reserve the saved-pair area too
+        let frame = frame + 16;
+        if frame > 0 {
+            if frame <= 4095 {
+                self.e(format!("sub sp, sp, #{}", frame));
+            } else {
+                self.load_imm_reg("x9", frame as u64);
+                self.e("sub sp, sp, x9");
+            }
+        }
+    }
+
+    fn func_end(&mut self, name: &str) {
+        self.e(format!(".size {}, .-{}", name, name));
+    }
+
+    fn params(&mut self, params: &[(usize, Type)], _varargs: bool) {
+        let (mut ii, mut di, mut si) = (0usize, 0usize, 0usize);
+        for (slot, ty) in params {
+            let off = 16 + slot;
+            if is_sse(ty) {
+                if di < 8 {
+                    self.off_reg("x9", off);
+                    self.e(format!("str d{}, [x9]", di));
+                    di += 1;
+                } else {
+                    self.e(format!("ldr d0, [x29, #{}]", 16 + 8 * si));
+                    self.off_reg("x9", off);
+                    self.e("str d0, [x9]");
+                    si += 1;
+                }
+            } else if ii < 8 {
+                self.off_reg("x9", off);
+                self.e(format!("str x{}, [x9]", ii));
+                ii += 1;
+            } else {
+                self.e(format!("ldr x0, [x29, #{}]", 16 + 8 * si));
+                self.off_reg("x9", off);
+                self.e("str x0, [x9]");
+                si += 1;
+            }
+        }
+    }
+
+    fn imm(&mut self, v: i64) {
+        self.load_imm_reg("x0", v as u64);
+    }
+    fn imm_bits(&mut self, v: u64) {
+        self.load_imm_reg("x0", v);
+    }
+
+    fn str_addr(&mut self, label: &str) {
+        self.e(format!("adrp x0, {}", label));
+        self.e(format!("add x0, x0, :lo12:{}", label));
+    }
+    fn local_addr(&mut self, slot: usize) {
+        self.off_reg("x0", 16 + slot);
+    }
+    fn global_addr(&mut self, name: &str) {
+        self.e(format!("adrp x0, {}", name));
+        self.e(format!("add x0, x0, :lo12:{}", name));
+    }
+    fn local_load(&mut self, slot: usize) {
+        self.off_reg("x1", 16 + slot);
+        self.e("ldr x0, [x1]");
+    }
+    fn local_store(&mut self, slot: usize) {
+        self.off_reg("x1", 16 + slot);
+        self.e("str x0, [x1]");
+    }
+    fn global_load(&mut self, name: &str) {
+        self.e(format!("adrp x0, {}", name));
+        self.e(format!("ldr x0, [x0, :lo12:{}]", name));
+    }
+    fn global_store(&mut self, name: &str) {
+        self.e(format!("adrp x1, {}", name));
+        self.e(format!("str x0, [x1, :lo12:{}]", name));
+    }
+
+    fn add_const(&mut self, off: usize) {
+        if off == 0 {
+            return;
+        }
+        if off <= 4095 {
+            self.e(format!("add x0, x0, #{}", off));
+        } else {
+            self.load_imm_reg("x1", off as u64);
+            self.e("add x0, x0, x1");
+        }
+    }
+
+    fn add_scaled(&mut self, scale: usize) {
+        if scale.is_power_of_two() {
+            let sh = scale.trailing_zeros();
+            if sh == 0 {
+                self.e("add x0, x1, x0");
+            } else {
+                self.e(format!("add x0, x1, x0, lsl #{}", sh));
+            }
+        } else {
+            self.load_imm_reg("x2", scale as u64);
+            self.e("madd x0, x0, x2, x1");
+        }
+    }
+
+    fn load_ind(&mut self, ty: &Type) {
+        match ty {
+            Type::I8 => self.e("ldrsb x0, [x0]"),
+            Type::U8 => self.e("ldrb w0, [x0]"),
+            Type::I16 => self.e("ldrsh x0, [x0]"),
+            Type::U16 => self.e("ldrh w0, [x0]"),
+            Type::I32 => self.e("ldrsw x0, [x0]"),
+            Type::U32 => self.e("ldr w0, [x0]"),
+            _ => self.e("ldr x0, [x0]"),
+        }
+    }
+
+    fn copy_ind(&mut self, ty: &Type) {
+        // x0 = dst, x1 = src
+        let size = crate::ast::type_size(ty);
+        self.e("mov x9, x0");
+        let mut off = 0usize;
+        while off < size {
+            let rem = size - off;
+            if rem >= 8 {
+                self.e(format!("ldr x10, [x1, #{}]", off));
+                self.e(format!("str x10, [x9, #{}]", off));
+                off += 8;
+            } else if rem >= 4 {
+                self.e(format!("ldr w10, [x1, #{}]", off));
+                self.e(format!("str w10, [x9, #{}]", off));
+                off += 4;
+            } else if rem >= 2 {
+                self.e(format!("ldrh w10, [x1, #{}]", off));
+                self.e(format!("strh w10, [x9, #{}]", off));
+                off += 2;
+            } else {
+                self.e(format!("ldrb w10, [x1, #{}]", off));
+                self.e(format!("strb w10, [x9, #{}]", off));
+                off += 1;
+            }
+        }
+        self.e("mov x0, x9");
+    }
+    fn store_ind(&mut self, ty: &Type) {
+        match ty {
+            Type::I8 | Type::U8 => self.e("strb w1, [x0]"),
+            Type::I16 | Type::U16 => self.e("strh w1, [x0]"),
+            Type::I32 | Type::U32 | Type::F32 => self.e("str w1, [x0]"),
+            _ => self.e("str x1, [x0]"),
+        }
+    }
+
+    fn push(&mut self) {
+        self.e("str x0, [sp, #-16]!");
+    }
+    fn pop_second(&mut self) {
+        self.e("ldr x1, [sp], #16");
+    }
+    fn drop_slots(&mut self, n: usize) {
+        self.add_sp(16 * n);
+    }
+    fn peek(&mut self) {
+        self.e("ldr x0, [sp]");
+    }
+
+    fn binop(&mut self, op: BinOp, double: bool, ty: &Type) {
+        if double {
+            self.e("fmov d0, x0");
+            self.e("fmov d1, x1");
+            let ins = match op {
+                BinOp::Add => "fadd d0, d1, d0",
+                BinOp::Sub => "fsub d0, d1, d0",
+                BinOp::Mul => "fmul d0, d1, d0",
+                BinOp::Div | BinOp::Mod => "fdiv d0, d1, d0",
+                _ => "fadd d0, d1, d0",
+            };
+            self.e(ins);
+            self.e("fmov x0, d0");
+            return;
+        }
+        let code = self.arith(op, ty);
+        for line in code.split('\n') {
+            self.e(line.trim().trim_start_matches("    ").to_string());
+        }
+    }
+
+    fn compare(&mut self, op: BinOp, double: bool, ty: &Type) {
+        if double {
+            self.e("fmov d0, x0");
+            self.e("fmov d1, x1");
+            self.e("fcmp d1, d0");
+            let c = match op {
+                BinOp::Eq => "eq",
+                BinOp::Ne => "ne",
+                BinOp::Lt => "lt",
+                BinOp::Le => "le",
+                BinOp::Gt => "gt",
+                BinOp::Ge => "ge",
+                _ => "eq",
+            };
+            self.e(format!("cset x0, {}", c));
+        } else {
+            self.e("cmp x1, x0");
+            let signed = is_signed_ty(ty);
+            let c = match op {
+                BinOp::Eq => "eq",
+                BinOp::Ne => "ne",
+                BinOp::Lt => if signed { "lt" } else { "lo" },
+                BinOp::Le => if signed { "le" } else { "ls" },
+                BinOp::Gt => if signed { "gt" } else { "hi" },
+                BinOp::Ge => if signed { "ge" } else { "hs" },
+                _ => "eq",
+            };
+            self.e(format!("cset x0, {}", c));
+        }
+    }
+
+    fn neg(&mut self, ty: &Type) {
+        if is_sse(ty) {
+            self.e("fmov d0, x0");
+            self.e("fneg d0, d0");
+            self.e("fmov x0, d0");
+        } else if matches!(ty, Type::F32) {
+            self.e("fmov s0, w0");
+            self.e("fneg s0, s0");
+            self.e("fmov w0, s0");
+        } else {
+            self.e("neg x0, x0");
+        }
+    }
+
+    fn logical_not(&mut self) {
+        self.e("cmp x0, #0");
+        self.e("cset x0, eq");
+    }
+    fn bit_not(&mut self) {
+        self.e("mvn x0, x0");
+    }
+
+    fn incdec(&mut self, inc: bool, pre: bool, ty: &Type) {
+        self.e("mov x2, x0");
+        if is_sse(ty) {
+            self.e("ldr x3, [x2]");
+            self.e("fmov d0, x3");
+            self.e("fmov d1, #1.0");
+            self.e(if inc { "fadd d0, d0, d1" } else { "fsub d0, d0, d1" });
+            self.e("fmov x4, d0");
+            self.e("str x4, [x2]");
+            self.e(format!("mov x0, {}", if pre { "x4" } else { "x3" }));
+            return;
+        }
+        self.e("ldr x3, [x2]");
+        let step = pointed_size(ty);
+        self.e(format!("{} x4, x3, #{}", if inc { "add" } else { "sub" }, step));
+        self.e("str x4, [x2]");
+        self.e(format!("mov x0, {}", if pre { "x4" } else { "x3" }));
+    }
+
+    fn assign_op(&mut self, op: AssignOp, ty: &Type) {
+        if matches!(op, AssignOp::Set) {
+            self.store_ind(ty);
+            self.e("mov x0, x1");
+            return;
+        }
+        if is_double_ty(ty) {
+            self.e("ldr x2, [x0]");
+            self.e("fmov d2, x2");
+            self.e("fmov d1, x1");
+            let ins = match op {
+                AssignOp::Add => "fadd d2, d2, d1",
+                AssignOp::Sub => "fsub d2, d2, d1",
+                AssignOp::Mul => "fmul d2, d2, d1",
+                AssignOp::Div => "fdiv d2, d2, d1",
+                _ => "fadd d2, d2, d1",
+            };
+            self.e(ins);
+            self.e("fmov x2, d2");
+            self.e("str x2, [x0]");
+            self.e("mov x0, x2");
+            return;
+        }
+        let signed = is_signed_ty(ty);
+        self.e("ldr x2, [x0]");
+        let line = match op {
+            AssignOp::Add => "add x2, x2, x1".to_string(),
+            AssignOp::Sub => "sub x2, x2, x1".to_string(),
+            AssignOp::Mul => "mul x2, x2, x1".to_string(),
+            AssignOp::Div => format!("{} x2, x2, x1", if signed { "sdiv" } else { "udiv" }),
+            AssignOp::Mod => {
+                self.e(format!("{} x3, x2, x1", if signed { "sdiv" } else { "udiv" }));
+                "msub x2, x3, x1, x2".to_string()
+            }
+            AssignOp::BitAnd => "and x2, x2, x1".to_string(),
+            AssignOp::BitOr => "orr x2, x2, x1".to_string(),
+            AssignOp::BitXor => "eor x2, x2, x1".to_string(),
+            AssignOp::Shl => "lsl x2, x2, x1".to_string(),
+            AssignOp::Shr => format!("{} x2, x2, x1", if signed { "asr" } else { "lsr" }),
+            AssignOp::Set => unreachable!(),
+        };
+        self.e(line);
+        self.e("str x2, [x0]");
+        self.e("mov x0, x2");
+    }
+
+    fn cast(&mut self, from: &Type, to: &Type) {
+        let from_d = is_double_ty(from);
+        let to_d = is_double_ty(to);
+        match (from_d, to_d) {
+            (true, false) => {
+                self.e("fmov d0, x0");
+                self.e("fcvtzs x0, d0");
+            }
+            (true, true) => {}
+            (false, true) => {
+                self.e("scvtf d0, x0");
+                self.e("fmov x0, d0");
+            }
+            (false, false) => match to {
+                Type::I8 => self.e("sxtb x0, w0"),
+                Type::U8 => self.e("uxtb w0, w0"),
+                Type::I16 => self.e("sxth x0, w0"),
+                Type::U16 => self.e("uxth w0, w0"),
+                Type::I32 => self.e("sxtw x0, w0"),
+                Type::U32 => self.e("mov w0, w0"),
+                _ => {}
+            },
+        }
+    }
+
+    fn label(&mut self, l: &str) {
+        self.e(format!("{}:", l));
+    }
+    fn jmp(&mut self, l: &str) {
+        self.e(format!("b {}", l));
+    }
+    fn jump_if_zero(&mut self, l: &str) {
+        self.e(format!("cbz x0, {}", l));
+    }
+    fn jump_if_nonzero(&mut self, l: &str) {
+        self.e(format!("cbnz x0, {}", l));
+    }
+
+    fn call_pre(&mut self, args: &[Type], _sp_off: usize, _varargs: bool, _indirect: bool) -> usize {
+        let r = reserved(args);
+        if r > 0 {
+            if r <= 4095 {
+                self.e(format!("sub sp, sp, #{}", r));
+            } else {
+                self.load_imm_reg("x9", r as u64);
+                self.e("sub sp, sp, x9");
+            }
+        }
+        r
+    }
+
+    fn call_direct(&mut self, name: &str, args: &[Type], _varargs: bool) {
+        let p = plan(args);
+        let n = args.len();
+        for i in 0..n {
+            let src = 16 * (n - 1 - i);
+            if let Some(k) = p.dbl[i] {
+                self.e(format!("ldr d{}, [sp, #{}]", k, src));
+            } else if let Some(k) = p.int[i] {
+                self.e(format!("ldr x{}, [sp, #{}]", k, src));
+            } else if let Some(j) = p.stack[i] {
+                self.e(format!("ldr x9, [sp, #{}]", src));
+                self.e(format!("str x9, [sp, #{}]", 16 * n + 8 * j));
+            }
+        }
+        if n > 0 {
+            self.add_sp(16 * n);
+        }
+        self.e(format!("bl {}", name));
+        let r = reserved(args);
+        self.add_sp(r);
+    }
+
+    fn call_indirect(&mut self, args: &[Type], _varargs: bool) {
+        let p = plan(args);
+        let n = args.len();
+        for i in 0..n {
+            let src = 16 * (n - 1 - i);
+            if let Some(k) = p.dbl[i] {
+                self.e(format!("ldr d{}, [sp, #{}]", k, src));
+            } else if let Some(k) = p.int[i] {
+                self.e(format!("ldr x{}, [sp, #{}]", k, src));
+            } else if let Some(j) = p.stack[i] {
+                self.e(format!("ldr x9, [sp, #{}]", src));
+                self.e(format!("str x9, [sp, #{}]", 16 * n + 8 * j));
+            }
+        }
+        if n > 0 {
+            self.add_sp(16 * n);
+        }
+        let r = reserved(args);
+        self.e(format!("ldr x9, [sp, #{}]", r));
+        self.e("blr x9");
+        self.add_sp(r + 16);
+    }
+
+    fn after_call(&mut self, ret: &Type) {
+        if is_sse(ret) {
+            self.e("fmov x0, d0");
+        } else if matches!(ret, Type::F32) {
+            self.e("fmov w0, s0");
+        }
+    }
+
+    fn ret(&mut self, ret: &Type) {
+        if is_sse(ret) {
+            self.e("fmov d0, x0");
+        } else if matches!(ret, Type::F32) {
+            self.e("fmov s0, w0");
+        }
+        self.e("mov sp, x29");
+        self.e("ldp x29, x30, [sp], #16");
+        self.e("ret");
+    }
+    fn alloca(&mut self) {
+        self.e("add x0, x0, #15");
+        self.e("and x0, x0, #-16");
+        self.e("sub sp, sp, x0");
+        self.e("mov x0, sp");
+    }
+
+    fn f32_round(&mut self) {
+        self.e("fmov d0, x0");
+        self.e("fcvt s0, d0");
+        self.e("fcvt d0, s0");
+        self.e("fmov x0, d0");
+    }
+
+    fn bool_normalize(&mut self) {
+        self.e("cmp x0, xzr");
+        self.e("cset x0, ne");
+    }
+}

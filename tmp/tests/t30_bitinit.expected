@@ -1,0 +1,5 @@
+g1 tag=7 word=0195cdab lo=171 mid=1485 hi=9 one=1 after=-3 ptr=1
+g2 tag=1 word=01322211 lo=17 mid=546 hi=3 one=1 after=42 ptr=1
+l1 tag=9 word=01634512 lo=18 mid=837 hi=6 one=1 after=8 ptr=1
+l2 tag=2 word=01412377 lo=119 mid=291 hi=4 one=1 after=-1 ptr=1
+size=24 after_off=12

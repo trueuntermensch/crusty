@@ -1,0 +1,289 @@
+// src/ast.rs - AST + type helpers
+use std::rc::Rc;
+
+pub type TRef = Rc<Type>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Type {
+    Void,
+    Bool,
+    I8, I16, I32, I64,
+    U8, U16, U32, U64,
+    F32, F64, F80,
+    Ptr(TRef),
+    Array(TRef, Option<usize>),
+    Func { ret: TRef, params: Vec<TRef>, varargs: bool },
+    Struct { name: Option<String>, fields: Option<Vec<StructField>>, is_union: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructField {
+    pub name: String,
+    pub ty: Type,
+    /// Explicit `_Alignas(N)` on this member, if any.
+    pub align: Option<usize>,
+    /// Bitfield width `name : N`, if any.
+    pub bit_width: Option<usize>,
+    /// Bit position within the storage unit (computed at layout).
+    pub bit_offset: usize,
+}
+
+pub type SymId = usize;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, Mod,
+    BitAnd, BitOr, BitXor, Shl, Shr,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    LogAnd, LogOr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnOp { Neg, Plus, Not, BitNot, Deref, Addr }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AssignOp { Set, Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesignatorStep {
+    Field(String),
+    Index(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct InitEntry {
+    pub designator: Vec<DesignatorStep>,
+    pub value: Expr,
+}
+#[derive(Debug, Clone)]
+pub enum Expr {
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Char(i64),
+    Str(String),
+    Ident(SymId),
+    Call { callee: Box<Expr>, args: Vec<Expr>, ret_buf: Option<SymId> },
+    BinOp(BinOp, Box<Expr>, Box<Expr>),
+    UnaryOp(UnOp, Box<Expr>),
+    IncDec { inc: bool, pre: bool, e: Box<Expr> },
+    Assign(AssignOp, Box<Expr>, Box<Expr>),
+    Cast(Type, Box<Expr>),
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Sizeof { ty: Option<Type>, e: Option<Box<Expr>> },
+    Index(Box<Expr>, Box<Expr>),
+    Field(Box<Expr>, String),
+    PtrField(Box<Expr>, String),
+    Comma(Vec<Expr>),
+    /// Brace-enclosed initializer list (also used for compound literals).
+    InitList(Vec<InitEntry>),
+    /// Compound literal `(T){...}`; `sym` is parser-allocated storage.
+    CompoundLit { sym: SymId, entries: Vec<InitEntry> },
+    /// `va_start(ap, last)`: `state` is hidden 24-byte storage for the
+    /// `va_list`; the register save area lives in `FuncDef::va_area`.
+    VaStart { ap: Box<Expr>, state: SymId },
+    /// `va_arg(ap, T)`.
+    VaArg(Box<Expr>, Type),
+    /// `va_end(ap)` (no-op on our targets).
+    VaEnd(Box<Expr>),
+    /// `va_copy(dst, src)`.
+    VaCopy { dst: Box<Expr>, src: Box<Expr>, state: SymId },
+}
+
+#[derive(Debug, Clone)]
+pub struct VarDef {
+    pub sym: SymId,
+    pub init: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Empty,
+    Block(Vec<Stmt>),
+    Expr(Expr),
+    Decl(Vec<VarDef>),
+    If { cond: Expr, then: Box<Stmt>, els: Option<Box<Stmt>> },
+    While { cond: Expr, body: Box<Stmt> },
+    DoWhile { body: Box<Stmt>, cond: Expr },
+    For { init: Option<Box<Stmt>>, cond: Option<Expr>, step: Option<Expr>, body: Box<Stmt> },
+    Switch { tag: Expr, cases: Vec<CaseDef> },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    Goto { label: String },
+    Label { name: String, body: Box<Stmt> },
+    /// Variable-length array: allocate `size * elem_size` bytes on the stack,
+    /// store the base pointer in `sym`.
+    Vla { sym: SymId, size: Expr, elem_size: usize },
+}
+
+#[derive(Debug, Clone)]
+pub struct CaseDef {
+    pub exprs: Vec<Expr>,
+    pub body: Stmt,
+}
+
+#[derive(Debug, Clone)]
+pub struct Sym {
+    pub name: String,
+    pub ty: Type,
+    pub slot: Option<usize>,
+    pub is_func: bool,
+    pub is_typedef: bool,
+    pub is_global: bool,
+    pub defined: bool,
+    /// C constant value (e.g. enum constants); `Expr::Ident` -> immediate.
+    pub const_value: Option<i64>,
+    /// Explicit `_Alignas(N)`, if any.
+    pub align: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FuncDef {
+    pub name: String,
+    pub sym: SymId,
+    pub ret: Type,
+    pub params: Vec<SymId>,
+    pub body: Vec<Stmt>,
+    pub frame_size: usize,
+    /// Hidden first parameter holding the destination for struct returns >8 bytes.
+    pub sret: Option<SymId>,
+    /// Hidden 176-byte register save area for a variadic definition.
+    pub va_area: Option<SymId>,
+    /// Internal linkage (`static`): emitted as a local symbol.
+    pub is_static: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalVar {
+    pub sym: SymId,
+    pub init: Option<Expr>,
+    /// Internal linkage (`static`) or a promoted static local: no `.globl`.
+    pub is_static: bool,
+}
+
+pub fn type_size(ty: &Type) -> usize {
+    match ty {
+        Type::Void => 0,
+        Type::Bool => 1,
+        Type::I8 | Type::U8 => 1,
+        Type::I16 | Type::U16 => 2,
+        Type::I32 | Type::U32 => 4,
+        Type::I64 | Type::U64 => 8,
+        Type::F32 => 4,
+        Type::F64 => 8,
+        Type::F80 => 16,
+        Type::Ptr(_) => 8,
+        Type::Array(e, Some(n)) => type_size(e) * n,
+        Type::Array(e, None) => type_size(e),
+        Type::Func { .. } => 0,
+        Type::Struct { fields: Some(f), is_union, .. } => layout_struct(f, *is_union).0,
+        Type::Struct { .. } => 8,
+    }
+}
+
+pub fn type_align(ty: &Type) -> usize {
+    match ty {
+        Type::Void => 1,
+        Type::Bool => 1,
+        Type::I8 | Type::U8 => 1,
+        Type::I16 | Type::U16 | Type::F32 => 4,
+        Type::I32 | Type::U32 => 4,
+        Type::I64 | Type::U64 | Type::F64 | Type::Ptr(_) => 8,
+        Type::F80 => 16,
+        Type::Array(e, _) => type_align(e),
+        Type::Func { .. } => 1,
+        Type::Struct { fields: Some(f), is_union, .. } => layout_struct(f, *is_union).1,
+        Type::Struct { .. } => 8,
+    }
+}
+
+pub fn field_align(f: &StructField) -> usize {
+    f.align.unwrap_or_else(|| type_align(&f.ty)).max(1)
+}
+
+/// C struct/union layout: fields are naturally aligned, the total size is
+/// rounded up to the strictest member alignment. Returns (size, alignment).
+pub struct FieldLayout {
+    pub name: String,
+    pub ty: Type,
+    pub byte_off: usize,
+    /// `Some((bit_offset_in_unit, width))` for bitfields.
+    pub bit: Option<(usize, usize)>,
+}
+
+/// Compute field layout. Bitfields are packed contiguously in bit order,
+/// starting at the current byte offset; non-bitfield members re-align.
+pub fn compute_layout(fields: &[StructField], is_union: bool) -> Vec<FieldLayout> {
+    let mut out = vec![];
+    let mut bitpos = 0usize; // absolute bit offset (non-union)
+    for f in fields {
+        let a = field_align(f);
+        if let Some(w) = f.bit_width {
+            let total_bit = if is_union { 0 } else { bitpos };
+            out.push(FieldLayout {
+                name: f.name.clone(),
+                ty: f.ty.clone(),
+                byte_off: total_bit / 8,
+                bit: Some((total_bit % 8, w)),
+            });
+            if !is_union { bitpos += w; }
+            continue;
+        }
+        let byte = if is_union { 0 } else { bitpos.div_ceil(8) };
+        let byte = if is_union { byte } else { align_up(byte, a) };
+        out.push(FieldLayout { name: f.name.clone(), ty: f.ty.clone(), byte_off: byte, bit: None });
+        let s = type_size(&f.ty);
+        if !is_union { bitpos = (byte + s) * 8; }
+    }
+    out
+}
+
+pub fn layout_struct(fields: &[StructField], is_union: bool) -> (usize, usize) {
+    let mut max_align = 1usize;
+    let mut max_size = 0usize;
+    for f in fields {
+        max_align = max_align.max(field_align(f));
+        max_size = max_size.max(type_size(&f.ty));
+    }
+    let lay = compute_layout(fields, is_union);
+    let mut end_bits = 0usize;
+    let mut end = 0usize;
+    for l in &lay {
+        match l.bit {
+            Some((_, w)) => end_bits = end_bits.max((l.byte_off * 8 + (w + l.bit.unwrap().0)) ),
+            None => end = end.max(l.byte_off + type_size(&l.ty)),
+        }
+    }
+    let end_from_bits = end_bits.div_ceil(8);
+    let size = if is_union { max_size } else { end.max(end_from_bits) };
+    (align_up(size, max_align), max_align)
+}
+
+pub fn align_up(v: usize, a: usize) -> usize {
+    if a == 0 { v } else if v % a == 0 { v } else { v + a - v % a }
+}
+
+pub fn pointed_size(ty: &Type) -> usize {
+    match ty {
+        Type::Ptr(e) | Type::Array(e, _) => type_size(e),
+        _ => 1,
+    }
+}
+
+pub fn is_int_ty(ty: &Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool)
+}
+
+/// Struct returns larger than one register use a hidden pointer (sret).
+pub fn is_big_struct(ty: &Type) -> bool {
+    matches!(ty, Type::Struct { .. }) && type_size(ty) > 8
+}
+
+pub fn is_double_ty(ty: &Type) -> bool {
+    matches!(ty, Type::F32 | Type::F64 | Type::F80)
+}
+
+pub fn is_signed_ty(ty: &Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Void)
+}

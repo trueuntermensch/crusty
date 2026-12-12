@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# tmp/run_tests.sh — regression + gap suite for crusty.
+# Usage: tmp/run_tests.sh [--bench]
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+cd "$ROOT"
+CRUSTY=${CRUSTY:-target/release/crusty}
+OUT=tmp/testout
+mkdir -p "$OUT"
+
+pass=0; fail=0; gap=0; gap_fixed=0; negok=0; negfail=0
+
+red()   { printf '\033[31m%s\033[0m' "$1"; }
+green() { printf '\033[32m%s\033[0m' "$1"; }
+yellow(){ printf '\033[33m%s\033[0m' "$1"; }
+
+echo "== regression tests (crusty must compile, run, match expected) =="
+for src in tmp/tests/*.c tmp/tests/*.cpp; do
+    [ -e "$src" ] || continue
+    name=$(basename "$src"); name=${name%.*}
+    exp="tmp/tests/$name.expected"
+    exe="$OUT/$name"
+    log="$OUT/$name.compile.log"
+    if ! "$CRUSTY" "$src" -o "$exe" >"$log" 2>&1; then
+        fail=$((fail+1)); printf '  %s %s\n' "$(red FAIL)" "$name (compile)"; sed -n '1,3p' "$log" | sed 's/^/      /'
+        continue
+    fi
+    timeout 10 "$exe" >"$OUT/$name.out" 2>&1
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        fail=$((fail+1)); printf '  %s %s (exit %d)\n' "$(red FAIL)" "$name" "$rc"
+        continue
+    fi
+    if diff -u "$exp" "$OUT/$name.out" >"$OUT/$name.diff" 2>&1; then
+        pass=$((pass+1)); printf '  %s %s\n' "$(green PASS)" "$name"
+    else
+        fail=$((fail+1)); printf '  %s %s (output)\n' "$(red FAIL)" "$name"
+        sed -n '3,12p' "$OUT/$name.diff" | sed 's/^/      /'
+    fi
+done
+
+echo
+echo "== reference: gcc/g++ output vs expected (sanity of expectations) =="
+refbad=0
+for src in tmp/tests/*.c tmp/tests/*.cpp; do
+    [ -e "$src" ] || continue
+    name=$(basename "$src"); name=${name%.*}
+    exp="tmp/tests/$name.expected"
+    ref="$OUT/$name.ref"
+    case "$src" in
+        *.cpp) cc="g++ -std=c++17" ;;
+        *)     cc="gcc -std=c11 -w" ;;
+    esac
+    if ! $cc "$src" -o "$ref" >/dev/null 2>&1; then
+        echo "  $(yellow REF-FAIL) $name"; refbad=$((refbad+1)); continue
+    fi
+    timeout 10 "$ref" >"$OUT/$name.refout" 2>&1
+    if ! diff -q "$exp" "$OUT/$name.refout" >/dev/null 2>&1; then
+        echo "  $(yellow EXPECTED-MISMATCH) $name"; diff -u "$exp" "$OUT/$name.refout" | sed -n '3,8p' | sed 's/^/      /'
+        refbad=$((refbad+1))
+    fi
+done
+[ $refbad -eq 0 ] && echo "  $(green OK) all expected outputs match gcc/g++"
+
+echo
+echo "== known gaps (expected to fail or differ) =="
+for src in tmp/gaps/g*.c; do
+    [ -e "$src" ] || continue
+    name=$(basename "$src"); name=${name%.*}
+    exp="tmp/gaps/$name.expected"
+    exe="$OUT/$name"
+    log="$OUT/$name.compile.log"
+    if ! "$CRUSTY" "$src" -o "$exe" >"$log" 2>&1; then
+        gap=$((gap+1)); printf '  %s %s (compile rejected)\n' "$(yellow GAP)" "$name"
+        continue
+    fi
+    timeout 5 "$exe" >"$OUT/$name.out" 2>&1
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        gap=$((gap+1)); printf '  %s %s (crash/exit %d)\n' "$(yellow GAP)" "$name" "$rc"
+        continue
+    fi
+    if diff -q "$exp" "$OUT/$name.out" >/dev/null 2>&1; then
+        gap_fixed=$((gap_fixed+1)); printf '  %s %s (works now: matches expected)\n' "$(green FIXED)" "$name"
+    else
+        gap=$((gap+1)); printf '  %s %s (wrong output)\n' "$(yellow GAP)" "$name"
+        diff -u "$exp" "$OUT/$name.out" | sed -n '3,8p' | sed 's/^/      /'
+    fi
+done
+
+echo
+echo "== negative tests (must be rejected) =="
+for src in tmp/neg_*.c; do
+    [ -e "$src" ] || continue
+    name=$(basename "$src" .c)
+    if "$CRUSTY" "$src" -o "$OUT/$name" >"$OUT/$name.log" 2>&1; then
+        negfail=$((negfail+1)); printf '  %s %s (accepted, should fail)\n' "$(red FAIL)" "$name"
+    else
+        negok=$((negok+1)); printf '  %s %s: %s\n' "$(green PASS)" "$name" "$(head -1 "$OUT/$name.log")"
+    fi
+done
+
+echo
+echo "== -S/--keep-asm for three targets (assemble with host toolchain) =="
+asm_ok=0; asm_bad=0
+"$CRUSTY" --target=x86_64 -S --keep-asm tmp/tests/t01_arith.c -o "$OUT/asm_x86" >/dev/null 2>&1 \
+    && gcc -c "$OUT/asm_x86.s" -o "$OUT/asm_x86.o" >/dev/null 2>&1 \
+    && { asm_ok=$((asm_ok+1)); echo "  $(green OK) x86_64"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) x86_64"; }
+"$CRUSTY" --target=aarch64 -S --keep-asm tmp/tests/t01_arith.c -o "$OUT/asm_a64" >/dev/null 2>&1 \
+    && clang --target=aarch64-linux-gnu -c "$OUT/asm_a64.s" -o "$OUT/asm_a64.o" >/dev/null 2>&1 \
+    && { asm_ok=$((asm_ok+1)); echo "  $(green OK) aarch64"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) aarch64"; }
+"$CRUSTY" --target=arm -S --keep-asm tmp/tests/t01_arith.c -o "$OUT/asm_arm" >/dev/null 2>&1 \
+    && clang --target=arm-linux-gnueabihf -c "$OUT/asm_arm.s" -o "$OUT/asm_arm.o" >/dev/null 2>&1 \
+    && { asm_ok=$((asm_ok+1)); echo "  $(green OK) arm32"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) arm32"; }
+
+echo
+echo "== freestanding link (no libc, no gcc; as+ld or clang+lld) =="
+fs_ok=0; fs_bad=0
+"$CRUSTY" -S tmp/freestanding/free.c -o "$OUT/free" >/dev/null 2>&1
+if as tmp/freestanding/start.s -o "$OUT/start.o" >/dev/null 2>&1 \
+   && as "$OUT/free.s" -o "$OUT/free.o" >/dev/null 2>&1 \
+   && ld "$OUT/start.o" "$OUT/free.o" -o "$OUT/free_ld" >/dev/null 2>&1; then
+    "$OUT/free_ld"; rc=$?
+else rc=255; fi
+if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) as+ld (exit 16)"; else fs_bad=$((fs_bad+1)); echo "  $(red FAIL) as+ld (exit $rc)"; fi
+if clang -c tmp/freestanding/start.s -o "$OUT/start_c.o" >/dev/null 2>&1 \
+   && clang -c "$OUT/free.s" -o "$OUT/free_c.o" >/dev/null 2>&1 \
+   && ld.lld "$OUT/start_c.o" "$OUT/free_c.o" -o "$OUT/free_lld" >/dev/null 2>&1; then
+    "$OUT/free_lld"; rc=$?
+else rc=255; fi
+if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) clang+lld (exit 16)"; else fs_bad=$((fs_bad+1)); echo "  $(red FAIL) clang+lld (exit $rc)"; fi
+
+echo
+echo "== summary =="
+printf '  regression: %s passed, %s failed\n' "$(green $pass)" "$(red $fail)"
+printf '  gaps:       %s still missing, %s unexpectedly working\n' "$(yellow $gap)" "$(green $gap_fixed)"
+printf '  negative:   %s rejected, %s wrongly accepted\n' "$(green $negok)" "$(red $negfail)"
+printf '  assembly:   %s ok, %s failed\n' "$(green $asm_ok)" "$(red $asm_bad)"
+printf '  freestanding: %s ok, %s failed\n' "$(green $fs_ok)" "$(red $fs_bad)"
+
+if [ "${1:-}" = "--bench" ]; then
+    echo
+    echo "== compile-time benchmark (10 runs each, ms) =="
+    for src in tmp/tests/t01_arith.c tmp/tests/t18_sort.c; do
+        name=$(basename "$src")
+        for cc in "$CRUSTY" "gcc -O0" "gcc -O2" "clang -O0"; do
+            t0=$(date +%s%N)
+            for i in $(seq 10); do $cc "$src" -o "$OUT/bench" >/dev/null 2>&1; done
+            t1=$(date +%s%N)
+            echo "  $name | $cc: $(( (t1-t0)/10000000 )) ms/compile"
+        done
+    done
+fi
+
+[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && exit 0 || exit 1

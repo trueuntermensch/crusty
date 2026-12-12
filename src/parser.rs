@@ -1,0 +1,1840 @@
+// src/parser.rs - C99-ish parser with symbol table
+use crate::ast::*;
+use crate::lexer::Tok;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+pub struct Parser {
+    pub toks: Vec<Tok>,
+    pub pos: usize,
+    pub syms: Vec<Sym>,
+    pub scopes: Vec<HashMap<String, SymId>>,
+    pub struct_scopes: Vec<HashMap<String, Type>>,
+    pub funcs: Vec<FuncDef>,
+    pub globals: Vec<GlobalVar>,
+    pub frame_size: usize,
+    pub in_func: bool,
+    /// size of `long` in bytes (4 on ILP32 targets such as ARM32)
+    pub long_size: usize,
+    /// `static` seen by the most recent parse_type_spec call.
+    last_static: bool,
+    /// `_Alignas(N)` seen by the most recent parse_type_spec call.
+    pending_align: Option<usize>,
+    /// `extern` seen by the most recent parse_type_spec call.
+    last_extern: bool,
+    static_counter: usize,
+    cur_func: String,
+    /// VLA size expression stashed by parse_suffixes.
+    pending_vla: Option<Expr>,
+}
+
+struct ParamList { types: Vec<TRef>, varargs: bool }
+
+impl Parser {
+    pub fn new(src: String) -> Result<Parser, String> {
+        Self::new_file(src, None)
+    }
+
+    pub fn new_file(src: String, this_file: Option<std::path::PathBuf>) -> Result<Parser, String> {
+        Self::new_with_includes(src, this_file, vec![])
+    }
+
+    pub fn new_with_includes(src: String, this_file: Option<std::path::PathBuf>, include_dirs: Vec<std::path::PathBuf>) -> Result<Parser, String> {
+        Self::new_with_options(src, this_file, include_dirs, vec![], vec![])
+    }
+
+    /// Like `new_with_includes`, but applies command-line `-D`/`-U` first.
+    pub fn new_with_options(
+        src: String,
+        this_file: Option<std::path::PathBuf>,
+        include_dirs: Vec<std::path::PathBuf>,
+        defines: Vec<(String, String)>,
+        undefs: Vec<String>,
+    ) -> Result<Parser, String> {
+        let mut pp = crate::cpp::Cpp::new(include_dirs);
+        for (n, v) in &defines { pp.define(n, v); }
+        for n in &undefs { pp.undef(n); }
+        let src = pp.run(&src, this_file.as_deref())?;
+        let toks = crate::lexer::Lexer::lex(&src)?;
+        Ok(Parser {
+            toks,
+            pos: 0,
+            syms: vec![],
+            scopes: vec![HashMap::new()],
+            struct_scopes: vec![HashMap::new()],
+            funcs: vec![],
+            globals: vec![],
+            frame_size: 0,
+            in_func: false,
+            long_size: 8,
+            last_static: false,
+            pending_align: None,
+            last_extern: false,
+            static_counter: 0,
+            cur_func: String::new(),
+            pending_vla: None,
+        })
+    }
+
+    // ---------- token helpers ----------
+    pub fn cur(&self) -> Option<&Tok> {
+        self.toks.get(self.pos)
+    }
+    fn advance(&mut self) -> Option<Tok> {
+        let t = self.toks.get(self.pos).cloned();
+        if t.is_some() { self.pos += 1; }
+        t
+    }
+    fn is_punct(&self, s: &str) -> bool {
+        matches!(self.cur(), Some(Tok::Punct(p)) if p == s)
+    }
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self.cur(), Some(Tok::Ident(s)) if s == kw)
+    }
+    fn expect_punct(&mut self, s: &str) -> Result<(), String> {
+        if self.is_punct(s) {
+            self.advance();
+            Ok(())
+        } else {
+            if std::env::var_os("CRUSTY_DEBUG").is_some() {
+                let lo = self.pos.saturating_sub(25);
+                let hi = (self.pos + 25).min(self.toks.len());
+                eprintln!("expect_punct({:?}) at {}: {:?}", s, self.pos, &self.toks[lo..hi]);
+            }
+            Err(format!("expected '{}', found {:?}", s, self.cur()))
+        }
+    }
+    fn expect_ident(&mut self) -> Result<String, String> {
+        match self.advance() {
+            Some(Tok::Ident(s)) => Ok(s),
+            other => Err(format!("expected identifier, found {:?}", other)),
+        }
+    }
+    fn at_end(&self) -> bool { self.pos >= self.toks.len() }
+
+    // ---------- symbols ----------
+    fn lookup(&self, name: &str) -> Option<SymId> {
+        for s in self.scopes.iter().rev() {
+            if let Some(id) = s.get(name) { return Some(*id); }
+        }
+        None
+    }
+    fn define(&mut self, name: &str, ty: Type, is_global: bool) -> SymId {
+        let id = self.syms.len();
+        self.syms.push(Sym {
+            name: name.to_string(),
+            ty,
+            slot: None,
+            is_func: false,
+            is_typedef: false,
+            is_global,
+            defined: false,
+            const_value: None,
+            align: None,
+        });
+        self.scopes.last_mut().unwrap().insert(name.to_string(), id);
+        id
+    }
+    fn typedef_of(&self, name: &str) -> Option<Type> {
+        let id = self.lookup(name)?;
+        if self.syms[id].is_typedef { Some(self.resolve_ty(&self.syms[id].ty)) } else { None }
+    }
+    fn struct_lookup(&self, name: &str) -> Option<Type> {
+        self.struct_scopes.iter().rev()
+            .find_map(|m| m.get(name).cloned())
+    }
+
+    /// Resolve a `struct S` reference that was parsed before S's definition
+    /// became visible (e.g. a member declared while S was only forward-
+    /// declared).  Without this, `sizeof(*p)` would see the placeholder
+    /// 8-byte incomplete type.
+    pub fn resolve_ty(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Struct { name: Some(n), fields: None, .. } => {
+                match self.struct_lookup(n) {
+                    Some(Type::Struct { fields: Some(f), is_union, .. }) =>
+                        Type::Struct { name: Some(n.clone()), fields: Some(f), is_union },
+                    _ => ty.clone(),
+                }
+            }
+            _ => ty.clone(),
+        }
+    }
+    fn define_struct(&mut self, name: &str, ty: Type) {
+        self.struct_scopes.last_mut().unwrap().insert(name.to_string(), ty.clone());
+        // C++ `class Foo`/`struct Foo` name is usable as a bare type.
+        let id = self.define(name, ty, false);
+        self.syms[id].is_typedef = true;
+    }
+    fn define_outer(&mut self, name: &str, ty: Type) -> SymId {
+        let id = self.syms.len();
+        self.syms.push(Sym {
+            name: name.to_string(),
+            ty,
+            slot: None,
+            is_func: false,
+            is_typedef: false,
+            is_global: true,
+            defined: false,
+            const_value: None,
+            align: None,
+        });
+        let idx = self.scopes.len().saturating_sub(2);
+        self.scopes[idx].insert(name.to_string(), id);
+        id
+    }
+
+    fn alloc_local(&mut self, name: &str, ty: Type) -> SymId {
+        self.alloc_local_aligned(name, ty, None)
+    }
+
+    fn alloc_local_aligned(&mut self, name: &str, ty: Type, align: Option<usize>) -> SymId {
+        let sym = self.define(name, ty.clone(), false);
+        self.place_local(sym, ty, align);
+        sym
+    }
+
+    /// Give an already-defined local its stack slot (used when the name must be
+    /// visible inside its own initializer, e.g. `T *p = alloc(sizeof(*p))`).
+    fn place_local(&mut self, sym: SymId, ty: Type, align: Option<usize>) {
+        let nat = align_up(type_size(&ty), 8).max(8);
+        let a = align.unwrap_or(8).max(8);
+        self.frame_size = align_up(self.frame_size, a);
+        self.frame_size += align_up(nat, a);
+        if align.is_some() { self.frame_size += a; } // room to align down
+        self.syms[sym].ty = ty;
+        self.syms[sym].slot = Some(self.frame_size);
+        self.syms[sym].align = align;
+    }
+
+    // ---------- top level ----------
+    pub fn parse_program(&mut self) -> Result<(), String> {
+        while !self.at_end() {
+            if self.is_punct(";") { self.advance(); continue; }
+            self.parse_item()?;
+        }
+        // Tentative definitions (`static const T tab[];` followed by an
+        // initialised definition) must only produce one symbol, as GCC does.
+        // Symbols are looked up by name because a redefinition allocates a
+        // fresh SymId.
+        let names: Vec<String> = self.globals.iter().map(|g| self.syms[g.sym].name.clone()).collect();
+        let initialized: HashSet<&str> = self.globals.iter().zip(&names)
+            .filter(|(g, _)| g.init.is_some()).map(|(_, n)| n.as_str()).collect();
+        let mut emitted: HashSet<String> = HashSet::new();
+        let mut keep = vec![true; self.globals.len()];
+        for (i, g) in self.globals.iter().enumerate() {
+            if g.init.is_some() { continue; }
+            if initialized.contains(names[i].as_str()) || !emitted.insert(names[i].clone()) {
+                keep[i] = false;
+            }
+        }
+        let mut idx = 0;
+        self.globals.retain(|_| { let k = keep[idx]; idx += 1; k });
+        Ok(())
+    }
+
+    fn parse_item(&mut self) -> Result<(), String> {
+        while self.skip_c23_attr() {}
+        if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
+            self.parse_static_assert()?;
+            return Ok(());
+        }
+        if self.is_kw("typedef") {
+            self.advance();
+            let base = self.parse_type_spec()?;
+            let (name, ty) = self.parse_declarator(base)?;
+            let name = name.ok_or("typedef without name")?;
+            let id = self.define(&name, ty, false);
+            self.syms[id].is_typedef = true;
+            self.expect_punct(";")?;
+            return Ok(());
+        }
+        let save = self.pos;
+        let base = match self.parse_type_spec() {
+            Ok(t) => t,
+            Err(_) => { if std::env::var_os("CRUSTY_DEBUG").is_some() { let lo = self.pos.saturating_sub(10); let hi = (self.pos + 10).min(self.toks.len()); eprintln!("decl start fail at {}: {:?}", self.pos, &self.toks[lo..hi]); } self.pos = save; return Err("expected a declaration or function definition".into()); }
+        };
+        let is_extern = self.last_extern;
+        let is_static_decl = self.last_static;
+        // Function definition/prototype: [*...] Ident '(' — this also covers
+        // pointer return types such as `void *malloc(unsigned long);`.
+        let save_fn = self.pos;
+        let mut ret_stars = 0usize;
+        while self.is_punct("*") {
+            self.advance();
+            while self.is_kw("const") || self.is_kw("volatile") || self.is_kw("restrict")
+                || self.is_kw("__restrict") || self.is_kw("__restrict_arr") { self.advance(); }
+            ret_stars += 1;
+        }
+        if let Some(Tok::Ident(name)) = self.cur() {
+            if self.toks.get(self.pos + 1).map(|t| t == &Tok::Punct("(".to_string())).unwrap_or(false) {
+                let fname = name.clone();
+                let mut ret = base.clone();
+                for _ in 0..ret_stars {
+                    ret = Type::Ptr(Rc::new(ret));
+                }
+                self.advance(); // name
+                let fstatic = self.last_static;
+                return self.parse_func_def(ret, fname, fstatic);
+            }
+        }
+        self.pos = save_fn;
+        // global var decl list
+        let align = self.pending_align;
+        loop {
+            let (name, ty) = self.parse_declarator(base.clone())?;
+            let Some(name) = name else { break; }; // struct/enum definitions, etc.
+            let sym = self.define(&name, ty.clone(), true);
+            self.syms[sym].align = align;
+            if self.is_punct("=") {
+                self.advance();
+                let init = self.parse_initializer()?;
+                let ty = complete_array(ty, &init);
+                self.syms[sym].ty = ty;
+                self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl });
+            } else if !is_extern {
+                self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl });
+            }
+            if self.is_punct(",") { self.advance(); continue; }
+            break;
+        }
+        self.expect_punct(";")?;
+        Ok(())
+    }
+
+    fn parse_func_def(&mut self, ret: Type, name: String, is_static: bool) -> Result<(), String> {
+        self.expect_punct("(")?;
+        self.in_func = true;
+        self.frame_size = 0;
+        self.cur_func = name.clone();
+        // Parameters live in their own scope so a parameter may shadow the
+        // function's own name (e.g. `uint64_t shuffle(..., *shuffle, ...)`).
+        self.scopes.push(HashMap::new());
+        let mut params = vec![];
+        let mut varargs = false;
+        loop {
+            if self.is_punct(")") { break; }
+            if self.is_punct("...") { self.advance(); varargs = true; break; }
+            if self.is_punct(",") { self.advance(); continue; }
+            let ty = self.parse_type_spec()?;
+            let (_n, ty) = self.parse_declarator(ty)?;
+            // Array and function parameters adjust to pointers.
+            let ty = match ty {
+                Type::Array(e, _) => Type::Ptr(e),
+                Type::Func { .. } => Type::Ptr(Rc::new(ty)),
+                other => other,
+            };
+            let sym = self.alloc_local(_n.as_deref().unwrap_or(""), ty);
+            params.push(sym);
+            if self.is_punct(",") { self.advance(); continue; }
+            break;
+        }
+        self.expect_punct(")")?;
+        let visible: Vec<SymId> = params
+            .iter()
+            .cloned()
+            .filter(|p| !matches!(self.syms[*p].ty, Type::Void))
+            .collect();
+        let param_types: Vec<TRef> = visible
+            .iter()
+            .map(|p| Rc::new(self.syms[*p].ty.clone()))
+            .collect();
+        if self.is_punct(";") {
+            // function prototype
+            self.advance();
+            let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
+            self.syms[fsym].is_func = true;
+            self.syms[fsym].defined = false;
+            self.funcs.push(FuncDef { name, sym: fsym, ret, params, body: vec![], frame_size: 0, sret: None, va_area: None, is_static });
+            self.scopes.pop();
+            self.in_func = false;
+            return Ok(());
+        }
+        // definition: skip `void` params (no slots)
+        let params: Vec<SymId> = visible;
+        let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
+        self.syms[fsym].is_func = true;
+        self.syms[fsym].defined = true;
+        let sret = if is_big_struct(&ret) {
+            Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
+        } else {
+            None
+        };
+        let va_area = if varargs {
+            Some(self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(176))))
+        } else {
+            None
+        };
+        let body = self.parse_block()?;
+        let body = match body {
+            Stmt::Block(v) => v,
+            other => vec![other],
+        };
+        self.funcs.push(FuncDef { name, sym: fsym, ret, params, body, frame_size: self.frame_size, sret, va_area, is_static });
+        self.scopes.pop();
+        self.in_func = false;
+        Ok(())
+    }
+
+    // ---------- types ----------
+    fn parse_type_spec(&mut self) -> Result<Type, String> {
+        self.last_static = false;
+        self.pending_align = None;
+        self.last_extern = false;
+        while self.skip_c23_attr() {}
+        let mut ty: Option<Type> = None;
+        let mut saw = false;
+        let mut saw_storage = false;
+        let mut is_unsigned = false;
+        loop {
+            let s = match self.cur() {
+                Some(Tok::Ident(s)) => s.clone(),
+                _ => break,
+            };
+            if ty.is_none() {
+                if let Some(t) = self.typedef_of(&s) {
+                    self.advance();
+                    ty = Some(t);
+                    saw = true;
+                    continue;
+                }
+            }
+            match s.as_str() {
+                "void" => { ty = Some(Type::Void); saw = true; self.advance(); }
+                "char" => { ty = Some(Type::I8); saw = true; self.advance(); }
+                "short" => { ty = Some(Type::I16); saw = true; self.advance(); }
+                "int" => { if ty.is_none() { ty = Some(Type::I32); } saw = true; self.advance(); }
+                // `_BitInt(N)`: map to the smallest storage that holds N bits.
+                "_BitInt" => {
+                    self.advance();
+                    self.expect_punct("(")?;
+                    let e = self.parse_assign()?;
+                    self.expect_punct(")")?;
+                    let n = self.const_eval(&e).map(|v| v.max(1) as usize).unwrap_or(32);
+                    let t = if n <= 8 { Type::I8 } else if n <= 16 { Type::I16 } else if n <= 32 { Type::I32 } else { Type::I64 };
+                    ty = Some(t); saw = true;
+                }
+                "long" => {
+                    self.advance();
+                    if self.is_kw("double") {
+                        self.advance();
+                        ty = Some(Type::F80); saw = true;
+                        continue;
+                    }
+                    ty = Some(match ty {
+                        Some(Type::F64) => Type::F64,
+                        Some(Type::Void) => Type::Void,
+                        Some(Type::I32) | Some(Type::U32) => Type::I64,
+                        _ => {
+                            if self.long_size == 4 {
+                                Type::I32
+                            } else {
+                                Type::I64
+                            }
+                        }
+                    });
+                    saw = true;
+                }
+                "float" => { ty = Some(Type::F32); saw = true; self.advance(); }
+                "double" => {
+                    // `long double`: stored as `double`.
+                    ty = Some(Type::F64); saw = true; self.advance();
+                }
+                "signed" | "__signed" | "__signed__" => { self.advance(); saw = true; }
+                "unsigned" | "__unsigned" | "__unsigned__" => { self.advance(); is_unsigned = true; saw = true; }
+                "struct" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(false)?); saw = true; }
+                // C++-ish `class Name {...}` only when a tag follows; in C,
+                // `class` is an ordinary identifier (`const T *class;`).
+                "class" if matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(_))) => {
+                    if ty.is_some() { break; }
+                    ty = Some(self.parse_struct_spec(false)?); saw = true;
+                }
+                "union" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(true)?); saw = true; }
+                "enum" => { if ty.is_some() { break; } ty = Some(self.parse_enum_spec()?); saw = true; }
+                // C23 `typeof` / `typeof_unqual`.
+                "typeof" | "typeof_unqual" | "__typeof__" | "__typeof" => {
+                    self.advance();
+                    self.expect_punct("(")?;
+                    let save = self.pos;
+                    let t = if let Ok(inner) = self.parse_type_spec() {
+                        inner
+                    } else {
+                        self.pos = save;
+                        let e = self.parse_assign()?;
+                        self.expr_type(&e)
+                    };
+                    self.expect_punct(")")?;
+                    ty = Some(t); saw = true;
+                }
+                // `_Bool` (C99) / `bool` (C23); stored as 1-byte int.
+                // (No 0/1 normalization on assignment yet.)
+                "_Bool" | "bool" => { ty = Some(Type::Bool); saw = true; self.advance(); }
+                // `__int128` is approximated by the widest scalar we support.
+                "__int128" | "__int128_t" => { ty = Some(Type::I64); saw = true; self.advance(); }
+                "__uint128_t" | "__unsigned_int128" => { ty = Some(Type::U64); saw = true; self.advance(); }
+                "__float128" => { ty = Some(Type::F64); saw = true; self.advance(); }
+                "static" => { self.last_static = true; saw_storage = true; self.advance(); }
+                "extern" => { self.last_extern = true; saw_storage = true; self.advance(); }
+                "auto" => { saw_storage = true; self.advance(); }
+                // C11/C23 keywords accepted and ignored (no semantics).
+                "register" => { saw_storage = true; self.advance(); }
+                "const" | "volatile" | "inline" | "restrict"
+                | "__const" | "__const__"
+                | "_Noreturn" | "noreturn" | "_Thread_local" | "thread_local"
+                | "_Atomic" | "constexpr" => { self.advance(); }
+                "__builtin_va_list" => { ty = Some(Type::Ptr(Rc::new(Type::Void))); saw = true; self.advance(); }
+                // C23 `[[...]]` attributes: parsed and ignored.
+                "__attribute__" => { self.advance(); self.skip_parens()?; }
+                "__asm__" | "__asm" => { self.advance(); if self.is_punct("(") { self.skip_parens()?; } }
+                // GNU/C23 keywords accepted and ignored; `__builtin_va_list` = void*.
+                "__extension__" | "__restrict" | "__restrict_arr" | "__inline" | "__inline__"
+                | "__volatile" | "__volatile__" | "__nonnull"
+                | "__attribute_malloc__" | "__attribute_pure__" | "__attribute_const__"
+                | "__attribute_used__" | "__attribute_noinline__" | "__attribute_deprecated__"
+                | "__attribute_format__" | "__attribute_format_arg__" | "__wur"
+                | "__THROW" | "__THROWNL" | "__LEAF" | "__nothrow" | "__nothrow__"
+                | "__BEGIN_DECLS" | "__END_DECLS" | "__BEGIN_NAMESPACE_STD" | "__END_NAMESPACE_STD"
+                | "__BEGIN_NAMESPACE_C99" | "__END_NAMESPACE_C99" => { self.advance(); }
+                // C11 `_Alignas` / C23 `alignas`.
+                "_Alignas" | "alignas" => {
+                    self.advance();
+                    self.expect_punct("(")?;
+                    let save = self.pos;
+                    let a = if let Ok(t) = self.parse_type_name() {
+                        type_align(&t)
+                    } else {
+                        self.pos = save;
+                        let e = self.parse_assign()?;
+                        self.const_eval(&e).map(|v| v.max(0) as usize).unwrap_or(0)
+                    };
+                    self.expect_punct(")")?;
+                    if a.is_power_of_two() && a > 0 { self.pending_align = Some(a); }
+                }
+                _ => break,
+            }
+        }
+        if !saw {
+            // Old-style implicit `int`: `static x;`, `extern y;`.
+            if saw_storage && matches!(self.cur(), Some(Tok::Ident(_))) {
+                return Ok(Type::I32);
+            }
+        if std::env::var_os("CRUSTY_DEBUG").is_some() {
+            let lo = self.pos.saturating_sub(30);
+            let hi = (self.pos + 40).min(self.toks.len());
+            eprintln!("context:", );
+            eprintln!("{:?}", &self.toks[lo..hi]);
+        }
+            return Err(format!("no type specifier (found {:?})", self.cur()));
+        }
+        if is_unsigned {
+            ty = Some(match ty {
+                Some(Type::I8) => Type::U8,
+                Some(Type::I16) => Type::U16,
+                Some(Type::I32) | Some(Type::Bool) | None => Type::U32,
+                Some(Type::I64) => Type::U64,
+                other => other.unwrap_or(Type::U32),
+            });
+        }
+        Ok(ty.unwrap_or(Type::Void))
+    }
+
+    fn parse_struct_spec(&mut self, is_union: bool) -> Result<Type, String> {
+        let saved_extern = self.last_extern;
+        let _kw = if is_union { "union" } else { "struct" };
+        self.expect_ident()?; // the keyword
+        let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
+            Some(self.expect_ident()?)
+        } else { None };
+        let mut fields: Option<Vec<StructField>> = None;
+        if self.is_punct("{") {
+            self.expect_punct("{")?;
+            let mut fl = vec![];
+            while !self.is_punct("}") && !self.at_end() {
+                // C++ access specifiers inside class/struct.
+                if self.is_kw("public") || self.is_kw("private") || self.is_kw("protected") {
+                    self.advance();
+                    let _ = self.expect_punct(":");
+                    continue;
+                }
+                let base = self.parse_type_spec()?;
+                let falign = self.pending_align;
+                loop {
+                    let (fname, fty) = self.parse_declarator(base.clone())?;
+                    let mut bit_width = None;
+                    if self.is_punct(":") {
+                        self.advance();
+                        let w = self.parse_cond()?;
+                        bit_width = self.const_eval(&w).map(|v| v.max(0) as usize);
+                    }
+                    if let Some(n) = fname {
+                        fl.push(StructField { name: n, ty: fty, align: falign, bit_width, bit_offset: 0 });
+                    } else if bit_width.is_none() && matches!(fty, Type::Struct { fields: Some(_), .. }) {
+                        // C11 anonymous struct/union member: keep it in the
+                        // layout, its fields are looked up through it.
+                        fl.push(StructField { name: String::new(), ty: fty, align: falign, bit_width: None, bit_offset: 0 });
+                    }
+                    if self.is_punct(",") { self.advance(); continue; }
+                    break;
+                }
+                self.expect_punct(";")?;
+            }
+            self.expect_punct("}")?;
+            fields = Some(fl);
+        }
+        if let (Some(n), Some(f)) = (&name, &fields) {
+            let ty = Type::Struct { name: Some(n.clone()), fields: Some(f.clone()), is_union };
+            self.define_struct(n, ty.clone());
+            self.last_extern = saved_extern;
+            Ok(ty)
+        } else if fields.is_none() {
+            // Reference to an already-defined struct/union: return the full
+            // definition so sizeof/layout see the fields.
+            if let Some(n) = &name {
+                if let Some(ty) = self.struct_scopes.iter().rev().find_map(|m| m.get(n)) {
+                    self.last_extern = saved_extern;
+                    return Ok(ty.clone());
+                }
+            }
+            self.last_extern = saved_extern;
+            Ok(Type::Struct { name: name.clone(), fields, is_union })
+        } else {
+            self.last_extern = saved_extern;
+            Ok(Type::Struct { name: name.clone(), fields, is_union })
+        }
+    }
+
+    fn parse_enum_spec(&mut self) -> Result<Type, String> {
+        let saved_extern = self.last_extern;
+        self.expect_ident()?; // "enum"
+        let _name = if matches!(self.cur(), Some(Tok::Ident(_))) && !self.is_punct("{") {
+            Some(self.expect_ident()?)
+        } else { None };
+        if self.is_punct("{") {
+            self.expect_punct("{")?;
+            let mut val: i64 = 0;
+            while !self.is_punct("}") && !self.at_end() {
+                let id = self.expect_ident()?;
+                if self.is_punct("=") {
+                    self.advance();
+                    // constant expression, no comma operator
+                    let e = self.parse_assign()?;
+                    if let Some(v) = self.const_eval(&e) { val = v; }
+                }
+                let id2 = self.define(&id, Type::I32, false);
+                self.syms[id2].const_value = Some(val);
+                val += 1;
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
+            }
+            self.expect_punct("}")?;
+        }
+        self.last_extern = saved_extern;
+        Ok(Type::I32)
+    }
+
+    /// Skip GNU declaration attributes/asm labels that may sit between the
+    /// type specifier and the declarator, e.g.
+    /// `struct S { ... } __attribute__((packed)) var;`.
+    fn skip_gnu_attrs(&mut self) -> Result<(), String> {
+        loop {
+            if self.is_kw("__attribute__") || self.is_kw("__attribute") {
+                self.advance();
+                self.skip_parens()?;
+            } else if self.is_kw("__asm__") || self.is_kw("__asm") || self.is_kw("asm") {
+                self.advance();
+                self.skip_parens()?;
+            } else if self.is_kw("__extension__") {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_declarator(&mut self, base: Type) -> Result<(Option<String>, Type), String> {
+        self.skip_gnu_attrs()?;
+        let mut ty = base;
+        while self.is_punct("*") {
+            self.advance();
+            // CV-qualifiers may follow `*`.
+            while self.is_kw("const") || self.is_kw("volatile") || self.is_kw("restrict")
+                || self.is_kw("__restrict") || self.is_kw("__restrict_arr") { self.advance(); }
+            ty = Type::Ptr(Rc::new(ty));
+        }
+        // Parenthesized plain identifier followed by a suffix, e.g. the
+        // function-type typedef `typedef int (name)(AVFilterContext *, ...)`.
+        if self.is_punct("(")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(_)))
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Punct(p)) if p == ")")
+            && matches!(self.toks.get(self.pos + 3), Some(Tok::Punct(p)) if p == "(")
+        {
+            self.advance();
+            let name = self.expect_ident()?;
+            self.expect_punct(")")?;
+            let ty = self.parse_suffixes(ty)?;
+            return Ok((Some(name), ty));
+        }
+        // Parenthesized declarator: `int (*f)(int)`, `int (*a)[5]`.
+        // Redundant nesting such as `int ((*f)(const char *))` is unwrapped
+        // by consuming the extra `(` first and matching them afterwards.
+        let mut extra_parens = 0usize;
+        while self.is_punct("(")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "(")
+        {
+            self.advance();
+            extra_parens += 1;
+        }
+        if self.is_punct("(")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "*")
+        {
+            let save = self.pos;
+            self.advance();
+            let mut stars = 0usize;
+            while self.is_punct("*") {
+                self.advance();
+                while self.is_kw("const") || self.is_kw("volatile") || self.is_kw("restrict")
+                    || self.is_kw("__restrict") || self.is_kw("__restrict_arr") { self.advance(); }
+                stars += 1;
+            }
+            // A name is optional here: casts and `sizeof` use abstract
+            // declarators such as `void (**)(void)`.
+            let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            // Array dimensions inside the parens, e.g. `(*tab[N])`.
+            let inner_ty = self.parse_suffixes(ty.clone())?;
+            if self.is_punct(")") {
+                self.advance();
+                // Outer suffixes bind to the base type first, then the
+                // stars, then the inner dimensions wrap the result:
+                // `int (*wipes[3])(int)` -> array[3] of pointer to function.
+                let mut core = self.parse_suffixes(ty.clone())?;
+                for _ in 0..stars {
+                    core = Type::Ptr(Rc::new(core));
+                }
+                for _ in 0..extra_parens { self.expect_punct(")")?; }
+                return Ok((name, wrap_inner_dims(&inner_ty, core)));
+            }
+            self.pos = save;
+        }
+        let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
+            Some(self.expect_ident()?)
+        } else { None };
+        let mut ty = self.parse_suffixes(ty)?;
+        // GNU attributes / asm labels may follow the declarator:
+        // `long long x __attribute__((aligned(8)));`, `int f(void) __asm__("f");`
+        loop {
+            if self.is_kw("__attribute__") || self.is_kw("__attribute") {
+                self.advance();
+                self.skip_parens()?;
+            } else if self.is_kw("__asm__") || self.is_kw("__asm") || self.is_kw("asm") {
+                self.advance();
+                self.skip_parens()?;
+            } else if self.is_kw("__extension__") {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok((name, ty))
+    }
+
+    /// Array/function suffixes of a declarator. `int a[2][3]` is an array
+    /// of 2 arrays of 3 ints, so dimensions are wrapped from the inside out.
+    fn parse_suffixes(&mut self, ty: Type) -> Result<Type, String> {
+        let mut dims: Vec<Option<usize>> = Vec::new();
+        while self.is_punct("[") {
+            self.advance();
+            // C99 array-parameter qualifiers: `int a[static restrict 4]`,
+            // `int a[restrict]`, prototype `int a[*]`.
+            loop {
+                if self.is_kw("static") || self.is_kw("const") || self.is_kw("volatile")
+                    || self.is_kw("restrict") || self.is_kw("__restrict")
+                    || self.is_kw("__restrict__") || self.is_kw("__restrict_arr")
+                    || self.is_kw("_Restrict") {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            let mut size: Option<usize> = None;
+            if self.is_punct("*") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]") {
+                self.advance();
+            } else if !self.is_punct("]") {
+                let e = self.parse_expr()?;
+                size = match self.const_eval(&e) {
+                    Some(v) if v >= 0 => Some(v as usize),
+                    _ => { self.pending_vla = Some(e); None }
+                };
+            }
+            self.expect_punct("]")?;
+            dims.push(size);
+        }
+        let mut ty = ty;
+        for size in dims.into_iter().rev() {
+            ty = Type::Array(Rc::new(ty), size);
+        }
+        while self.is_punct("(") {
+            let pl = self.parse_func_params()?;
+            ty = Type::Func { ret: Rc::new(ty), params: pl.types, varargs: pl.varargs };
+        }
+        Ok(ty)
+    }
+
+    /// A type name (no declarator identifier), for casts and `sizeof`.
+    fn parse_type_name(&mut self) -> Result<Type, String> {
+        let base = self.parse_type_spec()?;
+        let (_name, ty) = self.parse_declarator(base)?;
+        Ok(ty)
+    }
+
+    fn parse_func_params(&mut self) -> Result<ParamList, String> {
+        self.expect_punct("(")?;
+        let mut types: Vec<TRef> = vec![];
+        let mut varargs = false;
+        loop {
+            if self.is_punct(")") { break; }
+            if self.is_punct("...") { self.advance(); varargs = true; break; }
+            if self.is_punct(",") { self.advance(); continue; }
+            let ty = self.parse_type_spec()?;
+            let (_n, ty) = self.parse_declarator(ty)?;
+            types.push(Rc::new(ty));
+            if self.is_punct(",") { self.advance(); continue; }
+            break;
+        }
+        self.expect_punct(")")?;
+        Ok(ParamList { types, varargs })
+    }
+
+    // ---------- statements ----------
+    fn parse_block(&mut self) -> Result<Stmt, String> {
+        self.expect_punct("{")?;
+        let mut stmts = vec![];
+        self.scopes.push(HashMap::new());
+        while !self.is_punct("}") && !self.at_end() {
+            stmts.push(self.parse_stmt()?);
+        }
+        self.expect_punct("}")?;
+        self.scopes.pop();
+        Ok(Stmt::Block(stmts))
+    }
+
+    // C23 `[[...]]` attribute: skip it (no semantics). `[` `[` ... `]` `]`.
+    fn skip_c23_attr(&mut self) -> bool {
+        if self.is_punct("[") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[") {
+            self.advance();
+            self.advance();
+            let mut depth = 1;
+            while depth > 0 && !self.at_end() {
+                if self.is_punct("[") { depth += 1; self.advance(); continue; }
+                if self.is_punct("]") {
+                    // need `]]` to close
+                    if matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]") {
+                        depth -= 1; self.advance(); self.advance(); continue;
+                    }
+                }
+                self.advance();
+            }
+            true
+        } else { false }
+    }
+
+    /// C integer constant-expression evaluator. `None` if not constant.
+    pub fn const_eval(&self, e: &Expr) -> Option<i64> {
+        match e {
+            Expr::Int(v) | Expr::Char(v) => Some(*v),
+            Expr::UInt(v) => Some(*v as i64),
+            Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value),
+            Expr::Cast(_, inner) => self.const_eval(inner),
+            Expr::Sizeof { ty, e } => {
+                if let Some(t) = ty { Some(type_size(&self.resolve_ty(t)) as i64) }
+                else if let Some(inner) = e { Some(type_size(&self.resolve_ty(&self.expr_type(inner))) as i64) }
+                else { None }
+            }
+            Expr::UnaryOp(op, a) => {
+                let v = self.const_eval(a)?;
+                match op {
+                    UnOp::Neg => Some(v.wrapping_neg()),
+                    UnOp::Plus => Some(v),
+                    UnOp::Not => Some(if v == 0 { 1 } else { 0 }),
+                    UnOp::BitNot => Some(!v),
+                    UnOp::Deref | UnOp::Addr => None,
+                }
+            }
+            Expr::BinOp(op, a, b) => {
+                // short-circuit forms first
+                match op {
+                    BinOp::LogAnd => {
+                        return Some(if self.const_eval(a)? != 0 && self.const_eval(b)? != 0 { 1 } else { 0 });
+                    }
+                    BinOp::LogOr => {
+                        return Some(if self.const_eval(a)? != 0 || self.const_eval(b)? != 0 { 1 } else { 0 });
+                    }
+                    _ => {}
+                }
+                let x = self.const_eval(a)?;
+                let y = self.const_eval(b)?;
+                let v = match op {
+                    BinOp::Add => x.wrapping_add(y),
+                    BinOp::Sub => x.wrapping_sub(y),
+                    BinOp::Mul => x.wrapping_mul(y),
+                    BinOp::Div => { if y == 0 { return None; } x.wrapping_div(y) }
+                    BinOp::Mod => { if y == 0 { return None; } x.wrapping_rem(y) }
+                    BinOp::BitAnd => x & y,
+                    BinOp::BitOr => x | y,
+                    BinOp::BitXor => x ^ y,
+                    BinOp::Shl => x.wrapping_shl(y as u32),
+                    BinOp::Shr => x.wrapping_shr(y as u32),
+                    BinOp::Eq => (x == y) as i64,
+                    BinOp::Ne => (x != y) as i64,
+                    BinOp::Lt => (x < y) as i64,
+                    BinOp::Le => (x <= y) as i64,
+                    BinOp::Gt => (x > y) as i64,
+                    BinOp::Ge => (x >= y) as i64,
+                    BinOp::LogAnd | BinOp::LogOr => unreachable!(),
+                };
+                Some(v)
+            }
+            Expr::Cond(c, a, b) => {
+                if self.const_eval(c)? != 0 { self.const_eval(a) } else { self.const_eval(b) }
+            }
+            _ => None,
+        }
+    }
+
+    fn skip_parens(&mut self) -> Result<(), String> {
+        self.expect_punct("(")?;
+        let mut depth = 1;
+        while depth > 0 {
+            if self.at_end() { return Err("unbalanced parens".into()); }
+            if self.is_punct("(") { depth += 1; }
+            if self.is_punct(")") { depth -= 1; }
+            self.advance();
+        }
+        Ok(())
+    }
+
+    fn parse_static_assert(&mut self) -> Result<(), String> {
+        self.advance(); // _Static_assert / static_assert
+        self.expect_punct("(")?;
+        let cond = self.parse_assign()?;
+        // optional message (C99 string; C23 allows omitting); skip to `)`
+        while !self.is_punct(")") && !self.at_end() { self.advance(); }
+        self.expect_punct(")")?;
+        self.expect_punct(";")?;
+        match self.const_eval(&cond) {
+            Some(v) if v != 0 => Ok(()),
+            Some(_) => Err("_Static_assert failed".into()),
+            None => Err("_Static_assert expression is not an integer constant".into()),
+        }
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        if self.is_punct("{") { return self.parse_block(); }
+        if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
+        // C11 `_Static_assert` / C23 `static_assert` (verified).
+        if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
+            self.parse_static_assert()?;
+            return Ok(Stmt::Empty);
+        }
+        if self.is_kw("if") {
+            self.advance();
+            self.expect_punct("(")?;
+            let cond = self.parse_expr()?;
+            self.expect_punct(")")?;
+            let then = Box::new(self.parse_stmt()?);
+            let els = if self.is_kw("else") { self.advance(); Some(Box::new(self.parse_stmt()?)) } else { None };
+            return Ok(Stmt::If { cond, then, els });
+        }
+        if self.is_kw("while") {
+            self.advance();
+            self.expect_punct("(")?;
+            let cond = self.parse_expr()?;
+            self.expect_punct(")")?;
+            let body = Box::new(self.parse_stmt()?);
+            return Ok(Stmt::While { cond, body });
+        }
+        if self.is_kw("do") {
+            self.advance();
+            let body = Box::new(self.parse_stmt()?);
+            self.expect_kw("while")?;
+            self.expect_punct("(")?;
+            let cond = self.parse_expr()?;
+            self.expect_punct(")")?;
+            self.expect_punct(";")?;
+            return Ok(Stmt::DoWhile { body, cond });
+        }
+        if self.is_kw("for") {
+            self.advance();
+            self.expect_punct("(")?;
+            // C99: declarations in the for-init are scoped to the loop.
+            self.scopes.push(HashMap::new());
+            self.struct_scopes.push(HashMap::new());
+            let init = if self.is_punct(";") {
+                self.advance();
+                None
+            } else {
+                Some(Box::new(self.parse_for_init()?))
+            };
+            let cond = if self.is_punct(";") { None } else { Some(self.parse_expr()?) };
+            self.expect_punct(";")?;
+            let step = if self.is_punct(")") { None } else { Some(self.parse_expr()?) };
+            self.expect_punct(")")?;
+            let body = Box::new(self.parse_stmt()?);
+            self.scopes.pop();
+            self.struct_scopes.pop();
+            return Ok(Stmt::For { init, cond, step, body });
+        }
+        if self.is_kw("switch") {
+            self.advance();
+            self.expect_punct("(")?;
+            let tag = self.parse_expr()?;
+            self.expect_punct(")")?;
+            let cases = self.parse_switch_body()?;
+            return Ok(Stmt::Switch { tag, cases });
+        }
+        if self.is_kw("case") {
+            self.advance();
+            let _e = self.parse_expr()?;
+            self.expect_punct(":")?;
+            return Ok(Stmt::Decl(vec![])); // placeholder, replaced in parse_switch_body
+        }
+        if self.is_kw("default") {
+            self.advance();
+            self.expect_punct(":")?;
+            return Ok(Stmt::Decl(vec![])); // placeholder
+        }
+        if self.is_kw("goto") {
+            self.advance();
+            let label = self.expect_ident()?;
+            self.expect_punct(";")?;
+            return Ok(Stmt::Goto { label });
+        }
+        // C label: IDENT ':' stmt
+        if matches!(self.cur(), Some(Tok::Ident(_)))
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":")
+        {
+            let name = self.expect_ident()?;
+            self.advance(); // ':'
+            let body = self.parse_stmt()?;
+            return Ok(Stmt::Label { name, body: Box::new(body) });
+        }
+        if self.is_kw("break") { self.advance(); self.expect_punct(";")?; return Ok(Stmt::Break); }
+        if self.is_kw("continue") { self.advance(); self.expect_punct(";")?; return Ok(Stmt::Continue); }
+        if self.is_kw("return") {
+            self.advance();
+            let e = if self.is_punct(";") || self.at_end() { None } else { Some(self.parse_expr()?) };
+            self.expect_punct(";")?;
+            return Ok(Stmt::Return(e));
+        }
+        // local declaration?
+        if self.peek_decl() {
+            return Ok(self.parse_local_decl()?);
+        }
+        Ok(self.parse_expr_stmt()?)
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<(), String> {
+        if self.is_kw(kw) { self.advance(); Ok(()) }
+        else { Err(format!("expected '{}', found {:?}", kw, self.cur())) }
+    }
+
+    fn parse_for_init(&mut self) -> Result<Stmt, String> {
+        if self.peek_decl() {
+            self.parse_local_decl()
+        } else {
+            self.parse_expr_stmt()
+        }
+    }
+
+    fn peek_decl(&mut self) -> bool {
+        let save = self.pos;
+        let ok = self.parse_type_spec().is_ok();
+        self.pos = save;
+        ok
+    }
+
+    /// Parse an initializer: either `{...}` or a single assignment-expression.
+    fn parse_initializer(&mut self) -> Result<Expr, String> {
+        if !self.is_punct("{") {
+            return self.parse_assign();
+        }
+        self.advance();
+        let mut entries: Vec<InitEntry> = vec![];
+        loop {
+            if self.is_punct("}") {
+                self.advance();
+                break;
+            }
+            let mut designator: Vec<DesignatorStep> = vec![];
+            loop {
+                if self.is_punct(".") {
+                    self.advance();
+                    let name = self.expect_ident()?;
+                    designator.push(DesignatorStep::Field(name));
+                } else if self.is_punct("[") {
+                    self.advance();
+                    let e = self.parse_cond()?;
+                    self.expect_punct("]")?;
+                    let idx = self.const_eval(&e)
+                        .ok_or_else(|| "array designator must be constant".to_string())?;
+                    designator.push(DesignatorStep::Index(idx.max(0) as usize));
+                } else {
+                    break;
+                }
+            }
+            if !designator.is_empty() {
+                self.expect_punct("=")?;
+            }
+            let value = self.parse_initializer()?;
+            entries.push(InitEntry { designator, value });
+            if self.is_punct(",") {
+                self.advance();
+                continue;
+            }
+            self.expect_punct("}")?;
+            break;
+        }
+        Ok(Expr::InitList(entries))
+    }
+
+    fn parse_local_decl(&mut self) -> Result<Stmt, String> {
+        let base = self.parse_type_spec()?;
+        let is_static = self.last_static;
+        let align = self.pending_align;
+        let mut vars = vec![];
+        loop {
+            let (name, ty) = self.parse_declarator(base.clone())?;
+            let vla = self.pending_vla.take();
+            let mut init = None;
+            let mut ty = ty;
+            // Make the name visible inside its own initializer (C scope rule).
+            let pre_sym = if vla.is_none() && !is_static {
+                name.as_ref().map(|n| {
+                    let sym = self.define(n, ty.clone(), false);
+                    sym
+                })
+            } else {
+                None
+            };
+            if self.is_punct("=") {
+                self.advance();
+                let i = self.parse_initializer()?;
+                ty = complete_array(ty, &i);
+                init = Some(i);
+            }
+            // VLA `int a[n];`: `a` is a pointer to runtime alloca storage.
+            if let Some(size_expr) = vla {
+                let elem = match &ty {
+                    Type::Array(e, _) => e.as_ref().clone(),
+                    _ => Type::I32,
+                };
+                let elem_size = type_size(&elem) as i64;
+                let sym = self.alloc_local(name.as_deref().unwrap_or(""), Type::Ptr(Rc::new(elem)));
+                // flush vars so far into a block
+                self.expect_punct(";")?;
+                return Ok(Stmt::Block(vec![
+                    Stmt::Decl(vars),
+                    Stmt::Vla { sym, size: size_expr, elem_size: elem_size as usize },
+                ]));
+            }
+            if is_static {
+                // Static locals live in `.data`, not in the stack frame.
+                let sym = self.define(name.as_deref().unwrap_or(""), ty.clone(), true);
+                self.static_counter += 1;
+                self.syms[sym].name = format!(
+                    "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
+                );
+                self.syms[sym].defined = true;
+                self.globals.push(GlobalVar { sym, init, is_static: true });
+            } else {
+                let sym = match pre_sym {
+                    Some(sym) => { self.place_local(sym, ty, align); sym }
+                    None => self.alloc_local_aligned(name.as_deref().unwrap_or(""), ty, align),
+                };
+                vars.push(VarDef { sym, init });
+            }
+            if self.is_punct(",") { self.advance(); continue; }
+            break;
+        }
+        self.expect_punct(";")?;
+        Ok(Stmt::Decl(vars))
+    }
+
+    fn parse_expr_stmt(&mut self) -> Result<Stmt, String> {
+        let e = self.parse_expr()?;
+        self.expect_punct(";")?;
+        Ok(Stmt::Expr(e))
+    }
+
+    fn parse_switch_body(&mut self) -> Result<Vec<CaseDef>, String> {
+        self.expect_punct("{")?;
+        let mut cases = vec![];
+        let mut cur_exprs: Option<Vec<Expr>> = None;
+        let mut cur_stmts: Vec<Stmt> = vec![];
+        loop {
+            if self.is_punct("}") || self.at_end() { break; }
+            if self.is_kw("case") {
+                self.advance();
+                let e = self.parse_expr()?;
+                self.expect_punct(":")?;
+                if !cur_stmts.is_empty() {
+                    cases.push(CaseDef { exprs: cur_exprs.take().unwrap_or_default(), body: Stmt::Block(std::mem::take(&mut cur_stmts)) });
+                }
+                match &mut cur_exprs {
+                    Some(v) => v.push(e),
+                    None => cur_exprs = Some(vec![e]),
+                }
+            } else if self.is_kw("default") {
+                self.advance();
+                self.expect_punct(":")?;
+                if !cur_stmts.is_empty() {
+                    cases.push(CaseDef { exprs: cur_exprs.take().unwrap_or_default(), body: Stmt::Block(std::mem::take(&mut cur_stmts)) });
+                }
+                cur_exprs = Some(vec![]);
+            } else {
+                cur_stmts.push(self.parse_stmt()?);
+            }
+        }
+        self.expect_punct("}")?;
+        if cur_exprs.is_some() || !cur_stmts.is_empty() {
+            cases.push(CaseDef { exprs: cur_exprs.unwrap_or_default(), body: Stmt::Block(cur_stmts) });
+        }
+        Ok(cases)
+    }
+
+    // ---------- expressions ----------
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        let mut e = self.parse_assign()?;
+        while self.is_punct(",") {
+            self.advance();
+            let rhs = self.parse_assign()?;
+            e = match e {
+                Expr::Comma(mut v) => { v.push(rhs); Expr::Comma(v) }
+                other => Expr::Comma(vec![other, rhs]),
+            };
+        }
+        Ok(e)
+    }
+
+    fn parse_assign(&mut self) -> Result<Expr, String> {
+        let l = self.parse_cond()?;
+        let ops = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+        if let Some(op) = ops.iter().find(|op| self.is_punct(op)) {
+            self.advance();
+            let r = self.parse_assign()?;
+            let aop = match *op {
+                "=" => AssignOp::Set,
+                "+=" => AssignOp::Add,
+                "-=" => AssignOp::Sub,
+                "*=" => AssignOp::Mul,
+                "/=" => AssignOp::Div,
+                "%=" => AssignOp::Mod,
+                "&=" => AssignOp::BitAnd,
+                "|=" => AssignOp::BitOr,
+                "^=" => AssignOp::BitXor,
+                "<<=" => AssignOp::Shl,
+                _ => AssignOp::Shr,
+            };
+            return Ok(Expr::Assign(aop, Box::new(l), Box::new(r)));
+        }
+        Ok(l)
+    }
+
+    fn parse_cond(&mut self) -> Result<Expr, String> {
+        let cond = self.parse_binary(0)?;
+        if self.is_punct("?") {
+            self.advance();
+            let then = self.parse_expr()?;
+            self.expect_punct(":")?;
+            let els = self.parse_cond()?;
+            return Ok(Expr::Cond(Box::new(cond), Box::new(then), Box::new(els)));
+        }
+        Ok(cond)
+    }
+
+    fn cur_binary_op(&self) -> Option<(BinOp, u8)> {
+        let s = match self.cur() { Some(Tok::Punct(p)) => p.clone(), _ => return None };
+        Some(match s.as_str() {
+            "||" => (BinOp::LogOr, 2),
+            "&&" => (BinOp::LogAnd, 3),
+            "|" => (BinOp::BitOr, 4),
+            "^" => (BinOp::BitXor, 5),
+            "&" => (BinOp::BitAnd, 6),
+            "==" => (BinOp::Eq, 7),
+            "!=" => (BinOp::Ne, 7),
+            "<" => (BinOp::Lt, 8),
+            "<=" => (BinOp::Le, 8),
+            ">" => (BinOp::Gt, 8),
+            ">=" => (BinOp::Ge, 8),
+            "<<" => (BinOp::Shl, 9),
+            ">>" => (BinOp::Shr, 9),
+            "+" => (BinOp::Add, 10),
+            "-" => (BinOp::Sub, 10),
+            "*" => (BinOp::Mul, 11),
+            "/" => (BinOp::Div, 11),
+            "%" => (BinOp::Mod, 11),
+            _ => return None,
+        })
+    }
+
+    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let (op, prec) = match self.cur_binary_op() { Some(x) => x, None => break };
+            if prec < min_prec { break; }
+            self.advance();
+            let rhs = self.parse_binary(prec + 1)?;
+            lhs = Expr::BinOp(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        if self.is_punct("(") {
+            let save = self.pos;
+            self.advance();
+            if let Ok(ty) = self.parse_type_name() {
+                if self.is_punct(")") {
+                    self.advance();
+                    if self.is_punct("{") {
+                        let init = self.parse_initializer()?;
+                        let entries = match init {
+                            Expr::InitList(v) => v,
+                            other => vec![InitEntry { designator: vec![], value: other }],
+                        };
+                        let ty = complete_array(ty, &Expr::InitList(entries.clone()));
+                        let sym = self.alloc_local("", ty);
+                        let lit = Expr::CompoundLit { sym, entries };
+                        return self.parse_postfix_from(lit);
+                    }
+                    let e = self.parse_unary()?;
+                    return Ok(Expr::Cast(ty, Box::new(e)));
+                }
+            }
+            self.pos = save;
+        }
+        if self.is_punct("++") {
+            self.advance();
+            let e = self.parse_unary()?;
+            return Ok(Expr::IncDec { inc: true, pre: true, e: Box::new(e) });
+        }
+        if self.is_punct("--") {
+            self.advance();
+            let e = self.parse_unary()?;
+            return Ok(Expr::IncDec { inc: false, pre: true, e: Box::new(e) });
+        }
+        let op = match self.cur() {
+            Some(Tok::Punct(p)) => match p.as_str() {
+                "-" => Some(UnOp::Neg),
+                "+" => Some(UnOp::Plus),
+                "!" => Some(UnOp::Not),
+                "~" => Some(UnOp::BitNot),
+                "*" => Some(UnOp::Deref),
+                "&" => Some(UnOp::Addr),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(op) = op {
+            self.advance();
+            let e = self.parse_unary()?;
+            return Ok(Expr::UnaryOp(op, Box::new(e)));
+        }
+        if self.is_kw("sizeof") {
+            self.advance();
+            if self.is_punct("(") {
+                let save = self.pos;
+                self.advance();
+                if let Ok(ty) = self.parse_type_name() {
+                    if self.is_punct(")") {
+                        self.advance();
+                        return Ok(Expr::Sizeof { ty: Some(ty), e: None });
+                    }
+                }
+                self.pos = save;
+            }
+            let e = self.parse_unary()?;
+            return Ok(Expr::Sizeof { ty: None, e: Some(Box::new(e)) });
+        }
+        // C11 `_Alignof` / C23 `alignof`.
+        if self.is_kw("_Alignof") || self.is_kw("alignof") {
+            self.advance();
+            self.expect_punct("(")?;
+            let save = self.pos;
+            let align = if let Ok(ty) = self.parse_type_name() {
+                if self.is_punct(")") { type_align(&ty) } else { self.pos = save; 0 }
+            } else { self.pos = save; 0 };
+            let align = if align == 0 {
+                // fall back to expression form
+                let e = self.parse_unary()?;
+                type_align(&self.expr_type(&e))
+            } else { align };
+            self.expect_punct(")")?;
+            return Ok(Expr::Int(align as i64));
+        }
+        // C11 `_Generic` (simple exact-type match; controlling expr not evaluated).
+        if self.is_kw("_Generic") {
+            self.advance();
+            self.expect_punct("(")?;
+            let controlling = self.parse_assign()?;
+            let ctrl_ty = self.expr_type(&controlling);
+            self.expect_punct(",")?;
+            let mut chosen: Option<Expr> = None;
+            let mut default: Option<Expr> = None;
+            loop {
+                if self.is_kw("default") {
+                    self.advance();
+                    self.expect_punct(":")?;
+                    let e = self.parse_assign()?;
+                    if default.is_none() { default = Some(e); }
+                } else {
+                    let ty = self.parse_type_name()?;
+                    self.expect_punct(":")?;
+                    let e = self.parse_assign()?;
+                    if chosen.is_none() && match_ty(&ty) == match_ty(&ctrl_ty) { chosen = Some(e); }
+                }
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
+            }
+            self.expect_punct(")")?;
+            return self.parse_postfix_from(chosen.or(default).unwrap_or(Expr::Int(0)));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, String> {
+        let e = self.parse_primary()?;
+        self.parse_postfix_from(e)
+    }
+
+    fn parse_postfix_from(&mut self, mut e: Expr) -> Result<Expr, String> {
+        loop {
+            if self.is_punct("[") {
+                self.advance();
+                let idx = self.parse_expr()?;
+                self.expect_punct("]")?;
+                e = Expr::Index(Box::new(e), Box::new(idx));
+            } else if self.is_punct("(") {
+                self.advance();
+                let mut args = vec![];
+                while !self.is_punct(")") && !self.at_end() {
+                    if !args.is_empty() { self.expect_punct(",")?; }
+                    if self.is_punct(")") { break; }
+                    args.push(self.parse_assign()?);
+                }
+                self.expect_punct(")")?;
+                let ret = match &e {
+                    Expr::Ident(sym) => match &self.syms[*sym].ty {
+                        Type::Func { ret, .. } => Some(ret.as_ref().clone()),
+                        Type::Ptr(inner) => match inner.as_ref() {
+                            Type::Func { ret, .. } => Some(ret.as_ref().clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    other => match self.expr_type(other) {
+                        Type::Ptr(inner) => match inner.as_ref() {
+                            Type::Func { ret, .. } => Some(ret.as_ref().clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                };
+                let ret_buf = match ret {
+                    Some(t) if is_big_struct(&t) => Some(self.alloc_local("", t)),
+                    _ => None,
+                };
+                e = Expr::Call { callee: Box::new(e), args, ret_buf };
+            } else if self.is_punct(".") {
+                self.advance();
+                let name = self.expect_ident()?;
+                e = Expr::Field(Box::new(e), name);
+            } else if self.is_punct("->") {
+                self.advance();
+                let name = self.expect_ident()?;
+                e = Expr::PtrField(Box::new(e), name);
+            } else if self.is_punct("++") || self.is_punct("--") {
+                let inc = self.is_punct("++");
+                self.advance();
+                e = Expr::IncDec { inc, pre: false, e: Box::new(e) };
+            } else {
+                break;
+            }
+        }
+        Ok(e)
+    }
+
+    /// Handle the handful of `__builtin_*` calls that real code relies on.
+    /// Returns `None` for unknown builtins so normal lookup can report them.
+    fn parse_builtin(&mut self, name: &str) -> Result<Option<Expr>, String> {
+        match name {
+            "__builtin_expect" | "__builtin_expect_with_probability"
+            | "__builtin_assume_aligned" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let e = self.parse_assign()?;
+                while self.is_punct(",") {
+                    self.advance();
+                    let _ = self.parse_assign()?;
+                }
+                self.expect_punct(")")?;
+                Ok(Some(e))
+            }
+            "__builtin_constant_p" => {
+                self.advance();
+                self.skip_parens()?;
+                Ok(Some(Expr::Int(0)))
+            }
+            "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap" => {
+                self.advance();
+                self.skip_parens()?;
+                Ok(Some(Expr::Int(0)))
+            }
+            "__builtin_types_compatible_p" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let a = self.parse_type_name()?;
+                self.expect_punct(",")?;
+                let b = self.parse_type_name()?;
+                self.expect_punct(")")?;
+                Ok(Some(Expr::Int(if match_ty(&a) == match_ty(&b) { 1 } else { 0 })))
+            }
+            "__builtin_offsetof" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let mut ty = self.parse_type_name()?;
+                self.expect_punct(",")?;
+                let mut off = 0usize;
+                loop {
+                    if matches!(self.cur(), Some(Tok::Ident(_))) {
+                        let m = self.expect_ident()?;
+                        if let Some((o, l)) = self.find_field(&ty, &m) {
+                            off += o;
+                            ty = l.ty.clone();
+                        }
+                    } else if self.is_punct("[") {
+                        self.advance();
+                        let idx = self.parse_assign()?;
+                        let n = self.const_eval(&idx).unwrap_or(0) as usize;
+                        let elem = match &ty {
+                            Type::Array(e, _) | Type::Ptr(e) => e.as_ref().clone(),
+                            _ => ty.clone(),
+                        };
+                        off += n * type_size(&elem);
+                        ty = elem;
+                        self.expect_punct("]")?;
+                    } else {
+                        break;
+                    }
+                    if self.is_punct(".") {
+                        self.advance();
+                        continue;
+                    }
+                    if self.is_punct("[") {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect_punct(")")?;
+                Ok(Some(Expr::Int(off as i64)))
+            }
+            "__builtin_inf" | "__builtin_inff" | "__builtin_infl"
+            | "__builtin_huge_val" | "__builtin_huge_valf" | "__builtin_huge_vall" => {
+                self.advance();
+                self.skip_parens()?;
+                Ok(Some(Expr::Float(f64::INFINITY)))
+            }
+            "__builtin_nan" | "__builtin_nanf" | "__builtin_nanl"
+            | "__builtin_nans" | "__builtin_nansf" | "__builtin_nansl" => {
+                self.advance();
+                self.skip_parens()?;
+                Ok(Some(Expr::Float(f64::NAN)))
+            }
+            "__builtin_va_start" | "__builtin_c23_va_start" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let ap = self.parse_assign()?;
+                if self.is_punct(",") {
+                    self.advance();
+                    let _last = self.parse_assign()?;
+                }
+                self.expect_punct(")")?;
+                let state = self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(24)));
+                Ok(Some(Expr::VaStart { ap: Box::new(ap), state }))
+            }
+            "__builtin_va_arg" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let ap = self.parse_assign()?;
+                self.expect_punct(",")?;
+                let ty = self.parse_type_name()?;
+                self.expect_punct(")")?;
+                Ok(Some(Expr::VaArg(Box::new(ap), ty)))
+            }
+            "__builtin_va_end" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let ap = self.parse_assign()?;
+                self.expect_punct(")")?;
+                Ok(Some(Expr::VaEnd(Box::new(ap))))
+            }
+            "__builtin_va_copy" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let dst = self.parse_assign()?;
+                self.expect_punct(",")?;
+                let src = self.parse_assign()?;
+                self.expect_punct(")")?;
+                let state = self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(24)));
+                Ok(Some(Expr::VaCopy { dst: Box::new(dst), src: Box::new(src), state }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        if let Some(Tok::Ident(name)) = self.cur().cloned() {
+            if name.starts_with("__builtin_") {
+                if let Some(e) = self.parse_builtin(&name)? {
+                    return Ok(e);
+                }
+            }
+        }
+        if self.is_kw("true") { self.advance(); return Ok(Expr::Int(1)); }
+        if self.is_kw("false") { self.advance(); return Ok(Expr::Int(0)); }
+        if self.is_kw("nullptr") { self.advance(); return Ok(Expr::Int(0)); }
+        let t = self.cur().cloned();
+        match t {
+            Some(Tok::Int(v)) => { self.advance(); Ok(Expr::Int(v)) }
+            Some(Tok::UInt(v)) => { self.advance(); Ok(Expr::UInt(v)) }
+            Some(Tok::Float(v)) => { self.advance(); Ok(Expr::Float(v)) }
+            Some(Tok::Char(v)) => { self.advance(); Ok(Expr::Char(v)) }
+            Some(Tok::Str(s)) => { self.advance(); Ok(Expr::Str(s)) }
+            Some(Tok::Ident(name)) => {
+                if self.in_func && (name == "__func__" || name == "__FUNCTION__" || name == "__PRETTY_FUNCTION__") {
+                    self.advance();
+                    return Ok(Expr::Str(self.cur_func.clone()));
+                }
+                let id = match self.lookup(&name) {
+                    Some(id) => id,
+                    None => {
+                        if std::env::var_os("CRUSTY_DEBUG").is_some() {
+                            let lo = self.pos.saturating_sub(30);
+                            let hi = (self.pos + 25).min(self.toks.len());
+                            eprintln!("undefined {} at {}: {:?}", name, self.pos, &self.toks[lo..hi]);
+                            for sc in self.scopes.iter().rev() {
+                                let keys: Vec<&String> = sc.keys().collect();
+                                eprintln!("scope({}): {:?}", sc.len(), keys);
+                            }
+                        }
+                        return Err(format!("undefined identifier: {}", name));
+                    }
+                };
+                self.advance();
+                Ok(Expr::Ident(id))
+            }
+            Some(Tok::Punct(_)) if self.is_punct("(") => {
+                self.advance();
+                let e = self.parse_expr()?;
+                self.expect_punct(")")?;
+                Ok(e)
+            }
+            other => Err(format!("unexpected token in expression: {:?}", other)),
+        }
+    }
+
+    // ---------- types of expressions (for codegen) ----------
+    pub fn expr_type(&self, e: &Expr) -> Type {
+        match e {
+            Expr::Int(v) => {
+                if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 { Type::I32 }
+                else if self.long_size == 4 && *v >= 0 && *v <= u32::MAX as i64 { Type::U32 }
+                else { Type::I64 }
+            }
+            Expr::UInt(v) => {
+                if *v <= u32::MAX as u64 { Type::U32 } else { Type::U64 }
+            }
+            Expr::Float(_) => Type::F64,
+            Expr::Char(_) => Type::I32,
+            Expr::Str(_) => Type::Array(Rc::new(Type::I8), Some(0)),
+            Expr::Ident(sym) => self.syms[*sym].ty.clone(),
+            Expr::Call { callee, .. } => {
+                if let Expr::Ident(sym) = callee.as_ref() {
+                    match &self.syms[*sym].ty {
+                        Type::Func { ret, .. } => ret.as_ref().clone(),
+                        _ => Type::I64,
+                    }
+                } else { Type::I64 }
+            }
+            Expr::BinOp(op, l, r) => {
+                let a = self.expr_type(l);
+                let b = self.expr_type(r);
+                // Pointer arithmetic preserves the pointer type.
+                if matches!(op, BinOp::Add | BinOp::Sub) {
+                    if matches!(a, Type::Ptr(_) | Type::Array(..)) && is_int_ty(&b) {
+                        return match a { Type::Array(e, _) => Type::Ptr(e), t => t };
+                    }
+                    if matches!(op, BinOp::Add)
+                        && matches!(b, Type::Ptr(_) | Type::Array(..)) && is_int_ty(&a)
+                    {
+                        return match b { Type::Array(e, _) => Type::Ptr(e), t => t };
+                    }
+                }
+                // Comparisons/logical operators yield `int`, never the operand type.
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                    Type::I32
+                } else if matches!(a, Type::F64) || matches!(b, Type::F64) { Type::F64 }
+                else if matches!(a, Type::F32) || matches!(b, Type::F32) { Type::F32 }
+                else if self.long_size == 4 { Type::I32 } else { Type::I64 }
+            }
+            Expr::UnaryOp(op, e) => match op {
+                UnOp::Deref => match self.expr_type(e) {
+                    Type::Ptr(t) | Type::Array(t, _) => self.resolve_ty(&t),
+                    other => other,
+                },
+                UnOp::Addr => Type::Ptr(Rc::new(self.expr_type(e))),
+                UnOp::Not => Type::I32,
+                _ => self.expr_type(e),
+            },
+            Expr::IncDec { e, .. } => self.expr_type(e),
+            Expr::Assign(_, l, _) => self.expr_type(l),
+            Expr::Cast(ty, _) => ty.clone(),
+            Expr::Cond(_, a, b) => {
+                let decay = |t: Type| match t { Type::Array(e, _) => Type::Ptr(e), other => other };
+                let x = decay(self.expr_type(a));
+                let y = decay(self.expr_type(b));
+                if matches!(x, Type::F64) || matches!(y, Type::F64) { Type::F64 }
+                else if matches!(x, Type::Ptr(_)) { x }
+                else if matches!(y, Type::Ptr(_)) { y }
+                else { x }
+            }
+            Expr::Sizeof { .. } => if self.long_size == 4 { Type::U32 } else { Type::I64 },
+            Expr::Index(base, _) => {
+                let t = self.expr_type(base);
+                match t {
+                    Type::Array(elem, _) => elem.as_ref().clone(),
+                    Type::Ptr(elem) => elem.as_ref().clone(),
+                    other => other,
+                }
+            }
+            Expr::Field(base, name) => self.field_type(base, name),
+            Expr::PtrField(base, name) => self.field_type(base, name),
+            Expr::Comma(v) => v.last().map(|e| self.expr_type(e)).unwrap_or(Type::Void),
+            Expr::InitList(_) => Type::Void,
+            Expr::CompoundLit { sym, .. } => self.syms[*sym].ty.clone(),
+            Expr::VaStart { .. } | Expr::VaEnd(_) | Expr::VaCopy { .. } => Type::Void,
+            Expr::VaArg(_, ty) => ty.clone(),
+        }
+    }
+
+    fn field_type(&self, base: &Expr, name: &str) -> Type {
+        let bt = self.expr_type(base);
+        let st = match bt {
+            Type::Struct { .. } => bt,
+            Type::Ptr(e) => match e.as_ref() {
+                Type::Struct { .. } => (*e).clone(),
+                _ => return Type::I8,
+            },
+            _ => return Type::I8,
+        };
+        if let Some((_, l)) = self.find_field(&st, name) {
+            return l.ty.clone();
+        }
+        Type::I8
+    }
+
+    pub fn resolve_struct(&self, ty: &Type) -> Option<Vec<StructField>> {
+        match ty {
+            Type::Struct { fields: Some(f), .. } => Some(f.clone()),
+            Type::Struct { name: Some(n), .. } => {
+                self.struct_scopes.iter().rev().find_map(|m| m.get(n)).and_then(|t| match t {
+                    Type::Struct { fields: Some(f), .. } => Some(f.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Find a member by name, descending into anonymous struct/union members.
+    fn find_field(&self, ty: &Type, name: &str) -> Option<(usize, FieldLayout)> {
+        let st = match ty { Type::Ptr(e) | Type::Array(e, _) => e.as_ref(), other => other };
+        let fields = self.resolve_struct(st)?;
+        let is_union = matches!(st, Type::Struct { is_union: true, .. });
+        for l in compute_layout(&fields, is_union) {
+            if l.name == name {
+                return Some((l.byte_off, l));
+            }
+            if l.name.is_empty() && matches!(&l.ty, Type::Struct { fields: Some(_), .. }) {
+                if let Some((off, sub)) = self.find_field(&l.ty, name) {
+                    return Some((l.byte_off + off, sub));
+                }
+            }
+        }
+        None
+    }
+
+    /// `Some((byte_off, bit_off, width, member_ty))` if `name` is a bitfield.
+    pub fn field_bit(&self, ty: &Type, name: &str) -> Option<(usize, usize, usize, Type)> {
+        let (off, l) = self.find_field(ty, name)?;
+        let (bo, w) = l.bit?;
+        Some((off, bo, w, l.ty.clone()))
+    }
+
+    pub fn field_offset(&self, ty: &Type, name: &str) -> usize {
+        self.find_field(ty, name).map(|(off, _)| off).unwrap_or(0)
+    }
+}
+
+
+// `_Generic` matching: drop qualifiers, decay arrays/functions to pointers.
+fn match_ty(ty: &Type) -> Type {
+    match ty {
+        Type::Array(e, _) => Type::Ptr(e.clone()),
+        Type::Func { ret, params, varargs } => Type::Ptr(Rc::new(Type::Func {
+            ret: ret.clone(),
+            params: params.clone(),
+            varargs: *varargs,
+        })),
+        t => t.clone(),
+    }
+}
+
+/// Rebuild `inner` (the declarator inside parentheses) around `core`, so that
+/// `int (*tab[3])(void)` becomes an array of pointers to functions.
+fn wrap_inner_dims(inner: &Type, core: Type) -> Type {
+    match inner {
+        Type::Array(e, n) => Type::Array(Rc::new(wrap_inner_dims(e, core)), *n),
+        Type::Ptr(e) => Type::Ptr(Rc::new(wrap_inner_dims(e, core))),
+        _ => core,
+    }
+}
+
+/// Fill in an incomplete array bound from a string or brace initializer.
+fn complete_array(ty: Type, init: &Expr) -> Type {
+    let Type::Array(elem, None) = ty else { return ty };
+    let n = match init {
+        Expr::Str(s) => s.as_bytes().len() + 1,
+        Expr::InitList(entries) => {
+            let mut n = 0usize;
+            for (i, ent) in entries.iter().enumerate() {
+                let idx = match ent.designator.first() {
+                    Some(DesignatorStep::Index(j)) => *j + 1,
+                    _ => i + 1,
+                };
+                n = n.max(idx);
+            }
+            n
+        }
+        _ => return Type::Array(elem, None),
+    };
+    Type::Array(elem, Some(n))
+}
+
+fn sanitize(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+}

@@ -1,0 +1,34 @@
+int printf(const char *, ...);
+struct P { int x; int y; };
+int g[5] = {1,2,3};
+int ga[2][3] = {{1,2,3},{4,5,6}};
+int gb[2][2] = {1,2,3,4};
+struct P gp = {7, 8};
+struct P gq = {.y = 9, .x = 10};
+char gs[] = "hello";
+char *gptr = "world";
+int *gip = &g[1];
+int main(void) {
+    int a[5] = {1,2,3};
+    int b[2][3] = {{1,2,3},{4,5,6}};
+    int c[2][2] = {1,2,3,4};
+    struct P p = {3, 4};
+    struct P q = {.y = 6, .x = 5};
+    struct P r = {.x = 1};
+    char s[] = "abc";
+    char s2[6] = "xy";
+    int d[] = {9,8,7,6};
+    printf("%d %d %d %d %d\n", g[0],g[1],g[2],g[3],g[4]);
+    printf("%d %d %d %d\n", ga[0][0],ga[1][2],gb[0][1],gb[1][0]);
+    printf("%d %d %d %d\n", gp.x,gp.y,gq.x,gq.y);
+    printf("%s %s %d\n", gs, gptr, *gip);
+    printf("%d %d %d %d %d\n", a[0],a[1],a[2],a[3],a[4]);
+    printf("%d %d %d %d\n", b[0][2],b[1][0],c[0][1],c[1][1]);
+    printf("%d %d %d %d\n", p.x,p.y,q.x,q.y);
+    printf("%d %d %s %d %d\n", r.x, r.y, s, s2[0], s2[1]);
+    printf("%d %d %d %d\n", d[0],d[1],d[2],d[3]);
+    int z = (struct P){11,12}.y;
+    printf("%d\n", z);
+    printf("%d\n", (int[]){3,4,5}[1]);
+    return 0;
+}

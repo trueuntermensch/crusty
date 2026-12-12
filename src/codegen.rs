@@ -1,0 +1,1835 @@
+// src/codegen.rs - target-independent AST walker over a stack-machine model
+use crate::ast::*;
+use crate::backend::{is_sse, Backend, Target};
+use crate::parser::Parser;
+use std::collections::{BTreeMap, HashSet};
+
+pub struct CodeGen<'a> {
+    pub b: Box<dyn Backend>,
+    pub parser: &'a Parser,
+    target: Target,
+    pub labels: usize,
+    pub break_stack: Vec<String>,
+    pub cont_stack: Vec<String>,
+    pub data_lines: Vec<String>,
+    pub rodata: Vec<(String, String)>,
+    pub str_n: usize,
+    sp_off: usize,
+    cur_ret: Type,
+    cur_sret: Option<usize>,
+    reg_of: Vec<Option<usize>>,
+    freg_of: Vec<Option<usize>>,
+    fp_syms: Vec<(usize, usize)>,
+    /// Hidden register save area + named gp/fp counts for the current variadic function.
+    va_info: Option<(usize, u32, u32)>,
+    cur_name: String,
+}
+
+impl<'a> CodeGen<'a> {
+    pub fn new(parser: &'a Parser, target: Target) -> CodeGen<'a> {
+        let b: Box<dyn Backend> = match target {
+            Target::X86_64 => Box::new(crate::backend::x86_64::X86_64::new()),
+            Target::Aarch64 => Box::new(crate::backend::aarch64::Aarch64::new()),
+            Target::Arm => Box::new(crate::backend::arm::Arm::new()),
+        };
+        CodeGen {
+            b,
+            parser,
+            target,
+            labels: 0,
+            break_stack: vec![],
+            cont_stack: vec![],
+            data_lines: vec![],
+            rodata: vec![],
+            str_n: 0,
+            sp_off: 0,
+            cur_ret: Type::I64,
+            cur_sret: None,
+            reg_of: Vec::new(),
+            freg_of: Vec::new(),
+            fp_syms: Vec::new(),
+            va_info: None,
+            cur_name: String::new(),
+        }
+    }
+
+    pub fn finish(self) -> String {
+        let mut b = self.b;
+        b.finish();
+        let mut out = String::new();
+        out.push_str(".section .text\n");
+        for line in b.asm() {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(".section .rodata\n");
+        out.push_str(".balign 8\n.LCneg:\n.double -1.0\n");
+        for (label, s) in &self.rodata {
+            out.push_str(&format!("{}:\n.string {}\n", label, quote_c(s)));
+        }
+        out.push_str(".section .data\n");
+        for line in &self.data_lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn gen_program(parser: &Parser, target: Target) -> CodeGen {
+        let mut cg = CodeGen::new(parser, target);
+        for func in &parser.funcs {
+            // Prototypes have no body and no definition; empty bodies are real.
+            if !parser.syms[func.sym].defined {
+                continue;
+            }
+            cg.gen_func(func);
+        }
+        cg.gen_globals();
+        cg
+    }
+
+    fn push(&mut self) {
+        self.b.push();
+        self.sp_off += self.b.slot();
+    }
+    fn pop_second(&mut self) {
+        self.b.pop_second();
+        self.sp_off -= self.b.slot();
+    }
+    fn drop_slots(&mut self, n: usize) {
+        self.b.drop_slots(n);
+        self.sp_off -= n * self.b.slot();
+    }
+
+    fn new_label(&mut self, base: &str) -> String {
+        self.labels += 1;
+        format!(".L{}{}", base, self.labels)
+    }
+
+    fn sym_slot(&self, sym: SymId) -> usize {
+        self.parser.syms[sym].slot.unwrap_or(8)
+    }
+
+    // ---------- globals ----------
+    fn gen_globals(&mut self) {
+        if self.parser.globals.is_empty() {
+            return;
+        }
+        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool)> = self.parser.globals.iter()
+            .map(|g| {
+                let sym = &self.parser.syms[g.sym];
+                (sym.name.clone(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static)
+            })
+            .collect();
+        for (name, ty, init, explicit_align, is_static) in globals {
+            let align = explicit_align.unwrap_or_else(|| type_align(&ty)).max(1);
+            self.data_lines.push(format!(".balign {}", align));
+            if !is_static {
+                self.data_lines.push(format!(".globl {}", name));
+            }
+            match init {
+                Some(init) => self.emit_global_init(&name, &ty, &init),
+                None => {
+                    let sz = type_size(&ty).max(8);
+                    self.data_lines.push(format!("{}: .zero {}", name, sz));
+                }
+            }
+        }
+    }
+
+    /// Emit the static data for a global object with an initializer.
+    fn emit_global_init(&mut self, name: &str, ty: &Type, init: &Expr) {
+        let size = type_size(ty);
+        // Scalar `float`: stored as a rounded double in an 8-byte cell.
+        if matches!(ty, Type::F32) {
+            let v = self.float_const(init).unwrap_or(0.0);
+            let rounded = (v as f32) as f64;
+            self.data_lines.push(format!("{}: .quad {}", name, rounded.to_bits()));
+            return;
+        }
+        // `char s[] = "..."` / `char s[N] = "..."`: emit the bytes directly.
+        if let (Type::Array(elem, Some(n)), Expr::Str(s)) = (ty, init) {
+            if matches!(**elem, Type::I8 | Type::U8 | Type::Bool) {
+                let bytes = s.as_bytes();
+                let mut vals: Vec<String> = Vec::new();
+                for i in 0..*n {
+                    let b = if i < bytes.len() { bytes[i] } else { 0 };
+                    vals.push(b.to_string());
+                }
+                self.data_lines.push(format!("{}: .byte {}", name, vals.join(", ")));
+                return;
+            }
+        }
+        let mut leaves: Vec<(usize, Type, Expr, Option<(usize, usize)>)> = vec![];
+        match init {
+            Expr::InitList(entries) => {
+                let mut i = 0;
+                self.lower_init(ty, 0, entries, &mut i, &mut leaves);
+            }
+            other => leaves.push((0, ty.clone(), other.clone(), None)),
+        }
+        // Same offset written twice (designated overlaps): last one wins.
+        // Bitfield leaves are packed into bytes and OR-ed together, so several
+        // fields sharing a storage unit survive.
+        let mut scalars: BTreeMap<usize, (Type, Expr)> = BTreeMap::new();
+        let mut bytes: BTreeMap<usize, u8> = BTreeMap::new();
+        for (off, lty, val, bit) in leaves {
+            match bit {
+                None => {
+                    scalars.insert(off, (lty, val));
+                }
+                Some((bit_off, width)) => {
+                    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+                    let v = ((self.int_const(&val) as u64 & mask) as u128) << bit_off;
+                    let field_bits = if width >= 64 { u64::MAX } else { mask };
+                    let field_mask = (field_bits as u128) << bit_off;
+                    let nbytes = (bit_off + width).div_ceil(8);
+                    for i in 0..nbytes {
+                        let bm = ((field_mask >> (8 * i)) & 0xff) as u8;
+                        let b = ((v >> (8 * i)) & 0xff) as u8;
+                        let e = bytes.entry(off + i).or_insert(0);
+                        *e = (*e & !bm) | b;
+                    }
+                }
+            }
+        }
+        let mut items: Vec<(usize, Option<(Type, Expr)>, Option<u8>)> = vec![];
+        for (o, se) in scalars {
+            items.push((o, Some(se), None));
+        }
+        for (o, b) in bytes {
+            items.push((o, None, Some(b)));
+        }
+        items.sort_by_key(|it| it.0);
+
+        let mut out: Vec<String> = vec![];
+        let mut cursor = 0usize;
+        let mut pending_label = true;
+        for (off, scalar, byte) in items {
+            if off < cursor {
+                continue;
+            }
+            if off > cursor {
+                let z = off - cursor;
+                if pending_label {
+                    out.push(format!("{}: .zero {}", name, z));
+                    pending_label = false;
+                } else {
+                    out.push(format!(".zero {}", z));
+                }
+                cursor = off;
+            }
+            if let Some(b) = byte {
+                if pending_label {
+                    out.push(format!("{}: .byte {}", name, b));
+                    pending_label = false;
+                } else {
+                    out.push(format!(".byte {}", b));
+                }
+                cursor += 1;
+                continue;
+            }
+            let Some((lty, val)) = scalar else { continue };
+            let dir = self.directive_for(&lty, &val);
+            match dir {
+                Some((text, width)) => {
+                    if pending_label {
+                        out.push(format!("{}: {}", name, text));
+                        pending_label = false;
+                    } else {
+                        out.push(text);
+                    }
+                    cursor += width;
+                }
+                None => {
+                    let z = type_size(&lty);
+                    if z > 0 {
+                        if pending_label {
+                            out.push(format!("{}: .zero {}", name, z));
+                            pending_label = false;
+                        } else {
+                            out.push(format!(".zero {}", z));
+                        }
+                        cursor += z;
+                    }
+                }
+            }
+        }
+        if pending_label {
+            out.push(format!("{}: .zero {}", name, size.max(1)));
+        } else if cursor < size {
+            out.push(format!(".zero {}", size - cursor));
+        }
+        self.data_lines.extend(out);
+    }
+
+    /// One `.data` directive for a scalar leaf. Returns (text, bytes covered).
+    fn directive_for(&mut self, ty: &Type, val: &Expr) -> Option<(String, usize)> {
+        match ty {
+            Type::Bool | Type::I8 | Type::U8 => {
+                Some((format!(".byte {}", self.int_const(val)), 1))
+            }
+            Type::I16 | Type::U16 => Some((format!(".word {}", self.int_const(val)), 2)),
+            Type::I32 | Type::U32 => Some((format!(".long {}", self.int_const(val)), 4)),
+            Type::F32 => {
+                let bits = self.float_const(val).map(|f| (f as f32).to_bits()).unwrap_or(0);
+                Some((format!(".long {}", bits), 4))
+            }
+            Type::F64 => {
+                let bits = self.float_const(val).map(f64::to_bits).unwrap_or(0);
+                Some((format!(".quad {}", bits), 8))
+            }
+            Type::I64 | Type::U64 => Some((format!(".quad {}", self.int_const(val)), 8)),
+            Type::Ptr(_) | Type::Func { .. } => {
+                let label = match val {
+                    Expr::Str(s) => Some(self.gen_str(s)),
+                    other => self.sym_addr(other).map(|(name, off)| {
+                        if off == 0 { name } else { format!("{}{:+}", name, off) }
+                    }),
+                };
+                match label {
+                    Some(l) => {
+                        if self.target == Target::Arm && type_size(ty) == 8 {
+                            Some((format!(".word {}\n.word 0", l), 8))
+                        } else {
+                            Some((format!(".quad {}", l), 8))
+                        }
+                    }
+                    None => Some((format!(".quad {}", self.int_const(val)), 8)),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve a constant address expression to `(symbol, byte offset)`.
+    fn sym_addr(&self, e: &Expr) -> Option<(String, i64)> {
+        match e {
+            Expr::Ident(sym) => Some((self.parser.syms[*sym].name.clone(), 0)),
+            Expr::Str(s) => None,
+            Expr::UnaryOp(UnOp::Addr, inner) => self.sym_addr_lvalue(inner),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
+            Expr::Index(base, idx) => {
+                let (name, off) = self.sym_addr_value(base)?;
+                let i = self.parser.const_eval(idx)?;
+                let elem = match self.parser.expr_type(base) {
+                    Type::Array(t, _) | Type::Ptr(t) => type_size(&t),
+                    _ => 1,
+                };
+                Some((name, off + i * elem as i64))
+            }
+            Expr::BinOp(BinOp::Add, a, b) => {
+                if let Some((name, off)) = self.sym_addr(a) {
+                    if let Some(v) = self.parser.const_eval(b) {
+                        return Some((name, off + v));
+                    }
+                }
+                let (name, off) = self.sym_addr(b)?;
+                let v = self.parser.const_eval(a)?;
+                Some((name, off + v))
+            }
+            Expr::Cast(_, inner) => self.sym_addr(inner),
+            _ => None,
+        }
+    }
+
+    fn sym_addr_value(&self, e: &Expr) -> Option<(String, i64)> {
+        match e {
+            Expr::Ident(sym) => Some((self.parser.syms[*sym].name.clone(), 0)),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
+            Expr::Cast(_, inner) => self.sym_addr_value(inner),
+            other => self.sym_addr(other),
+        }
+    }
+
+    fn sym_addr_lvalue(&self, e: &Expr) -> Option<(String, i64)> {
+        match e {
+            Expr::Ident(sym) => Some((self.parser.syms[*sym].name.clone(), 0)),
+            Expr::Index(base, idx) => {
+                let (name, off) = self.sym_addr_value(base)?;
+                let i = self.parser.const_eval(idx)?;
+                let elem = match self.parser.expr_type(base) {
+                    Type::Array(t, _) | Type::Ptr(t) => type_size(&t),
+                    _ => 1,
+                };
+                Some((name, off + i * elem as i64))
+            }
+            Expr::Field(base, name) => {
+                let (gname, off) = self.sym_addr_lvalue(base)?;
+                let fo = self.parser.field_offset(&self.parser.expr_type(base), name);
+                Some((gname, off + fo as i64))
+            }
+            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
+            Expr::Cast(_, inner) => self.sym_addr_lvalue(inner),
+            other => self.sym_addr(other),
+        }
+    }
+
+    fn int_const(&self, val: &Expr) -> i64 {
+        self.parser.const_eval(val).unwrap_or_else(|| match val {
+            Expr::Float(f) => *f as i64,
+            _ => 0,
+        })
+    }
+
+    fn float_const(&self, val: &Expr) -> Option<f64> {
+        match val {
+            Expr::Float(f) => Some(*f),
+            Expr::Int(v) => Some(*v as f64),
+            Expr::UInt(v) => Some(*v as f64),
+            Expr::Cast(_, inner) => self.float_const(inner),
+            Expr::UnaryOp(UnOp::Neg, inner) => self.float_const(inner).map(|v| -v),
+            _ => None,
+        }
+    }
+
+    /// Immediate subobjects of an aggregate: (offset, type, designator step,
+    /// bitfield (bit offset in byte, width)). Bitfields must use the same
+    /// layout as member access, otherwise an initializer would store the
+    /// value at a byte boundary instead of packing the bits.
+    fn subobjects(&self, ty: &Type) -> Vec<(usize, Type, DesignatorStep, Option<(usize, usize)>)> {
+        match ty {
+            Type::Array(elem, Some(n)) => {
+                let es = type_size(elem);
+                (0..*n)
+                    .map(|i| (i * es, (**elem).clone(), DesignatorStep::Index(i), None))
+                    .collect()
+            }
+            Type::Struct { .. } => {
+                let is_union = matches!(ty, Type::Struct { is_union: true, .. });
+                let Some(fields) = self.parser.resolve_struct(ty) else { return vec![] };
+                compute_layout(&fields, is_union)
+                    .into_iter()
+                    .map(|l| (l.byte_off, l.ty, DesignatorStep::Field(l.name), l.bit))
+                    .collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Lower an initializer list into flat scalar assignments
+    /// `(offset, type, expr, bitfield (bit_off, width))`.
+    fn lower_init(
+        &self,
+        ty: &Type,
+        base_off: usize,
+        entries: &[InitEntry],
+        idx: &mut usize,
+        out: &mut Vec<(usize, Type, Expr, Option<(usize, usize)>)>,
+    ) {
+        // A string literal initializing a character array subobject (e.g. a
+        // struct member `char lang[32] = "en"`): expand to per-byte leaves.
+        if let Type::Array(elem, Some(n)) = ty {
+            if matches!(**elem, Type::I8 | Type::U8 | Type::Bool) {
+                if let Some(ent) = entries.get(*idx) {
+                    if ent.designator.is_empty() {
+                        if let Expr::Str(st) = &ent.value {
+                            let bytes = st.as_bytes();
+                            for i in 0..*n {
+                                let b = if i < bytes.len() { bytes[i] } else { 0 };
+                                out.push((base_off + i, (**elem).clone(), Expr::Char(b as i64), None));
+                            }
+                            *idx += 1;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let subs = self.subobjects(ty);
+        if subs.is_empty() {
+            if *idx < entries.len() {
+                if !matches!(entries[*idx].value, Expr::InitList(_)) {
+                    out.push((base_off, ty.clone(), entries[*idx].value.clone(), None));
+                }
+                *idx += 1;
+            }
+            return;
+        }
+        let mut si = 0usize;
+        while *idx < entries.len() {
+            let ent = &entries[*idx];
+            if !ent.designator.is_empty() {
+                let step = ent.designator[0].clone();
+                let Some(pos) = subs.iter().position(|s| s.2 == step) else {
+                    *idx += 1;
+                    continue;
+                };
+                let (off, sty, _, bit) = subs[pos].clone();
+                let rest = &ent.designator[1..];
+                if rest.is_empty() {
+                    self.assign_one(&sty, base_off + off, bit, &ent.value, out);
+                } else {
+                    let e2 = InitEntry { designator: rest.to_vec(), value: ent.value.clone() };
+                    let mut j = 0;
+                    self.lower_init(&sty, base_off + off, &[e2], &mut j, out);
+                }
+                *idx += 1;
+                si = pos + 1;
+                continue;
+            }
+            if si >= subs.len() {
+                break;
+            }
+            let (off, sty, _, bit) = subs[si].clone();
+            match &ent.value {
+                Expr::InitList(inner) => {
+                    *idx += 1;
+                    let mut j = 0;
+                    self.lower_init(&sty, base_off + off, inner, &mut j, out);
+                }
+                _ if is_aggregate(&sty) => {
+                    self.lower_init(&sty, base_off + off, entries, idx, out);
+                }
+                _ => {
+                    out.push((base_off + off, sty.clone(), ent.value.clone(), bit));
+                    *idx += 1;
+                }
+            }
+            si += 1;
+        }
+    }
+
+    fn assign_one(
+        &self,
+        ty: &Type,
+        off: usize,
+        bit: Option<(usize, usize)>,
+        value: &Expr,
+        out: &mut Vec<(usize, Type, Expr, Option<(usize, usize)>)>,
+    ) {
+        match value {
+            Expr::InitList(inner) => {
+                let mut j = 0;
+                self.lower_init(ty, off, inner, &mut j, out);
+            }
+            _ if bit.is_none() && is_aggregate(ty) => {
+                let e = InitEntry { designator: vec![], value: value.clone() };
+                let mut j = 0;
+                self.lower_init(ty, off, &[e], &mut j, out);
+            }
+            _ => out.push((off, ty.clone(), value.clone(), bit)),
+        }
+    }
+
+    fn zero_local(&mut self, slot: usize, size: usize) {
+        let mut off = 0usize;
+        while off < size {
+            let rem = size - off;
+            let (ty, w) = if rem >= 8 {
+                (Type::I64, 8)
+            } else if rem >= 4 {
+                (Type::I32, 4)
+            } else if rem >= 2 {
+                (Type::I16, 2)
+            } else {
+                (Type::I8, 1)
+            };
+            self.b.imm(0);
+            self.b.push();
+            self.b.local_addr(slot);
+            self.b.add_const(off);
+            self.b.pop_second();
+            self.b.store_ind(&ty);
+            off += w;
+        }
+    }
+
+    fn store_local_at(&mut self, slot: usize, off: usize, ty: &Type, val: &Expr) {
+        let vty = self.parser.expr_type(val);
+        self.eval(val);
+        if is_double_ty(ty) && !is_double_ty(&vty) {
+            self.b.cast(&vty, &Type::F64);
+        } else if matches!(ty, Type::Bool) {
+            self.b.cast(&vty, &Type::Bool);
+        } else if is_int_ty(ty) {
+            self.b.cast(&vty, ty);
+        }
+        self.b.push();
+        self.b.local_addr(slot);
+        self.b.add_const(off);
+        self.b.pop_second();
+        let sty = if matches!(ty, Type::Bool) { Type::U8 } else { ty.clone() };
+        self.b.store_ind(&sty);
+    }
+
+    /// Emit zeroing + element stores for a local aggregate initializer.
+    fn emit_local_init(&mut self, sym: SymId, init: &Expr) {
+        let ty = self.parser.syms[sym].ty.clone();
+        let Some(slot) = self.parser.syms[sym].slot else { return };
+        let size = type_size(&ty);
+        self.zero_local(slot, size);
+        let entries: Vec<InitEntry> = match init {
+            Expr::InitList(v) => v.clone(),
+            Expr::Str(s) => {
+                // `char s[N] = "..."` initializes byte by byte.
+                s.as_bytes()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| InitEntry {
+                        designator: vec![DesignatorStep::Index(i)],
+                        value: Expr::Char(*b as i64),
+                    })
+                    .collect()
+            }
+            other => {
+                let ety = self.parser.expr_type(other);
+                self.eval(other);
+                self.store_var(sym, &ety);
+                return;
+            }
+        };
+        let mut leaves: Vec<(usize, Type, Expr, Option<(usize, usize)>)> = vec![];
+        let mut i = 0;
+        self.lower_init(&ty, 0, &entries, &mut i, &mut leaves);
+        for (off, lty, val, bit) in leaves {
+            match bit {
+                Some((bit_off, width)) => {
+                    self.bitfield_write(&Expr::Ident(sym), false, (off, bit_off, width, lty), &val);
+                }
+                None => self.store_local_at(slot, off, &lty, &val),
+            }
+        }
+    }
+
+    fn gen_str(&mut self, s: &str) -> String {
+        self.str_n += 1;
+        let label = format!(".Lstr{}", self.str_n);
+        self.rodata.push((label.clone(), s.to_string()));
+        label
+    }
+
+    // ---------- functions ----------
+    fn gen_func(&mut self, func: &FuncDef) {
+        self.sp_off = 0;
+        self.cur_name = func.name.clone();
+        self.cur_ret = func.ret.clone();
+        self.cur_sret = func.sret.map(|sym| self.sym_slot(sym));
+        self.reg_of = vec![None; self.parser.syms.len()];
+        self.freg_of = vec![None; self.parser.syms.len()];
+        self.fp_syms = Vec::new();
+        let mut nregs = 0;
+        // Only functions with loops get registers: the save/restore
+        // cost is not worth it for small call-heavy functions.
+        if self.b.nregs() > 0 && stmts_have_loop(&func.body) {
+            let mut taken = HashSet::new();
+            for s in &func.body {
+                addr_taken_stmt(s, &mut taken);
+            }
+            let mut cands: Vec<SymId> = func.params.clone();
+            for s in &func.body {
+                collect_decls(s, &mut cands);
+            }
+            let cap = self.b.nregs();
+            for sym in cands {
+                if nregs >= cap {
+                    break;
+                }
+                if self.reg_candidate(sym, &taken) {
+                    self.reg_of[sym] = Some(nregs);
+                    nregs += 1;
+                }
+            }
+        }
+        // XMM-allocated `double` locals (x86-64); spilled around calls.
+        let mut nfregs = 0;
+        if self.b.nfregs() > 0 && stmts_have_loop(&func.body) {
+            let mut taken = HashSet::new();
+            for s in &func.body {
+                addr_taken_stmt(s, &mut taken);
+            }
+            let mut cands: Vec<SymId> = func.params.clone();
+            for s in &func.body {
+                collect_decls(s, &mut cands);
+            }
+            let cap = self.b.nfregs();
+            for sym in cands {
+                if nfregs >= cap {
+                    break;
+                }
+                if self.freg_candidate(sym, &taken) {
+                    self.freg_of[sym] = Some(nfregs);
+                    if let Some(slot) = self.parser.syms[sym].slot {
+                        self.fp_syms.push((nfregs, slot));
+                    }
+                    nfregs += 1;
+                }
+            }
+        }
+        self.b.set_nregs(nregs);
+        self.b.set_nfregs(nfregs);
+        let frame = align_up(func.frame_size, self.b.frame_align());
+        self.b.func_begin(&func.name, frame, func.is_static);
+        let mut params: Vec<(usize, Type)> = func
+            .params
+            .iter()
+            .map(|s| (self.sym_slot(*s), self.parser.syms[*s].ty.clone()))
+            .collect();
+        if let Some(slot) = self.cur_sret {
+            params.insert(0, (slot, Type::Ptr(std::rc::Rc::new(func.ret.clone()))));
+        }
+        let varargs = matches!(
+            self.parser.syms[func.sym].ty,
+            Type::Func { varargs: true, .. }
+        );
+        self.b.params(&params, varargs);
+        self.va_info = None;
+        if let Some(area_sym) = func.va_area {
+            let area = self.sym_slot(area_sym);
+            let gp = params.iter().filter(|(_, t)| !is_sse(t)).count().min(6) as u32;
+            let fp = params.iter().filter(|(_, t)| is_sse(t)).count().min(8) as u32;
+            self.b.va_save_regs(area);
+            self.va_info = Some((area, gp, fp));
+        }
+        // Move register-allocated parameters out of their stack slots.
+        for sym in &func.params {
+            if let Some(r) = self.reg_of[*sym] {
+                self.b.local_load(self.sym_slot(*sym));
+                self.b.reg_store(r);
+            }
+            if let Some(r) = self.freg_of[*sym] {
+                self.b.local_load(self.sym_slot(*sym));
+                self.b.freg_store(r);
+            }
+        }
+        self.gen_stmts(&func.body);
+        self.b.imm(0);
+        self.b.ret(&func.ret);
+        self.b.func_end(&func.name);
+    }
+
+    fn freg_candidate(&self, sym: SymId, taken: &HashSet<SymId>) -> bool {
+        let s = &self.parser.syms[sym];
+        s.slot.is_some()
+            && !s.is_global
+            && !taken.contains(&sym)
+            && matches!(s.ty, Type::F64)
+    }
+
+    fn reg_candidate(&self, sym: SymId, taken: &HashSet<SymId>) -> bool {
+        let s = &self.parser.syms[sym];
+        s.slot.is_some()
+            && !s.is_global
+            && !taken.contains(&sym)
+            && matches!(
+                &s.ty,
+                Type::I8 | Type::I16 | Type::I32 | Type::I64
+                    | Type::U8 | Type::U16 | Type::U32 | Type::U64
+                    | Type::Ptr(_)
+            )
+    }
+
+    fn load_var(&mut self, sym: SymId) {
+        if let Some(v) = self.parser.syms[sym].const_value {
+            self.b.imm(v);
+            return;
+        }
+        // A function designator decays to its address.
+        if self.parser.syms[sym].is_func {
+            let name = self.parser.syms[sym].name.clone();
+            self.b.func_addr(&name);
+            return;
+        }
+        if let Some(r) = self.freg_of.get(sym).copied().flatten() {
+            self.b.freg_load(r);
+            return;
+        }
+        if let Some(r) = self.reg_of.get(sym).copied().flatten() {
+            self.b.reg_load(r);
+            return;
+        }
+        let (slot, name, align) = {
+            let s = &self.parser.syms[sym];
+            (s.slot, s.name.clone(), s.align)
+        };
+        if let Some(slot) = slot {
+            if let Some(a) = align {
+                let lty = self.parser.syms[sym].ty.clone();
+                self.b.local_addr_aligned(slot, a);
+                self.b.load_ind(&lty);
+                // Narrow integer objects: extend after load.
+                if matches!(lty, Type::Bool) { self.b.bool_normalize(); }
+                else if is_int_ty(&lty) { self.b.cast(&lty, &lty); }
+                return;
+            } else {
+                self.b.local_load(slot);
+            }
+        } else {
+            self.b.global_load(&name);
+        }
+        // Narrow integer objects are stored 8-byte-wide in their slot; bring
+        // the loaded value back to the declared C type (sign/zero extension).
+        let ty = self.parser.syms[sym].ty.clone();
+        if matches!(ty, Type::Bool) {
+            self.b.bool_normalize();
+        } else if is_int_ty(&ty) {
+            self.b.cast(&ty, &ty);
+        }
+    }
+
+    fn store_var(&mut self, sym: SymId, from: &Type) {
+        let ty = self.parser.syms[sym].ty.clone();
+        if matches!(ty, Type::F32) {
+            self.b.f32_round();
+        }
+        if matches!(ty, Type::Bool) {
+            self.b.bool_normalize();
+        } else if is_int_ty(&ty) {
+            // truncate to the declared width, then sign/zero-extend
+            self.b.cast(from, &ty);
+        } else if is_double_ty(&ty) && !is_double_ty(from) {
+            self.b.cast(from, &Type::F64);
+        }
+        if let Some(r) = self.freg_of.get(sym).copied().flatten() {
+            self.b.freg_store(r);
+            return;
+        }
+        if let Some(r) = self.reg_of.get(sym).copied().flatten() {
+            self.b.reg_store(r);
+            return;
+        }
+        let (slot, name, align) = {
+            let s = &self.parser.syms[sym];
+            (s.slot, s.name.clone(), s.align)
+        };
+        if let Some(slot) = slot {
+            if let Some(a) = align {
+                // value -> rcx; store at aligned address
+                self.push();
+                self.b.local_addr_aligned(slot, a);
+                self.pop_second();
+                self.b.store_ind(&ty);
+            } else {
+                self.b.local_store(slot);
+            }
+        } else {
+            self.b.global_store(&name);
+        }
+    }
+
+    fn gen_stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            self.gen_stmt(s);
+        }
+    }
+
+    /// Evaluate an expression whose value is discarded.
+    fn gen_expr_stmt(&mut self, e: &Expr) {
+        // `x++;` as a statement only needs the update, not the old
+        // value: fold it into a single memory operation.
+        if let Expr::IncDec { inc, e: inner, .. } = e {
+            if let Expr::Ident(sym) = &**inner {
+                let ty = self.parser.expr_type(inner);
+                let step = pointed_size(&ty) as i64;
+                let delta = if *inc { step } else { -step };
+                if let Some(r) = self.reg_of.get(*sym).copied().flatten() {
+                    self.b.reg_add_const(r, delta);
+                    return;
+                }
+                if let Some(slot) = self.parser.syms[*sym].slot {
+                    let scalar = !matches!(
+                        ty,
+                        Type::Array(..) | Type::Struct { .. } | Type::F32 | Type::F64
+                    );
+                    if scalar {
+                        self.b.add_const_to(slot, delta);
+                        return;
+                    }
+                }
+            }
+        }
+        self.eval(e);
+    }
+
+    fn gen_stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Empty => {}
+            Stmt::Block(stmts) => self.gen_stmts(stmts),
+            Stmt::Expr(e) => self.gen_expr_stmt(e),
+            Stmt::Decl(vars) => {
+                for v in vars {
+                    if let Some(init) = &v.init {
+                        let is_agg_init = matches!(init, Expr::InitList(_))
+                            || matches!(init, Expr::Str(_)) && matches!(self.parser.syms[v.sym].ty, Type::Array(..));
+                        if is_agg_init {
+                            self.emit_local_init(v.sym, init);
+                        } else {
+                            let ity = self.parser.expr_type(init);
+                            let target_agg = is_big_struct(&self.parser.syms[v.sym].ty.clone());
+                            if target_agg {
+                                if let Some(slot) = self.parser.syms[v.sym].slot {
+                                    self.eval_lvalue(init);
+                                    self.push();
+                                    self.b.local_addr(slot);
+                                    self.pop_second();
+                                    self.b.copy_ind(&ity);
+                                }
+                            } else {
+                                self.eval(init);
+                                self.store_var(v.sym, &ity);
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                // Constant conditions (e.g. `if (HAVE_THREADS && ...)`) are
+                // folded so the dead branch emits no symbol references.
+                if let Some(v) = self.parser.const_eval(cond) {
+                    // Never drop a branch containing labelled statements:
+                    // `if (0) { fail: ... }` is a common "goto target" idiom.
+                    if stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)) {
+                        // fall through to normal codegen
+                    } else {
+                    if v != 0 {
+                        self.gen_stmt(then);
+                    } else if let Some(e) = els {
+                        self.gen_stmt(e);
+                    }
+                    return;
+                    }
+                }
+                let else_label = self.new_label("else");
+                let end_label = self.new_label("endif");
+                self.eval(cond);
+                self.b.jump_if_zero(&else_label);
+                self.gen_stmt(then);
+                if els.is_some() {
+                    self.b.jmp(&end_label);
+                }
+                self.b.label(&else_label);
+                if let Some(e) = els {
+                    self.gen_stmt(e);
+                }
+                self.b.label(&end_label);
+            }
+            Stmt::While { cond, body } => {
+                let start = self.new_label("whilecond");
+                let end = self.new_label("whileend");
+                self.b.label(&start);
+                self.eval(cond);
+                self.b.jump_if_zero(&end);
+                self.break_stack.push(end.clone());
+                self.cont_stack.push(start.clone());
+                self.gen_stmt(body);
+                self.break_stack.pop();
+                self.cont_stack.pop();
+                self.b.jmp(&start);
+                self.b.label(&end);
+            }
+            Stmt::DoWhile { body, cond } => {
+                let start = self.new_label("dobody");
+                let cond_label = self.new_label("docond");
+                let end = self.new_label("dowhend");
+                self.b.label(&start);
+                self.break_stack.push(end.clone());
+                self.cont_stack.push(cond_label.clone());
+                self.gen_stmt(body);
+                self.break_stack.pop();
+                self.cont_stack.pop();
+                self.b.label(&cond_label);
+                self.eval(cond);
+                self.b.jump_if_nonzero(&start);
+                self.b.label(&end);
+            }
+            Stmt::For { init, cond, step, body } => {
+                if let Some(init) = init {
+                    self.gen_stmt(init);
+                }
+                let start = self.new_label("forcond");
+                let end = self.new_label("forend");
+                let step_label = self.new_label("forstep");
+                self.b.label(&start);
+                if let Some(cond) = cond {
+                    self.eval(cond);
+                    self.b.jump_if_zero(&end);
+                }
+                self.break_stack.push(end.clone());
+                self.cont_stack.push(step_label.clone());
+                self.gen_stmt(body);
+                self.break_stack.pop();
+                self.cont_stack.pop();
+                self.b.label(&step_label);
+                if let Some(step) = step {
+                    self.gen_expr_stmt(step);
+                }
+                self.b.jmp(&start);
+                self.b.label(&end);
+            }
+            Stmt::Switch { tag, cases } => {
+                self.eval(tag);
+                // two copies keep the stack aligned for calls inside case bodies
+                self.push();
+                self.push();
+                let ty = self.parser.expr_type(tag);
+                let end_label = self.new_label("swend");
+                self.break_stack.push(end_label.clone());
+                let mut labels: Vec<String> = vec![];
+                for _ in cases.iter() {
+                    labels.push(self.new_label("case"));
+                }
+                for (case, label) in cases.iter().zip(labels.iter()) {
+                    for e in &case.exprs {
+                        self.b.peek();
+                        self.push();
+                        self.eval(e);
+                        self.pop_second();
+                        self.b.compare(BinOp::Eq, false, &ty);
+                        self.b.jump_if_nonzero(label);
+                    }
+                    if case.exprs.is_empty() {
+                        self.b.jmp(label);
+                    }
+                }
+                for (case, label) in cases.iter().zip(labels.iter()) {
+                    self.b.label(label);
+                    self.gen_stmt(&case.body);
+                    // No implicit break: C falls through to the next case.
+                }
+                self.b.label(&end_label);
+                self.drop_slots(2);
+                self.break_stack.pop();
+            }
+            Stmt::Return(e) => {
+                // Struct returns larger than 8 bytes copy into the sret buffer.
+                if is_big_struct(&self.cur_ret.clone()) {
+                    let slot = self.cur_sret.unwrap_or(0);
+                    match e {
+                        Some(e) => self.eval_lvalue(e),
+                        None => self.b.imm(0),
+                    }
+                    self.push();
+                    self.b.local_load(slot);
+                    self.pop_second();
+                    self.b.copy_ind(&self.cur_ret.clone());
+                    self.b.ret(&Type::Ptr(std::rc::Rc::new(self.cur_ret.clone())));
+                } else {
+                    if let Some(e) = e {
+                        self.eval(e);
+                    } else {
+                        self.b.imm(0);
+                    }
+                    self.b.ret(&self.cur_ret.clone());
+                }
+            }
+            Stmt::Vla { sym, size, elem_size } => {
+                self.eval(size);
+                if *elem_size != 1 {
+                    self.b.push();
+                    self.b.imm(*elem_size as i64);
+                    self.b.pop_second();
+                    self.b.binop(BinOp::Mul, false, &Type::I64);
+                }
+                self.b.alloca();
+                let from = Type::I64;
+                self.store_var(*sym, &from);
+            }
+            Stmt::Goto { label } => { self.b.jmp(&format!(".Lgt_{}_{}", self.cur_name, label)); }
+            Stmt::Label { name, body } => {
+                self.b.label(&format!(".Lgt_{}_{}", self.cur_name, name));
+                self.gen_stmt(body);
+            }
+            Stmt::Break => {
+                if let Some(l) = self.break_stack.last().cloned() {
+                    self.b.jmp(&l);
+                }
+            }
+            Stmt::Continue => {
+                if let Some(l) = self.cont_stack.last().cloned() {
+                    self.b.jmp(&l);
+                }
+            }
+        }
+    }
+
+    // ---------- expressions: value lands in the accumulator ----------
+    fn eval(&mut self, e: &Expr) {
+        // Array and function designators decay to pointers outside `sizeof`
+        // and `&` (both handled without this path).
+        if matches!(self.parser.expr_type(e), Type::Array(..) | Type::Func { .. })
+            && !matches!(e, Expr::Str(_) | Expr::Cast(..) | Expr::Cond(..))
+        {
+            self.eval_lvalue(e);
+            return;
+        }
+        match e {
+            Expr::Int(v) => self.b.imm(*v),
+            Expr::UInt(v) => self.b.imm(*v as i64),
+            Expr::Float(f) => self.b.imm_bits(f64::to_bits(*f)),
+            Expr::Char(v) => self.b.imm(*v),
+            Expr::Str(s) => {
+                let label = self.gen_str(s);
+                self.b.str_addr(&label);
+            }
+            Expr::Ident(sym) => self.load_var(*sym),
+            Expr::Call { callee, args, ret_buf } => self.gen_call(callee, args, *ret_buf),
+            Expr::BinOp(op, l, r) => self.eval_binop(*op, l, r),
+            Expr::UnaryOp(op, e) => self.eval_unary(*op, e),
+            Expr::IncDec { inc, pre, e } => {
+                let ty = self.parser.expr_type(e);
+                if let Expr::Ident(sym) = &**e {
+                    if let Some(fr) = self.freg_of.get(*sym).copied().flatten() {
+                        // FP incdec goes through memory; spill the XMM reg.
+                        let slot = self.parser.syms[*sym].slot.unwrap();
+                        self.b.freg_save(fr, slot);
+                        self.eval_lvalue(e);
+                        self.b.incdec(*inc, *pre, &ty);
+                        self.b.freg_restore(fr, slot);
+                        return;
+                    }
+                    if let Some(r) = self.reg_of.get(*sym).copied().flatten() {
+                        let step = pointed_size(&ty) as i64;
+                        let delta = if *inc { step } else { -step };
+                        if *pre {
+                            self.b.reg_add_const(r, delta);
+                            self.b.reg_load(r);
+                        } else {
+                            self.b.reg_load(r);
+                            self.b.reg_add_const(r, delta);
+                        }
+                        return;
+                    }
+                }
+                self.eval_lvalue(e);
+                self.b.incdec(*inc, *pre, &ty);
+            }
+            Expr::Assign(op, l, r) => self.eval_assign(*op, l, r),
+            Expr::Cast(ty, e) => {
+                self.eval(e);
+                let from = self.parser.expr_type(e);
+                self.b.cast(&from, ty);
+            }
+            Expr::Cond(c, a, b) => {
+                let els = self.new_label("else");
+                let end = self.new_label("condend");
+                self.eval(c);
+                self.b.jump_if_zero(&els);
+                self.eval(a);
+                self.b.jmp(&end);
+                self.b.label(&els);
+                self.eval(b);
+                self.b.label(&end);
+            }
+            Expr::Sizeof { ty, e } => {
+                let sz = if let Some(ty) = ty {
+                    type_size(&self.parser.resolve_ty(ty))
+                } else if let Some(e) = e {
+                    type_size(&self.parser.resolve_ty(&self.parser.expr_type(e)))
+                } else {
+                    0
+                };
+                self.b.imm(sz as i64);
+            }
+            Expr::Index(base, idx) => {
+                self.eval_index_base(base);
+                self.push();
+                self.eval(idx);
+                self.pop_second();
+                let elem = match self.parser.expr_type(base) {
+                    Type::Array(e, _) => e.as_ref().clone(),
+                    Type::Ptr(e) => e.as_ref().clone(),
+                    other => other,
+                };
+                self.b.add_scaled(type_size(&elem));
+                self.b.load_ind(&elem);
+            }
+            Expr::Field(base, name) => {
+                let st = self.parser.expr_type(base);
+                if let Some(bit) = self.parser.field_bit(&st, name) {
+                    self.bitfield_read(base, false, bit);
+                    return;
+                }
+                self.eval_lvalue(base);
+                let off = self.parser.field_offset(&st, name);
+                self.b.add_const(off);
+                let ty = self.parser.expr_type(e);
+                self.b.load_ind(&ty);
+            }
+            Expr::PtrField(base, name) => {
+                let st = self.parser.expr_type(base);
+                if let Some(bit) = self.parser.field_bit(&st, name) {
+                    self.bitfield_read(base, true, bit);
+                    return;
+                }
+                self.eval(base);
+                let off = self.parser.field_offset(&st, name);
+                self.b.add_const(off);
+                let ty = self.parser.expr_type(e);
+                self.b.load_ind(&ty);
+            }
+            Expr::Comma(exprs) => {
+                for e in exprs {
+                    self.eval(e);
+                }
+            }
+            Expr::InitList(_) => {}
+            Expr::CompoundLit { sym, entries } => {
+                let init = Expr::InitList(entries.clone());
+                self.emit_local_init(*sym, &init);
+                self.load_var(*sym);
+            }
+            Expr::VaStart { ap, state } => {
+                self.eval_lvalue(ap);
+                if let Some((area, gp, fp)) = self.va_info {
+                    self.b.va_start_state(self.sym_slot(*state), gp, fp, area);
+                }
+            }
+            Expr::VaArg(ap, ty) => {
+                self.eval(ap);
+                self.b.va_arg_fetch(ty);
+            }
+            Expr::VaEnd(ap) => {
+                self.eval(ap);
+            }
+            Expr::VaCopy { dst, src, state } => {
+                self.eval(src);
+                self.push();
+                self.eval_lvalue(dst);
+                self.pop_second();
+                self.b.va_copy_state(self.sym_slot(*state));
+            }
+        }
+    }
+
+    /// Evaluate an operand, converting it to double when the operation is double.
+    fn eval_num(&mut self, e: &Expr, want_double: bool) {
+        self.eval(e);
+        if want_double {
+            let ty = self.parser.expr_type(e);
+            if !is_double_ty(&ty) {
+                self.b.cast(&ty, &Type::F64);
+            }
+        }
+    }
+
+    fn eval_binop(&mut self, op: BinOp, l: &Expr, r: &Expr) {
+        match op {
+            BinOp::LogAnd => {
+                let false_label = self.new_label("andfalse");
+                let end_label = self.new_label("andend");
+                self.eval(l);
+                self.b.jump_if_zero(&false_label);
+                self.eval(r);
+                self.b.jump_if_zero(&false_label);
+                self.b.imm(1);
+                self.b.jmp(&end_label);
+                self.b.label(&false_label);
+                self.b.imm(0);
+                self.b.label(&end_label);
+            }
+            BinOp::LogOr => {
+                let true_label = self.new_label("ortrue");
+                let end_label = self.new_label("orend");
+                self.eval(l);
+                self.b.jump_if_nonzero(&true_label);
+                self.eval(r);
+                self.b.jump_if_nonzero(&true_label);
+                self.b.imm(0);
+                self.b.jmp(&end_label);
+                self.b.label(&true_label);
+                self.b.imm(1);
+                self.b.label(&end_label);
+            }
+            _ => {
+                let is_cmp = matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                );
+                let lty = self.parser.expr_type(l);
+                let rty = self.parser.expr_type(r);
+                let ptr_scale = match op {
+                    BinOp::Add | BinOp::Sub => match &lty {
+                        Type::Ptr(e) | Type::Array(e, _) if is_int_ty(&rty) => {
+                            Some(type_size(e))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let dbl = is_double_ty(&lty) || is_double_ty(&rty);
+                let want = if is_cmp { dbl } else { is_double_ty(&self.parser.expr_type(&Expr::BinOp(op, Box::new(l.clone()), Box::new(r.clone())))) };
+                self.eval_num(l, want);
+                self.push();
+                self.eval_num(r, want);
+                if let Some(sz) = ptr_scale {
+                    if sz != 1 {
+                        self.push();
+                        self.b.imm(sz as i64);
+                        self.pop_second();
+                        self.b.binop(BinOp::Mul, false, &Type::I64);
+                    }
+                }
+                self.pop_second();
+                if is_cmp {
+                    self.b.compare(op, want, &lty);
+                } else {
+                    let ty = if is_double_ty(&lty) { lty.clone() } else { lty };
+                    self.b.binop(op, want, &ty);
+                }
+            }
+        }
+    }
+
+    fn eval_unary(&mut self, op: UnOp, e: &Expr) {
+        match op {
+            UnOp::Deref => {
+                self.eval(e);
+                let ty = match self.parser.expr_type(e) {
+                    Type::Ptr(t) => t.as_ref().clone(),
+                    Type::Array(t, _) => t.as_ref().clone(),
+                    other => other,
+                };
+                self.b.load_ind(&ty);
+            }
+            UnOp::Neg => {
+                self.eval(e);
+                let ty = self.parser.expr_type(e);
+                self.b.neg(&ty);
+            }
+            UnOp::Plus => self.eval(e),
+            UnOp::Not => {
+                self.eval(e);
+                self.b.logical_not();
+            }
+            UnOp::BitNot => {
+                self.eval(e);
+                self.b.bit_not();
+            }
+            UnOp::Addr => self.eval_lvalue(e),
+        }
+    }
+
+    fn emit_member_addr(&mut self, base: &Expr, is_ptr: bool, byte_off: usize) {
+        if is_ptr { self.eval(base); } else { self.eval_lvalue(base); }
+        self.b.add_const(byte_off);
+    }
+
+    /// Read a bitfield member; address computation is emitted by `emit_member_addr`.
+    fn bitfield_read(&mut self, base: &Expr, is_ptr: bool, bit: (usize, usize, usize, Type)) {
+        let (byte_off, bit_off, width, mty) = bit;
+        self.emit_member_addr(base, is_ptr, byte_off);
+        self.b.load_ind(&mty);
+        if bit_off > 0 {
+            self.b.push();
+            self.b.imm(bit_off as i64);
+            self.b.pop_second();
+            self.b.binop(BinOp::Shr, false, &Type::I64);
+        }
+        let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+        self.b.push();
+        self.b.imm(mask as i64);
+        self.b.pop_second();
+        self.b.binop(BinOp::BitAnd, false, &Type::I64);
+        // signed bitfields: sign-extend, (v ^ signbit) - signbit
+        if is_signed_ty(&mty) && width < 64 {
+            let signbit = (1u64 << (width - 1)) as i64;
+            self.b.push();
+            self.b.imm(signbit);
+            self.b.pop_second();
+            self.b.binop(BinOp::BitXor, false, &Type::I64);
+            self.b.push();
+            self.b.imm(signbit);
+            self.b.pop_second();
+            self.b.binop(BinOp::Sub, false, &Type::I64);
+        }
+    }
+
+    /// Read-modify-write store into a bitfield member.
+    fn bitfield_write(&mut self, base: &Expr, is_ptr: bool, bit: (usize, usize, usize, Type), value: &Expr) {
+        let (byte_off, bit_off, width, mty) = bit;
+        let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+        let shifted_mask = (mask << bit_off) as u64;
+        // 1. cur & ~mask  -> push cleared
+        self.emit_member_addr(base, is_ptr, byte_off);
+        self.b.load_ind(&mty);
+        self.b.push();
+        self.b.imm(!shifted_mask as i64);
+        self.b.pop_second();
+        self.b.binop(BinOp::BitAnd, false, &Type::I64);
+        self.b.push(); // stack:[cleared]
+        // 2. (val & mask) << bit_off
+        self.eval(value);
+        self.b.push();
+        self.b.imm(mask as i64);
+        self.b.pop_second();
+        self.b.binop(BinOp::BitAnd, false, &Type::I64);
+        if bit_off > 0 {
+            self.b.push(); self.b.imm(bit_off as i64); self.b.pop_second(); self.b.binop(BinOp::Shl, false, &Type::I64);
+        }
+        // 3. combine
+        self.b.pop_second(); // second=cleared
+        self.b.binop(BinOp::BitOr, false, &Type::I64);
+        // 4. store back
+        self.b.push();
+        self.emit_member_addr(base, is_ptr, byte_off);
+        self.b.pop_second();
+        self.b.store_ind(&mty);
+    }
+
+    fn eval_assign(&mut self, op: AssignOp, l: &Expr, r: &Expr) {
+        let ty = self.parser.expr_type(l);
+        let rty = self.parser.expr_type(r);
+        // Scalar variables can be updated directly, without taking
+        // their address and going through the generic lvalue path.
+        if let Expr::Ident(sym) = l {
+            let direct = {
+                let s = &self.parser.syms[*sym];
+                !matches!(ty, Type::Array(..) | Type::Struct { .. } | Type::Func { .. })
+                    && (s.slot.is_some() || s.is_global)
+            };
+            if direct {
+                if matches!(op, AssignOp::Set) {
+                    self.eval(r);
+                    if is_double_ty(&ty) && !is_double_ty(&rty) {
+                        self.b.cast(&rty, &Type::F64);
+                    }
+                    self.store_var(*sym, &rty);
+                    return;
+                }
+                if let Some(bop) = assign_binop(op) {
+                    self.load_var(*sym);
+                    self.push();
+                    self.eval(r);
+                    if is_double_ty(&ty) && !is_double_ty(&rty) {
+                        self.b.cast(&rty, &Type::F64);
+                    }
+                    if matches!(bop, BinOp::Add | BinOp::Sub) {
+                        if let Type::Ptr(e) = &ty {
+                            let sz = type_size(e);
+                            if sz != 1 {
+                                self.push();
+                                self.b.imm(sz as i64);
+                                self.pop_second();
+                                self.b.binop(BinOp::Mul, false, &Type::I64);
+                            }
+                        }
+                    }
+                    self.pop_second();
+                    self.b.binop(bop, is_double_ty(&ty), &ty);
+                    self.store_var(*sym, &ty);
+                    return;
+                }
+            }
+        }
+        // Bitfield assignment: read-modify-write.
+        if matches!(op, AssignOp::Set) {
+            let (st, name, base_expr, is_ptr) = match l {
+                Expr::Field(b, n) => (self.parser.expr_type(b), n, b.as_ref(), false),
+                Expr::PtrField(b, n) => (self.parser.expr_type(b), n, b.as_ref(), true),
+                _ => (Type::Void, &String::new(), l, false),
+            };
+            if let Some(bit) = self.parser.field_bit(&st, name) {
+                if matches!(l, Expr::Field(..) | Expr::PtrField(..)) {
+                    self.bitfield_write(base_expr, is_ptr, bit, r);
+                    return;
+                }
+            }
+        }
+        // Structs larger than 8 bytes are copied by address.
+        if matches!(op, AssignOp::Set) && is_big_struct(&ty) {
+            self.eval_lvalue(r);
+            self.push();
+            self.eval_lvalue(l);
+            self.pop_second();
+            self.b.copy_ind(&ty);
+            return;
+        }
+        self.eval(r);
+        if is_double_ty(&ty) && !is_double_ty(&rty) {
+            self.b.cast(&rty, &Type::F64);
+        }
+        self.push();
+        self.eval_lvalue(l);
+        self.pop_second();
+        self.b.assign_op(op, &ty);
+    }
+
+    fn call_sig(&self, callee: &Expr) -> (Type, bool, Vec<Type>) {
+        let ty = if let Expr::Ident(sym) = callee {
+            self.parser.syms[*sym].ty.clone()
+        } else {
+            self.parser.expr_type(callee)
+        };
+        let sig = match &ty {
+            Type::Func { ret, params, varargs } => {
+                Some((ret.as_ref().clone(), *varargs, params.clone()))
+            }
+            Type::Ptr(inner) => match inner.as_ref() {
+                Type::Func { ret, params, varargs } => {
+                    Some((ret.as_ref().clone(), *varargs, params.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match sig {
+            Some((ret, varargs, params)) => (
+                ret,
+                varargs,
+                params.iter().map(|t| t.as_ref().clone()).collect(),
+            ),
+            None => (Type::I64, false, vec![]),
+        }
+    }
+
+    fn gen_call(&mut self, callee: &Expr, args: &[Expr], ret_buf: Option<SymId>) {
+        let (ret, varargs, ptypes) = self.call_sig(callee);
+        let mut types: Vec<Type> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let at = self.parser.expr_type(a);
+                ptypes.get(i).cloned().unwrap_or_else(|| {
+                    // Variadic argument: default argument promotions. Floats are
+                    // represented as doubles internally, but must be *classified*
+                    // as SSE for the ABI, so promote F32 to F64 here.
+                    if matches!(at, Type::F32) { Type::F64 } else { at }
+                })
+            })
+            .collect();
+        // Declared parameter types are used for conversions, and -- for fixed
+        // parameters -- kept as-is so caller and callee agree on the register
+        // class / width (the compiler passes F32 in an integer register).
+        let targets: Vec<Type> = types.clone();
+        let sret = ret_buf.filter(|_| is_big_struct(&ret));
+        if sret.is_some() {
+            types.insert(0, Type::Ptr(std::rc::Rc::new(ret.clone())));
+        }
+        let direct = if let Expr::Ident(sym) = callee {
+            if matches!(self.parser.syms[*sym].ty, Type::Func { .. }) {
+                Some(self.parser.syms[*sym].name.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if direct.is_none() {
+            self.eval(callee);
+            self.push();
+        }
+        let r = self.b.call_pre(&types, self.sp_off, varargs, direct.is_none());
+        self.sp_off += r;
+        if let Some(buf) = sret {
+            if let Some(slot) = self.parser.syms[buf].slot {
+                self.b.local_addr(slot);
+                self.push();
+            }
+        }
+        for (i, arg) in args.iter().enumerate() {
+            self.eval(arg);
+            let from = self.parser.expr_type(arg);
+            let to = &targets[i];
+            let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t);
+            if from != *to && numeric(&from) && numeric(to) {
+                self.b.cast(&from, to);
+            }
+            self.push();
+        }
+        let n_pushed = args.len() + sret.map(|_| 1).unwrap_or(0);
+        // XMM regs are caller-saved; spill/reload allocated `double`s.
+        let fp_spills: Vec<(usize, usize)> = self.fp_syms.clone();
+        for (i, slot) in &fp_spills {
+            self.b.freg_save(*i, *slot);
+        }
+        if let Some(name) = direct {
+            self.b.call_direct(&name, &types, varargs);
+            self.sp_off -= r + n_pushed * self.b.slot();
+        } else {
+            self.b.call_indirect(&types, varargs);
+            self.sp_off -= r + n_pushed * self.b.slot() + self.b.slot();
+        }
+        for (i, slot) in &fp_spills {
+            self.b.freg_restore(*i, *slot);
+        }
+        self.b.after_call(&ret);
+        if let Some(buf) = sret {
+            if let Some(slot) = self.parser.syms[buf].slot {
+                self.b.local_addr(slot);
+            }
+        }
+    }
+
+    /// Base of an index expression: arrays decay to their address,
+    /// pointers are dereferenced to the stored pointer value.
+    fn eval_index_base(&mut self, base: &Expr) {
+        match self.parser.expr_type(base) {
+            Type::Array(..) => self.eval_lvalue(base),
+            _ => self.eval(base),
+        }
+    }
+
+    // ---------- lvalues: address lands in the accumulator ----------
+    fn eval_lvalue(&mut self, e: &Expr) {
+        match e {
+            Expr::Ident(sym) => {
+                let s = &self.parser.syms[*sym];
+                if s.is_func {
+                    let name = s.name.clone();
+                    self.b.func_addr(&name);
+                } else if let Some(slot) = s.slot {
+                    if let Some(a) = s.align { self.b.local_addr_aligned(slot, a); } else { self.b.local_addr(slot); }
+                } else {
+                    self.b.global_addr(&s.name);
+                }
+            }
+            Expr::Index(base, idx) => {
+                self.eval_index_base(base);
+                self.push();
+                self.eval(idx);
+                self.pop_second();
+                let elem = match self.parser.expr_type(base) {
+                    Type::Array(e, _) => e.as_ref().clone(),
+                    Type::Ptr(e) => e.as_ref().clone(),
+                    other => other,
+                };
+                self.b.add_scaled(type_size(&elem));
+            }
+            Expr::Field(base, name) => {
+                self.eval_lvalue(base);
+                let off = self.parser.field_offset(&self.parser.expr_type(base), name);
+                self.b.add_const(off);
+            }
+            Expr::PtrField(base, name) => {
+                self.eval(base);
+                let off = self.parser.field_offset(&self.parser.expr_type(base), name);
+                self.b.add_const(off);
+            }
+            Expr::UnaryOp(UnOp::Deref, inner) => self.eval(inner),
+            Expr::CompoundLit { sym, entries } => {
+                let init = Expr::InitList(entries.clone());
+                self.emit_local_init(*sym, &init);
+                if let Some(slot) = self.parser.syms[*sym].slot {
+                    self.b.local_addr(slot);
+                }
+            }
+            other => {
+                if std::env::var_os("CRUSTY_DEBUG").is_some() {
+                    let d = format!("{:?}", other);
+                    let mut extra = String::new();
+                    if let Expr::IncDec { e, .. } = other {
+                        if let Expr::Ident(s) = &**e {
+                            extra = format!(" ident={} ty={:?}", self.parser.syms[*s].name, self.parser.syms[*s].ty);
+                        }
+                    }
+                    eprintln!("eval_lvalue fallback:{} {}", extra, &d[..d.len().min(200)]);
+                }
+                self.eval(other)
+            }
+        }
+    }
+}
+
+fn stmts_have_loop(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_loop)
+}
+
+fn stmt_has_label(s: &Stmt) -> bool {
+    match s {
+        Stmt::Label { .. } => true,
+        Stmt::Block(v) => v.iter().any(stmt_has_label),
+        Stmt::If { then, els, .. } => stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_label(body),
+        Stmt::For { init, body, .. } => {
+            init.as_ref().map_or(false, |i| stmt_has_label(i)) || stmt_has_label(body)
+        }
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(&c.body)),
+        _ => false,
+    }
+}
+
+fn stmt_has_loop(s: &Stmt) -> bool {
+    match s {
+        Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => true,
+        Stmt::Block(v) => stmts_have_loop(v),
+        Stmt::If { then, els, .. } => {
+            stmt_has_loop(then) || els.as_ref().map_or(false, |e| stmt_has_loop(e))
+        }
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_loop(&c.body)),
+        _ => false,
+    }
+}
+
+fn collect_decls(s: &Stmt, out: &mut Vec<SymId>) {
+    match s {
+        Stmt::Decl(vars) => out.extend(vars.iter().map(|v| v.sym)),
+        Stmt::Block(v) => {
+            for s in v {
+                collect_decls(s, out);
+            }
+        }
+        Stmt::If { then, els, .. } => {
+            collect_decls(then, out);
+            if let Some(e) = els {
+                collect_decls(e, out);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => collect_decls(body, out),
+        Stmt::For { init, body, .. } => {
+            if let Some(i) = init {
+                collect_decls(i, out);
+            }
+            collect_decls(body, out);
+        }
+        Stmt::Switch { cases, .. } => {
+            for c in cases {
+                collect_decls(&c.body, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
+    match s {
+        Stmt::Vla { size, .. } => addr_taken_expr(size, out),
+        Stmt::Expr(e) => addr_taken_expr(e, out),
+        Stmt::Decl(vars) => {
+            for v in vars {
+                if let Some(i) = &v.init {
+                    addr_taken_expr(i, out);
+                }
+            }
+        }
+        Stmt::If { cond, then, els } => {
+            addr_taken_expr(cond, out);
+            addr_taken_stmt(then, out);
+            if let Some(e) = els {
+                addr_taken_stmt(e, out);
+            }
+        }
+        Stmt::While { cond, body } => {
+            addr_taken_expr(cond, out);
+            addr_taken_stmt(body, out);
+        }
+        Stmt::DoWhile { body, cond } => {
+            addr_taken_stmt(body, out);
+            addr_taken_expr(cond, out);
+        }
+        Stmt::For { init, cond, step, body } => {
+            if let Some(i) = init {
+                addr_taken_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                addr_taken_expr(c, out);
+            }
+            if let Some(st) = step {
+                addr_taken_expr(st, out);
+            }
+            addr_taken_stmt(body, out);
+        }
+        Stmt::Switch { tag, cases } => {
+            addr_taken_expr(tag, out);
+            for c in cases {
+                for e in &c.exprs {
+                    addr_taken_expr(e, out);
+                }
+                addr_taken_stmt(&c.body, out);
+            }
+        }
+        Stmt::Return(Some(e)) => addr_taken_expr(e, out),
+        Stmt::Block(v) => {
+            for s in v {
+                addr_taken_stmt(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn addr_taken_expr(e: &Expr, out: &mut HashSet<SymId>) {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            addr_taken_expr(callee, out);
+            for a in args {
+                addr_taken_expr(a, out);
+            }
+        }
+        Expr::BinOp(_, a, b) => {
+            addr_taken_expr(a, out);
+            addr_taken_expr(b, out);
+        }
+        Expr::UnaryOp(UnOp::Addr, inner) => {
+            if let Expr::Ident(sym) = &**inner {
+                out.insert(*sym);
+            }
+            addr_taken_expr(inner, out);
+        }
+        Expr::UnaryOp(_, a) => addr_taken_expr(a, out),
+        Expr::IncDec { e, .. } => addr_taken_expr(e, out),
+        Expr::Assign(_, a, b) => {
+            addr_taken_expr(a, out);
+            addr_taken_expr(b, out);
+        }
+        Expr::Cast(_, a) => addr_taken_expr(a, out),
+        Expr::Cond(a, b, c) => {
+            addr_taken_expr(a, out);
+            addr_taken_expr(b, out);
+            addr_taken_expr(c, out);
+        }
+        Expr::Sizeof { e: Some(e), .. } => addr_taken_expr(e, out),
+        Expr::Index(a, b) => {
+            addr_taken_expr(a, out);
+            addr_taken_expr(b, out);
+        }
+        Expr::Field(a, _) | Expr::PtrField(a, _) => addr_taken_expr(a, out),
+        Expr::Comma(v) => {
+            for e in v {
+                addr_taken_expr(e, out);
+            }
+        }
+        Expr::VaStart { ap, .. } | Expr::VaEnd(ap) => {
+            if let Expr::Ident(sym) = &**ap { out.insert(*sym); }
+            addr_taken_expr(ap, out);
+        }
+        Expr::VaArg(ap, _) => addr_taken_expr(ap, out),
+        Expr::VaCopy { dst, src, .. } => {
+            if let Expr::Ident(sym) = &**dst { out.insert(*sym); }
+            addr_taken_expr(dst, out);
+            addr_taken_expr(src, out);
+        }
+        _ => {}
+    }
+}
+
+fn assign_binop(op: AssignOp) -> Option<BinOp> {
+    Some(match op {
+        AssignOp::Set => return None,
+        AssignOp::Add => BinOp::Add,
+        AssignOp::Sub => BinOp::Sub,
+        AssignOp::Mul => BinOp::Mul,
+        AssignOp::Div => BinOp::Div,
+        AssignOp::Mod => BinOp::Mod,
+        AssignOp::BitAnd => BinOp::BitAnd,
+        AssignOp::BitOr => BinOp::BitOr,
+        AssignOp::BitXor => BinOp::BitXor,
+        AssignOp::Shl => BinOp::Shl,
+        AssignOp::Shr => BinOp::Shr,
+    })
+}
+
+fn quote_c(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).as_bytes() {
+                    out.push_str(&format!("\\{:03o}", b));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_aggregate(ty: &Type) -> bool {
+    matches!(ty, Type::Array(..) | Type::Struct { .. })
+}
