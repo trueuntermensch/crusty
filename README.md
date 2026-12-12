@@ -121,8 +121,8 @@ Missing: `#embed` `prefix`/`suffix`/`limit` parameters.
 - `_Alignas(N)` applied to locals, globals, and struct fields (power-of-two N);
   `_Alignas(64)`+ stack locals realign on x86-64 (limited on AArch64/ARM32);
   struct-level `_Alignas` before `struct` is not honored
-- bitfields: packed bitfields with self-consistent layout; signed
-  bitfields sign-extend; bitfields in brace initializers are not guaranteed
+- bitfields: packed with self-consistent layout; signed bitfields
+  sign-extend; brace and designated initializers pack bits correctly
 - passing structs larger than 8 bytes **by value** as arguments
   (return them, or pass a pointer)
 - variadic function definitions use the standard SysV x86-64 `va_list`

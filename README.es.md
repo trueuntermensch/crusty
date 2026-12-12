@@ -115,8 +115,8 @@ Falta: parámetros `prefix`/`suffix`/`limit` de `#embed`.
   en pila se alinea de verdad en x86-64 (limitado en AArch64/ARM32);
   `_Alignas` a nivel de `struct` no se respeta
 - bitfields: empaquetados con layout autoconsistente; los signed se
-  extienden con signo; los bitfields en inicializadores con llaves no están
-  garantizados
+  extienden con signo; los inicializadores con llaves y designados empaquetan
+  los bits correctamente
 - pasar structs mayores de 8 bytes **por valor** como argumento
   (devolverlos, o pasar un puntero)
 - las definiciones de funciones variádicas usan el `va_list` estándar de
