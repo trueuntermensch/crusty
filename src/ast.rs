@@ -14,6 +14,9 @@ pub enum Type {
     Array(TRef, Option<usize>),
     Func { ret: TRef, params: Vec<TRef>, varargs: bool },
     Struct { name: Option<String>, fields: Option<Vec<StructField>>, is_union: bool },
+    /// C23 `_BitInt(N)` (bits, signed). Stored in the smallest integer
+    /// container; values are truncated to N bits on assignment and casts.
+    BitInt(u16, bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +173,12 @@ pub fn type_size(ty: &Type) -> usize {
         Type::I16 | Type::U16 => 2,
         Type::I32 | Type::U32 => 4,
         Type::I64 | Type::U64 => 8,
+        Type::BitInt(bits, _) => match bits {
+            0..=8 => 1,
+            9..=16 => 2,
+            17..=32 => 4,
+            _ => 8,
+        },
         Type::F32 => 4,
         Type::F64 => 8,
         Type::F80 => 16,
@@ -190,6 +199,12 @@ pub fn type_align(ty: &Type) -> usize {
         Type::I16 | Type::U16 | Type::F32 => 4,
         Type::I32 | Type::U32 => 4,
         Type::I64 | Type::U64 | Type::F64 | Type::Ptr(_) => 8,
+        Type::BitInt(bits, _) => match bits {
+            0..=8 => 1,
+            9..=16 => 2,
+            17..=32 => 4,
+            _ => 8,
+        },
         Type::F80 => 16,
         Type::Array(e, _) => type_align(e),
         Type::Func { .. } => 1,
@@ -271,8 +286,25 @@ pub fn pointed_size(ty: &Type) -> usize {
     }
 }
 
+/// Smallest standard integer container for a `_BitInt(N)` type.
+pub fn bitint_storage(ty: &Type) -> Type {
+    match ty {
+        Type::BitInt(bits, signed) => match (*signed, bits) {
+            (true, 0..=8) => Type::I8,
+            (false, 0..=8) => Type::U8,
+            (true, 9..=16) => Type::I16,
+            (false, 9..=16) => Type::U16,
+            (true, 17..=32) => Type::I32,
+            (false, 17..=32) => Type::U32,
+            (true, _) => Type::I64,
+            (false, _) => Type::U64,
+        },
+        t => t.clone(),
+    }
+}
+
 pub fn is_int_ty(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool)
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool | Type::BitInt(..))
 }
 
 /// Struct returns larger than one register use a hidden pointer (sret).
@@ -285,5 +317,5 @@ pub fn is_double_ty(ty: &Type) -> bool {
 }
 
 pub fn is_signed_ty(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Void)
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Void | Type::BitInt(_, true))
 }

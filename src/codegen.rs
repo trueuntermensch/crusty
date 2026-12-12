@@ -721,6 +721,80 @@ impl<'a> CodeGen<'a> {
             && matches!(s.ty, Type::F64)
     }
 
+    /// Truncate the accumulator to the N-bit range of a `_BitInt` type and
+    /// propagate the sign (signed) or zero-fill (unsigned) the upper bits.
+    fn truncate_bitint(&mut self, ty: &Type) {
+        let (bits, signed) = match ty {
+            Type::BitInt(b, s) => (*b as u32, *s),
+            _ => return,
+        };
+        if bits == 0 || bits >= 64 {
+            return;
+        }
+        if signed {
+            let sh = 64 - bits;
+            for i in 0..2 {
+                self.push();
+                self.b.imm(sh as i64);
+                self.pop_second();
+                self.b.binop(
+                    if i == 0 { BinOp::Shl } else { BinOp::Shr },
+                    false,
+                    &Type::I64,
+                );
+            }
+        } else {
+            let mask = (1u64 << bits) - 1;
+            self.push();
+            self.b.imm(mask as i64);
+            self.pop_second();
+            self.b.binop(BinOp::BitAnd, false, &Type::I64);
+        }
+    }
+
+    /// Conversion to `to`, including `_BitInt` truncation.
+    fn cast_conv(&mut self, from: &Type, to: &Type) {
+        if matches!(to, Type::BitInt(..)) {
+            let st = bitint_storage(to);
+            if is_double_ty(from) {
+                self.b.cast(from, &st);
+            }
+            self.truncate_bitint(to);
+        } else {
+            self.b.cast(from, to);
+        }
+    }
+
+    /// `++`/`--` on a `_BitInt` object: load, truncate, add/subtract, store,
+    /// and (for postfix) return the old value.
+    fn gen_bitint_incdec(&mut self, inc: bool, pre: bool, e: &Expr, ty: &Type) {
+        let st = bitint_storage(ty);
+        self.eval_lvalue(e);
+        self.push(); // [addr]
+        self.b.load_ind(&st);
+        self.truncate_bitint(ty);
+        self.push(); // [old, addr]
+        self.b.peek();
+        self.push();
+        self.b.imm(1);
+        self.pop_second();
+        self.b.binop(if inc { BinOp::Add } else { BinOp::Sub }, false, &Type::I64);
+        self.truncate_bitint(ty);
+        self.push(); // [new, old, addr]
+        self.pop_second();
+        self.b.drop_slots(1); // [addr]
+        self.b.peek();
+        self.b.assign_op(AssignOp::Set, &st);
+        self.b.drop_slots(1);
+        if !pre {
+            self.push();
+            self.b.imm(1);
+            self.pop_second();
+            self.b.binop(if inc { BinOp::Sub } else { BinOp::Add }, false, &Type::I64);
+            self.truncate_bitint(ty);
+        }
+    }
+
     /// SysV eightbyte class of a struct: all-float chunks travel in an XMM
     /// register, everything else in an integer register.
     fn lane_class(&self, ty: &Type, k: usize) -> Type {
@@ -812,7 +886,7 @@ impl<'a> CodeGen<'a> {
                 self.b.load_ind(&lty);
                 // Narrow integer objects: extend after load.
                 if matches!(lty, Type::Bool) { self.b.bool_normalize(); }
-                else if is_int_ty(&lty) { self.b.cast(&lty, &lty); }
+                else if is_int_ty(&lty) { self.cast_conv(&lty, &lty); }
                 return;
             } else {
                 self.b.local_load(slot);
@@ -826,7 +900,7 @@ impl<'a> CodeGen<'a> {
         if matches!(ty, Type::Bool) {
             self.b.bool_normalize();
         } else if is_int_ty(&ty) {
-            self.b.cast(&ty, &ty);
+            self.cast_conv(&ty, &ty);
         }
     }
 
@@ -839,7 +913,7 @@ impl<'a> CodeGen<'a> {
             self.b.bool_normalize();
         } else if is_int_ty(&ty) {
             // truncate to the declared width, then sign/zero-extend
-            self.b.cast(from, &ty);
+            self.cast_conv(from, &ty);
         } else if is_double_ty(&ty) && !is_double_ty(from) {
             self.b.cast(from, &Type::F64);
         }
@@ -1069,6 +1143,11 @@ impl<'a> CodeGen<'a> {
                 } else {
                     if let Some(e) = e {
                         self.eval(e);
+                        if matches!(self.cur_ret, Type::BitInt(..)) {
+                            let from = self.parser.expr_type(e);
+                            let to = self.cur_ret.clone();
+                            self.cast_conv(&from, &to);
+                        }
                     } else {
                         self.b.imm(0);
                     }
@@ -1130,6 +1209,10 @@ impl<'a> CodeGen<'a> {
             Expr::UnaryOp(op, e) => self.eval_unary(*op, e),
             Expr::IncDec { inc, pre, e } => {
                 let ty = self.parser.expr_type(e);
+                if matches!(ty, Type::BitInt(..)) {
+                    self.gen_bitint_incdec(*inc, *pre, e, &ty);
+                    return;
+                }
                 if let Expr::Ident(sym) = &**e {
                     if let Some(fr) = self.freg_of.get(*sym).copied().flatten() {
                         // FP incdec goes through memory; spill the XMM reg.
@@ -1160,7 +1243,7 @@ impl<'a> CodeGen<'a> {
             Expr::Cast(ty, e) => {
                 self.eval(e);
                 let from = self.parser.expr_type(e);
-                self.b.cast(&from, ty);
+                self.cast_conv(&from, ty);
             }
             Expr::Cond(c, a, b) => {
                 let els = self.new_label("else");
@@ -1195,6 +1278,7 @@ impl<'a> CodeGen<'a> {
                 };
                 self.b.add_scaled(type_size(&elem));
                 self.b.load_ind(&elem);
+                self.truncate_bitint(&elem);
             }
             Expr::Field(base, name) => {
                 let st = self.parser.expr_type(base);
@@ -1207,6 +1291,7 @@ impl<'a> CodeGen<'a> {
                 self.b.add_const(off);
                 let ty = self.parser.expr_type(e);
                 self.b.load_ind(&ty);
+                self.truncate_bitint(&ty);
             }
             Expr::PtrField(base, name) => {
                 let st = self.parser.expr_type(base);
@@ -1219,6 +1304,7 @@ impl<'a> CodeGen<'a> {
                 self.b.add_const(off);
                 let ty = self.parser.expr_type(e);
                 self.b.load_ind(&ty);
+                self.truncate_bitint(&ty);
             }
             Expr::Comma(exprs) => {
                 for e in exprs {
@@ -1326,8 +1412,16 @@ impl<'a> CodeGen<'a> {
                 if is_cmp {
                     self.b.compare(op, want, &lty);
                 } else {
-                    let ty = if is_double_ty(&lty) { lty.clone() } else { lty };
+                    let res = self.parser.expr_type(&Expr::BinOp(
+                        op,
+                        Box::new(l.clone()),
+                        Box::new(r.clone()),
+                    ));
+                    let ty = if is_double_ty(&lty) { lty.clone() } else { bitint_storage(&lty) };
                     self.b.binop(op, want, &ty);
+                    if !want {
+                        self.truncate_bitint(&res);
+                    }
                 }
             }
         }
@@ -1343,11 +1437,13 @@ impl<'a> CodeGen<'a> {
                     other => other,
                 };
                 self.b.load_ind(&ty);
+                self.truncate_bitint(&ty);
             }
             UnOp::Neg => {
                 self.eval(e);
                 let ty = self.parser.expr_type(e);
-                self.b.neg(&ty);
+                self.b.neg(&bitint_storage(&ty));
+                self.truncate_bitint(&ty);
             }
             UnOp::Plus => self.eval(e),
             UnOp::Not => {
@@ -1498,7 +1594,9 @@ impl<'a> CodeGen<'a> {
             return;
         }
         self.eval(r);
-        if is_double_ty(&ty) && !is_double_ty(&rty) {
+        if matches!(ty, Type::BitInt(..)) {
+            self.cast_conv(&rty, &ty);
+        } else if is_double_ty(&ty) && !is_double_ty(&rty) {
             self.b.cast(&rty, &Type::F64);
         }
         self.push();
@@ -1610,7 +1708,7 @@ impl<'a> CodeGen<'a> {
             let to = &targets[i];
             let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t);
             if from != *to && numeric(&from) && numeric(to) {
-                self.b.cast(&from, to);
+                self.cast_conv(&from, to);
             }
             self.push();
         }

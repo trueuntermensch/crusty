@@ -61,6 +61,24 @@ pub struct X86_64 {
 const CREGS: [&str; 4] = ["%r12", "%r13", "%r14", "%r15"];
 const FREGS: [&str; 4] = ["%xmm8", "%xmm9", "%xmm10", "%xmm11"];
 
+/// Truncate `%rdx` to a `_BitInt(N)` value (sign-extend when signed).
+fn truncate_rdx(b: &mut X86_64, ty: &Type) {
+    if let Type::BitInt(bits, signed) = ty {
+        let n = (*bits).min(64) as u32;
+        if n > 0 && n < 64 {
+            if *signed {
+                let sh = 64 - n;
+                b.e(format!("shlq ${}, %rdx", sh));
+                b.e(format!("sarq ${}, %rdx", sh));
+            } else {
+                let mask = (1u64 << n) - 1;
+                b.e(format!("movabsq ${}, %r11", mask));
+                b.e("andq %r11, %rdx");
+            }
+        }
+    }
+}
+
 impl X86_64 {
     pub fn new() -> Self {
         X86_64 {
@@ -598,6 +616,10 @@ impl Backend for X86_64 {
             Type::U16 => self.e("movzwq (%rax), %rax"),
             Type::I8 => self.e("movsbq (%rax), %rax"),
             Type::U8 => self.e("movzbq (%rax), %rax"),
+            Type::BitInt(..) => {
+                let st = crate::ast::bitint_storage(ty);
+                self.load_ind(&st);
+            }
             _ => self.e("movq (%rax), %rax"),
         }
     }
@@ -634,6 +656,10 @@ impl Backend for X86_64 {
             Type::I32 | Type::U32 | Type::F32 => self.e("movl %ecx, (%rax)"),
             Type::I16 | Type::U16 => self.e("movw %cx, (%rax)"),
             Type::I8 | Type::U8 => self.e("movb %cl, (%rax)"),
+            Type::BitInt(..) => {
+                let st = crate::ast::bitint_storage(ty);
+                self.store_ind(&st);
+            }
             _ => self.e("movq %rcx, (%rax)"),
         }
     }
@@ -882,12 +908,19 @@ impl Backend for X86_64 {
                 if matches!(op, AssignOp::Mod) {
                     self.e("movq %rdx, %rax");
                 }
-                self.e("movq %rax, (%r10)");
+                truncate_rdx(self, ty);
+                self.e("movq %r10, %rax");
+                self.e("movq %rdx, %rcx");
+                self.store_ind(ty);
+                self.e("movq %rdx, %rax");
                 return;
             }
             AssignOp::Set => {}
         }
-        self.e("movq %rdx, (%r10)");
+        truncate_rdx(self, ty);
+        self.e("movq %r10, %rax");
+        self.e("movq %rdx, %rcx");
+        self.store_ind(ty);
         self.e("movq %rdx, %rax");
     }
 

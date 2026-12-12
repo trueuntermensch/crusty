@@ -525,6 +525,10 @@ impl Backend for Arm {
                 self.e("ldr r0, [r0]");
                 self.e("mov r1, #0");
             }
+            Type::BitInt(..) => {
+                let st = crate::ast::bitint_storage(ty);
+                self.load_ind(&st);
+            }
             _ => {
                 self.e("mov r12, r0");
                 self.e("ldrd r0, r1, [r12]");
@@ -560,6 +564,10 @@ impl Backend for Arm {
             Type::I8 | Type::U8 | Type::Bool => self.e("strb r2, [r0]"),
             Type::I16 | Type::U16 => self.e("strh r2, [r0]"),
             Type::I32 | Type::U32 | Type::F32 => self.e("str r2, [r0]"),
+            Type::BitInt(..) => {
+                let st = crate::ast::bitint_storage(ty);
+                self.store_ind(&st);
+            }
             _ => self.e("strd r2, r3, [r0]"),
         }
     }

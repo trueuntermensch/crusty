@@ -250,6 +250,10 @@ impl Backend for Aarch64 {
             Type::U16 => self.e("ldrh w0, [x0]"),
             Type::I32 => self.e("ldrsw x0, [x0]"),
             Type::U32 => self.e("ldr w0, [x0]"),
+            Type::BitInt(..) => {
+                let st = crate::ast::bitint_storage(ty);
+                self.load_ind(&st);
+            }
             _ => self.e("ldr x0, [x0]"),
         }
     }
@@ -286,6 +290,10 @@ impl Backend for Aarch64 {
             Type::I8 | Type::U8 => self.e("strb w1, [x0]"),
             Type::I16 | Type::U16 => self.e("strh w1, [x0]"),
             Type::I32 | Type::U32 | Type::F32 => self.e("str w1, [x0]"),
+            Type::BitInt(..) => {
+                let st = crate::ast::bitint_storage(ty);
+                self.store_ind(&st);
+            }
             _ => self.e("str x1, [x0]"),
         }
     }

@@ -529,8 +529,8 @@ impl Parser {
                     let e = self.parse_assign()?;
                     self.expect_punct(")")?;
                     let n = self.const_eval(&e).map(|v| v.max(1) as usize).unwrap_or(32);
-                    let t = if n <= 8 { Type::I8 } else if n <= 16 { Type::I16 } else if n <= 32 { Type::I32 } else { Type::I64 };
-                    ty = Some(t); saw = true;
+                    ty = Some(Type::BitInt(n.min(64) as u16, !is_unsigned));
+                    saw = true;
                 }
                 "long" => {
                     self.advance();
@@ -1807,6 +1807,13 @@ impl Parser {
                     Type::I32
                 } else if matches!(a, Type::F64) || matches!(b, Type::F64) { Type::F64 }
                 else if matches!(a, Type::F32) || matches!(b, Type::F32) { Type::F32 }
+                else if let (Type::BitInt(ab, asg), Type::BitInt(bb, bsg)) = (&a, &b) {
+                    Type::BitInt((*ab).max(*bb), *asg && *bsg)
+                } else if let Type::BitInt(bits, sg) = &a {
+                    if *bits > 32 { Type::BitInt(*bits, *sg) } else { b.clone() }
+                } else if let Type::BitInt(bits, sg) = &b {
+                    if *bits > 32 { Type::BitInt(*bits, *sg) } else { a.clone() }
+                }
                 else if self.long_size == 4 { Type::I32 } else { Type::I64 }
             }
             Expr::UnaryOp(op, e) => match op {
