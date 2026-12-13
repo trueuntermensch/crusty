@@ -688,9 +688,11 @@ impl<'a> CodeGen<'a> {
         }
         // A struct passed by value arrives as one eightbyte per slot.
         let mut lane_params: Vec<(usize, Arg)> = Vec::new();
+        let mut gid: u32 = 0;
         for (slot, ty) in &params {
             let n = self.arg_lanes(ty);
             let mem = self.is_f80(ty) || (is_big_struct(ty) && type_size(ty) > 16);
+            if n > 1 { gid += 1; }
             for k in 0..n {
                 lane_params.push((
                     slot.saturating_sub(8 * k),
@@ -703,6 +705,7 @@ impl<'a> CodeGen<'a> {
                             ty.clone()
                         },
                         mem,
+                        group: if n > 1 { gid } else { 0 },
                     },
                 ));
             }
@@ -1911,9 +1914,11 @@ impl<'a> CodeGen<'a> {
         // Arguments are passed one eightbyte per slot; a struct larger than a
         // slot occupies several consecutive slots (lower address = first).
         let mut lane_types: Vec<Arg> = Vec::new();
+        let mut gid: u32 = 0;
         for t in &types {
             let n = self.arg_lanes(t);
             let mem = self.is_f80(t) || (is_big_struct(t) && type_size(t) > 16);
+            if n > 1 { gid += 1; }
             for k in 0..n {
                 lane_types.push(Arg {
                     ty: if self.is_f80(t) {
@@ -1924,6 +1929,7 @@ impl<'a> CodeGen<'a> {
                         t.clone()
                     },
                     mem,
+                    group: if n > 1 { gid } else { 0 },
                 });
             }
         }

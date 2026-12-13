@@ -74,8 +74,9 @@ completa ni inlining.
 - aritmética, bitwise, lógica, comparación, asignación y asignación compuesta
 - aritmética entera y de coma flotante, promoción mixta int/double
 - argumentos y retorno de struct de cualquier tamaño: clasificación SysV por
-  octetos (registros integer/SSE hasta 16 bytes, memoria a partir de ahí;
-  retorno >8 bytes mediante sret)
+  octetos (registros integer/SSE hasta 16 bytes; si todas sus partes no
+  caben en los registros restantes, la estructura entera va a la pila;
+  a partir de ahí, memoria; retorno >8 bytes mediante sret)
 - llamadas directas a libc (declarar a mano, p. ej. `int printf(const char*, ...);`)
 - `-shared`/`-fPIC` en x86-64 (direccionamiento de globales vía GOT);
   `-M`/`-MM` listan todas las cabeceras incluidas, `-MD`/`-MMD` las escriben
@@ -169,17 +170,17 @@ modelo de acumulador y no hay optimización FP nativa.
 
 ## Pruebas de corrección
 
-`tests/run_tests.sh` ejecuta 33 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 34 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
 matriz, capa C++). También ejecuta 20 sondas de gaps conocidos (todas pasan ya),
 2 pruebas negativas, ensambla la salida para las tres arquitecturas y enlaza un
 programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
 
-- x86-64: 33/33 regresiones pasan y coinciden con `gcc`/`g++`.
+- x86-64: 34/34 regresiones pasan y coinciden con `gcc`/`g++`.
 - Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
   double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 y ARM32: los 33 tests compilan y `clang --target=...` acepta el
+- AArch64 y ARM32: los 34 tests compilan y `clang --target=...` acepta el
   ensamblador; no se pudo ejecutar en este entorno (sin qemu-user ni sysroot
   cruzado instalado).
 

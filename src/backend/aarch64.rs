@@ -18,11 +18,44 @@ fn plan(args: &[Arg]) -> Plan {
         nstack: 0,
     };
     let (mut ic, mut dc, mut st) = (0usize, 0usize, 0usize);
-    for i in 0..n {
+    let mut i = 0;
+    while i < n {
         if args[i].mem {
             p.stack[i] = Some(st);
             st += 1;
-        } else if is_sse(&args[i].ty) {
+            i += 1;
+            continue;
+        }
+        if args[i].group != 0 {
+            // A composite either fits entirely in registers or goes entirely
+            // on the stack (AAPCS64).
+            let g = args[i].group;
+            let mut j = i;
+            let (mut ni, mut nd) = (0usize, 0usize);
+            while j < n && args[j].group == g {
+                if is_sse(&args[j].ty) { nd += 1; } else { ni += 1; }
+                j += 1;
+            }
+            if ic + ni <= 8 && dc + nd <= 8 {
+                for k in i..j {
+                    if is_sse(&args[k].ty) {
+                        p.dbl[k] = Some(dc);
+                        dc += 1;
+                    } else {
+                        p.int[k] = Some(ic);
+                        ic += 1;
+                    }
+                }
+            } else {
+                for k in i..j {
+                    p.stack[k] = Some(st);
+                    st += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if is_sse(&args[i].ty) {
             if dc < 8 {
                 p.dbl[i] = Some(dc);
                 dc += 1;
@@ -37,6 +70,7 @@ fn plan(args: &[Arg]) -> Plan {
             p.stack[i] = Some(st);
             st += 1;
         }
+        i += 1;
     }
     p.nstack = st;
     p
@@ -153,30 +187,20 @@ impl Backend for Aarch64 {
     }
 
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
-        let (mut ii, mut di, mut si) = (0usize, 0usize, 0usize);
-        for (slot, arg) in params {
+        let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
+        let p = plan(&args);
+        for (k, (slot, _)) in params.iter().enumerate() {
             let off = 16 + slot;
-            let ty = &arg.ty;
-            if !arg.mem && is_sse(ty) {
-                if di < 8 {
-                    self.off_reg("x9", off);
-                    self.e(format!("str d{}, [x9]", di));
-                    di += 1;
-                } else {
-                    self.e(format!("ldr d0, [x29, #{}]", 16 + 8 * si));
-                    self.off_reg("x9", off);
-                    self.e("str d0, [x9]");
-                    si += 1;
-                }
-            } else if !arg.mem && ii < 8 {
+            if let Some(r) = p.int[k] {
                 self.off_reg("x9", off);
-                self.e(format!("str x{}, [x9]", ii));
-                ii += 1;
-            } else {
-                self.e(format!("ldr x0, [x29, #{}]", 16 + 8 * si));
+                self.e(format!("str x{}, [x9]", r));
+            } else if let Some(d) = p.dbl[k] {
+                self.off_reg("x9", off);
+                self.e(format!("str d{}, [x9]", d));
+            } else if let Some(st) = p.stack[k] {
+                self.e(format!("ldr x0, [x29, #{}]", 16 + 8 * st));
                 self.off_reg("x9", off);
                 self.e("str x0, [x9]");
-                si += 1;
             }
         }
     }

@@ -51,6 +51,9 @@ pub fn is_sse(ty: &Type) -> bool {
 pub struct Arg {
     pub ty: Type,
     pub mem: bool,
+    /// Non-zero for the lanes of one by-value aggregate: all of them must be
+    /// passed in registers or all on the stack.
+    pub group: u32,
 }
 
 pub trait Backend {

@@ -20,11 +20,45 @@ fn plan(args: &[Arg]) -> Plan {
         nstack: 0,
     };
     let (mut ic, mut sc, mut st) = (0usize, 0usize, 0usize);
-    for i in 0..n {
+    let mut i = 0;
+    while i < n {
         if args[i].mem {
             p.stack[i] = Some(st);
             st += 1;
-        } else if is_sse(&args[i].ty) {
+            i += 1;
+            continue;
+        }
+        if args[i].group != 0 {
+            // One by-value aggregate: SysV requires all its eightbytes to go
+            // in registers or, if they do not all fit, all of them on the
+            // stack (never split across register and stack).
+            let g = args[i].group;
+            let mut j = i;
+            let (mut ni, mut ns) = (0usize, 0usize);
+            while j < n && args[j].group == g {
+                if is_sse(&args[j].ty) { ns += 1; } else { ni += 1; }
+                j += 1;
+            }
+            if ic + ni <= 6 && sc + ns <= 8 {
+                for k in i..j {
+                    if is_sse(&args[k].ty) {
+                        p.sse[k] = Some(sc);
+                        sc += 1;
+                    } else {
+                        p.int[k] = Some(ic);
+                        ic += 1;
+                    }
+                }
+            } else {
+                for k in i..j {
+                    p.stack[k] = Some(st);
+                    st += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if is_sse(&args[i].ty) {
             if sc < 8 {
                 p.sse[i] = Some(sc);
                 sc += 1;
@@ -39,6 +73,7 @@ fn plan(args: &[Arg]) -> Plan {
             p.stack[i] = Some(st);
             st += 1;
         }
+        i += 1;
     }
     p.nstack = st;
     p
@@ -470,22 +505,15 @@ impl Backend for X86_64 {
     }
 
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
-        let (mut ii, mut si, mut st) = (0usize, 0usize, 0usize);
-        for (slot, arg) in params {
-            if !arg.mem && is_sse(&arg.ty) {
-                if si < 8 {
-                    self.e(format!("movq %xmm{}, %rax", si));
-                    si += 1;
-                } else {
-                    self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
-                    st += 1;
-                }
-            } else if !arg.mem && ii < 6 {
-                self.e(format!("movq %{}, %rax", REGS[ii]));
-                ii += 1;
-            } else {
+        let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
+        let p = plan(&args);
+        for (k, (slot, _)) in params.iter().enumerate() {
+            if let Some(r) = p.int[k] {
+                self.e(format!("movq %{}, %rax", REGS[r]));
+            } else if let Some(si) = p.sse[k] {
+                self.e(format!("movq %xmm{}, %rax", si));
+            } else if let Some(st) = p.stack[k] {
                 self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
-                st += 1;
             }
             self.e(format!("movq %rax, -{}(%rbp)", slot));
         }
