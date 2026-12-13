@@ -116,8 +116,9 @@ Missing: `#embed` `prefix`/`suffix`/`limit` parameters.
   container, values truncated and sign-extended to N bits on assignment,
   arithmetic, casts, loads and `++`/`--`); N > 64 is narrowed to 64
 
-- `long double` (`Type::F80`, `sizeof`=16/align=16, arithmetic in `double`,
-  no 80/128-bit precision)
+- `long double`: real 80-bit x87 arithmetic on x86-64 (`.tfloat` data,
+  x87 temporaries, correct SysV memory passing); on AArch64/ARM32 it is
+  `Type::F80` (`sizeof`=16/align=16) with arithmetic performed in `double`
 - real `_Atomic`/`_Thread_local` semantics; `float` arithmetic is performed
   in `double` precision and rounded to single precision when stored
 - `_Alignas(N)` applied to locals, globals, and struct fields (power-of-two N);
@@ -168,17 +169,17 @@ the accumulator model and there is no FP-native optimization.
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 32 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 33 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer). It also runs 20 known-gap probes (all now pass), 2 negative
 tests, assembles the output for all three targets, and links a freestanding
 program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 
-- x86-64: 32/32 regression tests pass and match `gcc`/`g++` reference output.
+- x86-64: 33/33 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
   double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 and ARM32: all 32 tests compile and their assembly is accepted by
+- AArch64 and ARM32: all 33 tests compile and their assembly is accepted by
   `clang --target=...`; runtime execution was not possible in this environment
   (no qemu-user or cross sysroot installed).
 

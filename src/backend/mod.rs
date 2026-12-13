@@ -170,4 +170,44 @@ pub trait Backend {
     fn after_call(&mut self, ret: &Type);
     fn ret(&mut self, ret: &Type);
     fn finish(&mut self) {}
+
+    // ---- x87 `long double` (80-bit) support, used only when supported ----
+    /// True when `Type::F80` is a real 80-bit x87 value. `long double`
+    /// values live in 16-byte stack temporaries addressed by the accumulator.
+    fn f80_supported(&self) -> bool {
+        false
+    }
+    /// acc = address of an 80-bit value; allocate a 16-byte temporary copy and
+    /// leave its address in acc.
+    fn f80_copy_to_temp(&mut self) {}
+    /// Two addresses were pushed (left then right, each below its 16-byte
+    /// temporary); consume both temporaries and leave one result temporary.
+    fn f80_binop(&mut self, _op: crate::ast::BinOp) {}
+    /// Same stack layout as `f80_binop`; leaves an `int` (0/1) in acc.
+    fn f80_cmp(&mut self, _op: crate::ast::BinOp) {}
+    /// acc = address of an 80-bit temporary; negate it in place.
+    fn f80_neg(&mut self) {}
+    /// acc = address of an 80-bit temporary; add or subtract 1.0 in place.
+    fn f80_inc(&mut self, _inc: bool) {}
+    /// acc = integer; leave an 80-bit temporary.
+    fn f80_from_int(&mut self) {}
+    /// acc = double bit pattern; leave an 80-bit temporary.
+    fn f80_from_double(&mut self) {}
+    /// acc = address of an 80-bit temporary; consume it, leave an integer.
+    fn f80_to_int(&mut self, _signed: bool) {}
+    /// acc = address of an 80-bit temporary; consume it, leave double bits.
+    fn f80_to_double(&mut self) {}
+    /// acc = destination address; the source temporary address is on the
+    /// stack and is popped. The result stays as the expression temporary.
+    fn f80_store_ind(&mut self) {}
+    /// acc = address of an 80-bit temporary (top of stack); replace it with
+    /// the two 8-byte argument slots (low half first).
+    fn f80_arg_push(&mut self) {}
+    /// acc = address of a temporary; load it into st0 and free the temporary.
+    fn f80_return(&mut self) {}
+    /// st0 holds a return value; store it in a new temporary, address in acc.
+    fn f80_after_call(&mut self) {}
+    /// Store the result temporary (top of stack) through the address slot
+    /// below it (at 16(%rsp)), then drop that slot.
+    fn f80_store_below(&mut self) {}
 }

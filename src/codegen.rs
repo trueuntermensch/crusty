@@ -279,6 +279,14 @@ impl<'a> CodeGen<'a> {
                 let bits = self.float_const(val).map(f64::to_bits).unwrap_or(0);
                 Some((format!(".quad {}", bits), 8))
             }
+            Type::F80 => {
+                if self.target == Target::X86_64 {
+                    let v = self.float_const(val).unwrap_or(0.0);
+                    Some((format!(".tfloat {}", v), 10))
+                } else {
+                    None
+                }
+            }
             Type::I64 | Type::U64 => Some((format!(".quad {}", self.int_const(val)), 8)),
             Type::Ptr(_) | Type::Func { .. } => {
                 let label = match val {
@@ -537,6 +545,16 @@ impl<'a> CodeGen<'a> {
 
     fn store_local_at(&mut self, slot: usize, off: usize, ty: &Type, val: &Expr) {
         let vty = self.parser.expr_type(val);
+        if self.is_f80(ty) {
+            self.eval(val);
+            self.cast_conv(&vty, ty);
+            self.b.push();
+            self.b.local_addr(slot);
+            self.b.add_const(off);
+            self.b.f80_store_ind();
+            self.drop_slots(2);
+            return;
+        }
         self.eval(val);
         if is_double_ty(ty) && !is_double_ty(&vty) {
             self.b.cast(&vty, &Type::F64);
@@ -671,13 +689,19 @@ impl<'a> CodeGen<'a> {
         // A struct passed by value arrives as one eightbyte per slot.
         let mut lane_params: Vec<(usize, Arg)> = Vec::new();
         for (slot, ty) in &params {
-            let n = arg_lanes(ty);
-            let mem = is_big_struct(ty) && type_size(ty) > 16;
+            let n = self.arg_lanes(ty);
+            let mem = self.is_f80(ty) || (is_big_struct(ty) && type_size(ty) > 16);
             for k in 0..n {
                 lane_params.push((
                     slot.saturating_sub(8 * k),
                     Arg {
-                        ty: if n > 1 { self.lane_class(ty, k) } else { ty.clone() },
+                        ty: if self.is_f80(ty) {
+                            Type::I64
+                        } else if n > 1 {
+                            self.lane_class(ty, k)
+                        } else {
+                            ty.clone()
+                        },
                         mem,
                     },
                 ));
@@ -752,8 +776,98 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    /// Conversion to `to`, including `_BitInt` truncation.
+    /// Slots an argument occupies: a real long double is 16 bytes (two
+    /// eightbytes) passed in memory.
+    fn arg_lanes(&self, ty: &Type) -> usize {
+        if self.is_f80(ty) {
+            2
+        } else {
+            struct_lanes(ty)
+        }
+    }
+
+    fn is_f80(&self, ty: &Type) -> bool {
+        matches!(ty, Type::F80) && self.b.f80_supported()
+    }
+
+    /// Evaluate `e` as a real 80-bit `long double` temporary (address in acc).
+    fn eval_f80(&mut self, e: &Expr) {
+        self.eval(e);
+        let t = self.parser.expr_type(e);
+        if !matches!(t, Type::F80) {
+            self.cast_conv(&t, &Type::F80);
+        }
+    }
+
+    /// Evaluate a condition to an integer 0/1 in the accumulator.
+    fn eval_cond(&mut self, e: &Expr) {
+        let ty = self.parser.expr_type(e);
+        if self.is_f80(&ty) {
+            let base = self.sp_off;
+            self.eval_f80(e);
+            self.push();
+            self.b.imm(0);
+            self.b.f80_from_int();
+            self.push();
+            self.b.f80_cmp(BinOp::Ne);
+            self.sp_off = base;
+        } else {
+            self.eval(e);
+            self.truncate_bitint(&ty);
+        }
+    }
+
+    /// Load a value of type `ty` from the address in the accumulator.
+    fn load_value(&mut self, ty: &Type) {
+        if self.is_f80(ty) {
+            self.b.f80_copy_to_temp();
+            self.sp_off += 16;
+        } else {
+            self.b.load_ind(ty);
+            self.truncate_bitint(ty);
+        }
+    }
+
+    /// Conversion to `to`, including `_BitInt` truncation and x87 long double.
     fn cast_conv(&mut self, from: &Type, to: &Type) {
+        if self.b.f80_supported() {
+            if matches!(to, Type::F80) {
+                if matches!(from, Type::F80) {
+                    return;
+                }
+                if is_double_ty(from) {
+                    self.b.f80_from_double();
+                } else {
+                    self.b.f80_from_int();
+                }
+                self.sp_off += 16;
+                return;
+            }
+            if matches!(from, Type::F80) {
+                if matches!(to, Type::Bool) {
+                    self.b.f80_to_double();
+                    self.sp_off -= 16;
+                    self.push();
+                    self.b.imm(0.0f64.to_bits() as i64);
+                    self.pop_second();
+                    self.b.compare(BinOp::Ne, false, &Type::F64);
+                    return;
+                }
+                if is_int_ty(to) || matches!(to, Type::Ptr(_)) {
+                    self.b.f80_to_int(is_signed_ty(to));
+                    if !matches!(to, Type::I64) {
+                        self.b.cast(&Type::I64, to);
+                    }
+                } else {
+                    self.b.f80_to_double();
+                    if matches!(to, Type::F32) {
+                        self.b.f32_round();
+                    }
+                }
+                self.sp_off -= 16;
+                return;
+            }
+        }
         if matches!(to, Type::BitInt(..)) {
             let st = bitint_storage(to);
             if is_double_ty(from) {
@@ -793,6 +907,26 @@ impl<'a> CodeGen<'a> {
             self.b.binop(if inc { BinOp::Sub } else { BinOp::Add }, false, &Type::I64);
             self.truncate_bitint(ty);
         }
+    }
+
+    fn gen_f80_incdec(&mut self, inc: bool, pre: bool, e: &Expr, _ty: &Type) {
+        let base = self.sp_off;
+        self.eval_f80(e);
+        if pre {
+            self.b.f80_inc(inc);
+            self.push();
+            self.eval_lvalue(e);
+            self.b.f80_store_ind();
+        } else {
+            self.b.f80_copy_to_temp();
+            self.b.f80_inc(inc);
+            self.push();
+            self.eval_lvalue(e);
+            self.b.f80_store_ind();
+            self.b.drop_slots(2);
+            self.b.peek();
+        }
+        self.sp_off = base + 16;
     }
 
     /// SysV eightbyte class of a struct: all-float chunks travel in an XMM
@@ -867,6 +1001,23 @@ impl<'a> CodeGen<'a> {
             self.b.func_addr(&name);
             return;
         }
+        let vty = self.parser.syms[sym].ty.clone();
+        if self.is_f80(&vty) {
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => self.b.global_addr(&name),
+            }
+            self.b.f80_copy_to_temp();
+            self.sp_off += 16;
+            return;
+        }
         if let Some(r) = self.freg_of.get(sym).copied().flatten() {
             self.b.freg_load(r);
             return;
@@ -906,11 +1057,35 @@ impl<'a> CodeGen<'a> {
 
     fn store_var(&mut self, sym: SymId, from: &Type) {
         let ty = self.parser.syms[sym].ty.clone();
+        if self.is_f80(&ty) {
+            if !matches!(from, Type::F80) {
+                self.cast_conv(from, &Type::F80);
+            }
+            self.push();
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => self.b.global_addr(&name),
+            }
+            self.b.f80_store_ind();
+            self.sp_off -= self.b.slot();
+            return;
+        }
         if matches!(ty, Type::F32) {
             self.b.f32_round();
         }
         if matches!(ty, Type::Bool) {
-            self.b.bool_normalize();
+            if self.is_f80(from) || is_double_ty(from) {
+                self.cast_conv(from, &Type::Bool);
+            } else {
+                self.b.bool_normalize();
+            }
         } else if is_int_ty(&ty) {
             // truncate to the declared width, then sign/zero-extend
             self.cast_conv(from, &ty);
@@ -966,7 +1141,7 @@ impl<'a> CodeGen<'a> {
                 if let Some(slot) = self.parser.syms[*sym].slot {
                     let scalar = !matches!(
                         ty,
-                        Type::Array(..) | Type::Struct { .. } | Type::F32 | Type::F64
+                        Type::Array(..) | Type::Struct { .. } | Type::F32 | Type::F64 | Type::F80
                     );
                     if scalar {
                         self.b.add_const_to(slot, delta);
@@ -1028,7 +1203,7 @@ impl<'a> CodeGen<'a> {
                 }
                 let else_label = self.new_label("else");
                 let end_label = self.new_label("endif");
-                self.eval(cond);
+                self.eval_cond(cond);
                 self.b.jump_if_zero(&else_label);
                 self.gen_stmt(then);
                 if els.is_some() {
@@ -1044,7 +1219,7 @@ impl<'a> CodeGen<'a> {
                 let start = self.new_label("whilecond");
                 let end = self.new_label("whileend");
                 self.b.label(&start);
-                self.eval(cond);
+                self.eval_cond(cond);
                 self.b.jump_if_zero(&end);
                 self.break_stack.push(end.clone());
                 self.cont_stack.push(start.clone());
@@ -1065,7 +1240,7 @@ impl<'a> CodeGen<'a> {
                 self.break_stack.pop();
                 self.cont_stack.pop();
                 self.b.label(&cond_label);
-                self.eval(cond);
+                self.eval_cond(cond);
                 self.b.jump_if_nonzero(&start);
                 self.b.label(&end);
             }
@@ -1078,7 +1253,7 @@ impl<'a> CodeGen<'a> {
                 let step_label = self.new_label("forstep");
                 self.b.label(&start);
                 if let Some(cond) = cond {
-                    self.eval(cond);
+                    self.eval_cond(cond);
                     self.b.jump_if_zero(&end);
                 }
                 self.break_stack.push(end.clone());
@@ -1141,17 +1316,29 @@ impl<'a> CodeGen<'a> {
                     self.b.copy_ind(&self.cur_ret.clone());
                     self.b.ret(&Type::Ptr(std::rc::Rc::new(self.cur_ret.clone())));
                 } else {
-                    if let Some(e) = e {
-                        self.eval(e);
-                        if matches!(self.cur_ret, Type::BitInt(..)) {
-                            let from = self.parser.expr_type(e);
-                            let to = self.cur_ret.clone();
-                            self.cast_conv(&from, &to);
+                    let ret_ty = self.cur_ret.clone();
+                    if self.is_f80(&ret_ty) {
+                        match e {
+                            Some(e) => self.eval_f80(e),
+                            None => {
+                                self.b.imm(0);
+                                self.b.f80_from_int();
+                            }
                         }
+                        self.b.f80_return();
                     } else {
-                        self.b.imm(0);
+                        if let Some(e) = e {
+                            self.eval(e);
+                            if matches!(self.cur_ret, Type::BitInt(..)) {
+                                let from = self.parser.expr_type(e);
+                                let to = self.cur_ret.clone();
+                                self.cast_conv(&from, &to);
+                            }
+                        } else {
+                            self.b.imm(0);
+                        }
                     }
-                    self.b.ret(&self.cur_ret.clone());
+                    self.b.ret(&ret_ty);
                 }
             }
             Stmt::Vla { sym, size, elem_size } => {
@@ -1209,6 +1396,10 @@ impl<'a> CodeGen<'a> {
             Expr::UnaryOp(op, e) => self.eval_unary(*op, e),
             Expr::IncDec { inc, pre, e } => {
                 let ty = self.parser.expr_type(e);
+                if self.is_f80(&ty) {
+                    self.gen_f80_incdec(*inc, *pre, e, &ty);
+                    return;
+                }
                 if matches!(ty, Type::BitInt(..)) {
                     self.gen_bitint_incdec(*inc, *pre, e, &ty);
                     return;
@@ -1248,7 +1439,7 @@ impl<'a> CodeGen<'a> {
             Expr::Cond(c, a, b) => {
                 let els = self.new_label("else");
                 let end = self.new_label("condend");
-                self.eval(c);
+                self.eval_cond(c);
                 self.b.jump_if_zero(&els);
                 self.eval(a);
                 self.b.jmp(&end);
@@ -1277,8 +1468,7 @@ impl<'a> CodeGen<'a> {
                     other => other,
                 };
                 self.b.add_scaled(type_size(&elem));
-                self.b.load_ind(&elem);
-                self.truncate_bitint(&elem);
+                self.load_value(&elem);
             }
             Expr::Field(base, name) => {
                 let st = self.parser.expr_type(base);
@@ -1290,8 +1480,7 @@ impl<'a> CodeGen<'a> {
                 let off = self.parser.field_offset(&st, name);
                 self.b.add_const(off);
                 let ty = self.parser.expr_type(e);
-                self.b.load_ind(&ty);
-                self.truncate_bitint(&ty);
+                self.load_value(&ty);
             }
             Expr::PtrField(base, name) => {
                 let st = self.parser.expr_type(base);
@@ -1303,8 +1492,7 @@ impl<'a> CodeGen<'a> {
                 let off = self.parser.field_offset(&st, name);
                 self.b.add_const(off);
                 let ty = self.parser.expr_type(e);
-                self.b.load_ind(&ty);
-                self.truncate_bitint(&ty);
+                self.load_value(&ty);
             }
             Expr::Comma(exprs) => {
                 for e in exprs {
@@ -1356,9 +1544,9 @@ impl<'a> CodeGen<'a> {
             BinOp::LogAnd => {
                 let false_label = self.new_label("andfalse");
                 let end_label = self.new_label("andend");
-                self.eval(l);
+                self.eval_cond(l);
                 self.b.jump_if_zero(&false_label);
-                self.eval(r);
+                self.eval_cond(r);
                 self.b.jump_if_zero(&false_label);
                 self.b.imm(1);
                 self.b.jmp(&end_label);
@@ -1369,9 +1557,9 @@ impl<'a> CodeGen<'a> {
             BinOp::LogOr => {
                 let true_label = self.new_label("ortrue");
                 let end_label = self.new_label("orend");
-                self.eval(l);
+                self.eval_cond(l);
                 self.b.jump_if_nonzero(&true_label);
-                self.eval(r);
+                self.eval_cond(r);
                 self.b.jump_if_nonzero(&true_label);
                 self.b.imm(0);
                 self.b.jmp(&end_label);
@@ -1386,6 +1574,25 @@ impl<'a> CodeGen<'a> {
                 );
                 let lty = self.parser.expr_type(l);
                 let rty = self.parser.expr_type(r);
+                if self.is_f80(&lty) || self.is_f80(&rty) {
+                    let base = self.sp_off;
+                    if is_cmp {
+                        self.eval_f80(l);
+                        self.push();
+                        self.eval_f80(r);
+                        self.push();
+                        self.b.f80_cmp(op);
+                        self.sp_off = base;
+                    } else {
+                        self.eval_f80(l);
+                        self.push();
+                        self.eval_f80(r);
+                        self.push();
+                        self.b.f80_binop(op);
+                        self.sp_off = base + 16;
+                    }
+                    return;
+                }
                 let ptr_scale = match op {
                     BinOp::Add | BinOp::Sub => match &lty {
                         Type::Ptr(e) | Type::Array(e, _) if is_int_ty(&rty) => {
@@ -1436,18 +1643,22 @@ impl<'a> CodeGen<'a> {
                     Type::Array(t, _) => t.as_ref().clone(),
                     other => other,
                 };
-                self.b.load_ind(&ty);
-                self.truncate_bitint(&ty);
+                self.load_value(&ty);
             }
             UnOp::Neg => {
-                self.eval(e);
                 let ty = self.parser.expr_type(e);
+                if self.is_f80(&ty) {
+                    self.eval_f80(e);
+                    self.b.f80_neg();
+                    return;
+                }
+                self.eval(e);
                 self.b.neg(&bitint_storage(&ty));
                 self.truncate_bitint(&ty);
             }
             UnOp::Plus => self.eval(e),
             UnOp::Not => {
-                self.eval(e);
+                self.eval_cond(e);
                 self.b.logical_not();
             }
             UnOp::BitNot => {
@@ -1539,11 +1750,29 @@ impl<'a> CodeGen<'a> {
             if direct {
                 if matches!(op, AssignOp::Set) {
                     self.eval(r);
+                    if self.is_f80(&ty) {
+                        self.cast_conv(&rty, &ty);
+                        self.store_var(*sym, &ty);
+                        return;
+                    }
                     if is_double_ty(&ty) && !is_double_ty(&rty) {
                         self.b.cast(&rty, &Type::F64);
                     }
                     self.store_var(*sym, &rty);
                     return;
+                }
+                if self.is_f80(&ty) {
+                    if let Some(bop) = assign_binop(op) {
+                        let base = self.sp_off;
+                        self.load_var(*sym);
+                        self.push();
+                        self.eval_f80(r);
+                        self.push();
+                        self.b.f80_binop(bop);
+                        self.sp_off = base + 16;
+                        self.store_var(*sym, &ty);
+                        return;
+                    }
                 }
                 if let Some(bop) = assign_binop(op) {
                     self.load_var(*sym);
@@ -1569,6 +1798,29 @@ impl<'a> CodeGen<'a> {
                     return;
                 }
             }
+        }
+        if self.is_f80(&ty) {
+            let base = self.sp_off;
+            if matches!(op, AssignOp::Set) {
+                self.eval(r);
+                let rr = self.parser.expr_type(r);
+                self.cast_conv(&rr, &ty);
+                self.push();
+                self.eval_lvalue(l);
+                self.b.f80_store_ind();
+                self.sp_off = base + 16;
+            } else if let Some(bop) = assign_binop(op) {
+                self.eval_lvalue(l);
+                self.push();
+                self.b.f80_copy_to_temp();
+                self.push();
+                self.eval_f80(r);
+                self.push();
+                self.b.f80_binop(bop);
+                self.b.f80_store_below();
+                self.sp_off = base + 16;
+            }
+            return;
         }
         // Bitfield assignment: read-modify-write.
         if matches!(op, AssignOp::Set) {
@@ -1660,11 +1912,17 @@ impl<'a> CodeGen<'a> {
         // slot occupies several consecutive slots (lower address = first).
         let mut lane_types: Vec<Arg> = Vec::new();
         for t in &types {
-            let n = arg_lanes(t);
-            let mem = is_big_struct(t) && type_size(t) > 16;
+            let n = self.arg_lanes(t);
+            let mem = self.is_f80(t) || (is_big_struct(t) && type_size(t) > 16);
             for k in 0..n {
                 lane_types.push(Arg {
-                    ty: if n > 1 { self.lane_class(t, k) } else { t.clone() },
+                    ty: if self.is_f80(t) {
+                        Type::I64
+                    } else if n > 1 {
+                        self.lane_class(t, k)
+                    } else {
+                        t.clone()
+                    },
                     mem,
                 });
             }
@@ -1692,13 +1950,21 @@ impl<'a> CodeGen<'a> {
         }
         for (i, arg) in args.iter().enumerate() {
             let from = self.parser.expr_type(arg);
-            if arg_lanes(&targets[i]) > 1 {
+            if self.is_f80(&targets[i]) {
+                self.eval(arg);
+                if !matches!(from, Type::F80) {
+                    self.cast_conv(&from, &targets[i]);
+                }
+                self.b.f80_arg_push();
+                continue;
+            }
+            if struct_lanes(&targets[i]) > 1 {
                 // Pass the struct by value: copy each eightbyte into its own
                 // outgoing slot. Parameter copies in the callee land at the
                 // same offsets, so member addresses stay correct.
                 self.eval_lvalue(arg);
                 self.b.emit("movq %rax, %r10".into());
-                for k in 0..arg_lanes(&targets[i]) {
+                for k in 0..struct_lanes(&targets[i]) {
                     self.b.emit(format!("movq {}(%r10), %rax", 8 * k));
                     self.push();
                 }
@@ -1729,6 +1995,9 @@ impl<'a> CodeGen<'a> {
             self.b.freg_restore(*i, *slot);
         }
         self.b.after_call(&ret);
+        if self.is_f80(&ret) {
+            self.sp_off += 16;
+        }
         if let Some(buf) = sret {
             if let Some(slot) = self.parser.syms[buf].slot {
                 self.b.local_addr(slot);
@@ -2022,7 +2291,7 @@ fn is_aggregate(ty: &Type) -> bool {
 
 /// Number of eightbyte slots an argument occupies. Only structs larger than
 /// one slot are split; everything else is a single slot.
-fn arg_lanes(ty: &Type) -> usize {
+fn struct_lanes(ty: &Type) -> usize {
     if is_big_struct(ty) {
         (type_size(ty) + 7) / 8
     } else {

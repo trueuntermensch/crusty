@@ -1805,7 +1805,8 @@ impl Parser {
                 // Comparisons/logical operators yield `int`, never the operand type.
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                     Type::I32
-                } else if matches!(a, Type::F64) || matches!(b, Type::F64) { Type::F64 }
+                } else if matches!(a, Type::F80) || matches!(b, Type::F80) { Type::F80 }
+                else if matches!(a, Type::F64) || matches!(b, Type::F64) { Type::F64 }
                 else if matches!(a, Type::F32) || matches!(b, Type::F32) { Type::F32 }
                 else if let (Type::BitInt(ab, asg), Type::BitInt(bb, bsg)) = (&a, &b) {
                     Type::BitInt((*ab).max(*bb), *asg && *bsg)
@@ -1832,7 +1833,8 @@ impl Parser {
                 let decay = |t: Type| match t { Type::Array(e, _) => Type::Ptr(e), other => other };
                 let x = decay(self.expr_type(a));
                 let y = decay(self.expr_type(b));
-                if matches!(x, Type::F64) || matches!(y, Type::F64) { Type::F64 }
+                if matches!(x, Type::F80) || matches!(y, Type::F80) { Type::F80 }
+                else if matches!(x, Type::F64) || matches!(y, Type::F64) { Type::F64 }
                 else if matches!(x, Type::Ptr(_)) { x }
                 else if matches!(y, Type::Ptr(_)) { y }
                 else { x }

@@ -928,6 +928,16 @@ impl Backend for X86_64 {
         let from_d = is_double_ty(from);
         let to_d = is_double_ty(to);
         match (from_d, to_d) {
+            (true, false) if matches!(to, Type::Bool) => {
+                // Floating value -> _Bool: true unless it compares equal to 0.
+                self.e("movq %rax, %xmm0");
+                self.e("pxor %xmm1, %xmm1");
+                self.e("ucomisd %xmm1, %xmm0");
+                self.e("setne %al");
+                self.e("setp %cl");
+                self.e("orb %cl, %al");
+                self.e("movzbq %al, %rax");
+            }
             (true, false) => {
                 self.e("movq %rax, %xmm0");
                 self.e("cvttsd2si %xmm0, %rax");
@@ -1035,6 +1045,10 @@ impl Backend for X86_64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::F80) {
+            self.f80_after_call();
+            return;
+        }
         if is_sse(ret) {
             self.e("movq %xmm0, %rax");
         } else if matches!(ret, Type::F32) {
@@ -1120,5 +1134,162 @@ impl Backend for X86_64 {
         self.e("testq %rax, %rax");
         self.e("setne %al");
         self.e("movzbq %al, %rax");
+    }
+    // ---- x87 long double ----
+    fn f80_supported(&self) -> bool {
+        true
+    }
+
+    fn f80_copy_to_temp(&mut self) {
+        self.e("subq $16, %rsp");
+        self.e("movq (%rax), %rcx");
+        self.e("movq %rcx, (%rsp)");
+        self.e("movq 8(%rax), %rcx");
+        self.e("movq %rcx, 8(%rsp)");
+        self.e("movq %rsp, %rax");
+    }
+
+    fn f80_binop(&mut self, op: BinOp) {
+        // Layout: [rhs_addr][rhs_temp 16][lhs_addr][lhs_temp 16].
+        // GNU as names the explicit-operand x87 forms with the operands
+        // reversed relative to Intel, so load rhs first then lhs; fsubp and
+        // fdivp then compute lhs - rhs and lhs / rhs.
+        self.e("movq (%rsp), %rax");
+        self.e("fldt (%rax)");
+        self.e("movq 24(%rsp), %rax");
+        self.e("fldt (%rax)");
+        let ins = match op {
+            BinOp::Add => "faddp %st, %st(1)",
+            BinOp::Sub => "fsubp %st, %st(1)",
+            BinOp::Mul => "fmulp %st, %st(1)",
+            BinOp::Div => "fdivp %st, %st(1)",
+            _ => "faddp %st, %st(1)",
+        };
+        self.e(ins);
+        self.e("addq $48, %rsp");
+        self.e("subq $16, %rsp");
+        self.e("fstpt (%rsp)");
+        self.e("movq %rsp, %rax");
+    }
+
+    fn f80_cmp(&mut self, op: BinOp) {
+        self.e("movq 24(%rsp), %rax");
+        self.e("fldt (%rax)");
+        self.e("movq (%rsp), %rax");
+        self.e("fldt (%rax)");
+        // st0 = rhs, st1 = lhs: flags describe rhs ? lhs.
+        self.e("fucomip %st(1), %st");
+        self.e("fstp %st(0)");
+        match op {
+            BinOp::Lt => self.e("seta %al"),
+            BinOp::Le => self.e("setae %al"),
+            BinOp::Gt => self.e("setb %al"),
+            BinOp::Ge => self.e("setbe %al"),
+            BinOp::Eq => {
+                self.e("sete %al");
+                self.e("setnp %cl");
+                self.e("andb %cl, %al");
+            }
+            BinOp::Ne => {
+                self.e("setne %al");
+                self.e("setp %cl");
+                self.e("orb %cl, %al");
+            }
+            _ => self.e("setne %al"),
+        }
+        self.e("movzbq %al, %rax");
+        self.e("addq $48, %rsp");
+    }
+
+    fn f80_neg(&mut self) {
+        self.e("fldt (%rax)");
+        self.e("fchs");
+        self.e("fstpt (%rax)");
+    }
+
+    fn f80_inc(&mut self, inc: bool) {
+        self.e("fldt (%rax)");
+        self.e("fld1");
+        if !inc {
+            self.e("fchs");
+        }
+        self.e("faddp %st, %st(1)");
+        self.e("fstpt (%rax)");
+    }
+
+    fn f80_from_int(&mut self) {
+        self.e("subq $16, %rsp");
+        self.e("movq %rax, (%rsp)");
+        self.e("fildq (%rsp)");
+        self.e("fstpt (%rsp)");
+        self.e("movq %rsp, %rax");
+    }
+
+    fn f80_from_double(&mut self) {
+        self.e("subq $16, %rsp");
+        self.e("movq %rax, (%rsp)");
+        self.e("fldl (%rsp)");
+        self.e("fstpt (%rsp)");
+        self.e("movq %rsp, %rax");
+    }
+
+    fn f80_to_int(&mut self, _signed: bool) {
+        self.e("fldt (%rax)");
+        self.e("subq $8, %rsp");
+        self.e("fisttpq (%rsp)");
+        self.e("movq (%rsp), %rax");
+        self.e("addq $8, %rsp");
+        self.e("addq $16, %rsp");
+    }
+
+    fn f80_to_double(&mut self) {
+        self.e("fldt (%rax)");
+        self.e("subq $8, %rsp");
+        self.e("fstpl (%rsp)");
+        self.e("movq (%rsp), %rax");
+        self.e("addq $8, %rsp");
+        self.e("addq $16, %rsp");
+    }
+
+    fn f80_store_ind(&mut self) {
+        // acc = dst; (%rsp) = source temporary address
+        self.e("movq (%rsp), %rcx");
+        self.e("fldt (%rcx)");
+        self.e("fstpt (%rax)");
+        self.e("addq $8, %rsp");
+        self.e("movq %rsp, %rax");
+    }
+
+    fn f80_arg_push(&mut self) {
+        // acc = temp address == %rsp
+        self.e("movq (%rax), %rcx");
+        self.e("movq 8(%rax), %rdx");
+        self.e("addq $16, %rsp");
+        self.e("pushq %rcx");
+        self.e("pushq %rdx");
+    }
+
+    fn f80_return(&mut self) {
+        self.e("fldt (%rax)");
+        self.e("addq $16, %rsp");
+    }
+
+    fn f80_after_call(&mut self) {
+        self.e("subq $16, %rsp");
+        self.e("fstpt (%rsp)");
+        self.e("movq %rsp, %rax");
+    }
+
+    fn f80_store_below(&mut self) {
+        // [result_temp 16][dst_addr 8]
+        self.e("movq 16(%rsp), %rax");
+        self.e("fldt (%rsp)");
+        self.e("fstpt (%rax)");
+        self.e("movq (%rsp), %rcx");
+        self.e("movq 8(%rsp), %rdx");
+        self.e("addq $8, %rsp");
+        self.e("movq %rcx, (%rsp)");
+        self.e("movq %rdx, 8(%rsp)");
+        self.e("movq %rsp, %rax");
     }
 }
