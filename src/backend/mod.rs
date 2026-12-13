@@ -1,5 +1,9 @@
 // src/backend/mod.rs - target backends
 use crate::ast::Type;
+use std::sync::atomic::AtomicBool;
+
+/// Position-independent code: address globals through the GOT.
+pub static PIC: AtomicBool = AtomicBool::new(false);
 
 pub mod aarch64;
 pub mod arm;

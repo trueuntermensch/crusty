@@ -77,6 +77,9 @@ completa ni inlining.
   octetos (registros integer/SSE hasta 16 bytes, memoria a partir de ahí;
   retorno >8 bytes mediante sret)
 - llamadas directas a libc (declarar a mano, p. ej. `int printf(const char*, ...);`)
+- `-shared`/`-fPIC` en x86-64 (direccionamiento de globales vía GOT);
+  `-M`/`-MM` listan todas las cabeceras incluidas, `-MD`/`-MMD` las escriben
+  en el `.d`, y se respetan `-MF`/`-MT`
 
 C11/C23: `_Bool`/`bool` (normalización 0/1), `_Static_assert` (verificado),
 `_Noreturn`, `_Thread_local`, `_Alignof`, `_Alignas`, `_Generic`, `_Atomic`,

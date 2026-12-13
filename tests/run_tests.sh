@@ -116,6 +116,19 @@ for mode in -M -MM; do
 done
 
 echo
+echo "== shared library (-shared, x86-64) =="
+sh_ok=0; sh_bad=0
+if "$CRUSTY" -shared -fPIC tests/shared/lib.c -o "$OUT/libsharedtest.so" >"$OUT/shared_lib.log" 2>&1 \
+   && "$CRUSTY" tests/shared/main.c -L"$OUT" -lsharedtest -o "$OUT/shared_main" >"$OUT/shared_main.log" 2>&1 \
+   && LD_LIBRARY_PATH="$OUT" "$OUT/shared_main" >"$OUT/shared.out" 2>&1 \
+   && diff -q tests/shared/expected "$OUT/shared.out" >/dev/null 2>&1; then
+    sh_ok=$((sh_ok+1)); echo "  $(green OK) dlopen-style link + run"
+else
+    sh_bad=$((sh_bad+1)); echo "  $(red FAIL) shared library"
+    sed -n '1,3p' "$OUT/shared_main.log" | sed 's/^/      /'
+fi
+
+echo
 echo "== -S/--keep-asm for three targets (assemble with host toolchain) =="
 asm_ok=0; asm_bad=0
 "$CRUSTY" --target=x86_64 -S --keep-asm tests/cases/t01_arith.c -o "$OUT/asm_x86.s" >/dev/null 2>&1 \
@@ -151,6 +164,7 @@ printf '  regression: %s passed, %s failed\n' "$(green $pass)" "$(red $fail)"
 printf '  gaps:       %s still missing, %s unexpectedly working\n' "$(yellow $gap)" "$(green $gap_fixed)"
 printf '  negative:   %s rejected, %s wrongly accepted\n' "$(green $negok)" "$(red $negfail)"
 printf '  deps:       %s ok, %s failed\n' "$(green $dep_ok)" "$(red $dep_bad)"
+printf '  shared:     %s ok, %s failed\n' "$(green $sh_ok)" "$(red $sh_bad)"
 printf '  assembly:   %s ok, %s failed\n' "$(green $asm_ok)" "$(red $asm_bad)"
 printf '  freestanding: %s ok, %s failed\n' "$(green $fs_ok)" "$(red $fs_bad)"
 
@@ -168,4 +182,4 @@ if [ "${1:-}" = "--bench" ]; then
     done
 fi
 
-[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && exit 0 || exit 1
+[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $sh_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && exit 0 || exit 1

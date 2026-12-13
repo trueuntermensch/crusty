@@ -577,7 +577,11 @@ impl Backend for X86_64 {
         self.e(format!("andq $-{}, %rax", n));
     }
     fn global_addr(&mut self, name: &str) {
-        self.e(format!("leaq {}(%rip), %rax", name));
+        if crate::backend::PIC.load(std::sync::atomic::Ordering::Relaxed) {
+            self.e(format!("movq {}@GOTPCREL(%rip), %rax", name));
+        } else {
+            self.e(format!("leaq {}(%rip), %rax", name));
+        }
     }
     fn func_addr(&mut self, name: &str) {
         self.e(format!("movq {}@GOTPCREL(%rip), %rax", name));
@@ -589,10 +593,20 @@ impl Backend for X86_64 {
         self.e(format!("movq %rax, -{}(%rbp)", slot));
     }
     fn global_load(&mut self, name: &str) {
-        self.e(format!("movq {}(%rip), %rax", name));
+        if crate::backend::PIC.load(std::sync::atomic::Ordering::Relaxed) {
+            self.e(format!("movq {}@GOTPCREL(%rip), %rcx", name));
+            self.e("movq (%rcx), %rax");
+        } else {
+            self.e(format!("movq {}(%rip), %rax", name));
+        }
     }
     fn global_store(&mut self, name: &str) {
-        self.e(format!("movq %rax, {}(%rip)", name));
+        if crate::backend::PIC.load(std::sync::atomic::Ordering::Relaxed) {
+            self.e(format!("movq {}@GOTPCREL(%rip), %rcx", name));
+            self.e("movq %rax, (%rcx)");
+        } else {
+            self.e(format!("movq %rax, {}(%rip)", name));
+        }
     }
 
     fn add_const(&mut self, off: usize) {

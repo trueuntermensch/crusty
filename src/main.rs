@@ -33,6 +33,8 @@ fn main() {
     let mut dep_file: Option<String> = None;
     let mut dep_target: Option<String> = None;
     let mut mm_mode = false;
+    let mut shared = false;
+    let mut pic = false;
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -65,6 +67,8 @@ fn main() {
                 }
             }
             "-c" => compile_only = true,
+            "-shared" => shared = true,
+            "-fPIC" | "-fpic" => pic = true,
             "-E" => emit_cpp = true,
             // Dependency generation: `-M`/`-MM` print to stdout (implies -E);
             // `-MD`/`-MMD` also write a .d file next to the object.
@@ -158,6 +162,9 @@ fn main() {
     }
     let linker_bin = linker.unwrap_or_else(|| target.default_linker().into());
     let (lsz, arch) = match target { Target::Arm => (4usize, 2usize), Target::Aarch64 => (8, 1), _ => (8, 0) };
+    if shared || pic {
+        backend::PIC.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     cpp::LONG_SIZE.store(lsz, std::sync::atomic::Ordering::Relaxed);
     cpp::ARCH.store(arch, std::sync::atomic::Ordering::Relaxed);
 
@@ -341,6 +348,7 @@ fn main() {
     });
     let mut cmd = Command::new(&linker_bin);
     for o in &objects { cmd.arg(o); }
+    if shared { cmd.arg("-shared"); }
     cmd.arg("-o").arg(&out_exe);
     for a in &link_args { cmd.arg(a); }
     let status = cmd.status();

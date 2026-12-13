@@ -75,6 +75,9 @@ crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm
   частей по SysV (регистры integer/SSE до 16 байт, дальше — память;
   возврат >8 байт через sret)
 - прямые вызовы libc (объявляйте сами: `int printf(const char*, ...);`)
+- `-shared`/`-fPIC` на x86-64 (адресация глобалов через GOT); `-M`/`-MM`
+  перечисляют все включённые заголовки, `-MD`/`-MMD` пишут их в `.d`,
+  `-MF`/`-MT` учитываются
 
 C11/C23: `_Bool`/`bool` (нормализация 0/1), `_Static_assert` (проверяется),
 `_Noreturn`, `_Thread_local`, `_Alignof`, `_Alignas`, `_Generic`, `_Atomic`,

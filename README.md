@@ -80,6 +80,9 @@ generated code close to `gcc -O0`.
   (integer/SSE registers for <=16 bytes, memory beyond; sret for >8-byte returns)
 - bitfields, `goto`, `_Alignas(N)`, `static` locals, VLA `int a[n]` (`alloca`)
 - calling libc directly (declare it yourself, e.g. `int printf(const char*, ...);`)
+- `-shared`/`-fPIC` on x86-64 (GOT-based global addressing); `-M`/`-MM`
+  dependency output lists every included header, `-MD`/`-MMD` write it to the
+  `.d` file, `-MF`/`-MT` are honored
 
 C11/C23 additions: `_Bool`/`bool` (with 0/1 normalization), `_Static_assert`
 (verified), `_Noreturn`, `_Thread_local`, `_Alignof`, `_Alignas`, `_Generic`,
