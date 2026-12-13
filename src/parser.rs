@@ -26,6 +26,8 @@ pub struct Parser {
     cur_func: String,
     /// VLA size expression stashed by parse_suffixes.
     pending_vla: Option<Expr>,
+    /// Headers opened by the preprocessor, with a system-header flag.
+    pub deps: Vec<(std::path::PathBuf, bool)>,
 }
 
 struct ParamList { types: Vec<TRef>, varargs: bool }
@@ -55,6 +57,7 @@ impl Parser {
         for (n, v) in &defines { pp.define(n, v); }
         for n in &undefs { pp.undef(n); }
         let src = pp.run(&src, this_file.as_deref())?;
+        let deps = pp.deps().to_vec();
         let toks = crate::lexer::Lexer::lex(&src)?;
         Ok(Parser {
             toks,
@@ -73,6 +76,7 @@ impl Parser {
             static_counter: 0,
             cur_func: String::new(),
             pending_vla: None,
+            deps,
         })
     }
 

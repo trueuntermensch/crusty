@@ -32,6 +32,7 @@ fn main() {
     let mut dep_write = false;
     let mut dep_file: Option<String> = None;
     let mut dep_target: Option<String> = None;
+    let mut mm_mode = false;
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -67,8 +68,10 @@ fn main() {
             "-E" => emit_cpp = true,
             // Dependency generation: `-M`/`-MM` print to stdout (implies -E);
             // `-MD`/`-MMD` also write a .d file next to the object.
-            "-M" | "-MM" => dep_stdout = true,
-            "-MD" | "-MMD" => dep_write = true,
+            "-M" => dep_stdout = true,
+            "-MM" => { dep_stdout = true; mm_mode = true; }
+            "-MD" => dep_write = true,
+            "-MMD" => { dep_write = true; mm_mode = true; }
             "-MF" => {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: -MF requires a value"); exit(2); }
@@ -159,6 +162,7 @@ fn main() {
     cpp::ARCH.store(arch, std::sync::atomic::Ordering::Relaxed);
 
     // `-M`/`-MM`: dependency output only (implies -E, no compilation).
+    // Headers are listed in discovery order; `-MM` omits system headers.
     if dep_stdout {
         let mut deps = String::new();
         for input in &inputs {
@@ -168,9 +172,29 @@ fn main() {
                 let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
                 format!("{}.o", stem)
             });
-            deps.push_str(&format!("{}: {}\n", tgt, input));
+            let src = match fs::read_to_string(input) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
+            };
+            let mut pp = cpp::Cpp::new(include_dirs.clone());
+            for (n, v) in &defines { pp.define(n, v); }
+            for n in &undefs { pp.undef(n); }
+            let text = match pp.run(&src, Some(Path::new(input))) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
+            };
+            let _ = text;
+            let mut line = format!("{}: {}", tgt, input);
+            for (path, sys) in pp.deps() {
+                if mm_mode && *sys { continue; }
+                line.push(' ');
+                line.push_str(&path.to_string_lossy());
+            }
+            deps.push_str(&line);
+            deps.push('\n');
         }
-        match &out {
+        let target_out = dep_file.clone().or_else(|| out.clone());
+        match &target_out {
             Some(o) if o != "-" => {
                 if let Err(e) = fs::write(o, &deps) { eprintln!("crusty: cannot write {}: {}", o, e); exit(1); }
             }
@@ -263,14 +287,20 @@ fn main() {
         } else {
             std::env::temp_dir().join(format!("crusty-{}-{}.o", std::process::id(), idx)).to_string_lossy().to_string()
         };
-        // `-MD`/`-MMD`: write a make-style dependency file. Only the source
-        // file is listed (we do not track every included header).
+        // `-MD`/`-MMD`: write a make-style dependency file listing the
+        // source and every header the preprocessor opened.
         if dep_write && compile_only {
             let dpath = dep_file.clone().unwrap_or_else(|| {
                 Path::new(&obj_path).with_extension("d").to_string_lossy().to_string()
             });
             let tgt = dep_target.clone().unwrap_or_else(|| obj_path.clone());
-            let line = format!("{}: {}\n", tgt, input);
+            let mut line = format!("{}: {}", tgt, input);
+            for (path, sys) in &parser.deps {
+                if mm_mode && *sys { continue; }
+                line.push(' ');
+                line.push_str(&path.to_string_lossy());
+            }
+            line.push('\n');
             if let Err(e) = fs::write(&dpath, line) {
                 eprintln!("crusty: cannot write {}: {}", dpath, e);
                 exit(1);

@@ -41,6 +41,9 @@ struct Macro {
 pub struct Cpp {
     macros: HashMap<String, Macro>,
     include_dirs: Vec<PathBuf>,
+    /// Headers opened while preprocessing, in discovery order. The `bool` is
+    /// true for system headers (searched after the `-I` directories).
+    deps: Vec<(PathBuf, bool)>,
     depth: usize,
     counter: u64,
 }
@@ -805,10 +808,15 @@ impl Cpp {
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);
-        Cpp { macros, include_dirs, depth: 0, counter: 0 }
+        Cpp { macros, include_dirs, deps: Vec::new(), depth: 0, counter: 0 }
     }
 
     /// Define an object-like macro (used for command-line `-D`).
+    /// Headers encountered so far, with a flag marking system headers.
+    pub fn deps(&self) -> &[(PathBuf, bool)] {
+        &self.deps
+    }
+
     pub fn define(&mut self, name: &str, body: &str) {
         self.macros.insert(name.into(), Macro {
             name: name.into(), func: false, params: vec![], varargs: false, vararg_name: None,
@@ -949,7 +957,10 @@ impl Cpp {
             }
         };
         if self.depth > 128 { return Err("#include recursion too deep".into()); }
-        let (text, path) = self.read_include(&name, this_file, quoted)?;
+        let (text, path, sys) = self.read_include(&name, this_file, quoted)?;
+        if !self.deps.iter().any(|(p, _)| p == &path) {
+            self.deps.push((path.clone(), sys));
+        }
         self.depth += 1;
         let toks = tokenize(&text);
         let res = self.process(toks, Some(&path));
@@ -973,7 +984,10 @@ impl Cpp {
             }
         };
         if self.depth > 128 { return Err("#include recursion too deep".into()); }
-        let (text, path) = self.read_include_next(&name, this_file, quoted)?;
+        let (text, path, sys) = self.read_include_next(&name, this_file, quoted)?;
+        if !self.deps.iter().any(|(p, _)| p == &path) {
+            self.deps.push((path.clone(), sys));
+        }
         self.depth += 1;
         let toks = tokenize(&text);
         let res = self.process(toks, Some(&path));
@@ -981,43 +995,43 @@ impl Cpp {
         res
     }
 
-    fn include_candidates(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Vec<PathBuf> {
-        let mut candidates: Vec<PathBuf> = vec![];
-        if quoted { if let Some(dir) = this_file.and_then(|f| f.parent()) { candidates.push(dir.join(name)); } }
-        for d in &self.include_dirs { candidates.push(d.join(name)); }
-        candidates.push(PathBuf::from(name));
-        candidates.push(PathBuf::from("/usr/include").join(name));
-        candidates.push(PathBuf::from("/usr/local/include").join(name));
-        candidates.push(PathBuf::from("/usr/include/x86_64-linux-gnu").join(name));
+    fn include_candidates(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Vec<(PathBuf, bool)> {
+        let mut candidates: Vec<(PathBuf, bool)> = vec![];
+        if quoted { if let Some(dir) = this_file.and_then(|f| f.parent()) { candidates.push((dir.join(name), false)); } }
+        for d in &self.include_dirs { candidates.push((d.join(name), false)); }
+        candidates.push((PathBuf::from(name), false));
+        candidates.push((PathBuf::from("/usr/include").join(name), true));
+        candidates.push((PathBuf::from("/usr/local/include").join(name), true));
+        candidates.push((PathBuf::from("/usr/include/x86_64-linux-gnu").join(name), true));
         if let Ok(gcc) = std::fs::read_dir("/usr/lib/gcc") {
             for e in gcc.flatten() {
                 let v = e.path();
-                for sub in ["include", "include-fixed"] { let d = v.join(sub).join(name); if d.exists() { candidates.push(d); } }
-                if let Ok(vv) = std::fs::read_dir(&v) { for v2 in vv.flatten() { for sub in ["include", "include-fixed"] { let d = v2.path().join(sub).join(name); if d.exists() { candidates.push(d); } } } }
+                for sub in ["include", "include-fixed"] { let d = v.join(sub).join(name); if d.exists() { candidates.push((d, true)); } }
+                if let Ok(vv) = std::fs::read_dir(&v) { for v2 in vv.flatten() { for sub in ["include", "include-fixed"] { let d = v2.path().join(sub).join(name); if d.exists() { candidates.push((d, true)); } } } }
             }
         }
         candidates
     }
 
-    fn read_include(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf), String> {
-        for c in self.include_candidates(name, this_file, quoted) {
-            if let Ok(text) = std::fs::read_to_string(&c) { return Ok((text, c)); }
+    fn read_include(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
+        for (c, sys) in self.include_candidates(name, this_file, quoted) {
+            if let Ok(text) = std::fs::read_to_string(&c) { return Ok((text, c, sys)); }
         }
         Err(format!("#include: cannot open {}", name))
     }
 
-    fn read_include_next(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf), String> {
+    fn read_include_next(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
         let candidates = self.include_candidates(name, this_file, quoted);
         let cur = this_file.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let mut start = 0usize;
         if let Some(cur) = &cur {
-            for (i, c) in candidates.iter().enumerate() {
+            for (i, (c, _)) in candidates.iter().enumerate() {
                 let cc = std::fs::canonicalize(c).unwrap_or_else(|_| c.clone());
                 if &cc == cur { start = i + 1; break; }
             }
         }
-        for c in candidates.iter().skip(start) {
-            if let Ok(text) = std::fs::read_to_string(c) { return Ok((text, c.clone())); }
+        for (c, sys) in candidates.iter().skip(start) {
+            if let Ok(text) = std::fs::read_to_string(c) { return Ok((text, c.clone(), *sys)); }
         }
         Err(format!("#include_next: cannot open {}", name))
     }

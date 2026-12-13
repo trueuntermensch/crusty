@@ -101,6 +101,21 @@ for src in tests/neg_*.c; do
 done
 
 echo
+echo "== dependency generation (-M/-MM list headers like gcc) =="
+dep_ok=0; dep_bad=0
+norm_deps() { sed 's/\\$//' | tr -s ' \n' ' ' | tr ' ' '\n' | grep -v '^$' | sort; }
+for mode in -M -MM; do
+    gcc "$mode" -Itests/deps tests/deps/main.c | norm_deps > "$OUT/dep_gcc.txt"
+    "$CRUSTY" "$mode" -Itests/deps tests/deps/main.c | norm_deps > "$OUT/dep_crusty.txt"
+    if diff -q "$OUT/dep_gcc.txt" "$OUT/dep_crusty.txt" >/dev/null 2>&1; then
+        dep_ok=$((dep_ok+1)); echo "  $(green OK) $mode"
+    else
+        dep_bad=$((dep_bad+1)); echo "  $(red FAIL) $mode"
+        diff -u "$OUT/dep_gcc.txt" "$OUT/dep_crusty.txt" | sed -n '3,8p' | sed 's/^/      /'
+    fi
+done
+
+echo
 echo "== -S/--keep-asm for three targets (assemble with host toolchain) =="
 asm_ok=0; asm_bad=0
 "$CRUSTY" --target=x86_64 -S --keep-asm tests/cases/t01_arith.c -o "$OUT/asm_x86.s" >/dev/null 2>&1 \
@@ -135,6 +150,7 @@ echo "== summary =="
 printf '  regression: %s passed, %s failed\n' "$(green $pass)" "$(red $fail)"
 printf '  gaps:       %s still missing, %s unexpectedly working\n' "$(yellow $gap)" "$(green $gap_fixed)"
 printf '  negative:   %s rejected, %s wrongly accepted\n' "$(green $negok)" "$(red $negfail)"
+printf '  deps:       %s ok, %s failed\n' "$(green $dep_ok)" "$(red $dep_bad)"
 printf '  assembly:   %s ok, %s failed\n' "$(green $asm_ok)" "$(red $asm_bad)"
 printf '  freestanding: %s ok, %s failed\n' "$(green $fs_ok)" "$(red $fs_bad)"
 
@@ -152,4 +168,4 @@ if [ "${1:-}" = "--bench" ]; then
     done
 fi
 
-[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && exit 0 || exit 1
+[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && exit 0 || exit 1
