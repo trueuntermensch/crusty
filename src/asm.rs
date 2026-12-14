@@ -917,7 +917,26 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
     // symtab entries (section-symbol relocs misresolve for TLS GOTTPOFF).
     let mut local_syms: Vec<elf::Symbol> = Vec::new();
     let mut local_index: HashMap<String, usize> = HashMap::new();
+    let mut pcrel_hi_syms: HashMap<(usize, u64), usize> = HashMap::new();
     for f in &fixups {
+        if f.kind == Kind::RvPcrelLo12 {
+            // Synthetic local symbol at the partner hi20 instruction, like
+            // GAS's .Lpcrel_hiN (ld.bfd rejects section+addend here).
+            if !pcrel_hi_syms.contains_key(&(f.sec, f.aux)) {
+                let name = format!(".Lpcrel_hi{}", f.aux);
+                pcrel_hi_syms.insert((f.sec, f.aux), local_syms.len());
+                local_syms.push(elf::Symbol {
+                    name,
+                    bind: elf::STB_LOCAL,
+                    typ: elf::STT_NOTYPE,
+                    other: 0,
+                    sec: Some(f.sec),
+                    value: f.aux,
+                    size: 0,
+                });
+            }
+            continue;
+        }
         if a.globals.contains(&f.sym) || is_numref(&f.sym) {
             continue;
         }
@@ -956,14 +975,15 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         }
         let (typ, delta) = arch_reloc(a, f);
         if f.kind == Kind::RvPcrelLo12 {
-            // Reloc references the partner hi20 instruction (in this section
-            // at f.aux), not the target symbol.
+            // Reloc references the synthetic local symbol at the partner
+            // hi20 instruction (f.aux), not the target symbol.
+            let li = pcrel_hi_syms[&(f.sec, f.aux)];
             relocs.push(elf::Reloc {
                 sec: f.sec,
                 offset: f.off,
-                sym: elf::SymRef::Section(f.sec),
+                sym: elf::SymRef::Sym(li),
                 typ,
-                addend: f.aux as i64 + delta,
+                addend: delta,
             });
             continue;
         }
@@ -1079,7 +1099,7 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
     let (is64, machine, flags) = match a.target {
         Target::X86_64 => (true, elf::EM_X86_64, 0),
         Target::Aarch64 => (true, elf::EM_AARCH64, 0),
-        Target::RiscV64 => (true, elf::EM_RISCV, 0),
+        Target::RiscV64 => (true, elf::EM_RISCV, 0x5), // EF_RISCV_RVC | double-float ABI
         Target::Arm => (false, elf::EM_ARM, 0x0500_0000),
         Target::X86 => (false, elf::EM_386, 0),
     };
