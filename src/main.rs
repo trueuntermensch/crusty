@@ -279,11 +279,12 @@ fn run_driver() {
         }
     }
     let linker_bin = linker.unwrap_or_else(|| target.default_linker().into());
+    let x86_m32 = target == Target::X86 && !linker_bin.contains("linux-gnu");
     // For cross targets, search the cross compiler's system include dirs
     // after the user -I dirs (but before the host's hardcoded /usr/include
     // in the preprocessor, whose glibc headers select the wrong stubs).
     if target != Target::X86_64 {
-        let mut cross_dirs = cross_include_dirs(&linker_bin, target == Target::X86);
+        let mut cross_dirs = cross_include_dirs(&linker_bin, x86_m32);
         if cross_dirs.is_empty() {
             match target {
                 Target::Aarch64 => cross_dirs.push(std::path::PathBuf::from("/usr/aarch64-linux-gnu/include")),
@@ -460,7 +461,7 @@ fn run_driver() {
             exit(1);
         }
         let mut cmd = Command::new(&linker_bin);
-        if target == Target::X86 { cmd.arg("-m32"); }
+        if x86_m32 { cmd.arg("-m32"); }
         cmd.arg("-c").arg(&asm_path).arg("-o").arg(&obj_path);
         match cmd.status() {
             Ok(st) if st.success() => {}
@@ -498,7 +499,7 @@ fn run_driver() {
         && (linker_bin.contains("gcc") || linker_bin.contains("clang") || linker_bin == "cc") {
         cmd.arg("-no-pie");
     }
-    if target == Target::X86 { cmd.arg("-m32"); }
+    if x86_m32 { cmd.arg("-m32"); }
     cmd.arg("-o").arg(&out_exe);
     for a in &link_args { cmd.arg(a); }
     let status = cmd.status();
