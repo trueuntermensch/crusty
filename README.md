@@ -2,10 +2,10 @@
 
 # crusty — a small C compiler in Rust
 
-`crusty` is a compact C99-subset compiler written in Rust (~10k lines including
-three backends), with partial C11/C17/C23 support and a full token-stream
+`crusty` is a compact C99-subset compiler written in Rust (~16k lines including
+five backends), with partial C11/C17/C23 support and a full token-stream
 preprocessor. It emits GNU
-assembly for **x86-64**, **AArch64** and **ARM32**, and delegates
+assembly for **x86-64**, **AArch64**, **ARM32**, **i386** and **RISC-V64**, and delegates
 assembly/linking to the system toolchain, which keeps the compiler small and
 portable across Linux/BSD.
 
@@ -25,12 +25,14 @@ crusty hello.c -S                  # emit assembly only (hello.out.s)
 crusty hello.c --keep-asm          # keep the .s next to the executable
 crusty hello.c --parse-only        # front end only (syntax check)
 crusty hello.c --linker=clang      # choose the assembler/linker driver
-crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm
+crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64
 ```
 
 Cross-compilation uses the target's usual driver (`aarch64-linux-gnu-gcc`,
-`arm-linux-gnueabihf-gcc`) or any `--linker` that understands the emitted
-assembly. `--target=arm` follows AAPCS32 with 32-bit `long`.
+`arm-linux-gnueabihf-gcc`, `riscv64-linux-gnu-gcc`; i386 uses `gcc -m32`) or any
+`--linker` that understands the emitted assembly. `--target=arm` follows
+AAPCS32 with 32-bit `long`; i386 is ILP32 with the stack-argument, x87-FP
+cdecl ABI; RISC-V64 follows LP64D.
 
 Driver flag policy: `-O*`/`-g*`/`-W*`/`-f*` (except `-fPIC`/`-fpic`),
 `-m*` (except `-m32`, which is rejected) and `-std=*` are accepted for
@@ -49,14 +51,14 @@ deleted. Parse errors carry `file:line:column` locations.
 | Parser | `src/parser.rs` | recursive descent, symbol table, struct layout |
 | AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
 | Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine |
-| Backends | `src/backend/{x86_64,aarch64,arm}.rs` | instruction selection, ABI, peepholes |
+| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | instruction selection, ABI, peepholes |
 | Driver | `src/main.rs` | CLI, invokes the assembler/linker |
 
-Value model: expression results live in the accumulator (`%rax`, `x0`, or
-`r0:r1`). Binary operators evaluate the left operand, push it, evaluate the
-right, and pop the left into the second register, so `acc = right`,
+Value model: expression results live in the accumulator (`%rax`/`eax`, `x0`,
+`r0:r1`, or `a0`). Binary operators evaluate the left operand, push it, evaluate
+the right, and pop the left into the second register, so `acc = right`,
 `second = left` and no operand swap is needed. Floating point uses the same
-convention with `xmm0`/`xmm1`. Spilled locals live in stack slots; the
+convention (`xmm0`/`xmm1`, `fa0`/`fa1`, x87 stack). Spilled locals live in stack slots; the
 x86-64 backend adds a small register allocator (up to four callee-saved
 `r12`–`r15` for integer scalars in functions containing loops, excluding
 floating-point and address-taken variables) plus a peephole pass
@@ -71,8 +73,8 @@ generated code close to `gcc -O0`.
   and padding, field access via `.`/`->`, typedefs, function pointers
 - globals and locals with scalar, aggregate (`{...}`), designated
   (`.x=`, `[i]=`), and string initializers, `char a[] = "s"`, prototypes,
-  function definitions, variadic calls and definitions
-  (`va_start`/`va_arg`/`va_end`/`va_copy`), `static` locals
+  function definitions, variadic calls (all targets) and definitions
+  (`va_start`/`va_arg`/`va_end`/`va_copy` on x86-64/i386; see Limitations), `static` locals
 - function-pointer arrays and abstract declarators (`void (**)(void)` in
   casts), GNU attributes between the type and the declarator
 - GNU builtins: `__builtin_offsetof`, `__builtin_expect`,
@@ -89,7 +91,8 @@ generated code close to `gcc -O0`.
   when its lanes do not all fit; memory beyond 16; sret for >8-byte returns)
 - bitfields, `goto`, `_Alignas(N)`, `static` locals, VLA `int a[n]` (`alloca`)
 - calling libc directly (declare it yourself, e.g. `int printf(const char*, ...);`)
-- `-shared`/`-fPIC` on x86-64 (GOT-based global addressing); `-M`/`-MM`
+- `-shared`/`-fPIC` on x86-64 (GOT-based global addressing; rejected on
+  ARM32/i386/RISC-V64); `-M`/`-MM`
   dependency output lists every included header, `-MD`/`-MMD` write it to the
   `.d` file, `-MF`/`-MT` are honored
 
@@ -111,7 +114,8 @@ macros with hide-set ("blue paint") recursion, argument prescan, and
 `#include` (quoted/angled/computed) with `-I` and system dirs;
 `#if`/`#elif` full integer constant expressions with `defined`;
 `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`, `#else`, `#endif`;
-`#error`, `#warning`, `#line`, `#pragma`/`_Pragma`; `#embed` (`__has_embed`);
+`#error`, `#warning`, `#line`, `#pragma` (incl. `#pragma once`)/`_Pragma`;
+`#embed` with `prefix`/`suffix`/`limit`/`if` parameters (`__has_embed`);
 `__has_include`, `__has_attribute`, `__has_c_attribute`, `__has_builtin`,
 `__has_extension`, `__has_feature`, `__has_warning`; `__COUNTER__`.
 
@@ -130,19 +134,23 @@ their standard; GNU spellings and the no-flag default are permissive.
 
 ### Not implemented / partial
 
-- PIC/shared libraries on ARM32 (absolute relocations; ARM executables
-  are linked `-no-pie` with gcc-like drivers)
+- PIC/shared libraries on ARM32, i386 and RISC-V64 (absolute relocations;
+  such executables are linked `-no-pie` with gcc-like drivers)
 
 - `_BitInt(N)`: N <= 128 is implemented (values truncated and
   sign-extended to N bits on assignment, arithmetic, casts, loads and
-  `++`/`--`); N > 128 is rejected. `__int128`/`unsigned __int128` use
-  libgcc helpers (`__multi3`, `__divti3`, ...) on all three targets
+  `++`/`--`); N > 128 is rejected. `__int128`/`unsigned __int128` arithmetic
+  lowers to libgcc helpers (`__multi3`, `__divti3`, ...) on x86-64, AArch64,
+  i386 and RISC-V64; on ARM32 the backend emits its own software helpers
+  (armhf libgcc provides no TI-mode routines). Returning `__int128` by value
+  is not supported on i386/RISC-V64; scalar atomics are unsupported on i386
 
 - `long double`: real 80-bit x87 arithmetic on x86-64 (`.tfloat` data,
-  x87 temporaries, correct SysV memory passing); on AArch64/ARM32 it is
-  `Type::F80` (`sizeof`=16/align=16) with arithmetic performed in `double`
+  x87 temporaries, correct SysV memory passing); on AArch64/ARM32/i386/
+  RISC-V64 it is `Type::F80` (`sizeof`=16/align=16) with arithmetic in `double`
 - TLS: `_Thread_local`/`__thread` use a real per-thread model
-  (initial-exec on x86-64, global-dynamic on AArch64/ARM32)
+  (initial-exec on x86-64, global-dynamic on AArch64/ARM32; unsupported on
+  i386/RISC-V64)
 - `float` arithmetic is performed in `double` precision and rounded
   to single precision when stored
 - inline asm: top-level and statement `asm` without operands are
@@ -155,14 +163,18 @@ their standard; GNU spellings and the no-flag default are permissive.
 - bitfields: packed with self-consistent layout; signed bitfields
   sign-extend; brace and designated initializers pack bits correctly
 - variadic function definitions use the standard SysV x86-64 `va_list`
-  (24-byte state, 176-byte register save area); AArch64/ARM32 `va_list`
-  layouts are validated at runtime under qemu in CI
+  (24-byte state, 176-byte register save area) and the i386 pointer-to-stack
+  `va_list`; `va_start`/`va_arg` inside your own variadic functions is not
+  yet implemented on AArch64/ARM32/RISC-V64 (calling variadic library
+  functions such as `printf` works on all five targets). On RISC-V64,
+  variadic FP arguments are passed by gp position (bits in `a`-registers /
+  stack) as the LP64D ABI requires; fixed FP parameters use `fa` registers
 - full C++: only a syntax layer is present (`class` → `struct`, access
   specifiers ignored, class name usable as a bare type); no references,
   `::`, namespaces, overloading, templates, `this`, `new`/`delete`, `std::`,
   exceptions, or name mangling
-- On ARM32 `long` is 32-bit; variadic floating-point arguments use the
-  platform's core-register-pair ABI.
+- On ARM32 and i386 `long` is 32-bit (ILP32; RISC-V64 is LP64D); on ARM32
+  variadic floating-point arguments use the platform's core-register-pair ABI.
 
 ## Benchmarks
 
@@ -173,7 +185,7 @@ binutils 2.47, Rust 1.100.0. `tests/bench_big.c` has 300 functions / 333 lines.
 
 | Input | crusty | gcc -O0 | gcc -O2 | clang -O0 |
 |-------|-----|---------|---------|-----------|
-| `bench_big.c` (300 functions) | **32 ms** | 123 ms | 635 ms | 56 ms |
+| `bench_big.c` (300 functions) | **14 ms** | 123 ms | 635 ms | 56 ms |
 | integer loop (`quicktest.sh`) | **13 ms** | 24 ms | 30 ms | 34 ms |
 
 ### Runtime (best of 3)
@@ -192,8 +204,8 @@ the accumulator model and there is no FP-native optimization.
 
 | Build | Size |
 |-------|------|
-| compiler binary (release) | ~1.5 MB |
-| `bench_big.c` binary | ~60 KB |
+| compiler binary (release) | ~2.0 MB |
+| `bench_big.c` binary | ~64 KB |
 
 ## Correctness tests
 
@@ -205,17 +217,17 @@ C++ syntax layer, initializers, bitfields, `goto`, VLAs, static locals,
 initializers, global/string array initializers, large struct returns,
 `_Alignas` layout, `float` precision, TLS pthreads, inline asm,
 `__int128`/`_BitInt(<=128)`, and crusty<->gcc mixed-ABI objects). It also runs 6 negative
-tests (invalid code must be rejected), assembles the output for all three targets, and links a freestanding
+tests (invalid code must be rejected), assembles the output for x86-64/AArch64/ARM32, and links a freestanding
 program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 Unit tests live in the sources (`cargo test`).
 
 - x86-64: 81/81 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
   double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 and ARM32: the regression programs compile and their assembly is
-  accepted by `clang --target=...` (wide `__int128` libcalls are
-  x86-64/AArch64 only); runtime execution under qemu-user is covered by the
-  `cross-runtime` CI job for a portable subset.
+- AArch64, ARM32, i386 and RISC-V64: CI cross-builds and links the portable
+  subset (`t01`/`t02`/`t03`/`t07`/`t14`) and runs it under qemu-user
+  (`cross-runtime` job); wide `__int128` libcalls are x86-64/AArch64/i386/
+  RISC-V64 (own software helpers on ARM32).
 
 ### Real-world build: FFmpeg 9.1
 
@@ -241,7 +253,7 @@ WAV/PCM path was exercised at runtime (`pcm_s16le`, `anull`, `null` and `wav`).
 ### musl / GNU-free
 
 The compiler binary is Rust and does not require a GNU C compiler. Its output
-is standard System V / AAPCS assembly: the freestanding test links it with
+is standard System V / AAPCS32 / LP64D assembly: the freestanding test links it with
 plain `as`+`ld`, or with clang's integrated assembler + `ld.lld`, and runs
 without any libc. For hosted programs it still needs a C library and an
 assembler/linker. musl was not installed and could not be downloaded in this

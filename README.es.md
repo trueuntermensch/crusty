@@ -2,10 +2,10 @@
 
 # crusty — un compilador de C pequeño en Rust
 
-`crusty` es un compilador de un subconjunto de C99 escrito en Rust (~10k líneas
-con tres backends), con soporte parcial de C11/C17/C23 y un preprocesador
+`crusty` es un compilador de un subconjunto de C99 escrito en Rust (~16k líneas
+con cinco backends), con soporte parcial de C11/C17/C23 y un preprocesador
 token-stream completo. Emite
-ensamblador GNU para **x86-64**, **AArch64** y **ARM32**, y delega el
+ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386** y **RISC-V64**, y delega el
 ensamblado/enlazado a la cadena de herramientas del sistema, lo que mantiene
 al compilador pequeño y portable entre Linux/BSD.
 
@@ -25,28 +25,30 @@ crusty hello.c -S                  # solo emitir ensamblador (hello.out.s)
 crusty hello.c --keep-asm          # conservar el .s junto al ejecutable
 crusty hello.c --parse-only        # solo front-end (comprobación de sintaxis)
 crusty hello.c --linker=clang      # elegir el driver ensamblador/enlazador
-crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm
+crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64
 ```
 
 La compilación cruzada usa el driver habitual del destino
-(`aarch64-linux-gnu-gcc`, `arm-linux-gnueabihf-gcc`) o cualquier `--linker`
+(`aarch64-linux-gnu-gcc`, `arm-linux-gnueabihf-gcc`, `riscv64-linux-gnu-gcc`;
+en i386, `gcc -m32`) o cualquier `--linker`
 que entienda el ensamblador emitido. `--target=arm` sigue AAPCS32 con `long`
-de 32 bits. Prueba rápida: `./quicktest.sh`.
+de 32 bits; i386 es ILP32 con argumentos por pila (cdecl) y FP x87; RISC-V64
+sigue LP64D. Prueba rápida: `./quicktest.sh`.
 
 ## Arquitectura
 
 | Etapa | Archivo | Notas |
 |-------|---------|-------|
-| Preprocesador | `src/cpp.rs` | macros, condicionales e includes por líneas |
+| Preprocesador | `src/cpp.rs` | macros token-stream, condicionales e includes |
 | Léxico | `src/lexer.rs` | tokenizador, escapes y concatenación de strings |
 | Parser | `src/parser.rs` | descenso recursivo, tabla de símbolos, layout de struct |
 | AST | `src/ast.rs` | tipos, expresiones, sentencias, tamaños/alineación |
 | Codegen | `src/codegen.rs` | recorrido de AST independiente del destino |
-| Backends | `src/backend/{x86_64,aarch64,arm}.rs` | selección de instrucciones, ABI, peepholes |
+| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | selección de instrucciones, ABI, peepholes |
 | Driver | `src/main.rs` | CLI, invoca ensamblador/enlazador |
 
-Modelo de valores: el resultado queda en el acumulador (`%rax`, `x0`, o
-`r0:r1`); `acc = derecha`, `segundo = izquierda`. Los temporales viven en la
+Modelo de valores: el resultado queda en el acumulador (`%rax`/`eax`, `x0`,
+`r0:r1` o `a0`); `acc = derecha`, `segundo = izquierda`. Los temporales viven en la
 pila. Backend x86-64: mini asignador de registros (`r12`–`r15` para enteros,
 `xmm8`–`xmm11` para `double`, solo en funciones con bucles, excluye `&x` y
 FP32) + pase peephole (fusión comparación+salto, `push`/`pop`, `incq`,
@@ -60,8 +62,8 @@ completa ni inlining.
   naturales, acceso `.`/`->`, typedefs, punteros a función
 - globales y locales con inicializadores escalares, agregados (`{...}`),
   designados (`.x=`, `[i]=`) y de string, `char a[] = "s"`, prototipos,
-  definiciones, llamadas y definiciones variádicas
-  (`va_start`/`va_arg`/`va_end`/`va_copy`), locales `static`
+  definiciones, llamadas variádicas (todos los destinos) y definiciones
+  variádicas (`va_start`/`va_arg`/`va_end`/`va_copy` en x86-64/i386; ver Limitaciones), locales `static`
 - arrays de punteros a función y declaradores abstractos
   (`void (**)(void)` en casts), atributos GNU entre el tipo y el declarador
 - builtins GNU: `__builtin_offsetof`, `__builtin_expect`,
@@ -78,7 +80,8 @@ completa ni inlining.
   caben en los registros restantes, la estructura entera va a la pila;
   a partir de ahí, memoria; retorno >8 bytes mediante sret)
 - llamadas directas a libc (declarar a mano, p. ej. `int printf(const char*, ...);`)
-- `-shared`/`-fPIC` en x86-64 (direccionamiento de globales vía GOT);
+- `-shared`/`-fPIC` en x86-64 (direccionamiento de globales vía GOT; rechazado
+  en ARM32/i386/RISC-V64);
   `-M`/`-MM` listan todas las cabeceras incluidas, `-MD`/`-MMD` las escriben
   en el `.d`, y se respetan `-MF`/`-MT`
 
@@ -100,7 +103,7 @@ función con recursión por hide-set, prescan de argumentos y adyacencia en
 `#include` (comillas/ángulos/calculado) con `-I` y directorios del sistema;
 `#if`/`#elif` con expresiones constantes enteras completas y `defined`;
 `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`, `#else`, `#endif`; `#error`,
-`#warning`, `#line`, `#pragma`/`_Pragma`; `#embed` (`__has_embed`);
+`#warning`, `#line`, `#pragma`/`_Pragma`; `#embed` con parámetros `prefix`/`suffix`/`limit`/`if` (`__has_embed`);
 `__has_include`, `__has_attribute`, `__has_c_attribute`, `__has_builtin`,
 `__has_extension`, `__has_feature`, `__has_warning`; `__COUNTER__`.
 
@@ -109,33 +112,48 @@ Predefinidos: `__STDC__`, `__STDC_VERSION__` (202311L), `__STDC_HOSTED__`,
 (`__SIZE_TYPE__`, `__PTRDIFF_TYPE__`, `__INT64_TYPE__`, …), macros de tamaño y
 endianness, y `__linux__`/`__unix__`/`__ELF__` más el macro de arquitectura.
 
-Falta: parámetros `prefix`/`suffix`/`limit` de `#embed`.
-
 ### No implementado / parcial
 
-- `_BitInt(N)` con N <= 64 está implementado (guardado en el entero más
+- bibliotecas PIC/shared en ARM32, i386 y RISC-V64 (relocalizaciones absolutas;
+  esos ejecutables se enlazan con `-no-pie`)
+- `_BitInt(N)` con N <= 128 está implementado (guardado en el entero más
   pequeño, truncado y extensión de signo a N bits al asignar, operar,
-  convertir, cargar y en `++`/`--`); con N > 64 se reduce a 64
+  convertir, cargar y en `++`/`--`); N > 128 se rechaza. La aritmética
+  `__int128` se baja a rutinas libgcc (`__multi3`, `__divti3`, ...) en x86-64,
+  AArch64, i386 y RISC-V64; en ARM32 el backend emite sus propias rutinas
+  software (libgcc armhf no trae rutinas TI). Devolver `__int128` por valor no
+  está soportado en i386/RISC-V64; los atómicos escalares no están soportados
+  en i386
 - `long double`: aritmética x87 real de 80 bits en x86-64 (datos `.tfloat`,
-  temporales x87, paso por memoria según SysV); en AArch64/ARM32 es
-  `Type::F80` (`sizeof`=16/align=16) con aritmética en `double`
-- semántica real de `_Atomic`/`_Thread_local`; la aritmética `float` se hace en
-  `double` y se redondea al guardar
-- `_Alignas(N)` se aplica a locales, globales y campos de struct; `_Alignas(64)`
-  en pila se alinea de verdad en x86-64 (limitado en AArch64/ARM32);
-  `_Alignas` a nivel de `struct` no se respeta
+  temporales x87, paso por memoria según SysV); en AArch64/ARM32/i386/RISC-V64
+  es `Type::F80` (`sizeof`=16/align=16) con aritmética en `double`
+- `_Atomic`: operaciones escalares vía builtins `__atomic_*` (por eso funciona
+  `<stdatomic.h>`; en i386, sin atómicos escalares). `_Thread_local`/`__thread`:
+  modelo TLS real (initial-exec en x86-64, global-dynamic en AArch64/ARM32; sin
+  soporte en i386/RISC-V64); la aritmética `float` se hace en `double` y se
+  redondea al guardar
+- `_Alignas(N)` se aplica a locales, globales, campos de struct y tipos struct
+  (`struct _Alignas(N) S { ... }`); las direcciones de los objetos se alinean en
+  el punto de acceso. `_Alignas(64)` en pila se alinea de verdad en x86-64
+  (limitado en los demás destinos)
 - bitfields: empaquetados con layout autoconsistente; los signed se
   extienden con signo; los inicializadores con llaves y designados empaquetan
   los bits correctamente
 - las definiciones de funciones variádicas usan el `va_list` estándar de
-  SysV x86-64 (estado de 24 bytes, register save area de 176 bytes); en
-  AArch64/ARM32 se emite pero no se ha validado en ejecución
+  SysV x86-64 (estado de 24 bytes, register save area de 176 bytes) y el
+  `va_list` de i386 (puntero a los argumentos en pila); `va_start`/`va_arg`
+  dentro de tus propias funciones variádicas aún no está implementado en
+  AArch64/ARM32/RISC-V64 (llamar a funciones variádicas de biblioteca como
+  `printf` funciona en los cinco destinos). En RISC-V64 los argumentos FP
+  variádicos se pasan por posición gp (bits en registros `a`/pila), como exige
+  LP64D; los parámetros FP fijos usan registros `fa`
 - C++ completo: solo hay una capa sintáctica (`class` → `struct`, especificadores
   de acceso ignorados, nombre de clase usable como tipo); sin referencias,
   `::`, namespaces, overloading, templates, `this`, `new`/`delete`, `std::`,
   excepciones ni name mangling
-- En ARM32 `long` es de 32 bits; los argumentos variádicos de coma flotante
-  usan el ABI de pares de registros core.
+- En ARM32 e i386 `long` es de 32 bits (ILP32; RISC-V64 es LP64D); en ARM32
+  los argumentos variádicos de coma flotante usan el ABI de pares de registros
+  core.
 
 ## Benchmarks
 
@@ -146,7 +164,7 @@ binutils 2.47, Rust 1.100.0. `tests/bench_big.c` tiene 300 funciones / 333 líne
 
 | Entrada | crusty | gcc -O0 | gcc -O2 | clang -O0 |
 |---------|-----|---------|---------|-----------|
-| `bench_big.c` (300 funciones) | **32 ms** | 123 ms | 635 ms | 56 ms |
+| `bench_big.c` (300 funciones) | **14 ms** | 123 ms | 635 ms | 56 ms |
 | bucle entero (`quicktest.sh`) | **13 ms** | 24 ms | 30 ms | 34 ms |
 
 ### Runtime (mejor de 3)
@@ -165,24 +183,27 @@ modelo de acumulador y no hay optimización FP nativa.
 
 | Build | Tamaño |
 |-------|--------|
-| binario del compilador (release) | ~1.5 MB |
-| binario de `bench_big.c` | ~60 KB |
+| binario del compilador (release) | ~2.0 MB |
+| binario de `bench_big.c` | ~64 KB |
 
 ## Pruebas de corrección
 
-`tests/run_tests.sh` ejecuta 77 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 81 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
-matriz, capa C++). También ejecuta 20 sondas de gaps conocidos (todas pasan ya),
-2 pruebas negativas, ensambla la salida para las tres arquitecturas y enlaza un
+matriz, inicializadores, bitfields, `goto`, VLA, `long double`, TLS, asm
+inline, `__int128`/`_BitInt(<=128)`, capa C++). También ejecuta pruebas
+negativas (el código inválido debe ser rechazado), ensambla la salida para
+x86-64/AArch64/ARM32 y enlaza un
 programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
 
-- x86-64: 77/77 regresiones pasan y coinciden con `gcc`/`g++`.
+- x86-64: 81/81 regresiones pasan y coinciden con `gcc`/`g++`.
 - Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
   double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 y ARM32: los 77 tests compilan y `clang --target=...` acepta el
-  ensamblador; no se pudo ejecutar en este entorno (sin qemu-user ni sysroot
-  cruzado instalado).
+- AArch64, ARM32, i386 y RISC-V64: el CI compila y enlaza el subconjunto
+  portable (`t01`/`t02`/`t03`/`t07`/`t14`) y lo ejecuta bajo qemu-user (job
+  `cross-runtime`); las libcalls anchas de `__int128` son
+  x86-64/AArch64/i386/RISC-V64 (rutinas software propias en ARM32).
 
 Las sondas cubren inicializadores, bitfields, `goto`, VLA, locales `static`,
 `long double`, `#embed`, `_BitInt`, literales compuestos, inicializadores
