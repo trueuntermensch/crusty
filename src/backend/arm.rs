@@ -593,6 +593,71 @@ impl Arm {
         self.e("bx lr");
     }
 
+    // .Lcrc_d2u32: d0 in [0,2^32) -> r0 = (u32)d0 (truncated).
+    // .Lcrc_d2u64: d0 in [0,2^64) -> r0 = lo32, r1 = hi32.
+    // Built on vcvt.s32.f64 only: 64-bit vcvt and __aeabi_d2l/d2ul are
+    // unavailable on armv7+vfpv3-d16 / armhf libgcc.
+    fn emit_d2u64_helpers(&mut self) {
+        self.e(".Lcrc_d2u32:");
+        self.e("movw r12, #0");
+        self.e("movw r1, #0");
+        self.e("movt r1, #16864");
+        self.e("vmov d1, r12, r1");
+        self.e("vcmp.f64 d0, d1");
+        self.e("vmrs apsr_nzcv, fpscr");
+        self.e("blt .Lcrc_d2u32s");
+        self.e("vsub.f64 d0, d0, d1");
+        self.e("vcvt.s32.f64 s0, d0");
+        self.e("vmov r0, s0");
+        self.e("movw r12, #0");
+        self.e("movt r12, #32768");
+        self.e("orr r0, r0, r12");
+        self.e("bx lr");
+        self.e(".Lcrc_d2u32s:");
+        self.e("vcvt.s32.f64 s0, d0");
+        self.e("vmov r0, s0");
+        self.e("bx lr");
+        self.e(".Lcrc_d2u64:");
+        self.e("push {r4, r5, r6, r7, lr}");
+        self.e("vmov r4, r5, d0");
+        self.e("movw r6, #0");
+        self.e("movw r7, #0");
+        self.e("movt r7, #15856");
+        self.e("vmov d1, r6, r7");
+        self.e("vmul.f64 d0, d0, d1");
+        self.e("bl .Lcrc_d2u32");
+        self.e("mov r7, r0");
+        self.e("mov r6, r7");
+        self.e("movw r12, #0");
+        self.e("movt r12, #32768");
+        self.e("tst r6, r12");
+        self.e("beq .Lcrc_d2u64s");
+        self.e("bic r6, r6, r12");
+        self.e("vmov s0, r6");
+        self.e("vcvt.f64.s32 d0, s0");
+        self.e("movw r12, #0");
+        self.e("movw r6, #0");
+        self.e("movt r6, #16864");
+        self.e("vmov d1, r12, r6");
+        self.e("vadd.f64 d0, d0, d1");
+        self.e("b .Lcrc_d2u64d");
+        self.e(".Lcrc_d2u64s:");
+        self.e("vmov s0, r6");
+        self.e("vcvt.f64.s32 d0, s0");
+        self.e(".Lcrc_d2u64d:");
+        self.e("movw r12, #0");
+        self.e("movw r6, #0");
+        self.e("movt r6, #17392");
+        self.e("vmov d1, r12, r6");
+        self.e("vmul.f64 d0, d0, d1");
+        self.e("vmov d1, r4, r5");
+        self.e("vsub.f64 d0, d1, d0");
+        self.e("bl .Lcrc_d2u32");
+        self.e("mov r1, r7");
+        self.e("pop {r4, r5, r6, r7, lr}");
+        self.e("bx lr");
+    }
+
     fn emit_i128_from_double(&mut self, label: &str, signed: bool) {
         let l = |s: &str| format!("{}_{}", label, s);
         self.e(format!("{}:", label));
@@ -634,7 +699,7 @@ impl Arm {
         self.e("vmov r10, r11, d0");
         self.e("vmov r6, r7, d1");
         self.e("vmov d0, r6, r7");
-        self.e(format!("bl {}", if signed { "__aeabi_d2l" } else { "__aeabi_d2ul" }));
+        self.e("bl .Lcrc_d2u64");
         self.e("mov r8, r0");
         self.e("mov r9, r1");
         // hi_double = (double)hi_u into d2; A restored into d0 afterwards.
@@ -653,7 +718,7 @@ impl Arm {
         // lo_u = (u64)rem (d2) via AEABI (rem moved into d0 via GP scratch).
         self.e("vmov r10, r11, d2");
         self.e("vmov d0, r10, r11");
-        self.e("bl __aeabi_d2ul");
+        self.e("bl .Lcrc_d2u64");
         self.e("mov r2, r8");
         self.e("mov r3, r9");
         if signed {
@@ -738,6 +803,7 @@ impl Arm {
     }
 
     fn append_i128_helpers(&mut self) {
+        self.emit_d2u64_helpers();
         self.emit_i128_mul();
         self.emit_i128_div(".Lcrc_udiv128", false, false);
         self.emit_i128_div(".Lcrc_umod128", false, true);
