@@ -532,10 +532,10 @@ impl Arm {
         self.e(format!("beq {}", l("c1")));
         self.e("cmp r5, #2");
         self.e(format!("beq {}", l("c2")));
+        self.e("cmp r5, #3");
+        self.e(format!("beq {}", l("c3")));
         for ws in 0..4usize {
-            if ws < 3 {
-                self.e(format!("{}:", l(&format!("c{}", ws))));
-            }
+            self.e(format!("{}:", l(&format!("c{}", ws))));
             for k in 0..4usize {
                 let dst = format!("r{}", k);
                 match kind {
@@ -577,9 +577,7 @@ impl Arm {
                     }
                 }
             }
-            if ws < 3 {
-                self.e(format!("b {}", l("done")));
-            }
+            self.e(format!("b {}", l("done")));
         }
         self.e(format!("b {}", l("done")));
         self.e(format!("{}:", l("big")));
