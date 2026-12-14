@@ -1037,7 +1037,7 @@ impl Cpp {
         put("__ELF__", "1");
         match arch {
             1 => { put("__aarch64__", "1"); put("__ARM_64BIT_STATE", "1"); put("__ARM_ARCH", "8"); }
-            2 => { put("__arm__", "1"); put("__ARM_ARCH", "7"); put("__ARM_EABI__", "1"); put("__ILP32__", "1"); }
+            2 => { put("__arm__", "1"); put("__ARM_ARCH", "7"); put("__ARM_EABI__", "1"); put("__ILP32__", "1"); put("__ARM_PCS_VFP", "1"); put("__ARM_PCS", "1"); }
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);
