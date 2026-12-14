@@ -993,6 +993,7 @@ impl Parser {
             Expr::Cast(_, inner) => self.const_eval(inner),
             Expr::Sizeof { ty, e } => {
                 if let Some(t) = ty { Some(type_size(&self.resolve_ty(t)) as i64) }
+                else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i64) }
                 else if let Some(inner) = e { Some(type_size(&self.resolve_ty(&self.expr_type(inner))) as i64) }
                 else { None }
             }

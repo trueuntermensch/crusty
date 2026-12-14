@@ -173,17 +173,17 @@ the accumulator model and there is no FP-native optimization.
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 34 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 43 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer). It also runs 20 known-gap probes (all now pass), 2 negative
 tests, assembles the output for all three targets, and links a freestanding
 program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 
-- x86-64: 34/34 regression tests pass and match `gcc`/`g++` reference output.
+- x86-64: 43/43 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
   double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 and ARM32: all 34 tests compile and their assembly is accepted by
+- AArch64 and ARM32: all 43 tests compile and their assembly is accepted by
   `clang --target=...`; runtime execution was not possible in this environment
   (no qemu-user or cross sysroot installed).
 

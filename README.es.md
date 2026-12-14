@@ -170,17 +170,17 @@ modelo de acumulador y no hay optimización FP nativa.
 
 ## Pruebas de corrección
 
-`tests/run_tests.sh` ejecuta 34 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 43 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
 matriz, capa C++). También ejecuta 20 sondas de gaps conocidos (todas pasan ya),
 2 pruebas negativas, ensambla la salida para las tres arquitecturas y enlaza un
 programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
 
-- x86-64: 34/34 regresiones pasan y coinciden con `gcc`/`g++`.
+- x86-64: 43/43 regresiones pasan y coinciden con `gcc`/`g++`.
 - Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
   double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 y ARM32: los 34 tests compilan y `clang --target=...` acepta el
+- AArch64 y ARM32: los 43 tests compilan y `clang --target=...` acepta el
   ensamblador; no se pudo ejecutar en este entorno (sin qemu-user ni sysroot
   cruzado instalado).
 

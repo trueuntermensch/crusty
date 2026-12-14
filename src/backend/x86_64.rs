@@ -206,7 +206,12 @@ impl X86_64 {
                             if src[j] == format!("movq {}, %xmm0", reg) {
                                 break;
                             }
-                            if src[j].contains("%xmm0") || src[j].contains(reg) || src[j].starts_with("call") {
+                            // A label may be the target of a jump that skips
+                            // `movq %xmm0, reg`, so the pair is only
+                            // equivalent on the fallthrough path.
+                            if src[j].contains("%xmm0") || src[j].contains(reg)
+                                || src[j].starts_with("call") || src[j].ends_with(':')
+                            {
                                 ok = false;
                                 break;
                             }
@@ -507,7 +512,7 @@ impl Backend for X86_64 {
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
         let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
         let p = plan(&args);
-        for (k, (slot, _)) in params.iter().enumerate() {
+        for (k, (slot, ty)) in params.iter().enumerate() {
             if let Some(r) = p.int[k] {
                 self.e(format!("movq %{}, %rax", REGS[r]));
             } else if let Some(si) = p.sse[k] {
@@ -515,7 +520,15 @@ impl Backend for X86_64 {
             } else if let Some(st) = p.stack[k] {
                 self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
             }
-            self.e(format!("movq %rax, -{}(%rbp)", slot));
+            if matches!(ty.ty, Type::F32) {
+                // Incoming value is double-typed internally; store a real
+                // 32-bit float into the parameter slot.
+                self.e("movq %rax, %xmm1");
+                self.e("cvtsd2ss %xmm1, %xmm1");
+                self.e(format!("movss %xmm1, -{}(%rbp)", slot));
+            } else {
+                self.e(format!("movq %rax, -{}(%rbp)", slot));
+            }
         }
     }
 
@@ -658,6 +671,13 @@ impl Backend for X86_64 {
             Type::U16 => self.e("movzwq (%rax), %rax"),
             Type::I8 => self.e("movsbq (%rax), %rax"),
             Type::U8 => self.e("movzbq (%rax), %rax"),
+            Type::F32 => {
+                // `float` objects are 4 bytes in memory; the internal value
+                // representation is a rounded double.
+                self.e("movss (%rax), %xmm1");
+                self.e("cvtss2sd %xmm1, %xmm1");
+                self.e("movq %xmm1, %rax");
+            }
             Type::BitInt(..) => {
                 let st = crate::ast::bitint_storage(ty);
                 self.load_ind(&st);
@@ -695,7 +715,12 @@ impl Backend for X86_64 {
     }
     fn store_ind(&mut self, ty: &Type) {
         match ty {
-            Type::I32 | Type::U32 | Type::F32 => self.e("movl %ecx, (%rax)"),
+            Type::I32 | Type::U32 => self.e("movl %ecx, (%rax)"),
+            Type::F32 => {
+                self.e("movq %rcx, %xmm1");
+                self.e("cvtsd2ss %xmm1, %xmm1");
+                self.e("movss %xmm1, (%rax)");
+            }
             Type::I16 | Type::U16 => self.e("movw %cx, (%rax)"),
             Type::I8 | Type::U8 => self.e("movb %cl, (%rax)"),
             Type::BitInt(..) => {
@@ -831,15 +856,10 @@ impl Backend for X86_64 {
     }
 
     fn neg(&mut self, ty: &Type) {
-        if is_sse(ty) {
+        if is_double_ty(ty) {
             self.e("movq %rax, %xmm0");
             self.e("mulsd .LCneg(%rip), %xmm0");
             self.e("movq %xmm0, %rax");
-        } else if matches!(ty, Type::F32) {
-            self.e("movd %eax, %xmm0");
-            self.e("xorps %xmm1, %xmm1");
-            self.e("subss %xmm0, %xmm1");
-            self.e("movd %xmm1, %eax");
         } else {
             self.e("negq %rax");
         }
@@ -1094,7 +1114,9 @@ impl Backend for X86_64 {
         if is_sse(ret) {
             self.e("movq %xmm0, %rax");
         } else if matches!(ret, Type::F32) {
-            self.e("movd %xmm0, %eax");
+            // SysV returns `float` as a 32-bit value in %xmm0.
+            self.e("cvtss2sd %xmm0, %xmm0");
+            self.e("movq %xmm0, %rax");
         }
     }
 
@@ -1102,7 +1124,8 @@ impl Backend for X86_64 {
         if is_sse(ret) {
             self.e("movq %rax, %xmm0");
         } else if matches!(ret, Type::F32) {
-            self.e("movd %eax, %xmm0");
+            self.e("movq %rax, %xmm0");
+            self.e("cvtsd2ss %xmm0, %xmm0");
         }
         if self.nregs > 0 {
             self.e(format!("leaq -{}(%rbp), %rsp", self.frame + 32));

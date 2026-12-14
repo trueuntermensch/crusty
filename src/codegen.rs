@@ -143,8 +143,7 @@ impl<'a> CodeGen<'a> {
         // Scalar `float`: stored as a rounded double in an 8-byte cell.
         if matches!(ty, Type::F32) {
             let v = self.float_const(init).unwrap_or(0.0);
-            let rounded = (v as f32) as f64;
-            self.data_lines.push(format!("{}: .quad {}", name, rounded.to_bits()));
+            self.data_lines.push(format!("{}: .long {}", name, (v as f32).to_bits()));
             return;
         }
         // `char s[] = "..."` / `char s[N] = "..."`: emit the bytes directly.
@@ -387,7 +386,24 @@ impl<'a> CodeGen<'a> {
             Expr::UInt(v) => Some(*v as f64),
             Expr::Cast(_, inner) => self.float_const(inner),
             Expr::UnaryOp(UnOp::Neg, inner) => self.float_const(inner).map(|v| -v),
-            _ => None,
+            Expr::UnaryOp(UnOp::Plus, inner) => self.float_const(inner),
+            Expr::BinOp(op, a, b) => {
+                // Integer arithmetic keeps C semantics (truncating division),
+                // floating point is evaluated as f64.
+                if !is_double_ty(&self.parser.expr_type(val)) {
+                    return self.parser.const_eval(val).map(|v| v as f64);
+                }
+                let x = self.float_const(a)?;
+                let y = self.float_const(b)?;
+                match op {
+                    BinOp::Add => Some(x + y),
+                    BinOp::Sub => Some(x - y),
+                    BinOp::Mul => Some(x * y),
+                    BinOp::Div => Some(x / y),
+                    _ => None,
+                }
+            }
+            _ => self.parser.const_eval(val).map(|v| v as f64),
         }
     }
 
@@ -486,8 +502,17 @@ impl<'a> CodeGen<'a> {
                     let mut j = 0;
                     self.lower_init(&sty, base_off + off, inner, &mut j, out);
                 }
-                _ if is_aggregate(&sty) => {
+                _ if is_aggregate(&sty)
+                    && !is_aggregate(&self.parser.expr_type(&ent.value)) =>
+                {
+                    // Braces omitted: the following entries initialize this
+                    // subobject's members.
                     self.lower_init(&sty, base_off + off, entries, idx, out);
+                }
+                _ if is_aggregate(&sty) => {
+                    // A whole aggregate value (already braced or an lvalue).
+                    out.push((base_off + off, sty.clone(), ent.value.clone(), bit));
+                    *idx += 1;
                 }
                 _ => {
                     out.push((base_off + off, sty.clone(), ent.value.clone(), bit));
@@ -512,9 +537,16 @@ impl<'a> CodeGen<'a> {
                 self.lower_init(ty, off, inner, &mut j, out);
             }
             _ if bit.is_none() && is_aggregate(ty) => {
-                let e = InitEntry { designator: vec![], value: value.clone() };
-                let mut j = 0;
-                self.lower_init(ty, off, &[e], &mut j, out);
+                if matches!(value, Expr::Str(_)) {
+                    // A string literal initializing a char array subobject is
+                    // expanded to per-byte stores by lower_init.
+                    let e = InitEntry { designator: vec![], value: value.clone() };
+                    let mut j = 0;
+                    self.lower_init(ty, off, &[e], &mut j, out);
+                } else {
+                    // Any other aggregate value is copied as a whole.
+                    out.push((off, ty.clone(), value.clone(), None));
+                }
             }
             _ => out.push((off, ty.clone(), value.clone(), bit)),
         }
@@ -545,6 +577,25 @@ impl<'a> CodeGen<'a> {
 
     fn store_local_at(&mut self, slot: usize, off: usize, ty: &Type, val: &Expr) {
         let vty = self.parser.expr_type(val);
+        // A whole aggregate subobject initialized from an lvalue or a compound
+        // literal must be copied, not truncated to its first member.
+        if is_aggregate(ty) {
+            let by_addr = matches!(
+                val,
+                Expr::Ident(_) | Expr::Index(..) | Expr::Field(..) | Expr::PtrField(..)
+                    | Expr::UnaryOp(UnOp::Deref, _) | Expr::Str(_)
+                    | Expr::CompoundLit { .. }
+            ) || (type_size(ty) > 8 && matches!(val, Expr::Call { .. }));
+            if by_addr {
+                self.eval_lvalue(val);
+                self.b.push();
+                self.b.local_addr(slot);
+                self.b.add_const(off);
+                self.b.pop_second();
+                self.b.copy_ind(ty);
+                return;
+            }
+        }
         if self.is_f80(ty) {
             self.eval(val);
             self.cast_conv(&vty, ty);
@@ -1021,6 +1072,22 @@ impl<'a> CodeGen<'a> {
             self.sp_off += 16;
             return;
         }
+        if matches!(vty, Type::F32) {
+            // `float` occupies four bytes in memory and is widened on load.
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => self.b.global_addr(&name),
+            }
+            self.b.load_ind(&vty);
+            return;
+        }
         if let Some(r) = self.freg_of.get(sym).copied().flatten() {
             self.b.freg_load(r);
             return;
@@ -1082,6 +1149,21 @@ impl<'a> CodeGen<'a> {
         }
         if matches!(ty, Type::F32) {
             self.b.f32_round();
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            self.push();
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => self.b.global_addr(&name),
+            }
+            self.pop_second();
+            self.b.store_ind(&ty);
+            return;
         }
         if matches!(ty, Type::Bool) {
             if self.is_f80(from) || is_double_ty(from) {
@@ -1445,19 +1527,37 @@ impl<'a> CodeGen<'a> {
                 self.cast_conv(&from, ty);
             }
             Expr::Cond(c, a, b) => {
+                // The result type is the usual arithmetic conversion of both
+                // arms; convert each arm, otherwise e.g. `c ? 1.0 : -1` keeps
+                // the raw integer bits in a double slot.
+                let res = self.parser.expr_type(e);
+                let scalar = !matches!(res, Type::Struct { .. } | Type::Array(..)
+                    | Type::Func { .. } | Type::Void);
                 let els = self.new_label("else");
                 let end = self.new_label("condend");
                 self.eval_cond(c);
                 self.b.jump_if_zero(&els);
                 self.eval(a);
+                if scalar {
+                    let at = self.parser.expr_type(a);
+                    self.cast_conv(&at, &res);
+                }
                 self.b.jmp(&end);
                 self.b.label(&els);
                 self.eval(b);
+                if scalar {
+                    let bt = self.parser.expr_type(b);
+                    self.cast_conv(&bt, &res);
+                }
                 self.b.label(&end);
             }
             Expr::Sizeof { ty, e } => {
                 let sz = if let Some(ty) = ty {
                     type_size(&self.parser.resolve_ty(ty))
+                } else if let Some(Expr::Str(s)) = e.as_deref() {
+                    // `sizeof "literal"` is the length including the NUL;
+                    // the Str expression itself carries no length.
+                    s.len() + 1
                 } else if let Some(e) = e {
                     type_size(&self.parser.resolve_ty(&self.parser.expr_type(e)))
                 } else {
@@ -1654,6 +1754,9 @@ impl<'a> CodeGen<'a> {
                     }
                     if !want {
                         self.truncate_bitint(&res);
+                    } else if matches!(res, Type::F32) {
+                        // Keep single-precision arithmetic at single precision.
+                        self.b.f32_round();
                     }
                 }
             }

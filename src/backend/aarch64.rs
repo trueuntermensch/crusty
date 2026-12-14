@@ -189,7 +189,7 @@ impl Backend for Aarch64 {
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
         let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
         let p = plan(&args);
-        for (k, (slot, _)) in params.iter().enumerate() {
+        for (k, (slot, ty)) in params.iter().enumerate() {
             let off = 16 + slot;
             if let Some(r) = p.int[k] {
                 self.off_reg("x9", off);
@@ -201,6 +201,14 @@ impl Backend for Aarch64 {
                 self.e(format!("ldr x0, [x29, #{}]", 16 + 8 * st));
                 self.off_reg("x9", off);
                 self.e("str x0, [x9]");
+            }
+            if matches!(ty.ty, Type::F32) {
+                // Parameter slot holds a real 32-bit float.
+                self.off_reg("x9", off);
+                self.e("ldr x0, [x9]");
+                self.e("fmov d0, x0");
+                self.e("fcvt s0, d0");
+                self.e("str s0, [x9]");
             }
         }
     }
@@ -274,6 +282,12 @@ impl Backend for Aarch64 {
             Type::U16 => self.e("ldrh w0, [x0]"),
             Type::I32 => self.e("ldrsw x0, [x0]"),
             Type::U32 => self.e("ldr w0, [x0]"),
+            Type::F32 => {
+                // Four-byte `float` object in memory, rounded double in x0.
+                self.e("ldr s0, [x0]");
+                self.e("fcvt d0, s0");
+                self.e("fmov x0, d0");
+            }
             Type::BitInt(..) => {
                 let st = crate::ast::bitint_storage(ty);
                 self.load_ind(&st);
@@ -313,7 +327,12 @@ impl Backend for Aarch64 {
         match ty {
             Type::I8 | Type::U8 => self.e("strb w1, [x0]"),
             Type::I16 | Type::U16 => self.e("strh w1, [x0]"),
-            Type::I32 | Type::U32 | Type::F32 => self.e("str w1, [x0]"),
+            Type::I32 | Type::U32 => self.e("str w1, [x0]"),
+            Type::F32 => {
+                self.e("fmov d0, x1");
+                self.e("fcvt s0, d0");
+                self.e("str s0, [x0]");
+            }
             Type::BitInt(..) => {
                 let st = crate::ast::bitint_storage(ty);
                 self.store_ind(&st);
@@ -388,14 +407,10 @@ impl Backend for Aarch64 {
     }
 
     fn neg(&mut self, ty: &Type) {
-        if is_sse(ty) {
+        if is_double_ty(ty) {
             self.e("fmov d0, x0");
             self.e("fneg d0, d0");
             self.e("fmov x0, d0");
-        } else if matches!(ty, Type::F32) {
-            self.e("fmov s0, w0");
-            self.e("fneg s0, s0");
-            self.e("fmov w0, s0");
         } else {
             self.e("neg x0, x0");
         }
@@ -574,7 +589,8 @@ impl Backend for Aarch64 {
         if is_sse(ret) {
             self.e("fmov x0, d0");
         } else if matches!(ret, Type::F32) {
-            self.e("fmov w0, s0");
+            self.e("fcvt d0, s0");
+            self.e("fmov x0, d0");
         }
     }
 
@@ -582,7 +598,8 @@ impl Backend for Aarch64 {
         if is_sse(ret) {
             self.e("fmov d0, x0");
         } else if matches!(ret, Type::F32) {
-            self.e("fmov s0, w0");
+            self.e("fmov d0, x0");
+            self.e("fcvt s0, d0");
         }
         self.e("mov sp, x29");
         self.e("ldp x29, x30, [sp], #16");
