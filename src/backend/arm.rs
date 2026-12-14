@@ -448,6 +448,12 @@ impl Backend for Arm {
     fn local_addr(&mut self, slot: usize) {
         self.sub_imm("r0", "r11", slot);
     }
+    fn local_addr_aligned(&mut self, slot: usize, n: usize) {
+        self.local_addr(slot);
+        if n > 1 {
+            self.e(format!("bic r0, r0, #{}", n - 1));
+        }
+    }
     fn global_addr(&mut self, name: &str) {
         self.addr_sym("r0", name);
     }
@@ -582,6 +588,48 @@ impl Backend for Arm {
         self.e(format!("movt r0, #:tls_gd_hi16:{}", name));
         self.e("add r0, pc, r0");
         self.e("bl __tls_get_addr");
+    }
+
+    fn i128_libcall(&mut self, name: &str, shift: bool) {
+        // AAPCS: first __int128 arg in r0-r3, second arg (16 bytes) on the
+        // stack at [sp]; shift count likewise on stack after the first arg.
+        // Result returns in r0-r3.
+        if shift {
+            // acc r0 = count, [sp] = addrA slot (consumed).
+            self.e("str r0, [sp, #-8]!"); // count as outgoing stack arg
+            self.e("ldr r12, [sp, #8]"); // addrA, now above the count slot
+            self.e("ldrd r0, r1, [r12]");
+            self.e("ldrd r2, r3, [r12, #8]");
+            self.e(format!("bl {}", name));
+            self.e("add sp, sp, #16"); // drop count slot + addrA slot
+        } else {
+            // acc r0 = addrB; B temp is at [sp] (the stack arg itself),
+            // addrA slot is below it at [sp, #16] (both consumed).
+            self.e("ldr r12, [sp, #16]");
+            self.e("ldrd r0, r1, [r12]");
+            self.e("ldrd r2, r3, [r12, #8]");
+            self.e(format!("bl {}", name));
+            self.e("add sp, sp, #24"); // drop B temp (16) + addrA slot (8)
+        }
+        self.e("strd r2, r3, [sp, #-8]!");
+        self.e("strd r0, r1, [sp, #-8]!");
+        self.e("mov r0, sp");
+    }
+
+    fn i128_from_double(&mut self, signed: bool) {
+        self.e("vmov d0, r0, r1");
+        self.e(format!("bl {}", if signed { "__fixtfdi" } else { "__fixunstfdi" }));
+        self.e("strd r2, r3, [sp, #-8]!");
+        self.e("strd r0, r1, [sp, #-8]!");
+        self.e("mov r0, sp");
+    }
+
+    fn i128_to_double(&mut self, signed: bool) {
+        self.e("mov r12, r0");
+        self.e("ldrd r0, r1, [r12]");
+        self.e("ldrd r2, r3, [r12, #8]");
+        self.e(format!("bl {}", if signed { "__floattidf" } else { "__floatuntidf" }));
+        self.e("vmov r0, r1, d0");
     }
 
     fn atomic_load(&mut self, ty: &Type) {

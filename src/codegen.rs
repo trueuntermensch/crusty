@@ -1109,7 +1109,8 @@ impl<'a> CodeGen<'a> {
         let fields = self.parser.resolve_struct(ty)?;
         let name = match ty { Type::Struct { name, .. } => name.clone(), _ => None };
         let is_union = matches!(ty, Type::Struct { is_union: true, .. });
-        let resolved = Type::Struct { name, fields: Some(fields), is_union };
+        let align = match ty { Type::Struct { align, .. } => *align, _ => None };
+        let resolved = Type::Struct { name, fields: Some(fields), is_union, align };
         crate::ast::chunk_float_ty(&resolved, k)
     }
 

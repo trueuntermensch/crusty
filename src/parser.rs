@@ -199,10 +199,15 @@ impl Parser {
     /// 8-byte incomplete type.
     pub fn resolve_ty(&self, ty: &Type) -> Type {
         match ty {
-            Type::Struct { name: Some(n), fields: None, .. } => {
+            Type::Struct { name: Some(n), fields: None, align: ref_align, .. } => {
                 match self.struct_lookup(n) {
-                    Some(Type::Struct { fields: Some(f), is_union, .. }) =>
-                        Type::Struct { name: Some(n.clone()), fields: Some(f), is_union },
+                    Some(Type::Struct { fields: Some(f), is_union, align, .. }) => {
+                        let merged = match (align, *ref_align) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                        Type::Struct { name: Some(n.clone()), fields: Some(f), is_union, align: merged }
+                    }
                     _ => ty.clone(),
                 }
             }
@@ -248,13 +253,16 @@ impl Parser {
     /// visible inside its own initializer, e.g. `T *p = alloc(sizeof(*p))`).
     fn place_local(&mut self, sym: SymId, ty: Type, align: Option<usize>) {
         let nat = align_up(type_size(&ty), 8).max(8);
-        let a = align.unwrap_or(8).max(8);
+        // Effective alignment: explicit _Alignas, at least 8, and at least
+        // the type's natural alignment (covers struct-level _Alignas types).
+        let a = align.unwrap_or(8).max(8).max(type_align(&ty));
+        let sym_align = if align.is_some() || a > 8 { Some(a) } else { None };
         self.frame_size = align_up(self.frame_size, a);
         self.frame_size += align_up(nat, a);
-        if align.is_some() { self.frame_size += a; } // room to align down
+        if sym_align.is_some() { self.frame_size += a; } // room to align down
         self.syms[sym].ty = ty;
         self.syms[sym].slot = Some(self.frame_size);
-        self.syms[sym].align = align;
+        self.syms[sym].align = sym_align;
     }
 
     /// Location (`file:line:col`) of the current token, for diagnostics.
@@ -861,6 +869,31 @@ impl Parser {
         // GNU attributes may sit between keyword, tag and body:
         // `struct __attribute__((packed)) S { ... }`.
         self.skip_gnu_attrs()?;
+        // `_Alignas(N)` after the struct/union keyword applies to the type:
+        // `struct _Alignas(16) S { ... }` (extension; gcc/clang reject this
+        // placement in C). An `_Alignas` before `struct` applies to the
+        // declared object via pending_align (saved_align), not to the type,
+        // matching gcc: `_Alignas(16) struct S { ... } v;` aligns v only.
+        let mut struct_align: Option<usize> = None;
+        while matches!(self.cur(), Some(Tok::Ident(s)) if s == "_Alignas" || s == "alignas") {
+            let is_c11 = matches!(self.cur(), Some(Tok::Ident(s)) if s == "_Alignas");
+            if is_c11 { self.require_std(3, "_Alignas")?; }
+            self.advance();
+            self.expect_punct("(")?;
+            let save = self.pos;
+            let a = if let Ok(t) = self.parse_type_name() {
+                type_align(&t)
+            } else {
+                self.pos = save;
+                let e = self.parse_assign()?;
+                self.const_eval(&e).map(|v| v.max(0) as usize).unwrap_or(0)
+            };
+            self.expect_punct(")")?;
+            if a.is_power_of_two() && a > 0 {
+                struct_align = Some(struct_align.map_or(a, |x| x.max(a)));
+            }
+        }
+        let effective_align = struct_align;
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
             Some(self.expect_ident()?)
         } else { None };
@@ -902,7 +935,15 @@ impl Parser {
             fields = Some(fl);
         }
         if let (Some(n), Some(f)) = (&name, &fields) {
-            let ty = Type::Struct { name: Some(n.clone()), fields: Some(f.clone()), is_union };
+            // A forward declaration may already carry an _Alignas for this
+            // tag; the definition's alignment is the max of both.
+            let prior_align = self.struct_scopes.iter().rev().find_map(|m| m.get(n))
+                .and_then(|t| match t { Type::Struct { align, .. } => *align, _ => None });
+            let ty_align = match (effective_align, prior_align) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let ty = Type::Struct { name: Some(n.clone()), fields: Some(f.clone()), is_union, align: ty_align };
             self.define_struct(n, ty.clone());
             self.last_extern = saved_extern;
             self.last_static = saved_static;
@@ -922,12 +963,12 @@ impl Parser {
             self.last_extern = saved_extern;
             self.last_static = saved_static;
             self.pending_align = saved_align;
-            Ok(Type::Struct { name: name.clone(), fields, is_union })
+            Ok(Type::Struct { name: name.clone(), fields, is_union, align: effective_align })
         } else {
             self.last_extern = saved_extern;
             self.last_static = saved_static;
             self.pending_align = saved_align;
-            Ok(Type::Struct { name: name.clone(), fields, is_union })
+            Ok(Type::Struct { name: name.clone(), fields, is_union, align: effective_align })
         }
     }
 

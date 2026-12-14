@@ -228,6 +228,12 @@ impl Backend for Aarch64 {
     fn local_addr(&mut self, slot: usize) {
         self.off_reg("x0", 16 + slot);
     }
+    fn local_addr_aligned(&mut self, slot: usize, n: usize) {
+        self.local_addr(slot);
+        if n > 1 {
+            self.e(format!("bic x0, x0, #{}", n - 1));
+        }
+    }
     fn global_addr(&mut self, name: &str) {
         self.e(format!("adrp x0, {}", name));
         self.e(format!("add x0, x0, :lo12:{}", name));

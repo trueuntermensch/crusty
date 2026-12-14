@@ -19,7 +19,7 @@ pub enum Type {
     Ptr(TRef),
     Array(TRef, Option<usize>),
     Func { ret: TRef, params: Vec<TRef>, varargs: bool },
-    Struct { name: Option<String>, fields: Option<Vec<StructField>>, is_union: bool },
+    Struct { name: Option<String>, fields: Option<Vec<StructField>>, is_union: bool, align: Option<usize> },
     /// C23 `_BitInt(N)` (bits, signed). Stored in the smallest integer
     /// container; values are truncated to N bits on assignment and casts.
     BitInt(u16, bool),
@@ -227,7 +227,13 @@ pub fn type_size(ty: &Type) -> usize {
         // the tail padding point); sizeof(struct) uses this.
         Type::Array(e, None) => { let _ = e; 0 },
         Type::Func { .. } => 0,
-        Type::Struct { fields: Some(f), is_union, .. } => layout_struct(f, *is_union).0,
+        Type::Struct { fields: Some(f), is_union, align, .. } => {
+            let size = layout_struct(f, *is_union).0;
+            match align {
+                Some(a) if *a > 0 => align_up(size, *a),
+                _ => size,
+            }
+        }
         Type::Struct { .. } => 8,
     }
 }
@@ -252,7 +258,13 @@ pub fn type_align(ty: &Type) -> usize {
         Type::Atomic(e) => type_align(e),
         Type::Array(e, _) => type_align(e),
         Type::Func { .. } => 1,
-        Type::Struct { fields: Some(f), is_union, .. } => layout_struct(f, *is_union).1,
+        Type::Struct { fields: Some(f), is_union, align, .. } => {
+            let natural = layout_struct(f, *is_union).1;
+            match align {
+                Some(a) => natural.max(*a),
+                None => natural,
+            }
+        }
         Type::Struct { .. } => 8,
     }
 }
@@ -518,7 +530,7 @@ mod tests {
             field("x", Type::I32),
             field("d", Type::I8),
         ];
-        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false };
+        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None };
         assert_eq!(type_align(&ty), 4);
         assert_eq!(type_size(&ty), 12);
         let lay = compute_layout(&fields, false);
@@ -534,7 +546,7 @@ mod tests {
             field("n", Type::I32),
             field("buf", Type::Array(Rc::new(Type::I32), None)),
         ];
-        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false };
+        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None };
         assert_eq!(type_size(&ty), 4);
         let lay = compute_layout(&fields, false);
         assert_eq!(lay[1].byte_off, 4);
@@ -543,7 +555,7 @@ mod tests {
     #[test]
     fn union_size_is_largest_member() {
         let fields = vec![field("c", Type::Array(Rc::new(Type::I8), Some(5))), field("x", Type::I32)];
-        let ty = Type::Struct { name: None, fields: Some(fields), is_union: true };
+        let ty = Type::Struct { name: None, fields: Some(fields), is_union: true, align: None };
         // largest member is 5 bytes, rounded up to alignment 4 -> 8
         assert_eq!(type_size(&ty), 8);
     }

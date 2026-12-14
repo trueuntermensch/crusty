@@ -136,8 +136,7 @@ their standard; GNU spellings and the no-flag default are permissive.
 - `_BitInt(N)`: N <= 128 is implemented (values truncated and
   sign-extended to N bits on assignment, arithmetic, casts, loads and
   `++`/`--`); N > 128 is rejected. `__int128`/`unsigned __int128` use
-  libgcc helpers (`__multi3`, `__divti3`, ...) on x86-64/AArch64; wide
-  arithmetic libcalls are not supported on ARM32
+  libgcc helpers (`__multi3`, `__divti3`, ...) on all three targets
 
 - `long double`: real 80-bit x87 arithmetic on x86-64 (`.tfloat` data,
   x87 temporaries, correct SysV memory passing); on AArch64/ARM32 it is
@@ -149,14 +148,15 @@ their standard; GNU spellings and the no-flag default are permissive.
 - inline asm: top-level and statement `asm` without operands are
   emitted verbatim; `asm` with operands is rejected with an error
 - `_Complex long double` is not supported
-- `_Alignas(N)` applied to locals, globals, and struct fields (power-of-two N);
-  `_Alignas(64)`+ stack locals realign on x86-64 (limited on AArch64/ARM32);
-  struct-level `_Alignas` before `struct` is not honored
+- `_Alignas(N)` applied to locals, globals, struct fields, and struct
+  types (`struct _Alignas(N) S { ... }` placement, accepted as an
+  extension; `_Alignas(N) struct S { ... } v` aligns v, matching gcc);
+  object addresses are aligned down at the access site on all targets
 - bitfields: packed with self-consistent layout; signed bitfields
   sign-extend; brace and designated initializers pack bits correctly
 - variadic function definitions use the standard SysV x86-64 `va_list`
   (24-byte state, 176-byte register save area); AArch64/ARM32 `va_list`
-  layouts are emitted but not validated at runtime
+  layouts are validated at runtime under qemu in CI
 - full C++: only a syntax layer is present (`class` → `struct`, access
   specifiers ignored, class name usable as a bare type); no references,
   `::`, namespaces, overloading, templates, `this`, `new`/`delete`, `std::`,
@@ -197,7 +197,7 @@ the accumulator model and there is no FP-native optimization.
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 80 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 81 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer, initializers, bitfields, `goto`, VLAs, static locals,
@@ -209,7 +209,7 @@ tests (invalid code must be rejected), assembles the output for all three target
 program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 Unit tests live in the sources (`cargo test`).
 
-- x86-64: 80/80 regression tests pass and match `gcc`/`g++` reference output.
+- x86-64: 81/81 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
   double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
 - AArch64 and ARM32: the regression programs compile and their assembly is

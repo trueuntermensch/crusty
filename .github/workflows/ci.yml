@@ -41,7 +41,7 @@ jobs:
       - name: AArch64 subset under qemu
         run: |
           set -e
-          for t in t01_arith t02_control t03_func t04_ptr t07_scope t09_typedef t15_bitops t17_list t18_sort; do
+          for t in t01_arith t02_control t03_func t04_ptr t07_scope t09_typedef t15_bitops t17_list t18_sort t14_manyargs t80_i128 t81_alignas_struct; do
             ./target/release/crusty --target=aarch64 --linker aarch64-linux-gnu-gcc tests/cases/$t.c -o /tmp/$t.a64
             qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/$t.a64 > /tmp/$t.a64.out
             diff -u tests/cases/$t.expected /tmp/$t.a64.out
@@ -50,7 +50,7 @@ jobs:
       - name: ARM32 subset under qemu
         run: |
           set -e
-          for t in t01_arith t02_control t03_func t07_scope; do
+          for t in t01_arith t02_control t03_func t07_scope t14_manyargs t33_longdouble t80_i128 t81_alignas_struct; do
             ./target/release/crusty --target=arm --linker arm-linux-gnueabihf-gcc tests/cases/$t.c -o /tmp/$t.arm
             qemu-arm -L /usr/arm-linux-gnueabihf /tmp/$t.arm > /tmp/$t.arm.out
             diff -u tests/cases/$t.expected /tmp/$t.arm.out
