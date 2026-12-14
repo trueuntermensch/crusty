@@ -108,7 +108,7 @@ fn run_driver() {
                 if i >= args.len() { eprintln!("crusty: --target requires a value"); exit(2); }
                 match Target::parse(&args[i]) {
                     Some(t) => { target = t; target_explicit = true; }
-                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm, i386)", args[i]); exit(2); }
+                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm, i386, riscv64)", args[i]); exit(2); }
                 }
             }
             "-c" => compile_only = true,
@@ -248,7 +248,7 @@ fn run_driver() {
             s if s.starts_with("--target=") => {
                 match Target::parse(&s["--target=".len()..]) {
                     Some(t) => { target = t; target_explicit = true; }
-                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm, i386)", s); exit(2); }
+                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm, i386, riscv64)", s); exit(2); }
                 }
             }
             s if s.starts_with("-l") => { link_args.push(s.to_string()); }
@@ -291,11 +291,12 @@ fn run_driver() {
                 Target::Arm => cross_dirs.push(std::path::PathBuf::from("/usr/arm-linux-gnueabihf/include")),
                 Target::X86_64 => {}
                 Target::X86 => {}
+                Target::RiscV64 => cross_dirs.push(std::path::PathBuf::from("/usr/riscv64-linux-gnu/include")),
             }
         }
         include_dirs.extend(cross_dirs);
     }
-    if (shared || pic) && matches!(target, Target::Arm | Target::X86) {
+    if (shared || pic) && matches!(target, Target::Arm | Target::X86 | Target::RiscV64) {
         eprintln!("crusty: PIC/shared libraries are not supported for the {} backend yet (absolute relocations)", target.name());
         exit(2);
     }
@@ -495,7 +496,7 @@ fn run_driver() {
     if shared { cmd.arg("-shared"); }
     // ARM32 backend emits absolute relocations; default-PIE gcc drivers
     // reject those, so link ARM executables non-PIE.
-    if matches!(target, Target::Arm | Target::X86) && !shared
+    if matches!(target, Target::Arm | Target::X86 | Target::RiscV64) && !shared
         && (linker_bin.contains("gcc") || linker_bin.contains("clang") || linker_bin == "cc") {
         cmd.arg("-no-pie");
     }
@@ -521,7 +522,7 @@ fn usage_text() -> &'static str {
      options: -o FILE, -c, -S, -E, -M/-MM, -MD/-MMD [-MF FILE] [-MT TGT],\n\
      \x20        --keep-asm, --parse-only, --linker CC, --help, --version,\n\
      \x20        -I DIR, -D NAME[=VALUE], -U NAME, -L DIR, -l LIB, -include FILE,\n\
-     \x20        --target x86_64|aarch64|arm|i386\n"
+     \x20        --target x86_64|aarch64|arm|i386|riscv64\n"
 }
 
 /// Create a fresh private temp directory (no predictable names in a

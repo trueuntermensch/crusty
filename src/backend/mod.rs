@@ -6,6 +6,7 @@ use crate::ast::Type;
 pub mod aarch64;
 pub mod arm;
 pub mod i386;
+pub mod riscv64;
 pub mod x86_64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -14,6 +15,7 @@ pub enum Target {
     Aarch64,
     Arm,
     X86,
+    RiscV64,
 }
 
 impl Target {
@@ -23,6 +25,7 @@ impl Target {
             "aarch64" | "arm64" => Some(Target::Aarch64),
             "arm" | "arm32" | "armv7" | "armv7a" => Some(Target::Arm),
             "i386" | "i486" | "i586" | "i686" => Some(Target::X86),
+            "riscv64" => Some(Target::RiscV64),
             _ => None,
         }
     }
@@ -32,6 +35,7 @@ impl Target {
             Target::Aarch64 => "aarch64",
             Target::Arm => "arm",
             Target::X86 => "i386",
+            Target::RiscV64 => "riscv64",
         }
     }
     pub fn default_linker(&self) -> &'static str {
@@ -40,6 +44,7 @@ impl Target {
             Target::Aarch64 => "aarch64-linux-gnu-gcc",
             Target::Arm => "arm-linux-gnueabihf-gcc",
             Target::X86 => "gcc",
+            Target::RiscV64 => "riscv64-linux-gnu-gcc",
         }
     }
 }

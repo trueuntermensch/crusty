@@ -36,6 +36,7 @@ impl<'a> CodeGen<'a> {
             Target::Aarch64 => Box::new(crate::backend::aarch64::Aarch64::new()),
             Target::Arm => Box::new(crate::backend::arm::Arm::new()),
             Target::X86 => Box::new(crate::backend::i386::I386::new()),
+            Target::RiscV64 => Box::new(crate::backend::riscv64::RiscV64::new()),
         };
         CodeGen {
             b,
@@ -2194,6 +2195,7 @@ impl<'a> CodeGen<'a> {
                 Target::Aarch64 => self.b.emit("sub sp, sp, #8".into()),
                 Target::Arm => self.b.emit("sub sp, sp, #8".into()),
                 Target::X86 => self.b.emit("sub esp, 8".into()),
+                Target::RiscV64 => self.b.emit("addi sp, sp, -8".into()),
             }
             self.sp_off += 8;
         }
@@ -3144,6 +3146,12 @@ impl<'a> CodeGen<'a> {
                         self.b.emit(format!("mov edx, [esi+{}]", 8 * k + 4));
                         self.push();
                     }
+                } else if self.target == Target::RiscV64 {
+                    self.b.emit("mv t0, a0".into());
+                    for k in 0..struct_lanes(&targets[i]) {
+                        self.b.emit(format!("ld a0, {}(t0)", 8 * k));
+                        self.push();
+                    }
                 } else {
                     self.b.emit("movq %rax, %r10".into());
                     for k in 0..struct_lanes(&targets[i]) {
@@ -3271,6 +3279,21 @@ impl<'a> CodeGen<'a> {
                         self.push();
                     }
                     self.b.emit("mov eax, esp".into());
+                }
+                Target::RiscV64 => {
+                    self.b.emit(format!("addi sp, sp, -{}", 16 * lanes));
+                    self.sp_off += 16 * lanes;
+                    let (mut dc, mut ic) = (0usize, 0usize);
+                    for k in 0..lanes {
+                        if self.chunk_float_ty(&ret, k).is_some() {
+                            self.b.emit(format!("fsd f{}, {}(sp)", dc, 8 * k));
+                            dc += 1;
+                        } else {
+                            self.b.emit(format!("sd a{}, {}(sp)", ic, 8 * k));
+                            ic += 1;
+                        }
+                    }
+                    self.b.emit("mv a0, sp".into());
                 }
             }
         }

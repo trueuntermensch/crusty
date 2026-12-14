@@ -35,7 +35,7 @@ jobs:
       - name: Install cross compilers and qemu-user
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-i686-linux-gnu qemu-user
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-i686-linux-gnu gcc-riscv64-linux-gnu qemu-user
       - name: Build
         run: cargo build --release
       - name: AArch64 subset under qemu
@@ -63,6 +63,16 @@ jobs:
             ./target/release/crusty --target=i386 --linker i686-linux-gnu-gcc tests/cases/$t.c -o /tmp/$t.i386
             qemu-i386 -L /usr/i686-linux-gnu /tmp/$t.i386 > /tmp/$t.i386.out
             diff -u tests/cases/$t.expected /tmp/$t.i386.out
+            echo "ok $t"
+          done
+
+      - name: RISC-V64 subset under qemu
+        run: |
+          set -e
+          for t in t01_arith t02_control t03_func t07_scope t14_manyargs; do
+            ./target/release/crusty --target=riscv64 --linker riscv64-linux-gnu-gcc tests/cases/$t.c -o /tmp/$t.rv
+            qemu-riscv64 -L /usr/riscv64-linux-gnu /tmp/$t.rv > /tmp/$t.rv.out
+            diff -u tests/cases/$t.expected /tmp/$t.rv.out
             echo "ok $t"
           done
 
