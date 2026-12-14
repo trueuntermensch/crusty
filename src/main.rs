@@ -25,6 +25,36 @@ fn main() {
     }
 }
 
+/// System include search dirs of a (cross) compiler, parsed from its
+/// `-E -v` output. Empty if the compiler cannot be run.
+fn cross_include_dirs(cc: &str) -> Vec<std::path::PathBuf> {
+    let out = match Command::new(cc)
+        .args(["-E", "-v", "-"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut dirs = Vec::new();
+    let mut in_list = false;
+    for line in stderr.lines() {
+        if line.contains("#include <...> search starts here:") {
+            in_list = true;
+            continue;
+        }
+        if in_list {
+            if line.starts_with("End of search list") { break; }
+            let d = line.trim().trim_end_matches(" (framework directory)");
+            if !d.is_empty() {
+                dirs.push(std::path::PathBuf::from(d));
+            }
+        }
+    }
+    dirs
+}
+
 fn run_driver() {
     let mut out: Option<String> = None;
     let mut linker: Option<String> = None;
@@ -236,6 +266,20 @@ fn run_driver() {
         }
     }
     let linker_bin = linker.unwrap_or_else(|| target.default_linker().into());
+    // For cross targets, search the cross compiler's system include dirs
+    // after the user -I dirs (but before the host's hardcoded /usr/include
+    // in the preprocessor, whose glibc headers select the wrong stubs).
+    if target != Target::X86_64 {
+        let mut cross_dirs = cross_include_dirs(&linker_bin);
+        if cross_dirs.is_empty() {
+            match target {
+                Target::Aarch64 => cross_dirs.push(std::path::PathBuf::from("/usr/aarch64-linux-gnu/include")),
+                Target::Arm => cross_dirs.push(std::path::PathBuf::from("/usr/arm-linux-gnueabihf/include")),
+                Target::X86_64 => {}
+            }
+        }
+        include_dirs.extend(cross_dirs);
+    }
     if (shared || pic) && target == Target::Arm {
         eprintln!("crusty: PIC/shared libraries are not supported for the ARM32 backend yet (absolute relocations)");
         exit(2);
