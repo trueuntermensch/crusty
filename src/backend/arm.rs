@@ -378,16 +378,17 @@ impl Backend for Arm {
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
         // Align the frame pointer to 16 bytes (AAPCS only guarantees 8):
-        // r11 holds the entry sp, sp is aligned down, then the saved block
-        // is pushed so r11 (mov below) is 16-aligned. The saved entry sp
-        // at [r11, #24] is the base of incoming stack arguments (params())
-        // and is restored into sp in ret().
+        // r12 holds the entry sp, sp is aligned down, then a 48-byte saved
+        // block is pushed/stored (pad, entry sp at [r11,#12], caller fp at
+        // [r11,#16], r4-r9, lr at [r11,#44]) so r11 (mov below) is
+        // 16-aligned. The saved entry sp is the base of incoming stack
+        // arguments (params()) and is restored into sp in ret().
         self.e("mov r12, sp");
         self.e("bic sp, sp, #15");
         self.e("push {r4, r5, r6, r7, r8, r9, lr}");
         self.e("str r11, [sp, #-4]!");
         self.e("str r12, [sp, #-4]!");
-        self.e("sub sp, sp, #4");
+        self.e("sub sp, sp, #12");
         self.e("mov r11, sp");
         self.sub_sp(frame);
     }
@@ -429,7 +430,7 @@ impl Backend for Arm {
                 Loc::Stack(soff) => {
                     // Incoming stack args are based at the saved entry sp,
                     // which bic on entry may have shifted by up to 8 bytes.
-                    self.e("ldr r12, [r11, #4]");
+                    self.e("ldr r12, [r11, #12]");
                     let src = soff;
                     if p.width[i] == 2 {
                         self.e(format!("ldrd r8, r9, [r12, #{}]", src));
@@ -1158,11 +1159,11 @@ impl Backend for Arm {
             self.e("vmov s0, r0");
         }
         self.e("mov sp, r11");
-        self.e("ldr r12, [r11, #4]");
-        self.e("ldr lr, [r11, #36]");
-        self.e("add sp, sp, #12");
+        self.e("ldr r12, [r11, #12]");
+        self.e("ldr lr, [r11, #44]");
+        self.e("add sp, sp, #20");
         self.e("pop {r4, r5, r6, r7, r8, r9}");
-        self.e("ldr r11, [r11, #8]");
+        self.e("ldr r11, [r11, #16]");
         self.e("mov sp, r12");
         self.e("bx lr");
     }
