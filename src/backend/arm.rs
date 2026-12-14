@@ -710,6 +710,7 @@ impl Arm {
         self.e("mov r0, r8");
         self.e("mov r1, r9");
         self.e(format!("bl {}", if signed { "__aeabi_l2d" } else { "__aeabi_ul2d" }));
+        self.e("vmov d0, r0, r1");
         self.e("vmov r6, r7, d0");
         self.e("vmov d0, r10, r11");
         self.e("vmov d2, r6, r7");
@@ -785,10 +786,12 @@ impl Arm {
         self.e("mov r0, r2");
         self.e("mov r1, r3");
         self.e("bl __aeabi_ul2d");
+        self.e("vmov d0, r0, r1");
         self.e("vmov r10, r11, d0");
         self.e("mov r0, r6");
         self.e("mov r1, r7");
         self.e("bl __aeabi_ul2d");
+        self.e("vmov d0, r0, r1");
         self.e("vmov d1, r10, r11");
         self.e("movw r10, #0");
         self.e("movw r11, #0");
