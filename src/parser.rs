@@ -6,6 +6,10 @@ use std::rc::Rc;
 
 pub struct Parser {
     pub toks: Vec<Tok>,
+    /// Source span per token (parallel to `toks`).
+    pub tok_spans: Vec<crate::lexer::Span>,
+    /// Input file name, used in diagnostics.
+    pub file_name: String,
     pub pos: usize,
     pub syms: Vec<Sym>,
     pub scopes: Vec<HashMap<String, SymId>>,
@@ -28,7 +32,17 @@ pub struct Parser {
     pending_vla: Option<Expr>,
     /// Headers opened by the preprocessor, with a system-header flag.
     pub deps: Vec<(std::path::PathBuf, bool)>,
+    /// Current recursive-descent nesting depth (expressions/statements).
+    depth: usize,
+    /// `_BitInt(N)` widths already warned about (speculative re-parses
+    /// would otherwise repeat the warning).
+    warned_bitint: std::collections::HashSet<usize>,
 }
+
+/// Maximum nesting depth accepted by the recursive-descent parser.
+/// Anything deeper is rejected with an error instead of overflowing
+/// the host stack.
+const MAX_DEPTH: usize = 512;
 
 struct ParamList { types: Vec<TRef>, varargs: bool }
 
@@ -42,25 +56,33 @@ impl Parser {
     }
 
     pub fn new_with_includes(src: String, this_file: Option<std::path::PathBuf>, include_dirs: Vec<std::path::PathBuf>) -> Result<Parser, String> {
-        Self::new_with_options(src, this_file, include_dirs, vec![], vec![])
+        Self::new_with_options(src, this_file, include_dirs, vec![], vec![], crate::backend::Target::X86_64, vec![])
     }
 
     /// Like `new_with_includes`, but applies command-line `-D`/`-U` first.
+    /// `target` selects predefined macros and `long` width; `forced_includes`
+    /// are the `-include` files processed before the main source.
     pub fn new_with_options(
         src: String,
         this_file: Option<std::path::PathBuf>,
         include_dirs: Vec<std::path::PathBuf>,
         defines: Vec<(String, String)>,
         undefs: Vec<String>,
+        target: crate::backend::Target,
+        forced_includes: Vec<std::path::PathBuf>,
     ) -> Result<Parser, String> {
-        let mut pp = crate::cpp::Cpp::new(include_dirs);
+        let mut pp = crate::cpp::Cpp::with_target(include_dirs, target);
+        pp.set_forced_includes(forced_includes);
         for (n, v) in &defines { pp.define(n, v); }
         for n in &undefs { pp.undef(n); }
         let src = pp.run(&src, this_file.as_deref())?;
         let deps = pp.deps().to_vec();
-        let toks = crate::lexer::Lexer::lex(&src)?;
+        let (toks, tok_spans) = crate::lexer::Lexer::lex_with_spans(&src)?;
+        let file_name = this_file.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         Ok(Parser {
             toks,
+            tok_spans,
+            file_name,
             pos: 0,
             syms: vec![],
             scopes: vec![HashMap::new()],
@@ -69,7 +91,7 @@ impl Parser {
             globals: vec![],
             frame_size: 0,
             in_func: false,
-            long_size: 8,
+            long_size: if target == crate::backend::Target::Arm { 4 } else { 8 },
             last_static: false,
             pending_align: None,
             last_extern: false,
@@ -77,6 +99,8 @@ impl Parser {
             cur_func: String::new(),
             pending_vla: None,
             deps,
+            depth: 0,
+            warned_bitint: std::collections::HashSet::new(),
         })
     }
 
@@ -211,8 +235,30 @@ impl Parser {
         self.syms[sym].align = align;
     }
 
+    /// Location (`file:line:col`) of the current token, for diagnostics.
+    pub fn cur_loc(&self) -> String {
+        let sp = self.tok_spans.get(self.pos)
+            .or_else(|| self.tok_spans.last());
+        match sp {
+            Some(sp) if !self.file_name.is_empty() =>
+                format!("{}:{}:{}", self.file_name, sp.line, sp.col),
+            Some(sp) => format!("line {}, column {}", sp.line, sp.col),
+            None => self.file_name.clone(),
+        }
+    }
+
     // ---------- top level ----------
     pub fn parse_program(&mut self) -> Result<(), String> {
+        match self.parse_program_inner() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let loc = self.cur_loc();
+                if loc.is_empty() { Err(e) } else { Err(format!("{} (at {})", e, loc)) }
+            }
+        }
+    }
+
+    fn parse_program_inner(&mut self) -> Result<(), String> {
         while !self.at_end() {
             if self.is_punct(";") { self.advance(); continue; }
             self.parse_item()?;
@@ -533,6 +579,9 @@ impl Parser {
                     let e = self.parse_assign()?;
                     self.expect_punct(")")?;
                     let n = self.const_eval(&e).map(|v| v.max(1) as usize).unwrap_or(32);
+                    if n > 64 && self.warned_bitint.insert(n) {
+                        eprintln!("crusty: warning: _BitInt({}) narrowed to _BitInt(64) (at {})", n, self.cur_loc());
+                    }
                     ty = Some(Type::BitInt(n.min(64) as u16, !is_unsigned));
                     saw = true;
                 }
@@ -865,7 +914,7 @@ impl Parser {
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
             Some(self.expect_ident()?)
         } else { None };
-        let mut ty = self.parse_suffixes(ty)?;
+        let ty = self.parse_suffixes(ty)?;
         // GNU attributes / asm labels may follow the declarator:
         // `long long x __attribute__((aligned(8)));`, `int f(void) __asm__("f");`
         loop {
@@ -1076,6 +1125,14 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("statement nesting too deep".into()); }
+        let r = self.parse_stmt_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         if self.is_punct("{") { return self.parse_block(); }
         if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
         // C11 `_Static_assert` / C23 `static_assert` (verified).
@@ -1351,6 +1408,14 @@ impl Parser {
 
     // ---------- expressions ----------
     fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        let r = self.parse_expr_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, String> {
         let mut e = self.parse_assign()?;
         while self.is_punct(",") {
             self.advance();
@@ -1364,6 +1429,14 @@ impl Parser {
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        let r = self.parse_assign_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_assign_inner(&mut self) -> Result<Expr, String> {
         let l = self.parse_cond()?;
         let ops = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
         if let Some(op) = ops.iter().find(|op| self.is_punct(op)) {
@@ -1388,6 +1461,14 @@ impl Parser {
     }
 
     fn parse_cond(&mut self) -> Result<Expr, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        let r = self.parse_cond_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_cond_inner(&mut self) -> Result<Expr, String> {
         let cond = self.parse_binary(0)?;
         if self.is_punct("?") {
             self.advance();
@@ -1437,6 +1518,14 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        let r = self.parse_unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.is_punct("(") {
             let save = self.pos;
             self.advance();
@@ -1570,6 +1659,37 @@ impl Parser {
                     args.push(self.parse_assign()?);
                 }
                 self.expect_punct(")")?;
+                // Reject calls with the wrong number of arguments when the
+                // callee's prototype is known. An empty parameter list is
+                // left unchecked: it may be an old-style `int f()` declaration
+                // with unspecified parameters rather than `(void)`.
+                {
+                    let fty = match &e {
+                        Expr::Ident(sym) => match &self.syms[*sym].ty {
+                            Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
+                            Type::Ptr(inner) => match inner.as_ref() {
+                                Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        other => match self.expr_type(other) {
+                            Type::Ptr(inner) => match inner.as_ref() {
+                                Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                    };
+                    if let Some((nparams, varargs)) = fty {
+                        if nparams > 0 && args.len() < nparams {
+                            return Err(format!("too few arguments to function call: expected {}, got {}", nparams, args.len()));
+                        }
+                        if nparams > 0 && !varargs && args.len() > nparams {
+                            return Err(format!("too many arguments to function call: expected {}, got {}", nparams, args.len()));
+                        }
+                    }
+                }
                 let ret = match &e {
                     Expr::Ident(sym) => match &self.syms[*sym].ty {
                         Type::Func { ret, .. } => Some(ret.as_ref().clone()),

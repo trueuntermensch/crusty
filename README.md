@@ -2,7 +2,7 @@
 
 # crusty — a small C compiler in Rust
 
-`crusty` is a compact C99-subset compiler written in Rust (~6k lines including
+`crusty` is a compact C99-subset compiler written in Rust (~10k lines including
 three backends), with partial C11/C17/C23 support and a full token-stream
 preprocessor. It emits GNU
 assembly for **x86-64**, **AArch64** and **ARM32**, and delegates
@@ -32,11 +32,19 @@ Cross-compilation uses the target's usual driver (`aarch64-linux-gnu-gcc`,
 `arm-linux-gnueabihf-gcc`) or any `--linker` that understands the emitted
 assembly. `--target=arm` follows AAPCS32 with 32-bit `long`.
 
+Driver flag policy: `-O*`/`-g*`/`-W*`/`-f*` (except `-fPIC`/`-fpic`),
+`-m*` (except `-m32`, which is rejected) and `-std=*` are accepted for
+Makefile compatibility but ignored, with a one-time warning; unknown
+`-std` values, unknown `-O` levels and `-x` languages other than `c`
+are errors. `-include FILE` is honoured (processed before the source);
+`-imacros` is rejected. User-supplied `.o`/`.a`/`.so` inputs are never
+deleted. Parse errors carry `file:line:column` locations.
+
 ## Architecture
 
 | Stage | File | Notes |
 |-------|------|-------|
-| Preprocessor | `src/preproc.rs` | line-based macros, conditionals, includes |
+| Preprocessor | `src/cpp.rs` | token-stream macros, conditionals, includes |
 | Lexer | `src/lexer.rs` | tokenizer, string escapes/concatenation, literals |
 | Parser | `src/parser.rs` | recursive descent, symbol table, struct layout |
 | AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
@@ -168,29 +176,28 @@ the accumulator model and there is no FP-native optimization.
 
 | Build | Size |
 |-------|------|
-| compiler binary (release) | ~1.0 MB |
+| compiler binary (release) | ~1.5 MB |
 | `bench_big.c` binary | ~60 KB |
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 43 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 63 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
-C++ syntax layer). It also runs 20 known-gap probes (all now pass), 2 negative
-tests, assembles the output for all three targets, and links a freestanding
-program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
-
-- x86-64: 43/43 regression tests pass and match `gcc`/`g++` reference output.
-- Differential fuzzing: 100/100 random integer programs and 50/50 random
-  double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 and ARM32: all 43 tests compile and their assembly is accepted by
-  `clang --target=...`; runtime execution was not possible in this environment
-  (no qemu-user or cross sysroot installed).
-
-Gap probes cover initializers, bitfields, `goto`, VLAs, static locals,
+C++ syntax layer, initializers, bitfields, `goto`, VLAs, static locals,
 `long double`, compound literals, designated
 initializers, global/string array initializers, large struct returns,
-`_Alignas` layout, and `float` precision.
+`_Alignas` layout, and `float` precision). It also runs 6 negative
+tests (invalid code must be rejected), assembles the output for all three targets, and links a freestanding
+program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
+Unit tests live in the sources (`cargo test`).
+
+- x86-64: 63/63 regression tests pass and match `gcc`/`g++` reference output.
+- Differential fuzzing: 100/100 random integer programs and 50/50 random
+  double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
+- AArch64 and ARM32: all 63 tests compile and their assembly is accepted by
+  `clang --target=...`; runtime execution under qemu-user is covered by the
+  `cross-runtime` CI job for a portable subset.
 
 ### Real-world build: FFmpeg 9.1
 
@@ -203,10 +210,15 @@ packets, finds and opens the `pcm_s16le` decoder, and decodes all samples. Its
 output matches the same program built with GCC: both decode 4 frames / 2000
 samples with identical checksums.
 
-Limitations: the FFmpeg CLI tools were not built, the build uses
-`--disable-asm --disable-inline-asm --disable-x86asm --disable-pthreads`, and
-only the WAV/PCM path was exercised at runtime. In short: the libraries work;
-the full command-line toolchain is untested.
+The `ffmpeg` command-line tool builds as well: `make ffmpeg` links `ffmpeg_g`
+and strips it. On a WAV fixture it behaves identically to the GCC build: same
+stream mapping and metadata (`Lavc63.24.100 pcm_s16le`), same progress output
+(`time=00:00:00.25`, `out_time_us=250000`, `bitrate=N/A`) and the remuxed WAV
+files are byte-for-byte identical.
+
+Limitations: the build uses `--disable-asm --disable-inline-asm
+--disable-x86asm` and a single-threaded `stdatomic.h` shim, and only the
+WAV/PCM path was exercised at runtime (`pcm_s16le`, `anull`, `null` and `wav`).
 
 ### musl / GNU-free
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/run_tests.sh — regression + gap suite for crusty.
+# tests/run_tests.sh — regression suite for crusty.
 # Usage: tests/run_tests.sh [--bench]
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -8,7 +8,7 @@ CRUSTY=${CRUSTY:-target/release/crusty}
 OUT=tests/testout
 mkdir -p "$OUT"
 
-pass=0; fail=0; gap=0; gap_fixed=0; negok=0; negfail=0
+pass=0; fail=0; negok=0; negfail=0
 
 red()   { printf '\033[31m%s\033[0m' "$1"; }
 green() { printf '\033[32m%s\033[0m' "$1"; }
@@ -47,9 +47,13 @@ for src in tests/cases/*.c tests/cases/*.cpp; do
     name=$(basename "$src"); name=${name%.*}
     exp="tests/cases/$name.expected"
     ref="$OUT/$name.ref"
-    case "$src" in
-        *.cpp) cc="g++ -std=c++17" ;;
-        *)     cc="gcc -std=c11 -w" ;;
+    if [ "$name" = "t19_cpp" ]; then
+        echo "  $(yellow REF-SKIP) $name (crusty-specific C++ syntax layer; no gcc/g++ equivalent)"; continue
+    fi
+    case "$name" in
+        t13_c23|*embed*|*bitint*) cc="gcc -std=c23 -w" ;;
+        t14_decls) cc="gcc -std=gnu89 -w" ;;
+        *) case "$src" in *.cpp) cc="g++ -std=c++17" ;; *) cc="gcc -std=c11 -w" ;; esac ;;
     esac
     if ! $cc "$src" -o "$ref" >/dev/null 2>&1; then
         echo "  $(yellow REF-FAIL) $name"; refbad=$((refbad+1)); continue
@@ -61,32 +65,6 @@ for src in tests/cases/*.c tests/cases/*.cpp; do
     fi
 done
 [ $refbad -eq 0 ] && echo "  $(green OK) all expected outputs match gcc/g++"
-
-echo
-echo "== known gaps (expected to fail or differ) =="
-for src in tests/gaps/g*.c; do
-    [ -e "$src" ] || continue
-    name=$(basename "$src"); name=${name%.*}
-    exp="tests/gaps/$name.expected"
-    exe="$OUT/$name"
-    log="$OUT/$name.compile.log"
-    if ! "$CRUSTY" "$src" -o "$exe" >"$log" 2>&1; then
-        gap=$((gap+1)); printf '  %s %s (compile rejected)\n' "$(yellow GAP)" "$name"
-        continue
-    fi
-    timeout 5 "$exe" >"$OUT/$name.out" 2>&1
-    rc=$?
-    if [ $rc -ne 0 ]; then
-        gap=$((gap+1)); printf '  %s %s (crash/exit %d)\n' "$(yellow GAP)" "$name" "$rc"
-        continue
-    fi
-    if diff -q "$exp" "$OUT/$name.out" >/dev/null 2>&1; then
-        gap_fixed=$((gap_fixed+1)); printf '  %s %s (works now: matches expected)\n' "$(green FIXED)" "$name"
-    else
-        gap=$((gap+1)); printf '  %s %s (wrong output)\n' "$(yellow GAP)" "$name"
-        diff -u "$exp" "$OUT/$name.out" | sed -n '3,8p' | sed 's/^/      /'
-    fi
-done
 
 echo
 echo "== negative tests (must be rejected) =="
@@ -161,7 +139,6 @@ if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) clang+lld (exi
 echo
 echo "== summary =="
 printf '  regression: %s passed, %s failed\n' "$(green $pass)" "$(red $fail)"
-printf '  gaps:       %s still missing, %s unexpectedly working\n' "$(yellow $gap)" "$(green $gap_fixed)"
 printf '  negative:   %s rejected, %s wrongly accepted\n' "$(green $negok)" "$(red $negfail)"
 printf '  deps:       %s ok, %s failed\n' "$(green $dep_ok)" "$(red $dep_bad)"
 printf '  shared:     %s ok, %s failed\n' "$(green $sh_ok)" "$(red $sh_bad)"

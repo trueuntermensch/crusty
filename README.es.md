@@ -2,7 +2,7 @@
 
 # crusty — un compilador de C pequeño en Rust
 
-`crusty` es un compilador de un subconjunto de C99 escrito en Rust (~6k líneas
+`crusty` es un compilador de un subconjunto de C99 escrito en Rust (~10k líneas
 con tres backends), con soporte parcial de C11/C17/C23 y un preprocesador
 token-stream completo. Emite
 ensamblador GNU para **x86-64**, **AArch64** y **ARM32**, y delega el
@@ -37,7 +37,7 @@ de 32 bits. Prueba rápida: `./quicktest.sh`.
 
 | Etapa | Archivo | Notas |
 |-------|---------|-------|
-| Preprocesador | `src/preproc.rs` | macros, condicionales e includes por líneas |
+| Preprocesador | `src/cpp.rs` | macros, condicionales e includes por líneas |
 | Léxico | `src/lexer.rs` | tokenizador, escapes y concatenación de strings |
 | Parser | `src/parser.rs` | descenso recursivo, tabla de símbolos, layout de struct |
 | AST | `src/ast.rs` | tipos, expresiones, sentencias, tamaños/alineación |
@@ -165,22 +165,22 @@ modelo de acumulador y no hay optimización FP nativa.
 
 | Build | Tamaño |
 |-------|--------|
-| binario del compilador (release) | ~1.0 MB |
+| binario del compilador (release) | ~1.5 MB |
 | binario de `bench_big.c` | ~60 KB |
 
 ## Pruebas de corrección
 
-`tests/run_tests.sh` ejecuta 43 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 63 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
 matriz, capa C++). También ejecuta 20 sondas de gaps conocidos (todas pasan ya),
 2 pruebas negativas, ensambla la salida para las tres arquitecturas y enlaza un
 programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
 
-- x86-64: 43/43 regresiones pasan y coinciden con `gcc`/`g++`.
+- x86-64: 63/63 regresiones pasan y coinciden con `gcc`/`g++`.
 - Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
   double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 y ARM32: los 43 tests compilan y `clang --target=...` acepta el
+- AArch64 y ARM32: los 63 tests compilan y `clang --target=...` acepta el
   ensamblador; no se pudo ejecutar en este entorno (sin qemu-user ni sysroot
   cruzado instalado).
 
@@ -200,10 +200,15 @@ paquetes, encuentra y abre el decodificador `pcm_s16le` y decodifica todas las
 muestras. Su salida coincide con la del mismo programa compilado con GCC: ambos
 decodifican 4 fotogramas / 2000 muestras con sumas de control idénticas.
 
-Limitaciones: las herramientas CLI de FFmpeg no se compilaron, la compilación
-usa `--disable-asm --disable-inline-asm --disable-x86asm --disable-pthreads` y
-en ejecución solo se probó la ruta WAV/PCM. En resumen: las bibliotecas
-funcionan; la cadena de herramientas de consola completa no está probada.
+La herramienta `ffmpeg` también se compila: `make ffmpeg` enlaza `ffmpeg_g` y
+la despoja. Con un WAV se comporta igual que la compilación con GCC: mismo
+mapeo de flujos y metadatos (`Lavc63.24.100 pcm_s16le`), misma salida de
+progreso (`time=00:00:00.25`, `out_time_us=250000`, `bitrate=N/A`) y los WAV
+regenerados son idénticos byte a byte.
+
+Limitaciones: la compilación usa `--disable-asm --disable-inline-asm
+--disable-x86asm` y un shim `stdatomic.h` de un solo hilo, y en ejecución solo
+se probó la ruta WAV/PCM (`pcm_s16le`, `anull`, `null` y `wav`).
 
 ### musl / libre de GNU
 

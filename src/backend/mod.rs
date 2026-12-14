@@ -1,9 +1,7 @@
 // src/backend/mod.rs - target backends
 use crate::ast::Type;
-use std::sync::atomic::AtomicBool;
 
-/// Position-independent code: address globals through the GOT.
-pub static PIC: AtomicBool = AtomicBool::new(false);
+// PIC is a per-backend setting (see `X86_64::with_pic`), not global state.
 
 pub mod aarch64;
 pub mod arm;
@@ -186,35 +184,35 @@ pub trait Backend {
     }
     /// acc = address of an 80-bit value; allocate a 16-byte temporary copy and
     /// leave its address in acc.
-    fn f80_copy_to_temp(&mut self) {}
+    fn f80_copy_to_temp(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// Two addresses were pushed (left then right, each below its 16-byte
     /// temporary); consume both temporaries and leave one result temporary.
-    fn f80_binop(&mut self, _op: crate::ast::BinOp) {}
+    fn f80_binop(&mut self, _op: crate::ast::BinOp) { panic!("80-bit long double (f80) not supported on this target") }
     /// Same stack layout as `f80_binop`; leaves an `int` (0/1) in acc.
-    fn f80_cmp(&mut self, _op: crate::ast::BinOp) {}
+    fn f80_cmp(&mut self, _op: crate::ast::BinOp) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = address of an 80-bit temporary; negate it in place.
-    fn f80_neg(&mut self) {}
+    fn f80_neg(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = address of an 80-bit temporary; add or subtract 1.0 in place.
-    fn f80_inc(&mut self, _inc: bool) {}
+    fn f80_inc(&mut self, _inc: bool) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = integer; leave an 80-bit temporary.
-    fn f80_from_int(&mut self) {}
+    fn f80_from_int(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = double bit pattern; leave an 80-bit temporary.
-    fn f80_from_double(&mut self) {}
+    fn f80_from_double(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = address of an 80-bit temporary; consume it, leave an integer.
-    fn f80_to_int(&mut self, _signed: bool) {}
+    fn f80_to_int(&mut self, _signed: bool) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = address of an 80-bit temporary; consume it, leave double bits.
-    fn f80_to_double(&mut self) {}
+    fn f80_to_double(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = destination address; the source temporary address is on the
     /// stack and is popped. The result stays as the expression temporary.
-    fn f80_store_ind(&mut self) {}
+    fn f80_store_ind(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = address of an 80-bit temporary (top of stack); replace it with
     /// the two 8-byte argument slots (low half first).
-    fn f80_arg_push(&mut self) {}
+    fn f80_arg_push(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// acc = address of a temporary; load it into st0 and free the temporary.
-    fn f80_return(&mut self) {}
+    fn f80_return(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// st0 holds a return value; store it in a new temporary, address in acc.
-    fn f80_after_call(&mut self) {}
+    fn f80_after_call(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
     /// Store the result temporary (top of stack) through the address slot
     /// below it (at 16(%rsp)), then drop that slot.
-    fn f80_store_below(&mut self) {}
+    fn f80_store_below(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
 }

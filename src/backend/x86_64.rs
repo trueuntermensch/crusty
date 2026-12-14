@@ -79,13 +79,10 @@ fn plan(args: &[Arg]) -> Plan {
     p
 }
 
-fn reserved(args: &[Arg]) -> usize {
-    let s = plan(args).nstack;
-    s * 8 + if s % 2 == 1 { 8 } else { 0 }
-}
-
 pub struct X86_64 {
     pub asm: Vec<String>,
+    /// Position-independent code: address globals through the GOT.
+    pub pic: bool,
     frame: usize,
     nregs: usize,
     nfregs: usize,
@@ -116,8 +113,13 @@ fn truncate_rdx(b: &mut X86_64, ty: &Type) {
 
 impl X86_64 {
     pub fn new() -> Self {
+        Self::with_pic(false)
+    }
+
+    pub fn with_pic(pic: bool) -> Self {
         X86_64 {
             asm: vec![],
+            pic,
             frame: 0,
             nregs: 0,
             nfregs: 0,
@@ -618,7 +620,7 @@ impl Backend for X86_64 {
         self.e(format!("andq $-{}, %rax", n));
     }
     fn global_addr(&mut self, name: &str) {
-        if crate::backend::PIC.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.pic {
             self.e(format!("movq {}@GOTPCREL(%rip), %rax", name));
         } else {
             self.e(format!("leaq {}(%rip), %rax", name));
@@ -634,7 +636,7 @@ impl Backend for X86_64 {
         self.e(format!("movq %rax, -{}(%rbp)", slot));
     }
     fn global_load(&mut self, name: &str) {
-        if crate::backend::PIC.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.pic {
             self.e(format!("movq {}@GOTPCREL(%rip), %rcx", name));
             self.e("movq (%rcx), %rax");
         } else {
@@ -642,7 +644,7 @@ impl Backend for X86_64 {
         }
     }
     fn global_store(&mut self, name: &str) {
-        if crate::backend::PIC.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.pic {
             self.e(format!("movq {}@GOTPCREL(%rip), %rcx", name));
             self.e("movq %rax, (%rcx)");
         } else {

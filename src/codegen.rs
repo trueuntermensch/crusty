@@ -27,8 +27,12 @@ pub struct CodeGen<'a> {
 
 impl<'a> CodeGen<'a> {
     pub fn new(parser: &'a Parser, target: Target) -> CodeGen<'a> {
+        Self::with_pic(parser, target, false)
+    }
+
+    pub fn with_pic(parser: &'a Parser, target: Target, pic: bool) -> CodeGen<'a> {
         let b: Box<dyn Backend> = match target {
-            Target::X86_64 => Box::new(crate::backend::x86_64::X86_64::new()),
+            Target::X86_64 => Box::new(crate::backend::x86_64::X86_64::with_pic(pic)),
             Target::Aarch64 => Box::new(crate::backend::aarch64::Aarch64::new()),
             Target::Arm => Box::new(crate::backend::arm::Arm::new()),
         };
@@ -75,8 +79,12 @@ impl<'a> CodeGen<'a> {
         out
     }
 
-    pub fn gen_program(parser: &Parser, target: Target) -> CodeGen {
-        let mut cg = CodeGen::new(parser, target);
+    pub fn gen_program(parser: &Parser, target: Target) -> CodeGen<'_> {
+        Self::gen_program_pic(parser, target, false)
+    }
+
+    pub fn gen_program_pic(parser: &Parser, target: Target, pic: bool) -> CodeGen<'_> {
+        let mut cg = CodeGen::with_pic(parser, target, pic);
         for func in &parser.funcs {
             // Prototypes have no body and no definition; empty bodies are real.
             if !parser.syms[func.sym].defined {
@@ -313,7 +321,7 @@ impl<'a> CodeGen<'a> {
     fn sym_addr(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
             Expr::Ident(sym) => Some((self.parser.syms[*sym].name.clone(), 0)),
-            Expr::Str(s) => None,
+            Expr::Str(_) => None,
             Expr::UnaryOp(UnOp::Addr, inner) => self.sym_addr_lvalue(inner),
             Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
             Expr::Index(base, idx) => {

@@ -12,41 +12,73 @@ pub enum Tok {
 
 pub struct Lexer;
 
+/// Source position (1-based line and column) of a token.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Span {
+    pub line: usize,
+    pub col: usize,
+}
+
+fn line_col(src: &str, pos: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut last = 0usize;
+    for (idx, b) in src.bytes().enumerate().take(pos.min(src.len())) {
+        if b == b'\n' { line += 1; last = idx + 1; }
+    }
+    (line, pos.saturating_sub(last) + 1)
+}
+
+fn spans_for(src: &str, starts: &[usize]) -> Vec<Span> {
+    let mut spans = Vec::with_capacity(starts.len());
+    let bytes = src.as_bytes();
+    let (mut line, mut col) = (1usize, 1usize);
+    let mut p = 0usize;
+    for pos in 0..=bytes.len() {
+        while p < starts.len() && starts[p] == pos {
+            spans.push(Span { line, col });
+            p += 1;
+        }
+        if pos < bytes.len() {
+            if bytes[pos] == b'\n' { line += 1; col = 1; } else { col += 1; }
+        }
+    }
+    while p < starts.len() {
+        spans.push(Span { line, col });
+        p += 1;
+    }
+    spans
+}
+
 fn is_ident_start(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' }
 fn is_ident_char(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 
-fn radix_int(digits: &str, radix: u32) -> Tok {
+fn radix_int(digits: &str, radix: u32, text: &str) -> Result<Tok, String> {
     match i64::from_str_radix(digits, radix) {
-        Ok(v) => Tok::Int(v),
+        Ok(v) => Ok(Tok::Int(v)),
         // Values above i64::MAX but within u64 (e.g. 0x8000000000000000)
         // keep their unsigned type instead of collapsing to zero.
         Err(_) => match u64::from_str_radix(digits, radix) {
-            Ok(v) => Tok::UInt(v),
-            Err(_) => Tok::Int(0),
+            Ok(v) => Ok(Tok::UInt(v)),
+            Err(_) => Err(format!("invalid integer literal: {}", text)),
         },
     }
 }
 
-fn parse_int(text: &str) -> Tok {
+fn parse_int(text: &str) -> Result<Tok, String> {
     let t = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
     if t.starts_with("0x") || t.starts_with("0X") {
-        return radix_int(&t[2..], 16);
+        return radix_int(&t[2..], 16, text);
     }
     if t.len() > 1 && t.starts_with('0') && t.chars().all(|c| c.is_ascii_digit()) {
-        return radix_int(t, 8);
+        return radix_int(t, 8, text);
     }
     match t.parse::<i64>() {
-        Ok(v) => Tok::Int(v),
-        Err(_) => Tok::UInt(t.parse::<u64>().unwrap_or(0)),
+        Ok(v) => Ok(Tok::Int(v)),
+        Err(_) => match t.parse::<u64>() {
+            Ok(v) => Ok(Tok::UInt(v)),
+            Err(_) => Err(format!("invalid integer literal: {}", text)),
+        },
     }
-}
-
-fn parse_char(body: &[u8]) -> i64 {
-    // body without surrounding quotes, after escape handling
-    if body.len() == 1 {
-        return body[0] as i64;
-    }
-    0
 }
 
 fn unescape(s: &str) -> String {
@@ -101,10 +133,17 @@ fn unescape(s: &str) -> String {
 
 impl Lexer {
     pub fn lex(src: &str) -> Result<Vec<Tok>, String> {
+        Ok(Self::lex_with_spans(src)?.0)
+    }
+
+    /// Like `lex`, but also returns the source span of every token
+    /// (parallel vectors, same length).
+    pub fn lex_with_spans(src: &str) -> Result<(Vec<Tok>, Vec<Span>), String> {
         let b = src.as_bytes();
         let n = b.len();
         let mut i = 0usize;
         let mut out: Vec<Tok> = Vec::new();
+        let mut starts: Vec<usize> = Vec::new();
         while i < n {
             let c = b[i];
             if c.is_ascii_whitespace() {
@@ -122,14 +161,15 @@ impl Lexer {
                     if i + 1 < n && b[i] == b'*' && b[i + 1] == b'/' { i += 2; closed = true; break; }
                     i += 1;
                 }
-                if !closed { return Err("unterminated comment".into()); }
+                if !closed { let (l, c2) = line_col(src, i); return Err(format!("unterminated comment (line {}, column {})", l, c2)); }
                 continue;
             }
             if c == b'"' {
+                let start = i;
                 i += 1;
                 let mut s = String::new();
                 loop {
-                    if i >= n { return Err("unterminated string literal".into()); }
+                    if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated string literal (line {}, column {})", l, c2)); }
                     if b[i] == b'"' { i += 1; break; }
                     if b[i] == b'\\' && i + 1 < n {
                         s.push(b[i] as char);
@@ -140,14 +180,16 @@ impl Lexer {
                     s.push(b[i] as char);
                     i += 1;
                 }
+                starts.push(start);
                 out.push(Tok::Str(unescape(&s)));
                 continue;
             }
             if c == b'\'' {
+                let start = i;
                 i += 1;
                 let mut s = String::new();
                 loop {
-                    if i >= n { return Err("unterminated char literal".into()); }
+                    if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated char literal (line {}, column {})", l, c2)); }
                     if b[i] == b'\'' { i += 1; break; }
                     if b[i] == b'\\' && i + 1 < n {
                         s.push(b[i] as char);
@@ -158,12 +200,14 @@ impl Lexer {
                     s.push(b[i] as char);
                     i += 1;
                 }
+                starts.push(start);
                 out.push(Tok::Char(unescape(&s).chars().next().unwrap_or('\0') as i64));
                 continue;
             }
             if is_ident_start(c) {
                 let start = i;
                 while i < n && is_ident_char(b[i]) { i += 1; }
+                starts.push(start);
                 out.push(Tok::Ident(src[start..i].to_string()));
                 continue;
             }
@@ -195,11 +239,13 @@ impl Lexer {
                 let text = &src[start..i];
                 let has_dot = text.contains('.');
                 let has_exp = text.contains('e') || text.contains('E');
+                starts.push(start);
                 if has_dot || has_exp {
-                    let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse().unwrap_or(0.0);
+                    let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse()
+                        .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
                     out.push(Tok::Float(v));
                 } else {
-                    out.push(parse_int(text));
+                    out.push(parse_int(text).map_err(|e| { let (l, c2) = line_col(src, start); format!("{} (line {}, column {})", e, l, c2) })?);
                 }
                 continue;
             }
@@ -216,6 +262,7 @@ impl Lexer {
             let mut matched = false;
             for p in two {
                 if src[i..].starts_with(p) {
+                    starts.push(i);
                     out.push(Tok::Punct(p.to_string()));
                     i += p.len();
                     matched = true;
@@ -224,23 +271,56 @@ impl Lexer {
             }
             if matched { continue; }
             if i < n && "+-*/%=<>!~&|^?:;,.(){}[]#".contains(c as char) {
+                starts.push(i);
                 out.push(Tok::Punct((c as char).to_string()));
                 i += 1;
                 continue;
             }
-            return Err(format!("unexpected character: {}", c as char));
+            let (l, c2) = line_col(src, i);
+            return Err(format!("unexpected character: {} (line {}, column {})", c as char, l, c2));
         }
         // C string-literal concatenation: adjacent `"..." "..."` -> one.
         let mut merged: Vec<Tok> = Vec::with_capacity(out.len());
-        for t in out {
+        let mut merged_starts: Vec<usize> = Vec::with_capacity(starts.len());
+        for (t, st) in out.into_iter().zip(starts) {
             if let Tok::Str(b) = &t {
                 if let Some(Tok::Str(prev)) = merged.last_mut() {
                     prev.push_str(b);
                     continue;
                 }
             }
+            merged_starts.push(st);
             merged.push(t);
         }
-        Ok(merged)
+        Ok((merged, spans_for(src, &merged_starts)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spans_track_line_and_column() {
+        let (toks, spans) = Lexer::lex_with_spans("int x;\n  return 1;").unwrap();
+        assert_eq!(toks.len(), spans.len());
+        // "return" starts on line 2, column 3; "1" at column 10.
+        let ret = toks.iter().position(|t| matches!(t, Tok::Ident(s) if s == "return")).unwrap();
+        assert_eq!((spans[ret].line, spans[ret].col), (2, 3));
+        let one = toks.iter().position(|t| matches!(t, Tok::Int(1))).unwrap();
+        assert_eq!((spans[one].line, spans[one].col), (2, 10));
+    }
+
+    #[test]
+    fn invalid_octal_literal_is_an_error_with_position() {
+        let err = Lexer::lex("int x = 08;").unwrap_err();
+        assert!(err.contains("invalid integer literal: 08"), "{}", err);
+        assert!(err.contains("column"), "{}", err);
+    }
+
+    #[test]
+    fn hex_literal_above_i64_stays_unsigned() {
+        let toks = Lexer::lex("0x8000000000000000").unwrap();
+        assert_eq!(toks, vec![Tok::UInt(0x8000_0000_0000_0000)]);
     }
 }

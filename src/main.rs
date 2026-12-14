@@ -1,20 +1,27 @@
 // src/main.rs - driver: parse -> codegen -> assemble+link
-mod ast;
-mod backend;
-mod codegen;
-mod lexer;
-mod parser;
-mod preproc;
-mod cpp;
-
-use backend::Target;
-use parser::Parser;
+use crusty::backend::Target;
+use crusty::cpp;
+use crusty::codegen;
+use crusty::parser::Parser;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{exit, Command};
 
 fn main() {
+    // Run on a thread with a large stack: recursive descent, codegen and
+    // dropping deeply nested ASTs recurse in proportion to input nesting
+    // (the parser additionally caps nesting depth; this is belt and braces).
+    let child = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(run_driver);
+    match child {
+        Ok(h) => { let _ = h.join(); }
+        Err(_) => run_driver(),
+    }
+}
+
+fn run_driver() {
     let mut out: Option<String> = None;
     let mut linker: Option<String> = None;
     let mut target = Target::X86_64;
@@ -35,6 +42,8 @@ fn main() {
     let mut mm_mode = false;
     let mut shared = false;
     let mut pic = false;
+    let mut forced_includes: Vec<std::path::PathBuf> = Vec::new();
+    let mut warned_ignored = false;
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -93,10 +102,30 @@ fn main() {
             "-x" => {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: -x requires a value"); exit(2); }
+                match args[i].as_str() {
+                    "c" | "none" => {}
+                    other => { eprintln!("crusty: unsupported language for -x: {} (only 'c' is supported)", other); exit(2); }
+                }
             }
-            "-include" | "-imacros" => {
+            s if s.starts_with("-x") && s.len() > 2 => {
+                let lang = s[2..].trim_start_matches('=');
+                match lang {
+                    "c" | "none" => {}
+                    other => { eprintln!("crusty: unsupported language for -x: {} (only 'c' is supported)", other); exit(2); }
+                }
+            }
+            "-include" => {
                 i += 1;
-                if i >= args.len() { eprintln!("crusty: {} requires a value", args[i - 1]); exit(2); }
+                if i >= args.len() { eprintln!("crusty: -include requires a value"); exit(2); }
+                forced_includes.push(std::path::PathBuf::from(args[i].clone()));
+            }
+            s if s.starts_with("-include") && s.len() > "-include".len() => {
+                let f = s["-include".len()..].trim_start_matches('=');
+                forced_includes.push(std::path::PathBuf::from(f));
+            }
+            "-imacros" => {
+                eprintln!("crusty: -imacros is not supported (use -include instead)");
+                exit(2);
             }
             "-idirafter" | "-iquote" => {
                 i += 1;
@@ -124,15 +153,53 @@ fn main() {
                 } else { s["-isystem".len()..].trim_start_matches('=').to_string() };
                 include_dirs.push(std::path::PathBuf::from(dir));
             }
-            // Common `cc` flags that do not change our output; accepted so
-            // Makefiles can call crusty as a drop-in compiler. Any `-f*`
-            // (optimisation/codegen), `-m*` (machine), `-W*` (warnings),
-            // `-O*`/`-g*` and `-std=*` is ignored rather than rejected.
+            // Common `cc` flags accepted so Makefiles can call crusty as a
+            // drop-in compiler, but they do not change our output. Values
+            // that would change semantics (`-std=banana`, `-O99`, `-m32`)
+            // are rejected instead of silently ignored.
             s if s.starts_with("-O") || s.starts_with("-g") || s.starts_with("-W")
                 || s.starts_with("-std=") || s.starts_with("-pedantic") || s == "-pipe"
-                || s.starts_with("-m") || s.starts_with("-f") || s == "-w" => {}
+                || s.starts_with("-m") || s.starts_with("-f") || s == "-w" => {
+                if let Some(stdv) = s.strip_prefix("-std=") {
+                    const STDS: &[&str] = &[
+                        "c89", "c90", "iso9899:1990", "gnu89", "gnu90",
+                        "c99", "c9x", "iso9899:1999", "gnu99", "gnu9x",
+                        "c11", "c1x", "iso9899:2011", "gnu11", "gnu1x",
+                        "c17", "c18", "iso9899:2017", "gnu17", "gnu18",
+                        "c23", "c2x", "iso9899:2024", "gnu23", "gnu2x",
+                        "c2y", "gnu2y",
+                    ];
+                    if !STDS.contains(&stdv) {
+                        eprintln!("crusty: unknown -std value: {} (supported: c99, c11, c17, c23 and gnu* spellings)", stdv);
+                        exit(2);
+                    }
+                }
+                if s.starts_with("-O") {
+                    let v = &s[2..];
+                    if !matches!(v, "" | "0" | "1" | "2" | "3" | "4" | "s" | "z" | "g" | "fast") {
+                        eprintln!("crusty: unknown optimisation level: {}", s);
+                        exit(2);
+                    }
+                }
+                if s == "-m32" {
+                    eprintln!("crusty: -m32 is not supported (use --target=arm for an ILP32 target)");
+                    exit(2);
+                }
+                if !warned_ignored {
+                    eprintln!("crusty: warning: ignoring unsupported compiler options (first: {}); crusty has no optimisation/debug levels yet", s);
+                    warned_ignored = true;
+                }
+            }
             "-S" => emit_asm = true,
             "-P" => {}
+            "--help" | "-h" => {
+                print!("{}", usage_text());
+                return;
+            }
+            "--version" | "-V" => {
+                println!("crusty {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "--keep-asm" => keep_asm = true,
             "--parse-only" => parse_only = true,
             s if s.starts_with("--target=") => {
@@ -153,20 +220,25 @@ fn main() {
     }
 
     if inputs.is_empty() {
-        eprintln!("usage: crusty [options] file.c ...");
-        eprintln!("options: -o FILE, -c, -S, -E, -M/-MM, -MD/-MMD [-MF FILE] [-MT TGT],");
-        eprintln!("         --keep-asm, --parse-only, --linker CC,");
-        eprintln!("         -I DIR, -D NAME[=VALUE], -U NAME, -L DIR, -l LIB,");
-        eprintln!("         --target x86_64|aarch64|arm");
+        eprint!("{}", usage_text());
         exit(2);
     }
-    let linker_bin = linker.unwrap_or_else(|| target.default_linker().into());
-    let (lsz, arch) = match target { Target::Arm => (4usize, 2usize), Target::Aarch64 => (8, 1), _ => (8, 0) };
-    if shared || pic {
-        backend::PIC.store(true, std::sync::atomic::Ordering::Relaxed);
+    // `-o` names a single output file; with `-c`/`-S` and several inputs
+    // it would silently overwrite earlier outputs.
+    {
+        let nsrc = inputs.iter().filter(|inp| {
+            let ext = Path::new(inp).extension().and_then(|e| e.to_str()).unwrap_or("");
+            !matches!(ext, "o" | "a" | "so")
+        }).count();
+        if out.is_some() && nsrc > 1 && (compile_only || emit_asm) {
+            eprintln!("crusty: -o cannot be used with -c/-S and multiple input files");
+            exit(2);
+        }
     }
-    cpp::LONG_SIZE.store(lsz, std::sync::atomic::Ordering::Relaxed);
-    cpp::ARCH.store(arch, std::sync::atomic::Ordering::Relaxed);
+    let linker_bin = linker.unwrap_or_else(|| target.default_linker().into());
+    // Target/PIC travel as explicit parameters (no process-global state):
+    // `pic` reaches the x86-64 backend via CodeGen, the target reaches
+    // the preprocessor via Cpp::with_target.
 
     // `-M`/`-MM`: dependency output only (implies -E, no compilation).
     // Headers are listed in discovery order; `-MM` omits system headers.
@@ -183,7 +255,7 @@ fn main() {
                 Ok(s) => s,
                 Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
             };
-            let mut pp = cpp::Cpp::new(include_dirs.clone());
+            let mut pp = cpp::Cpp::with_target(include_dirs.clone(), target); pp.set_forced_includes(forced_includes.clone());
             for (n, v) in &defines { pp.define(n, v); }
             for n in &undefs { pp.undef(n); }
             let text = match pp.run(&src, Some(Path::new(input))) {
@@ -220,7 +292,7 @@ fn main() {
                 Ok(s) => s,
                 Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
             };
-            let mut pp = cpp::Cpp::new(include_dirs.clone());
+            let mut pp = cpp::Cpp::with_target(include_dirs.clone(), target); pp.set_forced_includes(forced_includes.clone());
             for (n, v) in &defines { pp.define(n, v); }
             for n in &undefs { pp.undef(n); }
             let text = match pp.run(&src, Some(Path::new(input))) {
@@ -239,7 +311,11 @@ fn main() {
         return;
     }
 
+    // `objects` mixes user-supplied .o/.a/.so (never deleted!) with the
+    // intermediate objects we generate; only the latter are cleaned up.
     let mut objects: Vec<String> = Vec::new();
+    let mut temp_objects: Vec<String> = Vec::new();
+    let mut obj_dir: Option<std::path::PathBuf> = None;
     let mut wrote_any = false;
 
     for (idx, input) in inputs.iter().enumerate() {
@@ -259,11 +335,12 @@ fn main() {
             include_dirs.clone(),
             defines.clone(),
             undefs.clone(),
+            target,
+            forced_includes.clone(),
         ) {
             Ok(p) => p,
             Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
         };
-        if target == Target::Arm { parser.long_size = 4; }
         if let Err(e) = parser.parse_program() {
             eprintln!("crusty: parse error: {}", e);
             exit(1);
@@ -273,7 +350,7 @@ fn main() {
             continue;
         }
 
-        let cg = codegen::CodeGen::gen_program(&parser, target);
+        let cg = codegen::CodeGen::gen_program_pic(&parser, target, shared || pic);
         let asm_text = cg.finish();
 
         let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
@@ -292,7 +369,8 @@ fn main() {
         let obj_path = if compile_only {
             match &out { Some(o) if inputs.len() == 1 => o.clone(), _ => format!("{}.o", stem) }
         } else {
-            std::env::temp_dir().join(format!("crusty-{}-{}.o", std::process::id(), idx)).to_string_lossy().to_string()
+            let dir = obj_dir.get_or_insert_with(make_temp_dir);
+            dir.join(format!("obj{}.o", idx)).to_string_lossy().to_string()
         };
         // `-MD`/`-MMD`: write a make-style dependency file listing the
         // source and every header the preprocessor opened.
@@ -331,6 +409,7 @@ fn main() {
             eprintln!("crusty: compiled {} -> {}", input, obj_path);
             wrote_any = true;
         } else {
+            temp_objects.push(obj_path.clone());
             objects.push(obj_path);
         }
     }
@@ -352,7 +431,9 @@ fn main() {
     cmd.arg("-o").arg(&out_exe);
     for a in &link_args { cmd.arg(a); }
     let status = cmd.status();
-    for o in &objects { let _ = fs::remove_file(o); }
+    // Clean up only intermediates we created — never user-supplied objects.
+    for o in &temp_objects { let _ = fs::remove_file(o); }
+    if let Some(dir) = &obj_dir { let _ = fs::remove_dir_all(dir); }
     match status {
         Ok(s) if s.success() => {
             if inputs.len() == 1 { eprintln!("crusty: compiled {} -> {}", inputs[0], out_exe); }
@@ -361,6 +442,35 @@ fn main() {
         Ok(s) => { eprintln!("crusty: linker failed: {}", s); exit(1); }
         Err(e) => { eprintln!("crusty: cannot run linker {}: {}", linker_bin, e); exit(1); }
     }
+}
+
+fn usage_text() -> &'static str {
+    "usage: crusty [options] file.c ...\n\
+     options: -o FILE, -c, -S, -E, -M/-MM, -MD/-MMD [-MF FILE] [-MT TGT],\n\
+     \x20        --keep-asm, --parse-only, --linker CC, --help, --version,\n\
+     \x20        -I DIR, -D NAME[=VALUE], -U NAME, -L DIR, -l LIB, -include FILE,\n\
+     \x20        --target x86_64|aarch64|arm\n"
+}
+
+/// Create a fresh private temp directory (no predictable names in a
+/// shared /tmp) for intermediate objects of a link.
+fn make_temp_dir() -> std::path::PathBuf {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0..100u128 {
+        let dir = base.join(format!("crusty-{}-{}-{}", pid, nanos, attempt));
+        match fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    // Fall back to the plain temp dir; object names still carry the pid.
+    base
 }
 
 fn add_define(defines: &mut Vec<(String, String)>, arg: &str) {

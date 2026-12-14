@@ -266,7 +266,7 @@ pub fn layout_struct(fields: &[StructField], is_union: bool) -> (usize, usize) {
     let mut end = 0usize;
     for l in &lay {
         match l.bit {
-            Some((_, w)) => end_bits = end_bits.max((l.byte_off * 8 + (w + l.bit.unwrap().0)) ),
+            Some((_, w)) => end_bits = end_bits.max(l.byte_off * 8 + (w + l.bit.unwrap().0)),
             None => end = end.max(l.byte_off + type_size(&l.ty)),
         }
     }
@@ -318,4 +318,48 @@ pub fn is_double_ty(ty: &Type) -> bool {
 
 pub fn is_signed_ty(ty: &Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Void | Type::BitInt(_, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(name: &str, ty: Type) -> StructField {
+        StructField { name: name.into(), ty, align: None, bit_width: None, bit_offset: 0 }
+    }
+
+    #[test]
+    fn scalar_sizes_and_aligns() {
+        assert_eq!(type_size(&Type::I8), 1);
+        assert_eq!(type_size(&Type::I32), 4);
+        assert_eq!(type_size(&Type::Ptr(Rc::new(Type::Void))), 8);
+        assert_eq!(type_align(&Type::I64), 8);
+        assert_eq!(type_size(&Type::Array(Rc::new(Type::U16), Some(3))), 6);
+        assert_eq!(type_size(&Type::F80), 16);
+    }
+
+    #[test]
+    fn struct_layout_pads_and_rounds_up() {
+        // struct { char c; int x; char d; } -> size 12, align 4, offsets 0/4/8
+        let fields = vec![
+            field("c", Type::I8),
+            field("x", Type::I32),
+            field("d", Type::I8),
+        ];
+        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false };
+        assert_eq!(type_align(&ty), 4);
+        assert_eq!(type_size(&ty), 12);
+        let lay = compute_layout(&fields, false);
+        assert_eq!(lay[0].byte_off, 0);
+        assert_eq!(lay[1].byte_off, 4);
+        assert_eq!(lay[2].byte_off, 8);
+    }
+
+    #[test]
+    fn union_size_is_largest_member() {
+        let fields = vec![field("c", Type::Array(Rc::new(Type::I8), Some(5))), field("x", Type::I32)];
+        let ty = Type::Struct { name: None, fields: Some(fields), is_union: true };
+        // largest member is 5 bytes, rounded up to alignment 4 -> 8
+        assert_eq!(type_size(&ty), 8);
+    }
 }

@@ -2,7 +2,7 @@
 # Compact compile+execute test: compare crusty vs gcc vs clang.
 set -e
 T=$(mktemp -d "${TMPDIR:-/tmp}/crusty-XXXXXX"); trap 'rm -rf "$T"' EXIT
-CRUSTY=${CRUSTY:-/home/darling/crusty/target/release/crusty}
+CRUSTY=${CRUSTY:-$(dirname "$0")/target/release/crusty}
 
 cat > "$T/t.c" <<'EOF'
 int printf(const char *, ...);

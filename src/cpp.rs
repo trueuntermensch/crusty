@@ -29,18 +29,18 @@ impl Tok {
 
 #[derive(Clone, Debug)]
 struct Macro {
-    name: String,
     func: bool,
     params: Vec<String>,
     varargs: bool,            // `...` or GNU NAME...
     vararg_name: Option<String>,
     body: Vec<Tok>,           // tokens (no NL inside body)
-    hidden: Vec<String>,      // hide-set base
 }
 
 pub struct Cpp {
     macros: HashMap<String, Macro>,
     include_dirs: Vec<PathBuf>,
+    /// Files from `-include`, prepended to the main source in `run`.
+    forced_includes: Vec<PathBuf>,
     /// Headers opened while preprocessing, in discovery order. The `bool` is
     /// true for system headers (searched after the `-I` directories).
     deps: Vec<(PathBuf, bool)>,
@@ -133,7 +133,6 @@ fn tokenize(src: &str) -> Vec<Tok> {
         let punct = match three {
             Some(b"...") => { i += 3; "...".to_string() }
             Some(b"<<=") | Some(b">>=") | Some(b"###") => { let s = String::from_utf8_lossy(three.unwrap()).to_string(); i += 3; s }
-            Some(b"...") => { i += 3; "...".into() }
             _ => match two {
                 Some(b"<<") | Some(b">>") | Some(b"<=") | Some(b">=") | Some(b"==") | Some(b"!=")
                 | Some(b"&&") | Some(b"||") | Some(b"++") | Some(b"--") | Some(b"+=") | Some(b"-=")
@@ -175,7 +174,7 @@ fn expand(pp: &Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
                 if let Some(m) = pp.macros.get(name) {
                     if m.func {
                         // find '(' allowing nothing between
-                        let mut j = i + 1;
+                        let j = i + 1;
                         // skip no whitespace (already removed)
                         if j < n && toks[j] == Tok::Punct("(".into()) {
                             if let Some((args, end)) = collect_args(toks, j) {
@@ -373,10 +372,6 @@ fn toks_to_string(toks: &[Tok]) -> String {
     s
 }
 
-fn is_id_part(s: &str) -> bool {
-    s.chars().last().map(|c| c.is_ascii_alphanumeric() || c == '_').unwrap_or(false)
-}
-
 // `#x` -> stringize, using raw arg
 fn stringize(body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<Tok> {
     let mut out: Vec<Tok> = vec![];
@@ -571,9 +566,6 @@ fn char_value(raw: &str) -> i64 {
 }
 
 fn parse_num(t: &str) -> i64 {
-    let mut s = t.to_ascii_lowercase();
-    s = s.trim_end_matches(['u', 'l'].as_ref()).to_string();
-    // already trimmed above; simpler re-trim
     let s = t.trim_end_matches(['u', 'U', 'l', 'L'].as_ref());
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).unwrap_or(0) as i64
@@ -627,10 +619,8 @@ fn unary(ts: &[Tok], pos: &mut usize) -> Option<i64> {
 // ---------- directives / processing ----------
 struct Cond { parent_active: bool, taken: bool, active: bool }
 
-/// Width of `long`/pointers for the current target (set by the driver).
-pub static LONG_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(8);
-/// Target architecture: 0 = x86_64, 1 = aarch64, 2 = arm.
-pub static ARCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// Target width/architecture are passed explicitly to `Cpp::with_target`
+// (no process-global state).
 
 fn date_time_strings() -> (String, String) {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -654,8 +644,17 @@ fn date_time_strings() -> (String, String) {
 
 impl Cpp {
     pub fn new(include_dirs: Vec<PathBuf>) -> Cpp {
+        Self::with_target(include_dirs, crate::backend::Target::X86_64)
+    }
+
+    pub fn with_target(include_dirs: Vec<PathBuf>, target: crate::backend::Target) -> Cpp {
+        let (arch, long_size) = match target {
+            crate::backend::Target::Arm => (2usize, 4usize),
+            crate::backend::Target::Aarch64 => (1usize, 8usize),
+            crate::backend::Target::X86_64 => (0usize, 8usize),
+        };
         let mut macros = HashMap::new();
-        let mut put = |name: &str, body: &str| { macros.insert(name.into(), Macro { name: name.into(), func: false, params: vec![], varargs: false, vararg_name: None, body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect(), hidden: vec![] }); };
+        let mut put = |name: &str, body: &str| { macros.insert(name.into(), Macro { func: false, params: vec![], varargs: false, vararg_name: None, body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect() }); };
         put("__STDC__", "1");
         put("__STDC_VERSION__", "202311L");
         put("__STDC_HOSTED__", "1");
@@ -726,7 +725,7 @@ impl Cpp {
         put("__LDBL_HAS_INFINITY__", "1");
         put("__LDBL_HAS_QUIET_NAN__", "1");
         put("__LDBL_IS_IEC_60559__", "2");
-        let lp64 = LONG_SIZE.load(std::sync::atomic::Ordering::Relaxed) == 8;
+        let lp64 = long_size == 8;
         if lp64 {
             put("__SIZE_TYPE__", "long unsigned int");
             put("__PTRDIFF_TYPE__", "long int");
@@ -802,13 +801,13 @@ impl Cpp {
         put("__unix", "1");
         put("unix", "1");
         put("__ELF__", "1");
-        match ARCH.load(std::sync::atomic::Ordering::Relaxed) {
+        match arch {
             1 => { put("__aarch64__", "1"); put("__ARM_64BIT_STATE", "1"); put("__ARM_ARCH", "8"); }
             2 => { put("__arm__", "1"); put("__ARM_ARCH", "7"); put("__ARM_EABI__", "1"); put("__ILP32__", "1"); }
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);
-        Cpp { macros, include_dirs, deps: Vec::new(), depth: 0, counter: 0 }
+        Cpp { macros, include_dirs, forced_includes: Vec::new(), deps: Vec::new(), depth: 0, counter: 0 }
     }
 
     /// Define an object-like macro (used for command-line `-D`).
@@ -819,9 +818,8 @@ impl Cpp {
 
     pub fn define(&mut self, name: &str, body: &str) {
         self.macros.insert(name.into(), Macro {
-            name: name.into(), func: false, params: vec![], varargs: false, vararg_name: None,
+            func: false, params: vec![], varargs: false, vararg_name: None,
             body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect(),
-            hidden: vec![],
         });
     }
 
@@ -830,7 +828,24 @@ impl Cpp {
         self.macros.remove(name);
     }
 
+    /// Files named by `-include`: processed before the main source.
+    pub fn set_forced_includes(&mut self, incs: Vec<PathBuf>) {
+        self.forced_includes = incs;
+    }
+
     pub fn run(&mut self, src: &str, this_file: Option<&Path>) -> Result<String, String> {
+        if !self.forced_includes.is_empty() {
+            // Take the list so recursive runs (via #include processing)
+            // do not re-apply the forced includes.
+            let incs = std::mem::take(&mut self.forced_includes);
+            let mut combined = String::new();
+            for f in &incs {
+                let name = f.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+                combined.push_str(&format!("#include \"{}\"\n", name));
+            }
+            combined.push_str(src);
+            return self.run(&combined, this_file);
+        }
         let toks = tokenize(src);
         let out = self.process(toks, this_file)?;
         Ok(toks_to_string(&out))
@@ -932,9 +947,9 @@ impl Cpp {
             }
             let body_start = k + 1;
             let body = if body_start <= arg.len() { clean(arg[body_start.min(arg.len())..].to_vec()) } else { vec![] };
-            self.macros.insert(name.clone(), Macro { name: name.clone(), func: true, params, varargs, vararg_name, body, hidden: vec![] });
+            self.macros.insert(name.clone(), Macro { func: true, params, varargs, vararg_name, body });
         } else {
-            self.macros.insert(name.clone(), Macro { name: name.clone(), func: false, params: vec![], varargs: false, vararg_name: None, body: clean(arg), hidden: vec![] });
+            self.macros.insert(name.clone(), Macro { func: false, params: vec![], varargs: false, vararg_name: None, body: clean(arg) });
         }
         Ok(())
     }
@@ -1079,4 +1094,36 @@ fn strip_pragma_op(toks: Vec<Tok>) -> Vec<Tok> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_like_macro_expands() {
+        let mut pp = Cpp::new(vec![]);
+        let out = pp.run("#define VAL 42\nint x = VAL;\n", None).unwrap();
+        assert!(out.contains("42"), "{}", out);
+        assert!(!out.contains("VAL"), "{}", out);
+    }
+
+    #[test]
+    fn conditional_branches_follow_defines() {
+        let mut pp = Cpp::new(vec![]);
+        pp.define("FEAT", "1");
+        let out = pp.run("#ifdef FEAT\nyes\n#else\nno\n#endif\n", None).unwrap();
+        assert!(out.contains("yes"), "{}", out);
+        assert!(!out.contains("no"), "{}", out);
+    }
+
+    #[test]
+    fn target_selects_predefined_macros() {
+        let mut pp = Cpp::with_target(vec![], crate::backend::Target::Arm);
+        let out = pp.run("#ifdef __arm__\narm\n#endif\n", None).unwrap();
+        assert!(out.contains("arm"), "{}", out);
+        let mut pp = Cpp::with_target(vec![], crate::backend::Target::X86_64);
+        let out = pp.run("#ifdef __x86_64__\nx64\n#endif\n", None).unwrap();
+        assert!(out.contains("x64"), "{}", out);
+    }
 }
