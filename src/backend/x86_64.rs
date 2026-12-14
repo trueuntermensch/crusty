@@ -1326,8 +1326,12 @@ impl Backend for X86_64 {
                     self.e(format!("movq {}(%r10), %xmm{}", 8 * k, si));
                     si += 1;
                 } else {
-                    let reg = ["%rax", "%rdx"][ic];
-                    self.e(format!("movq {}(%r10), {}", 8 * k, reg));
+                    // Register-returned structs have at most two INTEGER
+                    // lanes; ignore extras rather than panic.
+                    if ic < 2 {
+                        let reg = ["%rax", "%rdx"][ic];
+                        self.e(format!("movq {}(%r10), {}", 8 * k, reg));
+                    }
                     ic += 1;
                 }
             }

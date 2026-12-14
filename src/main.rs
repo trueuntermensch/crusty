@@ -16,7 +16,11 @@ fn main() {
         .stack_size(256 << 20)
         .spawn(run_driver);
     match child {
-        Ok(h) => { let _ = h.join(); }
+        Ok(h) => {
+            if h.join().is_err() {
+                exit(101);
+            }
+        }
         Err(_) => run_driver(),
     }
 }

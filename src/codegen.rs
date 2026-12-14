@@ -811,7 +811,14 @@ impl<'a> CodeGen<'a> {
         }
         self.gen_stmts(&func.body);
         self.b.imm(0);
-        self.b.ret(&func.ret);
+        if crate::ast::struct_return_mem(&func.ret) {
+            // sret functions return via hidden pointer; backend ret() for a
+            // struct assumes register lanes (at most two eightbytes), so a
+            // trailing fallthrough epilogue must not pass the struct itself.
+            self.b.ret(&Type::Ptr(std::rc::Rc::new(func.ret.clone())));
+        } else {
+            self.b.ret(&func.ret);
+        }
         self.b.func_end(&func.name);
     }
 
