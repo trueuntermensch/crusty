@@ -35,6 +35,7 @@ impl<'a> CodeGen<'a> {
             Target::X86_64 => Box::new(crate::backend::x86_64::X86_64::with_pic(pic)),
             Target::Aarch64 => Box::new(crate::backend::aarch64::Aarch64::new()),
             Target::Arm => Box::new(crate::backend::arm::Arm::new()),
+            Target::X86 => Box::new(crate::backend::i386::I386::new()),
         };
         CodeGen {
             b,
@@ -321,7 +322,7 @@ impl<'a> CodeGen<'a> {
                 };
                 match label {
                     Some(l) => {
-                        if self.target == Target::Arm && type_size(ty) == 8 {
+                        if matches!(self.target, Target::Arm | Target::X86) && type_size(ty) == 8 {
                             Some((format!(".word {}\n.word 0", l), 8))
                         } else {
                             Some((format!(".quad {}", l), 8))
@@ -2192,6 +2193,7 @@ impl<'a> CodeGen<'a> {
                 Target::X86_64 => self.b.emit("subq $8, %rsp".into()),
                 Target::Aarch64 => self.b.emit("sub sp, sp, #8".into()),
                 Target::Arm => self.b.emit("sub sp, sp, #8".into()),
+                Target::X86 => self.b.emit("sub esp, 8".into()),
             }
             self.sp_off += 8;
         }
@@ -3135,10 +3137,19 @@ impl<'a> CodeGen<'a> {
                 // outgoing slot. Parameter copies in the callee land at the
                 // same offsets, so member addresses stay correct.
                 self.eval_lvalue(arg);
-                self.b.emit("movq %rax, %r10".into());
-                for k in 0..struct_lanes(&targets[i]) {
-                    self.b.emit(format!("movq {}(%r10), %rax", 8 * k));
-                    self.push();
+                if self.target == Target::X86 {
+                    self.b.emit("mov esi, eax".into());
+                    for k in 0..struct_lanes(&targets[i]) {
+                        self.b.emit(format!("mov eax, [esi+{}]", 8 * k));
+                        self.b.emit(format!("mov edx, [esi+{}]", 8 * k + 4));
+                        self.push();
+                    }
+                } else {
+                    self.b.emit("movq %rax, %r10".into());
+                    for k in 0..struct_lanes(&targets[i]) {
+                        self.b.emit(format!("movq {}(%r10), %rax", 8 * k));
+                        self.push();
+                    }
                 }
                 continue;
             }
@@ -3253,6 +3264,13 @@ impl<'a> CodeGen<'a> {
                     self.b.emit("strd r0, r1, [sp, #-8]!".into());
                     self.sp_off += lanes * 8;
                     self.b.emit("mov r0, sp".into());
+                }
+                Target::X86 => {
+                    self.push();
+                    if lanes == 2 {
+                        self.push();
+                    }
+                    self.b.emit("mov eax, esp".into());
                 }
             }
         }

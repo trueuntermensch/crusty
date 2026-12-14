@@ -98,7 +98,7 @@ impl Parser {
             globals: vec![],
             frame_size: 0,
             in_func: false,
-            long_size: if target == crate::backend::Target::Arm { 4 } else { 8 },
+            long_size: if matches!(target, crate::backend::Target::Arm | crate::backend::Target::X86) { 4 } else { 8 },
             last_static: false,
             last_tls: false,
             pending_align: None,

@@ -1,0 +1,1242 @@
+// src/backend/i386.rs - 32-bit x86 (System V i386, cdecl) backend.
+// Register map mirrors the ARM backend's virtual registers:
+//   acc pair   eax:edx   (r0:r1)
+//   second pair ecx:ebx  (r2:r3)
+//   scratch    esi, edi  (r4, r5; saved in the prologue)
+//   fp = ebp, sp = esp
+// Locals live at [ebp-(slot+16)] (bias 16 covers the saved
+// ebx/esi/edi at ebp-4..-12); incoming stack args at [ebp+8+off].
+// Doubles move through x87 registers via memory temporaries; the
+// x87 stack is empty between backend operations.
+
+use super::{Arg, Backend};
+use crate::ast::*;
+
+pub struct I386 {
+    asm: Vec<String>,
+    ctr: usize,
+    va_first_off: usize,
+    va_next_off: usize,
+}
+
+fn width_of(ty: &Type) -> usize {
+    match ty {
+        Type::I64 | Type::U64 | Type::F64 | Type::F80 => 2,
+        _ => 1,
+    }
+}
+
+fn is_signed_int(ty: &Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128)
+        || matches!(ty, Type::BitInt(_, true))
+}
+
+fn storage_ty(bits: u16, signed: bool) -> Type {
+    if bits <= 8 {
+        if signed { Type::I8 } else { Type::U8 }
+    } else if bits <= 16 {
+        if signed { Type::I16 } else { Type::U16 }
+    } else if bits <= 32 {
+        if signed { Type::I32 } else { Type::U32 }
+    } else if bits <= 64 {
+        if signed { Type::I64 } else { Type::U64 }
+    } else if signed {
+        Type::I128
+    } else {
+        Type::U128
+    }
+}
+
+/// Outgoing stack offsets for cdecl arguments (4 bytes per word).
+fn plan(args: &[Arg]) -> (Vec<usize>, usize) {
+    let mut offs = Vec::with_capacity(args.len());
+    let mut off = 0usize;
+    for a in args {
+        offs.push(off);
+        off += width_of(&a.ty) * 4;
+    }
+    (offs, off)
+}
+
+fn align16(x: usize) -> usize {
+    (x + 15) & !15
+}
+
+impl I386 {
+    pub fn new() -> I386 {
+        I386 {
+            asm: vec![".intel_syntax noprefix".to_string()],
+            ctr: 0,
+            va_first_off: 0,
+            va_next_off: 0,
+        }
+    }
+
+    fn e(&mut self, s: impl Into<String>) {
+        self.asm.push(s.into());
+    }
+
+    fn lbl(&mut self) -> String {
+        self.ctr += 1;
+        format!(".Lx{}", self.ctr)
+    }
+
+    fn lea_local(&mut self, reg: &str, slot: usize) {
+        self.e(format!("lea {}, [ebp-{}]", reg, slot + 16));
+    }
+
+    /// st(0) = double held in the acc pair.
+    fn fld_acc(&mut self) {
+        self.e("sub esp, 8");
+        self.e("mov [esp], eax");
+        self.e("mov [esp+4], edx");
+        self.e("fld qword ptr [esp]");
+        self.e("add esp, 8");
+    }
+
+    /// st(0) = double held in the second pair.
+    fn fld_second(&mut self) {
+        self.e("sub esp, 8");
+        self.e("mov [esp], ecx");
+        self.e("mov [esp+4], ebx");
+        self.e("fld qword ptr [esp]");
+        self.e("add esp, 8");
+    }
+
+    /// Store st(0) into the acc pair (pops it).
+    fn fst_acc(&mut self) {
+        self.e("sub esp, 8");
+        self.e("fstp qword ptr [esp]");
+        self.e("mov eax, [esp]");
+        self.e("mov edx, [esp+4]");
+        self.e("add esp, 8");
+    }
+
+    fn divmod_name(op: BinOp, ty: &Type) -> &'static str {
+        let signed = is_signed_int(ty);
+        match (op, signed) {
+            (BinOp::Div, true) => "__divdi3",
+            (BinOp::Div, false) => "__udivdi3",
+            (BinOp::Mod, true) => "__moddi3",
+            _ => "__umoddi3",
+        }
+    }
+
+    /// Sign-extend/shrink helper after a 32-bit fistp result in eax.
+    fn widen32(&mut self, to: &Type) {
+        if is_signed_int(to) {
+            self.e("mov edx, eax");
+            self.e("sar edx, 31");
+        } else {
+            self.e("mov edx, 0");
+        }
+    }
+
+    fn setup_call(&mut self, args: &[Arg]) -> (usize, usize) {
+        let (offs, total) = plan(args);
+        let base = 8 * args.len();
+        for i in 0..args.len() {
+            let src = 8 * (args.len() - 1 - i);
+            let dst = base + offs[i];
+            if width_of(&args[i].ty) == 2 {
+                self.e(format!("mov eax, [esp+{}]", src));
+                self.e(format!("mov [esp+{}], eax", dst));
+                self.e(format!("mov eax, [esp+{}]", src + 4));
+                self.e(format!("mov [esp+{}], eax", dst + 4));
+            } else {
+                self.e(format!("mov eax, [esp+{}]", src));
+                self.e(format!("mov [esp+{}], eax", dst));
+            }
+        }
+        (base, total)
+    }
+}
+
+impl Backend for I386 {
+    fn emit(&mut self, s: String) {
+        self.asm.push(s);
+    }
+    fn asm(&self) -> &Vec<String> {
+        &self.asm
+    }
+    fn slot(&self) -> usize {
+        8
+    }
+    fn frame_align(&self) -> usize {
+        16
+    }
+
+    fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
+        if !is_static {
+            self.e(format!(".globl {}", name));
+        }
+        self.e(format!(".type {}, @function", name));
+        self.e(format!("{}:", name));
+        self.e("push ebp");
+        self.e("mov ebp, esp");
+        self.e("push ebx");
+        self.e("push esi");
+        self.e("push edi");
+        self.e("and esp, -16");
+        self.e(format!("sub esp, {}", frame + 16));
+    }
+
+    fn func_end(&mut self, name: &str) {
+        self.e(format!(".size {}, .-{}", name, name));
+    }
+
+    fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
+        let (offs, total) = plan(&params.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>());
+        self.va_first_off = total;
+        for (i, (slot, arg)) in params.iter().enumerate() {
+            let soff = offs[i];
+            if width_of(&arg.ty) == 2 {
+                self.e(format!("mov edx, [ebp+{}]", 8 + soff + 4));
+                self.e(format!("mov eax, [ebp+{}]", 8 + soff));
+            } else {
+                self.e(format!("mov eax, [ebp+{}]", 8 + soff));
+                if is_signed_ty(&arg.ty) {
+                    self.e("mov edx, eax");
+                    self.e("sar edx, 31");
+                } else {
+                    self.e("mov edx, 0");
+                }
+            }
+            self.lea_local("esi", *slot);
+            self.e("mov [esi], eax");
+            self.e("mov [esi+4], edx");
+        }
+    }
+
+    fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, _area: usize) {
+        self.va_next_off = self.va_first_off;
+        self.e("mov ecx, eax");
+        self.e(format!("lea eax, [ebp+{}]", 8 + self.va_first_off));
+        self.e("mov [ecx], eax");
+        self.e("mov eax, ecx");
+    }
+
+    fn va_copy_state(&mut self, _state: usize) {
+        // acc = dst va_list address, ecx = src va_list value.
+        self.e("mov [eax], ecx");
+    }
+
+    fn va_arg_fetch(&mut self, ty: &Type) {
+        self.e(format!("lea eax, [ebp+{}]", 8 + self.va_next_off));
+        if width_of(ty) == 2 {
+            self.e("mov edx, [eax+4]");
+            self.e("mov eax, [eax]");
+        } else {
+            self.load_ind(ty);
+        }
+        self.va_next_off += width_of(ty) * 4;
+    }
+
+    fn imm(&mut self, v: i64) {
+        self.e(format!("mov eax, {}", v as u32));
+        self.e(format!("mov edx, {}", (v >> 32) as u32));
+    }
+    fn imm_bits(&mut self, v: u64) {
+        self.e(format!("mov eax, {}", v as u32));
+        self.e(format!("mov edx, {}", (v >> 32) as u32));
+    }
+
+    fn str_addr(&mut self, label: &str) {
+        self.e(format!("mov eax, OFFSET FLAT:{}", label));
+        self.e("mov edx, 0");
+    }
+    fn local_addr(&mut self, slot: usize) {
+        self.lea_local("eax", slot);
+        self.e("mov edx, 0");
+    }
+    fn local_addr_aligned(&mut self, slot: usize, n: usize) {
+        self.lea_local("eax", slot);
+        if n > 1 {
+            self.e(format!("and eax, {}", -(n as i64)));
+        }
+        self.e("mov edx, 0");
+    }
+    fn global_addr(&mut self, name: &str) {
+        self.e(format!("mov eax, OFFSET FLAT:{}", name));
+        self.e("mov edx, 0");
+    }
+    fn local_load(&mut self, slot: usize) {
+        self.lea_local("eax", slot);
+        self.e("mov edx, [eax+4]");
+        self.e("mov eax, [eax]");
+    }
+    fn local_store(&mut self, slot: usize) {
+        self.lea_local("esi", slot);
+        self.e("mov [esi], eax");
+        self.e("mov [esi+4], edx");
+    }
+    fn global_load(&mut self, name: &str) {
+        self.e(format!("mov eax, OFFSET FLAT:{}", name));
+        self.e("mov edx, [eax+4]");
+        self.e("mov eax, [eax]");
+    }
+    fn global_store(&mut self, name: &str) {
+        self.e(format!("mov esi, OFFSET FLAT:{}", name));
+        self.e("mov [esi], eax");
+        self.e("mov [esi+4], edx");
+    }
+
+    fn add_const(&mut self, off: usize) {
+        if off != 0 {
+            self.e(format!("add eax, {}", off));
+        }
+    }
+
+    fn add_scaled(&mut self, scale: usize) {
+        if scale == 0 {
+            self.e("mov eax, ecx");
+        } else if scale == 1 {
+            self.e("add eax, ecx");
+        } else if scale.is_power_of_two() {
+            self.e(format!("shl eax, {}", scale.trailing_zeros()));
+            self.e("add eax, ecx");
+        } else {
+            self.e(format!("imul eax, {}", scale));
+            self.e("add eax, ecx");
+        }
+        self.e("mov edx, 0");
+    }
+
+    fn load_ind(&mut self, ty: &Type) {
+        match ty {
+            Type::BitInt(bits, signed) => {
+                let st = storage_ty(*bits, *signed);
+                self.load_ind(&st);
+            }
+            Type::Atomic(inner) => {
+                let inner = (**inner).clone();
+                self.load_ind(&inner);
+            }
+            Type::I8 => {
+                self.e("movsx eax, byte ptr [eax]");
+                self.e("mov edx, eax");
+                self.e("sar edx, 31");
+            }
+            Type::U8 | Type::Bool => {
+                self.e("movzx eax, byte ptr [eax]");
+                self.e("mov edx, 0");
+            }
+            Type::I16 => {
+                self.e("movsx eax, word ptr [eax]");
+                self.e("mov edx, eax");
+                self.e("sar edx, 31");
+            }
+            Type::U16 => {
+                self.e("movzx eax, word ptr [eax]");
+                self.e("mov edx, 0");
+            }
+            Type::I32 => {
+                self.e("mov eax, [eax]");
+                self.e("mov edx, eax");
+                self.e("sar edx, 31");
+            }
+            Type::U32 | Type::F32 | Type::Ptr(_) => {
+                self.e("mov eax, [eax]");
+                self.e("mov edx, 0");
+            }
+            _ => {
+                self.e("mov edx, [eax+4]");
+                self.e("mov eax, [eax]");
+            }
+        }
+    }
+
+    fn store_ind(&mut self, ty: &Type) {
+        match ty {
+            Type::BitInt(bits, signed) => {
+                let st = storage_ty(*bits, *signed);
+                self.store_ind(&st);
+                return;
+            }
+            Type::Atomic(inner) => {
+                let inner = (**inner).clone();
+                self.store_ind(&inner);
+                return;
+            }
+            _ => {}
+        }
+        self.e("mov esi, eax");
+        match ty {
+            Type::I8 | Type::U8 | Type::Bool => self.e("mov byte ptr [esi], cl"),
+            Type::I16 | Type::U16 => self.e("mov word ptr [esi], cx"),
+            Type::I32 | Type::U32 | Type::F32 | Type::Ptr(_) => self.e("mov [esi], ecx"),
+            _ => {
+                self.e("mov [esi], ecx");
+                self.e("mov [esi+4], ebx");
+            }
+        }
+        self.e("mov eax, esi");
+    }
+
+    fn copy_ind(&mut self, ty: &Type) {
+        self.e("mov esi, eax");
+        self.e("mov edi, ecx");
+        let size = type_size(ty);
+        let mut off = 0usize;
+        while off + 4 <= size {
+            self.e(format!("mov eax, [edi+{}]", off));
+            self.e(format!("mov [esi+{}], eax", off));
+            off += 4;
+        }
+        if size - off >= 2 {
+            self.e(format!("mov ax, [edi+{}]", off));
+            self.e(format!("mov [esi+{}], ax", off));
+            off += 2;
+        }
+        if off < size {
+            self.e(format!("mov al, [edi+{}]", off));
+            self.e(format!("mov [esi+{}], al", off));
+        }
+        self.e("mov eax, esi");
+        self.e("mov edx, 0");
+    }
+
+    fn stack_addr(&mut self) {
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+
+    fn push(&mut self) {
+        self.e("sub esp, 8");
+        self.e("mov [esp], eax");
+        self.e("mov [esp+4], edx");
+    }
+    fn pop_second(&mut self) {
+        self.e("mov ecx, [esp]");
+        self.e("mov ebx, [esp+4]");
+        self.e("add esp, 8");
+    }
+    fn drop_slots(&mut self, n: usize) {
+        if n > 0 {
+            self.e(format!("add esp, {}", 8 * n));
+        }
+    }
+    fn peek(&mut self) {
+        self.e("mov eax, [esp]");
+        self.e("mov edx, [esp+4]");
+    }
+
+    fn binop(&mut self, op: BinOp, double: bool, ty: &Type) {
+        if double {
+            self.fld_second();
+            self.fld_acc();
+            // st0 = right, st1 = left
+            match op {
+                BinOp::Add => self.e("faddp st(1), st(0)"),
+                BinOp::Sub => self.e("fsubp st(1), st(0)"),
+                BinOp::Mul => self.e("fmulp st(1), st(0)"),
+                BinOp::Div => self.e("fdivp st(1), st(0)"),
+                _ => panic!("unsupported double binop"),
+            }
+            self.fst_acc();
+            return;
+        }
+        // left = ecx:ebx, right = eax:edx
+        match op {
+            BinOp::Add => {
+                self.e("add ecx, eax");
+                self.e("adc ebx, edx");
+                self.e("mov eax, ecx");
+                self.e("mov edx, ebx");
+            }
+            BinOp::Sub => {
+                self.e("sub ecx, eax");
+                self.e("sbb ebx, edx");
+                self.e("mov eax, ecx");
+                self.e("mov edx, ebx");
+            }
+            BinOp::BitAnd => {
+                self.e("and ecx, eax");
+                self.e("and ebx, edx");
+                self.e("mov eax, ecx");
+                self.e("mov edx, ebx");
+            }
+            BinOp::BitOr => {
+                self.e("or ecx, eax");
+                self.e("or ebx, edx");
+                self.e("mov eax, ecx");
+                self.e("mov edx, ebx");
+            }
+            BinOp::BitXor => {
+                self.e("xor ecx, eax");
+                self.e("xor ebx, edx");
+                self.e("mov eax, ecx");
+                self.e("mov edx, ebx");
+            }
+            BinOp::Mul => {
+                self.e("mov esi, eax");
+                self.e("mov edi, edx");
+                self.e("mov eax, ecx");
+                self.e("mul esi");
+                self.e("imul esi, ebx");
+                self.e("imul edi, ecx");
+                self.e("add edx, esi");
+                self.e("add edx, edi");
+            }
+            BinOp::Div | BinOp::Mod => {
+                let name = Self::divmod_name(op, ty);
+                self.e("push edx");
+                self.e("push eax");
+                self.e("push ebx");
+                self.e("push ecx");
+                self.e(format!("call {}", name));
+                self.e("add esp, 16");
+            }
+            BinOp::Shl => {
+                let norm = self.lbl();
+                let zero = self.lbl();
+                let done = self.lbl();
+                self.e("cmp eax, 32");
+                self.e(format!("jb {}", norm));
+                self.e("cmp eax, 64");
+                self.e(format!("jae {}", zero));
+                self.e("sub eax, 32");
+                self.e("mov edx, ecx");
+                self.e("mov ecx, eax");
+                self.e("shl edx, cl");
+                self.e("mov eax, 0");
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", zero));
+                self.e("mov eax, 0");
+                self.e("mov edx, 0");
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", norm));
+                self.e("mov esi, ecx");
+                self.e("mov ecx, eax");
+                self.e("shld ebx, esi, cl");
+                self.e("shl esi, cl");
+                self.e("mov eax, esi");
+                self.e("mov edx, ebx");
+                self.e(format!("{}:", done));
+            }
+            BinOp::Shr => {
+                let signed = is_signed_int(ty);
+                let norm = self.lbl();
+                let big = self.lbl();
+                let done = self.lbl();
+                self.e("cmp eax, 32");
+                self.e(format!("jb {}", norm));
+                self.e("cmp eax, 64");
+                self.e(format!("jae {}", big));
+                self.e("sub eax, 32");
+                self.e("mov ecx, eax");
+                if signed {
+                    self.e("sar edx, cl");
+                    self.e("mov eax, edx");
+                    self.e("sar edx, 31");
+                } else {
+                    self.e("shr edx, cl");
+                    self.e("mov eax, edx");
+                    self.e("mov edx, 0");
+                }
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", big));
+                if signed {
+                    self.e("mov eax, edx");
+                    self.e("sar eax, 31");
+                    self.e("mov edx, eax");
+                } else {
+                    self.e("mov eax, 0");
+                    self.e("mov edx, 0");
+                }
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", norm));
+                self.e("mov esi, ecx");
+                self.e("mov ecx, eax");
+                self.e("shrd esi, ebx, cl");
+                if signed {
+                    self.e("sar ebx, cl");
+                } else {
+                    self.e("shr ebx, cl");
+                }
+                self.e("mov eax, esi");
+                self.e("mov edx, ebx");
+                self.e(format!("{}:", done));
+            }
+            _ => panic!("unsupported binop"),
+        }
+    }
+
+    fn compare(&mut self, op: BinOp, double: bool, ty: &Type) {
+        if double {
+            self.fld_acc();
+            self.fld_second();
+            // st0 = left, st1 = right
+            self.e("fsub st(1)");
+            self.e("ftst");
+            self.e("fnstsw ax");
+            self.e("sahf");
+            self.e("fstp st(0)");
+            self.e("fstp st(0)");
+            let cc = match op {
+                BinOp::Eq => "sete",
+                BinOp::Ne => "setne",
+                BinOp::Lt => "setb",
+                BinOp::Le => "setbe",
+                BinOp::Gt => "seta",
+                BinOp::Ge => "setae",
+                _ => panic!("unsupported compare"),
+            };
+            self.e("mov eax, 0");
+            self.e(format!("{} al", cc));
+            self.e("mov edx, 0");
+            return;
+        }
+        // left = ecx:ebx, right = eax:edx
+        match op {
+            BinOp::Eq => {
+                let lf = self.lbl();
+                let ld = self.lbl();
+                self.e("cmp ebx, edx");
+                self.e(format!("jne {}", lf));
+                self.e("cmp ecx, eax");
+                self.e(format!("jne {}", lf));
+                self.e("mov eax, 1");
+                self.e(format!("jmp {}", ld));
+                self.e(format!("{}:", lf));
+                self.e("mov eax, 0");
+                self.e(format!("{}:", ld));
+                self.e("mov edx, 0");
+            }
+            BinOp::Ne => {
+                let lt = self.lbl();
+                let ld = self.lbl();
+                self.e("cmp ebx, edx");
+                self.e(format!("jne {}", lt));
+                self.e("cmp ecx, eax");
+                self.e(format!("jne {}", lt));
+                self.e("mov eax, 0");
+                self.e(format!("jmp {}", ld));
+                self.e(format!("{}:", lt));
+                self.e("mov eax, 1");
+                self.e(format!("{}:", ld));
+                self.e("mov edx, 0");
+            }
+            BinOp::Lt | BinOp::Gt | BinOp::Ge | BinOp::Le => {
+                let signed = is_signed_int(ty);
+                let (a_hi, a_lo, b_hi, b_lo, cc) = match (op, signed) {
+                    (BinOp::Lt, true) => ("ebx", "ecx", "edx", "eax", "setl"),
+                    (BinOp::Lt, false) => ("ebx", "ecx", "edx", "eax", "setb"),
+                    (BinOp::Gt, true) => ("edx", "eax", "ebx", "ecx", "setl"),
+                    (BinOp::Gt, false) => ("edx", "eax", "ebx", "ecx", "setb"),
+                    (BinOp::Ge, true) => ("ebx", "ecx", "edx", "eax", "setge"),
+                    (BinOp::Ge, false) => ("ebx", "ecx", "edx", "eax", "setae"),
+                    (BinOp::Le, true) => ("edx", "eax", "ebx", "ecx", "setge"),
+                    _ => ("edx", "eax", "ebx", "ecx", "setae"),
+                };
+                let lhi = self.lbl();
+                let ld = self.lbl();
+                self.e(format!("cmp {}, {}", a_hi, b_hi));
+                self.e(format!("jne {}", lhi));
+                self.e(format!("cmp {}, {}", a_lo, b_lo));
+                self.e("mov eax, 0");
+                self.e(format!("{} al", cc));
+                self.e(format!("jmp {}", ld));
+                self.e(format!("{}:", lhi));
+                self.e(format!("cmp {}, {}", a_hi, b_hi));
+                self.e("mov eax, 0");
+                self.e(format!("{} al", cc));
+                self.e(format!("{}:", ld));
+                self.e("mov edx, 0");
+            }
+            _ => panic!("unsupported compare"),
+        }
+    }
+
+    fn neg(&mut self, ty: &Type) {
+        match ty {
+            Type::F64 => {
+                self.e("sub esp, 8");
+                self.e("mov [esp], eax");
+                self.e("mov [esp+4], edx");
+                self.e("fld qword ptr [esp]");
+                self.e("fchs");
+                self.e("fstp qword ptr [esp]");
+                self.e("mov eax, [esp]");
+                self.e("mov edx, [esp+4]");
+                self.e("add esp, 8");
+            }
+            Type::F32 => {
+                self.e("sub esp, 8");
+                self.e("mov [esp], eax");
+                self.e("fld dword ptr [esp]");
+                self.e("fchs");
+                self.e("fstp dword ptr [esp]");
+                self.e("mov eax, [esp]");
+                self.e("mov edx, 0");
+                self.e("add esp, 8");
+            }
+            _ => {
+                self.e("neg eax");
+                self.e("not edx");
+                self.e("sbb edx, -1");
+            }
+        }
+    }
+
+    fn logical_not(&mut self) {
+        self.e("mov ecx, eax");
+        self.e("or ecx, edx");
+        self.e("test ecx, ecx");
+        self.e("mov eax, 0");
+        self.e("sete al");
+        self.e("mov edx, 0");
+    }
+
+    fn bit_not(&mut self) {
+        self.e("not eax");
+        self.e("not edx");
+    }
+
+    fn incdec(&mut self, inc: bool, pre: bool, ty: &Type) {
+        self.e("mov esi, eax");
+        match ty {
+            Type::F64 => {
+                self.e("sub esp, 8");
+                self.e("fld qword ptr [esi]");
+                self.e("fstp qword ptr [esp]");
+                self.e("fld qword ptr [esp]");
+                self.e("fld1");
+                self.e(if inc { "faddp st(1), st(0)" } else { "fsubp st(1), st(0)" });
+                self.e("fstp qword ptr [esi]");
+                if pre {
+                    self.e("mov eax, [esi]");
+                    self.e("mov edx, [esi+4]");
+                } else {
+                    self.e("mov eax, [esp]");
+                    self.e("mov edx, [esp+4]");
+                }
+                self.e("add esp, 8");
+            }
+            Type::F32 => {
+                self.e("sub esp, 8");
+                self.e("fld dword ptr [esi]");
+                self.e("fstp dword ptr [esp]");
+                self.e("fld dword ptr [esp]");
+                self.e("fld1");
+                self.e(if inc { "faddp st(1), st(0)" } else { "fsubp st(1), st(0)" });
+                self.e("fstp dword ptr [esi]");
+                if pre {
+                    self.e("mov eax, [esi]");
+                } else {
+                    self.e("mov eax, [esp]");
+                }
+                self.e("mov edx, 0");
+                self.e("add esp, 8");
+            }
+            _ => {
+                let step = pointed_size(ty);
+                self.e("mov eax, [esi]");
+                self.e("mov edx, [esi+4]");
+                self.e("mov ecx, eax");
+                self.e("mov ebx, edx");
+                if inc {
+                    self.e(format!("add eax, {}", step));
+                    self.e("adc edx, 0");
+                } else {
+                    self.e(format!("sub eax, {}", step));
+                    self.e("sbb edx, 0");
+                }
+                self.e("mov [esi], eax");
+                self.e("mov [esi+4], edx");
+                if !pre {
+                    self.e("mov eax, ecx");
+                    self.e("mov edx, ebx");
+                }
+            }
+        }
+    }
+
+    fn assign_op(&mut self, op: AssignOp, ty: &Type) {
+        if matches!(op, AssignOp::Set) {
+            self.store_ind(ty);
+            self.e("mov eax, ecx");
+            self.e("mov edx, ebx");
+            return;
+        }
+        // eax = addr, ecx:ebx = value; addr saved in edi
+        self.e("mov edi, eax");
+        match ty {
+            Type::F64 => {
+                self.e("fld qword ptr [edi]");
+                self.e("sub esp, 8");
+                self.e("mov [esp], ecx");
+                self.e("mov [esp+4], ebx");
+                self.e("fld qword ptr [esp]");
+                self.e("add esp, 8");
+                self.e(match op {
+                    AssignOp::Add => "faddp st(1), st(0)",
+                    AssignOp::Sub => "fsubp st(1), st(0)",
+                    AssignOp::Mul => "fmulp st(1), st(0)",
+                    AssignOp::Div => "fdivp st(1), st(0)",
+                    _ => panic!("unsupported double assign-op"),
+                });
+                self.e("fstp qword ptr [edi]");
+                self.e("mov eax, [edi]");
+                self.e("mov edx, [edi+4]");
+                return;
+            }
+            Type::F32 => {
+                self.e("fld dword ptr [edi]");
+                self.e("sub esp, 8");
+                self.e("mov [esp], ecx");
+                self.e("fld dword ptr [esp]");
+                self.e("add esp, 8");
+                self.e(match op {
+                    AssignOp::Add => "faddp st(1), st(0)",
+                    AssignOp::Sub => "fsubp st(1), st(0)",
+                    AssignOp::Mul => "fmulp st(1), st(0)",
+                    AssignOp::Div => "fdivp st(1), st(0)",
+                    _ => panic!("unsupported double assign-op"),
+                });
+                self.e("fstp dword ptr [edi]");
+                self.e("mov eax, [edi]");
+                self.e("mov edx, 0");
+                return;
+            }
+            _ => {}
+        }
+        // old value in eax:edx
+        self.e("mov eax, [edi]");
+        self.e("mov edx, [edi+4]");
+        match op {
+            AssignOp::Add => {
+                self.e("add eax, ecx");
+                self.e("adc edx, ebx");
+            }
+            AssignOp::Sub => {
+                self.e("sub eax, ecx");
+                self.e("sbb edx, ebx");
+            }
+            AssignOp::BitAnd => {
+                self.e("and eax, ecx");
+                self.e("and edx, ebx");
+            }
+            AssignOp::BitOr => {
+                self.e("or eax, ecx");
+                self.e("or edx, ebx");
+            }
+            AssignOp::BitXor => {
+                self.e("xor eax, ecx");
+                self.e("xor edx, ebx");
+            }
+            AssignOp::Mul => {
+                self.e("mov esi, eax");
+                self.e("mov eax, ecx");
+                self.e("mul esi");
+                self.e("imul esi, ebx");
+                self.e("add edx, esi");
+                self.e("mov esi, [edi+4]");
+                self.e("imul esi, ecx");
+                self.e("add edx, esi");
+            }
+            AssignOp::Div | AssignOp::Mod => {
+                let name = Self::divmod_name(match op {
+                    AssignOp::Div => BinOp::Div,
+                    _ => BinOp::Mod,
+                }, ty);
+                self.e("push ebx");
+                self.e("push ecx");
+                self.e("push edx");
+                self.e("push eax");
+                self.e(format!("call {}", name));
+                self.e("add esp, 16");
+            }
+            AssignOp::Shl => {
+                let norm = self.lbl();
+                let zero = self.lbl();
+                let done = self.lbl();
+                self.e("cmp ecx, 32");
+                self.e(format!("jb {}", norm));
+                self.e("cmp ecx, 64");
+                self.e(format!("jae {}", zero));
+                self.e("sub ecx, 32");
+                self.e("mov edx, eax");
+                self.e("shl edx, cl");
+                self.e("mov eax, 0");
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", zero));
+                self.e("mov eax, 0");
+                self.e("mov edx, 0");
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", norm));
+                self.e("mov esi, eax");
+                self.e("shld edx, esi, cl");
+                self.e("shl esi, cl");
+                self.e("mov eax, esi");
+                self.e(format!("{}:", done));
+            }
+            AssignOp::Shr => {
+                let signed = is_signed_int(ty);
+                let norm = self.lbl();
+                let big = self.lbl();
+                let done = self.lbl();
+                self.e("cmp ecx, 32");
+                self.e(format!("jb {}", norm));
+                self.e("cmp ecx, 64");
+                self.e(format!("jae {}", big));
+                self.e("sub ecx, 32");
+                if signed {
+                    self.e("sar edx, cl");
+                    self.e("mov eax, edx");
+                    self.e("sar edx, 31");
+                } else {
+                    self.e("shr edx, cl");
+                    self.e("mov eax, edx");
+                    self.e("mov edx, 0");
+                }
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", big));
+                if signed {
+                    self.e("mov eax, edx");
+                    self.e("sar eax, 31");
+                    self.e("mov edx, eax");
+                } else {
+                    self.e("mov eax, 0");
+                    self.e("mov edx, 0");
+                }
+                self.e(format!("jmp {}", done));
+                self.e(format!("{}:", norm));
+                self.e("mov esi, eax");
+                self.e("shrd esi, edx, cl");
+                if signed {
+                    self.e("sar edx, cl");
+                } else {
+                    self.e("shr edx, cl");
+                }
+                self.e("mov eax, esi");
+                self.e(format!("{}:", done));
+            }
+            _ => panic!("unsupported assign-op"),
+        }
+        self.e("mov [edi], eax");
+        self.e("mov [edi+4], edx");
+    }
+
+    fn cast(&mut self, from: &Type, to: &Type) {
+        if matches!(from, Type::F64) {
+            if matches!(to, Type::F64) {
+                return;
+            }
+            self.e("sub esp, 8");
+            self.e("mov [esp], eax");
+            self.e("mov [esp+4], edx");
+            self.e("fld qword ptr [esp]");
+            match to {
+                Type::I64 | Type::U64 => {
+                    self.e("fistp qword ptr [esp]");
+                    self.e("mov eax, [esp]");
+                    self.e("mov edx, [esp+4]");
+                }
+                Type::F32 => {
+                    self.e("fstp dword ptr [esp]");
+                    self.e("mov eax, [esp]");
+                    self.e("mov edx, 0");
+                }
+                _ => {
+                    self.e("fistp dword ptr [esp]");
+                    self.e("mov eax, [esp]");
+                    self.widen32(to);
+                }
+            }
+            self.e("add esp, 8");
+            return;
+        }
+        if matches!(from, Type::F32) {
+            if matches!(to, Type::F32) {
+                return;
+            }
+            self.e("sub esp, 8");
+            self.e("mov [esp], eax");
+            if matches!(to, Type::F64) {
+                self.e("fld dword ptr [esp]");
+                self.e("fstp qword ptr [esp]");
+                self.e("mov eax, [esp]");
+                self.e("mov edx, [esp+4]");
+            } else if matches!(to, Type::I64 | Type::U64) {
+                self.e("fld dword ptr [esp]");
+                self.e("fistp qword ptr [esp]");
+                self.e("mov eax, [esp]");
+                self.e("mov edx, [esp+4]");
+            } else {
+                self.e("fld dword ptr [esp]");
+                self.e("fistp dword ptr [esp]");
+                self.e("mov eax, [esp]");
+                self.widen32(to);
+            }
+            self.e("add esp, 8");
+            return;
+        }
+        if matches!(to, Type::F64) {
+            match from {
+                Type::I64 => {
+                    self.e("sub esp, 8");
+                    self.e("mov [esp], eax");
+                    self.e("mov [esp+4], edx");
+                    self.e("fild qword ptr [esp]");
+                    self.e("fstp qword ptr [esp]");
+                    self.e("mov eax, [esp]");
+                    self.e("mov edx, [esp+4]");
+                    self.e("add esp, 8");
+                }
+                Type::U64 => {
+                    let done = self.lbl();
+                    self.e("sub esp, 16");
+                    self.e("mov [esp], eax");
+                    self.e("mov [esp+4], edx");
+                    self.e("fild qword ptr [esp]");
+                    self.e("test edx, edx");
+                    self.e(format!("jns {}", done));
+                    self.e("mov dword ptr [esp+8], 0");
+                    // 2^64 as double: hi word 0x43F00000
+                    self.e("mov dword ptr [esp+12], 1137180672");
+                    self.e("fld qword ptr [esp+8]");
+                    self.e("faddp st(1), st(0)");
+                    self.e(format!("{}:", done));
+                    self.e("fstp qword ptr [esp]");
+                    self.e("mov eax, [esp]");
+                    self.e("mov edx, [esp+4]");
+                    self.e("add esp, 16");
+                }
+                Type::U32 => {
+                    let done = self.lbl();
+                    self.e("sub esp, 16");
+                    self.e("mov [esp], eax");
+                    self.e("fild dword ptr [esp]");
+                    self.e("test eax, eax");
+                    self.e(format!("jns {}", done));
+                    self.e("mov dword ptr [esp+8], 0");
+                    // 2^32 as double: hi word 0x41F00000
+                    self.e("mov dword ptr [esp+12], 1107296256");
+                    self.e("fld qword ptr [esp+8]");
+                    self.e("faddp st(1), st(0)");
+                    self.e(format!("{}:", done));
+                    self.e("fstp qword ptr [esp]");
+                    self.e("mov eax, [esp]");
+                    self.e("mov edx, [esp+4]");
+                    self.e("add esp, 16");
+                }
+                _ => {
+                    self.e("sub esp, 8");
+                    self.e("mov [esp], eax");
+                    self.e("fild dword ptr [esp]");
+                    self.e("fstp qword ptr [esp]");
+                    self.e("mov eax, [esp]");
+                    self.e("mov edx, [esp+4]");
+                    self.e("add esp, 8");
+                }
+            }
+            return;
+        }
+        if matches!(to, Type::F32) && !matches!(from, Type::Complex(_)) {
+            self.cast(from, &Type::F64);
+            self.f32_round();
+            return;
+        }
+        // int -> int
+        match to {
+            Type::I8 => {
+                self.e("movsx eax, al");
+                self.e("mov edx, eax");
+                self.e("sar edx, 31");
+            }
+            Type::U8 | Type::Bool => {
+                self.e("movzx eax, al");
+                self.e("mov edx, 0");
+            }
+            Type::I16 => {
+                self.e("movsx eax, ax");
+                self.e("mov edx, eax");
+                self.e("sar edx, 31");
+            }
+            Type::U16 => {
+                self.e("movzx eax, ax");
+                self.e("mov edx, 0");
+            }
+            Type::I32 => {
+                self.e("mov edx, eax");
+                self.e("sar edx, 31");
+            }
+            Type::U32 | Type::Ptr(_) => {
+                self.e("mov edx, 0");
+            }
+            _ => {}
+        }
+    }
+
+    fn label(&mut self, l: &str) {
+        self.e(format!("{}:", l));
+    }
+    fn jmp(&mut self, l: &str) {
+        self.e(format!("jmp {}", l));
+    }
+    fn jump_if_zero(&mut self, l: &str) {
+        self.e("mov ecx, eax");
+        self.e("or ecx, edx");
+        self.e("test ecx, ecx");
+        self.e(format!("je {}", l));
+    }
+    fn jump_if_nonzero(&mut self, l: &str) {
+        self.e("mov ecx, eax");
+        self.e("or ecx, edx");
+        self.e("test ecx, ecx");
+        self.e(format!("jne {}", l));
+    }
+
+    fn call_pre(&mut self, args: &[Arg], _sp_off: usize, _varargs: bool, _indirect: bool) -> usize {
+        let (_offs, total) = plan(args);
+        let r = align16(total);
+        if r > 0 {
+            self.e(format!("sub esp, {}", r));
+        }
+        r
+    }
+
+    fn call_direct(&mut self, name: &str, args: &[Arg], _varargs: bool) {
+        let (base, total) = self.setup_call(args);
+        if base > 0 {
+            self.e(format!("add esp, {}", base));
+        }
+        self.e(format!("call {}", name));
+        let r = align16(total);
+        if r > 0 {
+            self.e(format!("add esp, {}", r));
+        }
+    }
+
+    fn call_indirect(&mut self, args: &[Arg], _varargs: bool) {
+        let (base, total) = self.setup_call(args);
+        let r = align16(total);
+        if base > 0 {
+            self.e(format!("add esp, {}", base));
+        }
+        self.e(format!("mov eax, [esp+{}]", r));
+        self.e("call eax");
+        self.e(format!("add esp, {}", r + 8));
+    }
+
+    fn after_call(&mut self, ret: &Type) {
+        match ret {
+            Type::Struct { .. } => {}
+            Type::Complex(el) => match el.as_ref() {
+                Type::F64 => {
+                    self.e("sub esp, 16");
+                    self.e("fstp qword ptr [esp]");
+                    self.e("fstp qword ptr [esp+8]");
+                    self.e("mov eax, esp");
+                    self.e("mov edx, 0");
+                }
+                Type::F32 => {
+                    self.e("sub esp, 8");
+                    self.e("fstp dword ptr [esp]");
+                    self.e("fstp dword ptr [esp+4]");
+                    self.e("mov eax, esp");
+                    self.e("mov edx, 0");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            },
+            Type::F64 => {
+                self.e("sub esp, 8");
+                self.e("fstp qword ptr [esp]");
+                self.e("mov eax, [esp]");
+                self.e("mov edx, [esp+4]");
+                self.e("add esp, 8");
+            }
+            Type::F32 => {
+                self.e("sub esp, 8");
+                self.e("fstp dword ptr [esp]");
+                self.e("mov eax, [esp]");
+                self.e("mov edx, 0");
+                self.e("add esp, 8");
+            }
+            Type::F80 => {}
+            Type::I64 | Type::U64 => {}
+            Type::Ptr(_) | Type::U32 | Type::U16 | Type::U8 | Type::Bool => {
+                self.e("mov edx, 0");
+            }
+            Type::I128 | Type::U128 => panic!("128-bit return not supported on i386 yet"),
+            _ => {
+                self.e("mov edx, eax");
+                self.e("sar edx, 31");
+            }
+        }
+    }
+
+    fn ret(&mut self, ret: &Type) {
+        match ret {
+            Type::Struct { .. } => {
+                let lanes = (type_size(ret) + 7) / 8;
+                self.e("mov ecx, eax");
+                for k in (0..lanes).rev() {
+                    self.e(format!("mov eax, [ecx+{}]", 8 * k));
+                    self.e(format!("mov edx, [ecx+{}]", 8 * k + 4));
+                }
+            }
+            Type::I128 | Type::U128 => panic!("128-bit return not supported on i386 yet"),
+            Type::Complex(el) => match el.as_ref() {
+                Type::F64 => {
+                    self.e("fld qword ptr [eax+8]");
+                    self.e("fld qword ptr [eax]");
+                }
+                Type::F32 => {
+                    self.e("fld dword ptr [eax+4]");
+                    self.e("fld dword ptr [eax]");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            },
+            Type::F64 => {
+                self.e("sub esp, 8");
+                self.e("mov [esp], eax");
+                self.e("mov [esp+4], edx");
+                self.e("fld qword ptr [esp]");
+                self.e("add esp, 8");
+            }
+            Type::F32 => {
+                self.e("sub esp, 8");
+                self.e("mov [esp], eax");
+                self.e("fld dword ptr [esp]");
+                self.e("add esp, 8");
+            }
+            _ => {}
+        }
+        self.e("lea esp, [ebp-12]");
+        self.e("pop edi");
+        self.e("pop esi");
+        self.e("pop ebx");
+        self.e("pop ebp");
+        self.e("ret");
+    }
+
+    fn alloca(&mut self) {
+        self.e("add eax, 15");
+        self.e("and eax, -16");
+        self.e("sub esp, eax");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+
+    fn bool_normalize(&mut self) {
+        self.e("mov ecx, eax");
+        self.e("or ecx, edx");
+        self.e("test ecx, ecx");
+        self.e("mov eax, 0");
+        self.e("setne al");
+        self.e("mov edx, 0");
+    }
+
+    fn f32_round(&mut self) {
+        self.e("sub esp, 8");
+        self.e("mov [esp], eax");
+        self.e("mov [esp+4], edx");
+        self.e("fld qword ptr [esp]");
+        self.e("fstp dword ptr [esp]");
+        self.e("mov eax, [esp]");
+        self.e("mov edx, 0");
+        self.e("add esp, 8");
+    }
+}

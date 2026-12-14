@@ -35,7 +35,7 @@ jobs:
       - name: Install cross compilers and qemu-user
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf qemu-user
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf qemu-user gcc-multilib libc6-i386
       - name: Build
         run: cargo build --release
       - name: AArch64 subset under qemu
@@ -54,6 +54,15 @@ jobs:
             ./target/release/crusty --target=arm --linker arm-linux-gnueabihf-gcc tests/cases/$t.c -o /tmp/$t.arm
             qemu-arm -L /usr/arm-linux-gnueabihf /tmp/$t.arm > /tmp/$t.arm.out
             diff -u tests/cases/$t.expected /tmp/$t.arm.out
+            echo "ok $t"
+          done
+      - name: i386 subset (direct run)
+        run: |
+          set -e
+          for t in t01_arith t02_control t03_func t07_scope t14_manyargs; do
+            ./target/release/crusty --target=i386 tests/cases/$t.c -o /tmp/$t.i386
+            /tmp/$t.i386 > /tmp/$t.i386.out
+            diff -u tests/cases/$t.expected /tmp/$t.i386.out
             echo "ok $t"
           done
 

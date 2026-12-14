@@ -27,9 +27,9 @@ fn main() {
 
 /// System include search dirs of a (cross) compiler, parsed from its
 /// `-E -v` output. Empty if the compiler cannot be run.
-fn cross_include_dirs(cc: &str) -> Vec<std::path::PathBuf> {
+fn cross_include_dirs(cc: &str, m32: bool) -> Vec<std::path::PathBuf> {
     let out = match Command::new(cc)
-        .args(["-E", "-v", "-"])
+        .args(if m32 { vec!["-E", "-v", "-m32", "-"] } else { vec!["-E", "-v", "-"] })
         .stdin(std::process::Stdio::null())
         .output()
     {
@@ -59,6 +59,7 @@ fn run_driver() {
     let mut out: Option<String> = None;
     let mut linker: Option<String> = None;
     let mut target = Target::X86_64;
+    let mut target_explicit = false;
     let mut emit_asm = false;
     let mut keep_asm = false;
     let mut parse_only = false;
@@ -106,8 +107,8 @@ fn run_driver() {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: --target requires a value"); exit(2); }
                 match Target::parse(&args[i]) {
-                    Some(t) => target = t,
-                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm)", args[i]); exit(2); }
+                    Some(t) => { target = t; target_explicit = true; }
+                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm, i386)", args[i]); exit(2); }
                 }
             }
             "-c" => compile_only = true,
@@ -212,8 +213,20 @@ fn run_driver() {
                     }
                 }
                 if s == "-m32" {
-                    eprintln!("crusty: -m32 is not supported (use --target=arm for an ILP32 target)");
-                    exit(2);
+                    if target_explicit && target != Target::X86 {
+                        eprintln!("crusty: -m32 conflicts with --target={}", target.name());
+                        exit(2);
+                    }
+                    target = Target::X86;
+                    target_explicit = true;
+                }
+                if s == "-m64" {
+                    if target_explicit && target != Target::X86_64 {
+                        eprintln!("crusty: -m64 conflicts with --target={}", target.name());
+                        exit(2);
+                    }
+                    target = Target::X86_64;
+                    target_explicit = true;
                 }
                 if !s.starts_with("-std=") && !warned_ignored {
                     eprintln!("crusty: warning: ignoring unsupported compiler options (first: {}); crusty has no optimisation/debug levels yet", s);
@@ -234,8 +247,8 @@ fn run_driver() {
             "--parse-only" => parse_only = true,
             s if s.starts_with("--target=") => {
                 match Target::parse(&s["--target=".len()..]) {
-                    Some(t) => target = t,
-                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm)", s); exit(2); }
+                    Some(t) => { target = t; target_explicit = true; }
+                    None => { eprintln!("crusty: unknown target: {} (x86_64, aarch64, arm, i386)", s); exit(2); }
                 }
             }
             s if s.starts_with("-l") => { link_args.push(s.to_string()); }
@@ -270,18 +283,19 @@ fn run_driver() {
     // after the user -I dirs (but before the host's hardcoded /usr/include
     // in the preprocessor, whose glibc headers select the wrong stubs).
     if target != Target::X86_64 {
-        let mut cross_dirs = cross_include_dirs(&linker_bin);
+        let mut cross_dirs = cross_include_dirs(&linker_bin, target == Target::X86);
         if cross_dirs.is_empty() {
             match target {
                 Target::Aarch64 => cross_dirs.push(std::path::PathBuf::from("/usr/aarch64-linux-gnu/include")),
                 Target::Arm => cross_dirs.push(std::path::PathBuf::from("/usr/arm-linux-gnueabihf/include")),
                 Target::X86_64 => {}
+                Target::X86 => {}
             }
         }
         include_dirs.extend(cross_dirs);
     }
-    if (shared || pic) && target == Target::Arm {
-        eprintln!("crusty: PIC/shared libraries are not supported for the ARM32 backend yet (absolute relocations)");
+    if (shared || pic) && matches!(target, Target::Arm | Target::X86) {
+        eprintln!("crusty: PIC/shared libraries are not supported for the {} backend yet (absolute relocations)", target.name());
         exit(2);
     }
     // Target/PIC travel as explicit parameters (no process-global state):
@@ -446,6 +460,7 @@ fn run_driver() {
             exit(1);
         }
         let mut cmd = Command::new(&linker_bin);
+        if target == Target::X86 { cmd.arg("-m32"); }
         cmd.arg("-c").arg(&asm_path).arg("-o").arg(&obj_path);
         match cmd.status() {
             Ok(st) if st.success() => {}
@@ -479,10 +494,11 @@ fn run_driver() {
     if shared { cmd.arg("-shared"); }
     // ARM32 backend emits absolute relocations; default-PIE gcc drivers
     // reject those, so link ARM executables non-PIE.
-    if target == Target::Arm && !shared
+    if matches!(target, Target::Arm | Target::X86) && !shared
         && (linker_bin.contains("gcc") || linker_bin.contains("clang") || linker_bin == "cc") {
         cmd.arg("-no-pie");
     }
+    if target == Target::X86 { cmd.arg("-m32"); }
     cmd.arg("-o").arg(&out_exe);
     for a in &link_args { cmd.arg(a); }
     let status = cmd.status();
@@ -504,7 +520,7 @@ fn usage_text() -> &'static str {
      options: -o FILE, -c, -S, -E, -M/-MM, -MD/-MMD [-MF FILE] [-MT TGT],\n\
      \x20        --keep-asm, --parse-only, --linker CC, --help, --version,\n\
      \x20        -I DIR, -D NAME[=VALUE], -U NAME, -L DIR, -l LIB, -include FILE,\n\
-     \x20        --target x86_64|aarch64|arm\n"
+     \x20        --target x86_64|aarch64|arm|i386\n"
 }
 
 /// Create a fresh private temp directory (no predictable names in a

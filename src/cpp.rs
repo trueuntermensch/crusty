@@ -842,6 +842,7 @@ impl Cpp {
             crate::backend::Target::Arm => (2usize, 4usize),
             crate::backend::Target::Aarch64 => (1usize, 8usize),
             crate::backend::Target::X86_64 => (0usize, 8usize),
+            crate::backend::Target::X86 => (3usize, 4usize),
         };
         let mut macros = HashMap::new();
         let mut put = |name: &str, body: &str| { macros.insert(name.into(), Macro { func: false, params: vec![], varargs: false, vararg_name: None, body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect() }); };
@@ -1038,6 +1039,7 @@ impl Cpp {
         match arch {
             1 => { put("__aarch64__", "1"); put("__ARM_64BIT_STATE", "1"); put("__ARM_ARCH", "8"); }
             2 => { put("__arm__", "1"); put("__ARM_ARCH", "7"); put("__ARM_EABI__", "1"); put("__ILP32__", "1"); put("__ARM_PCS_VFP", "1"); put("__ARM_PCS", "1"); }
+            3 => { put("__i386__", "1"); put("__i386", "1"); put("__ILP32__", "1"); }
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);
