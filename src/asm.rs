@@ -325,12 +325,20 @@ impl Asm {
         if let Some(ty) = typ {
             t = ty;
         }
+        let min_align = if name == ".text" {
+            match self.target {
+                Target::X86_64 => 16,
+                _ => 4,
+            }
+        } else {
+            1
+        };
         self.secs.push(Sec {
             name: name.to_string(),
             typ: t,
             flags: f,
             data: Vec::new(),
-            align: 1,
+            align: min_align,
         });
         let i = self.secs.len() - 1;
         self.sec_index.insert(name.to_string(), i);
