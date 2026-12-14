@@ -1102,6 +1102,9 @@ impl Backend for Arm {
                 self.e("vmov r0, s0");
                 self.e("mov r1, #0");
             }
+            // F80 here is the double approximation: acc pair already holds
+            // the double bits (lo in r0, hi in r1); preserve both halves.
+            Type::F80 => {}
             Type::I64 | Type::U64 => {}
             Type::Ptr(_) | Type::U32 | Type::U16 | Type::U8 | Type::Bool => {
                 self.e("mov r1, #0")

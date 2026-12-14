@@ -942,6 +942,33 @@ impl<'a> CodeGen<'a> {
             let inner = inner.as_ref().clone();
             return self.cast_conv(&inner, to);
         }
+        if !self.b.f80_supported() {
+            // Without a real x87 F80, long double values travel as double
+            // bit patterns in the accumulator pair. Normalize F80 casts to
+            // the equivalent F64 cast instead of letting the generic path
+            // treat the bit pattern as an integer.
+            match (from, to) {
+                (Type::F80, Type::F64) | (Type::F64, Type::F80) | (Type::F80, Type::F80) => return,
+                (Type::F80, Type::F32) => {
+                    self.b.f32_round();
+                    return;
+                }
+                (Type::F80, Type::Bool) => {
+                    self.push();
+                    self.b.imm(0.0f64.to_bits() as i64);
+                    self.pop_second();
+                    self.b.compare(BinOp::Ne, false, &Type::F64);
+                    return;
+                }
+                _ if matches!(from, Type::F80) => {
+                    return self.cast_conv(&Type::F64, to);
+                }
+                _ if matches!(to, Type::F80) => {
+                    return self.cast_conv(from, &Type::F64);
+                }
+                _ => {}
+            }
+        }
         if is_wide_type(to) {
             if is_wide_type(from) {
                 self.cx_convert_from_acc(&Type::I64, &Type::I64);
