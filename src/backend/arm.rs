@@ -357,6 +357,400 @@ impl Arm {
         self.e("pop {r4, r5, r6, lr}");
         self.e("bx lr");
     }
+
+    // armhf libgcc provides no TI-mode (__int128) helpers, so emit our own.
+    // Conventions match the i128_libcall/from_double/to_double setups above:
+    // non-shift: A in r0-r3, B words on the entry stack at [sp];
+    // shift: A in r0-r3, count at [sp]; result in r0-r3.
+    // from_double: d0 in, r0-r3 out. to_double: r0-r3 in, d0 out.
+    fn emit_i128_mul(&mut self) {
+        self.e(".Lcrc_mul128:");
+        self.e("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("sub sp, sp, #16");
+        self.e("mov r4, r0");
+        self.e("mov r5, r1");
+        self.e("mov r6, r2");
+        self.e("mov r7, r3");
+        self.e("mov r0, #0");
+        self.e("mov r1, #0");
+        self.e("strd r0, r1, [sp]");
+        self.e("strd r0, r1, [sp, #8]");
+        for i in 0..4 {
+            self.e("mov r8, #0");
+            for j in 0..4 {
+                let idx = i + j;
+                if idx > 3 { continue; }
+                self.e(format!("ldr r3, [sp, #{}]", 52 + 4 * j));
+                self.e(format!("umull r0, r1, r{}, r3", 4 + i));
+                self.e(format!("ldr r2, [sp, #{}]", 4 * idx));
+                self.e("adds r0, r0, r2");
+                self.e("adc r0, r0, r8");
+                self.e("adc r1, r1, #0");
+                self.e(format!("str r0, [sp, #{}]", 4 * idx));
+                self.e("mov r8, r1");
+            }
+        }
+        self.e("ldrd r0, r1, [sp]");
+        self.e("ldrd r2, r3, [sp, #8]");
+        self.e("add sp, sp, #16");
+        self.e("pop {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("bx lr");
+    }
+
+    fn emit_i128_div(&mut self, label: &str, signed: bool, remainder: bool) {
+        let l = |s: &str| format!("{}_{}", label, s);
+        self.e(format!("{}:", label));
+        self.e("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        if signed {
+            self.e("mov r4, r3, lsr #31");
+            self.e("ldr r5, [sp, #48]");
+            self.e("mov r5, r5, lsr #31");
+            self.e("ldrd r8, r9, [sp, #36]");
+            self.e("ldrd r10, r11, [sp, #44]");
+            self.e("cmp r5, #0");
+            self.e(format!("beq {}", l("nsb")));
+            self.e("rsbs r8, r8, #0");
+            self.e("rsc r9, r9, #0");
+            self.e("rsc r10, r10, #0");
+            self.e("rsc r11, r11, #0");
+            self.e(format!("{}:", l("nsb")));
+            self.e("cmp r4, #0");
+            self.e(format!("beq {}", l("nsa")));
+            self.e("rsbs r0, r0, #0");
+            self.e("rsc r1, r1, #0");
+            self.e("rsc r2, r2, #0");
+            self.e("rsc r3, r3, #0");
+            self.e(format!("{}:", l("nsa")));
+            self.e("sub sp, sp, #48");
+            self.e("str r4, [sp, #32]");
+            self.e("str r5, [sp, #36]");
+        } else {
+            self.e("ldrd r8, r9, [sp, #36]");
+            self.e("ldrd r10, r11, [sp, #44]");
+            self.e("sub sp, sp, #48");
+        }
+        self.e("strd r0, r1, [sp]");
+        self.e("strd r2, r3, [sp, #8]");
+        self.e("mov r4, #0");
+        self.e("mov r5, #0");
+        self.e("mov r6, #0");
+        self.e("mov r7, #0");
+        self.e("mov r12, #128");
+        self.e(format!("{}:", l("loop")));
+        self.e("ldrd r0, r1, [sp, #16]");
+        self.e("ldrd r2, r3, [sp, #24]");
+        self.e("lsls r0, r0, #1");
+        self.e("adcs r1, r1, r1");
+        self.e("adcs r2, r2, r2");
+        self.e("adcs r3, r3, r3");
+        self.e("strd r0, r1, [sp, #16]");
+        self.e("strd r2, r3, [sp, #24]");
+        self.e("ldr r0, [sp, #12]");
+        self.e("mov r1, r0, lsr #31");
+        self.e("lsls r4, r4, #1");
+        self.e("adcs r5, r5, r5");
+        self.e("adcs r6, r6, r6");
+        self.e("adcs r7, r7, r7");
+        self.e("orr r4, r4, r1");
+        self.e("ldrd r0, r1, [sp]");
+        self.e("ldrd r2, r3, [sp, #8]");
+        self.e("lsls r0, r0, #1");
+        self.e("adcs r1, r1, r1");
+        self.e("adcs r2, r2, r2");
+        self.e("adcs r3, r3, r3");
+        self.e("strd r0, r1, [sp]");
+        self.e("strd r2, r3, [sp, #8]");
+        self.e("subs r0, r4, r8");
+        self.e("sbcs r0, r5, r9");
+        self.e("sbcs r0, r6, r10");
+        self.e("sbcs r0, r7, r11");
+        self.e(format!("bcc {}", l("skip")));
+        self.e("subs r4, r4, r8");
+        self.e("sbcs r5, r5, r9");
+        self.e("sbcs r6, r6, r10");
+        self.e("sbcs r7, r7, r11");
+        self.e("ldr r0, [sp, #16]");
+        self.e("orr r0, r0, #1");
+        self.e("str r0, [sp, #16]");
+        self.e(format!("{}:", l("skip")));
+        self.e("subs r12, r12, #1");
+        self.e(format!("bne {}", l("loop")));
+        if remainder {
+            self.e("mov r0, r4");
+            self.e("mov r1, r5");
+            self.e("mov r2, r6");
+            self.e("mov r3, r7");
+        } else {
+            self.e("ldrd r0, r1, [sp, #16]");
+            self.e("ldrd r2, r3, [sp, #24]");
+        }
+        if signed {
+            if remainder {
+                self.e("ldr r4, [sp, #32]");
+            } else {
+                self.e("ldr r4, [sp, #32]");
+                self.e("ldr r5, [sp, #36]");
+                self.e("eor r4, r4, r5");
+            }
+            self.e("cmp r4, #0");
+            self.e(format!("beq {}", l("done")));
+            self.e("rsbs r0, r0, #0");
+            self.e("rsc r1, r1, #0");
+            self.e("rsc r2, r2, #0");
+            self.e("rsc r3, r3, #0");
+            self.e(format!("{}:", l("done")));
+        }
+        self.e("add sp, sp, #48");
+        self.e("pop {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("bx lr");
+    }
+
+    fn emit_i128_shift(&mut self, label: &str, kind: u8) {
+        // kind: 0 = ashl, 1 = lshr, 2 = ashr
+        let l = |s: &str| format!("{}_{}", label, s);
+        self.e(format!("{}:", label));
+        self.e("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("ldr r4, [sp, #36]");
+        self.e("mov r8, r0");
+        self.e("mov r9, r1");
+        self.e("mov r10, r2");
+        self.e("mov r11, r3");
+        self.e("cmp r4, #128");
+        self.e(format!("bhs {}", l("big")));
+        self.e("mov r5, r4, lsr #5");
+        self.e("and r6, r4, #31");
+        self.e("rsb r7, r6, #32");
+        self.e("cmp r5, #0");
+        self.e(format!("beq {}", l("c0")));
+        self.e("cmp r5, #1");
+        self.e(format!("beq {}", l("c1")));
+        self.e("cmp r5, #2");
+        self.e(format!("beq {}", l("c2")));
+        for ws in 0..4usize {
+            if ws < 3 {
+                self.e(format!("{}:", l(&format!("c{}", ws))));
+            }
+            for k in 0..4usize {
+                let dst = format!("r{}", k);
+                match kind {
+                    0 => {
+                        let src = k as i32 - ws as i32;
+                        if src < 0 {
+                            self.e(format!("mov {}, #0", dst));
+                        } else {
+                            self.e(format!("mov {}, r{}, lsl r6", dst, 8 + src));
+                            if src > 0 {
+                                self.e(format!("mov r12, r{}, lsr r7", 8 + src - 1));
+                                self.e(format!("orr {}, {}, r12", dst, dst));
+                            }
+                        }
+                    }
+                    1 => {
+                        let src = k + ws;
+                        if src > 3 {
+                            self.e(format!("mov {}, #0", dst));
+                        } else {
+                            self.e(format!("mov {}, r{}, lsr r6", dst, 8 + src));
+                            if src < 3 {
+                                self.e(format!("mov r12, r{}, lsl r7", 8 + src + 1));
+                                self.e(format!("orr {}, {}, r12", dst, dst));
+                            }
+                        }
+                    }
+                    _ => {
+                        let src = k + ws;
+                        if src > 3 {
+                            self.e(format!("mov {}, r11, asr #31", dst));
+                        } else if src == 3 {
+                            self.e(format!("mov {}, r11, asr r6", dst));
+                        } else {
+                            self.e(format!("mov {}, r{}, lsr r6", dst, 8 + src));
+                            self.e(format!("mov r12, r{}, lsl r7", 8 + src + 1));
+                            self.e(format!("orr {}, {}, r12", dst, dst));
+                        }
+                    }
+                }
+            }
+            if ws < 3 {
+                self.e(format!("b {}", l("done")));
+            }
+        }
+        self.e(format!("b {}", l("done")));
+        self.e(format!("{}:", l("big")));
+        if kind == 2 {
+            self.e("mov r0, r11, asr #31");
+            self.e("mov r1, r0");
+            self.e("mov r2, r0");
+            self.e("mov r3, r0");
+        } else {
+            self.e("mov r0, #0");
+            self.e("mov r1, #0");
+            self.e("mov r2, #0");
+            self.e("mov r3, #0");
+        }
+        self.e(format!("{}:", l("done")));
+        self.e("pop {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("bx lr");
+    }
+
+    fn emit_i128_from_double(&mut self, label: &str, signed: bool) {
+        let l = |s: &str| format!("{}_{}", label, s);
+        self.e(format!("{}:", label));
+        self.e("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("vcmp.f64 d0, d0");
+        self.e("vmrs r12, fpscr");
+        self.e("tst r12, #0x10000000");
+        self.e(format!("bne {}", l("zero")));
+        self.e("vmov r0, r1, d0");
+        self.e("mov r4, r1, lsr #31");
+        if signed {
+            self.e("cmp r4, #0");
+            self.e(format!("beq {}", l("nosign")));
+            self.e("vneg.f64 d0, d0");
+            self.e(format!("{}:", l("nosign")));
+        } else {
+            self.e("cmp r4, #0");
+            self.e(format!("bne {}", l("zero")));
+        }
+        self.e("movw r0, #0");
+        self.e("movw r1, #0");
+        self.e(format!("movt r1, #{}", if signed { 18336 } else { 18416 }));
+        self.e("vmov d1, r0, r1");
+        self.e("vcmp.f64 d0, d1");
+        self.e("vmrs apsr_nzcv, fpscr");
+        self.e(format!("bge {}", l("clamp")));
+        // hi_u = (u64)(d * 2^-64) into r8:r9 (d1 holds d * 2^-64 here).
+        // Signed inputs are < 2^63 after abs+clamp; unsigned may reach
+        // 2^64-1, handled by converting via s64 with a 2^63 bias.
+        // d1 = d * 2^-64, then hi_u = (u64)d1 into r8:r9 via AEABI
+        // (vcvt to/from u64 is unavailable on this target; AEABI calls
+        // take the double in d0, so shuffle through GP scratch pairs:
+        // r10:r11 preserves A, r6:r7 is the transfer scratch).
+        self.e("movw r0, #0");
+        self.e("movw r1, #0");
+        self.e("movt r1, #15344");
+        self.e("vmov d1, r0, r1");
+        self.e("vmul.f64 d1, d0, d1");
+        self.e("vmov r10, r11, d0");
+        self.e("vmov r6, r7, d1");
+        self.e("vmov d0, r6, r7");
+        self.e(format!("bl {}", if signed { "__aeabi_d2l" } else { "__aeabi_d2ul" }));
+        self.e("mov r8, r0");
+        self.e("mov r9, r1");
+        // hi_double = (double)hi_u into d2; A restored into d0 afterwards.
+        self.e("mov r0, r8");
+        self.e("mov r1, r9");
+        self.e(format!("bl {}", if signed { "__aeabi_l2d" } else { "__aeabi_ul2d" }));
+        self.e("vmov r6, r7, d0");
+        self.e("vmov d0, r10, r11");
+        self.e("vmov d2, r6, r7");
+        self.e("movw r10, #0");
+        self.e("movw r11, #0");
+        self.e("movt r11, #17392");
+        self.e("vmov d1, r10, r11");
+        self.e("vmul.f64 d2, d2, d1");
+        self.e("vsub.f64 d2, d0, d2");
+        // lo_u = (u64)rem (d2) via AEABI (rem moved into d0 via GP scratch).
+        self.e("vmov r10, r11, d2");
+        self.e("vmov d0, r10, r11");
+        self.e("bl __aeabi_d2ul");
+        self.e("mov r2, r8");
+        self.e("mov r3, r9");
+        if signed {
+            self.e("cmp r4, #0");
+            self.e(format!("beq {}", l("done")));
+            self.e("rsbs r0, r0, #0");
+            self.e("rsc r1, r1, #0");
+            self.e("rsc r2, r2, #0");
+            self.e("rsc r3, r3, #0");
+        }
+        self.e(format!("{}:", l("done")));
+        self.e("pop {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("bx lr");
+        self.e(format!("{}:", l("zero")));
+        self.e("mov r0, #0");
+        self.e("mov r1, #0");
+        self.e("mov r2, #0");
+        self.e("mov r3, #0");
+        self.e(format!("b {}", l("done")));
+        self.e(format!("{}:", l("clamp")));
+        self.e("cmp r4, #0");
+        self.e(format!("beq {}", l("clamppos")));
+        if signed {
+            self.e("mov r0, #0");
+            self.e("mov r1, #0");
+            self.e("mov r2, #0");
+            self.e("movw r3, #0");
+            self.e("movt r3, #32768");
+            self.e(format!("b {}", l("done")));
+        }
+        self.e(format!("{}:", l("clamppos")));
+        self.e("mvn r0, #0");
+        self.e("mvn r1, #0");
+        self.e("mvn r2, #0");
+        self.e("movw r3, #65535");
+        self.e(format!("movt r3, #{}", if signed { 32767 } else { 65535 }));
+        self.e(format!("b {}", l("done")));
+    }
+
+    fn emit_i128_to_double(&mut self, label: &str, signed: bool) {
+        let l = |s: &str| format!("{}_{}", label, s);
+        self.e(format!("{}:", label));
+        self.e("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("mov r4, r3, lsr #31");
+        if signed {
+            self.e("cmp r4, #0");
+            self.e(format!("beq {}", l("nosign")));
+            self.e("rsbs r0, r0, #0");
+            self.e("rsc r1, r1, #0");
+            self.e("rsc r2, r2, #0");
+            self.e("rsc r3, r3, #0");
+            self.e(format!("{}:", l("nosign")));
+        }
+        // u64 halves -> f64 via AEABI __aeabi_ul2d (vcvt.*u64 unavailable
+        // on this target): save lo pair in r6:r7 (r4 holds the sign),
+        // convert hi first (r2:r3 -> r0:r1 arg), park its bits in
+        // r10:r11 across the lo conversion, then move hi into d1.
+        self.e("mov r6, r0");
+        self.e("mov r7, r1");
+        self.e("mov r0, r2");
+        self.e("mov r1, r3");
+        self.e("bl __aeabi_ul2d");
+        self.e("vmov r10, r11, d0");
+        self.e("mov r0, r6");
+        self.e("mov r1, r7");
+        self.e("bl __aeabi_ul2d");
+        self.e("vmov d1, r10, r11");
+        self.e("movw r10, #0");
+        self.e("movw r11, #0");
+        self.e("movt r11, #17392");
+        self.e("vmov d2, r10, r11");
+        self.e("vmul.f64 d1, d1, d2");
+        self.e("vadd.f64 d0, d0, d1");
+        if signed {
+            self.e("cmp r4, #0");
+            self.e(format!("beq {}", l("done")));
+            self.e("vneg.f64 d0, d0");
+            self.e(format!("{}:", l("done")));
+        }
+        self.e("pop {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
+        self.e("bx lr");
+    }
+
+    fn append_i128_helpers(&mut self) {
+        self.emit_i128_mul();
+        self.emit_i128_div(".Lcrc_udiv128", false, false);
+        self.emit_i128_div(".Lcrc_umod128", false, true);
+        self.emit_i128_div(".Lcrc_sdiv128", true, false);
+        self.emit_i128_div(".Lcrc_smod128", true, true);
+        self.emit_i128_shift(".Lcrc_ashl128", 0);
+        self.emit_i128_shift(".Lcrc_lshr128", 1);
+        self.emit_i128_shift(".Lcrc_ashr128", 2);
+        self.emit_i128_from_double(".Lcrc_fixtfdi", true);
+        self.emit_i128_from_double(".Lcrc_fixunstfdi", false);
+        self.emit_i128_to_double(".Lcrc_floattidf", true);
+        self.emit_i128_to_double(".Lcrc_floatuntidf", false);
+    }
 }
 
 impl Backend for Arm {
@@ -605,6 +999,19 @@ impl Backend for Arm {
     }
 
     fn i128_libcall(&mut self, name: &str, shift: bool) {
+        // armhf libgcc has no TI-mode helpers; call our own (appended in
+        // finish()) with the same register/stack setup as libgcc would use.
+        let label = match name {
+            "__multi3" => ".Lcrc_mul128",
+            "__divti3" => ".Lcrc_sdiv128",
+            "__udivti3" => ".Lcrc_udiv128",
+            "__modti3" => ".Lcrc_smod128",
+            "__umodti3" => ".Lcrc_umod128",
+            "__ashlti3" => ".Lcrc_ashl128",
+            "__lshrti3" => ".Lcrc_lshr128",
+            "__ashrti3" => ".Lcrc_ashr128",
+            other => other,
+        };
         // AAPCS: first __int128 arg in r0-r3, second arg (16 bytes) on the
         // stack at [sp]; shift count likewise on stack after the first arg.
         // Result returns in r0-r3.
@@ -614,7 +1021,7 @@ impl Backend for Arm {
             self.e("ldr r12, [sp, #8]"); // addrA, now above the count slot
             self.e("ldrd r0, r1, [r12]");
             self.e("ldrd r2, r3, [r12, #8]");
-            self.e(format!("bl {}", name));
+            self.e(format!("bl {}", label));
             self.e("add sp, sp, #16"); // drop count slot + addrA slot
         } else {
             // acc r0 = addrB; B temp is at [sp] (the stack arg itself),
@@ -622,7 +1029,7 @@ impl Backend for Arm {
             self.e("ldr r12, [sp, #16]");
             self.e("ldrd r0, r1, [r12]");
             self.e("ldrd r2, r3, [r12, #8]");
-            self.e(format!("bl {}", name));
+            self.e(format!("bl {}", label));
             self.e("add sp, sp, #24"); // drop B temp (16) + addrA slot (8)
         }
         self.e("strd r2, r3, [sp, #-8]!");
@@ -632,7 +1039,7 @@ impl Backend for Arm {
 
     fn i128_from_double(&mut self, signed: bool) {
         self.e("vmov d0, r0, r1");
-        self.e(format!("bl {}", if signed { "__fixtfdi" } else { "__fixunstfdi" }));
+        self.e(format!("bl {}", if signed { ".Lcrc_fixtfdi" } else { ".Lcrc_fixunstfdi" }));
         self.e("strd r2, r3, [sp, #-8]!");
         self.e("strd r0, r1, [sp, #-8]!");
         self.e("mov r0, sp");
@@ -642,7 +1049,7 @@ impl Backend for Arm {
         self.e("mov r12, r0");
         self.e("ldrd r0, r1, [r12]");
         self.e("ldrd r2, r3, [r12, #8]");
-        self.e(format!("bl {}", if signed { "__floattidf" } else { "__floatuntidf" }));
+        self.e(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
         self.e("vmov r0, r1, d0");
     }
 
@@ -1170,6 +1577,7 @@ impl Backend for Arm {
 
     fn finish(&mut self) {
         self.append_div_helpers();
+        self.append_i128_helpers();
     }
     fn alloca(&mut self) {
         self.e("add r0, r0, #15");
