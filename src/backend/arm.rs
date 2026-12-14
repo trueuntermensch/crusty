@@ -360,13 +360,17 @@ impl Arm {
 
     // armhf libgcc provides no TI-mode (__int128) helpers, so emit our own.
     // Conventions match the i128_libcall/from_double/to_double setups above:
-    // non-shift: A in r0-r3, B words on the entry stack at [sp];
-    // shift: A in r0-r3, count at [sp]; result in r0-r3.
+    // non-shift: A in r0-r3, B in r4-r7; shift: A in r0-r3, count at [sp];
+    // result in r0-r3.
     // from_double: d0 in, r0-r3 out. to_double: r0-r3 in, d0 out.
     fn emit_i128_mul(&mut self) {
         self.e(".Lcrc_mul128:");
         self.e("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
         self.e("sub sp, sp, #16");
+        self.e("mov r8, r4");
+        self.e("mov r9, r5");
+        self.e("mov r10, r6");
+        self.e("mov r11, r7");
         self.e("mov r4, r0");
         self.e("mov r5, r1");
         self.e("mov r6, r2");
@@ -376,18 +380,17 @@ impl Arm {
         self.e("strd r0, r1, [sp]");
         self.e("strd r0, r1, [sp, #8]");
         for i in 0..4 {
-            self.e("mov r8, #0");
+            self.e("mov r12, #0");
             for j in 0..4 {
                 let idx = i + j;
                 if idx > 3 { continue; }
-                self.e(format!("ldr r3, [sp, #{}]", 52 + 4 * j));
-                self.e(format!("umull r0, r1, r{}, r3", 4 + i));
+                self.e(format!("umull r0, r1, r{}, r{}", 4 + i, 8 + j));
                 self.e(format!("ldr r2, [sp, #{}]", 4 * idx));
                 self.e("adds r0, r0, r2");
-                self.e("adc r0, r0, r8");
+                self.e("adc r0, r0, r12");
                 self.e("adc r1, r1, #0");
                 self.e(format!("str r0, [sp, #{}]", 4 * idx));
-                self.e("mov r8, r1");
+                self.e("mov r12, r1");
             }
         }
         self.e("ldrd r0, r1, [sp]");
@@ -402,11 +405,12 @@ impl Arm {
         self.e(format!("{}:", label));
         self.e("push {r4, r5, r6, r7, r8, r9, r10, r11, lr}");
         if signed {
+            self.e("mov r8, r4");
+            self.e("mov r9, r5");
+            self.e("mov r10, r6");
+            self.e("mov r11, r7");
             self.e("mov r4, r3, lsr #31");
-            self.e("ldr r5, [sp, #48]");
-            self.e("mov r5, r5, lsr #31");
-            self.e("ldrd r8, r9, [sp, #36]");
-            self.e("ldrd r10, r11, [sp, #44]");
+            self.e("mov r5, r11, lsr #31");
             self.e("cmp r5, #0");
             self.e(format!("beq {}", l("nsb")));
             self.e("rsbs r8, r8, #0");
@@ -425,8 +429,10 @@ impl Arm {
             self.e("str r4, [sp, #32]");
             self.e("str r5, [sp, #36]");
         } else {
-            self.e("ldrd r8, r9, [sp, #36]");
-            self.e("ldrd r10, r11, [sp, #44]");
+            self.e("mov r8, r4");
+            self.e("mov r9, r5");
+            self.e("mov r10, r6");
+            self.e("mov r11, r7");
             self.e("sub sp, sp, #48");
         }
         self.e("strd r0, r1, [sp]");
@@ -1090,8 +1096,12 @@ impl Backend for Arm {
             self.e(format!("bl {}", label));
             self.e("add sp, sp, #16"); // drop count slot + addrA slot
         } else {
-            // acc r0 = addrB; B temp is at [sp] (the stack arg itself),
-            // addrA slot is below it at [sp, #16] (both consumed).
+            // acc r0 = addrB: load B into r4-r7 first (pointer load, like
+            // A), then A from the addrA slot at [sp, #16]. Both the B temp
+            // and the addrA slot are consumed by the add after the call.
+            self.e("mov r12, r0");
+            self.e("ldrd r4, r5, [r12]");
+            self.e("ldrd r6, r7, [r12, #8]");
             self.e("ldr r12, [sp, #16]");
             self.e("ldrd r0, r1, [r12]");
             self.e("ldrd r2, r3, [r12, #8]");
