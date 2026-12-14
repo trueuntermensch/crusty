@@ -1296,6 +1296,11 @@ impl<'a> CodeGen<'a> {
                         self.b.jmp(label);
                     }
                 }
+                // Without a `default:` the tag may match nothing; skip all
+                // case bodies instead of falling into the first one.
+                if !cases.iter().any(|c| c.exprs.is_empty()) {
+                    self.b.jmp(&end_label);
+                }
                 for (case, label) in cases.iter().zip(labels.iter()) {
                     self.b.label(label);
                     self.gen_stmt(&case.body);
@@ -1605,6 +1610,16 @@ impl<'a> CodeGen<'a> {
                     },
                     _ => None,
                 };
+                // Pointer minus pointer yields a element count, not a byte count.
+                let ptr_diff = match op {
+                    BinOp::Sub => match (&lty, &rty) {
+                        (Type::Ptr(e), Type::Ptr(_)) | (Type::Array(e, _), Type::Ptr(_))
+                        | (Type::Ptr(e), Type::Array(_, _))
+                        | (Type::Array(e, _), Type::Array(_, _)) => Some(type_size(e)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let dbl = is_double_ty(&lty) || is_double_ty(&rty);
                 let want = if is_cmp { dbl } else { is_double_ty(&self.parser.expr_type(&Expr::BinOp(op, Box::new(l.clone()), Box::new(r.clone())))) };
                 self.eval_num(l, want);
@@ -1629,6 +1644,14 @@ impl<'a> CodeGen<'a> {
                     ));
                     let ty = if is_double_ty(&lty) { lty.clone() } else { bitint_storage(&lty) };
                     self.b.binop(op, want, &ty);
+                    if let Some(sz) = ptr_diff {
+                        if sz > 1 {
+                            self.push();
+                            self.b.imm(sz as i64);
+                            self.pop_second();
+                            self.b.binop(BinOp::Div, false, &Type::I64);
+                        }
+                    }
                     if !want {
                         self.truncate_bitint(&res);
                     }
@@ -1853,6 +1876,10 @@ impl<'a> CodeGen<'a> {
             self.cast_conv(&rty, &ty);
         } else if is_double_ty(&ty) && !is_double_ty(&rty) {
             self.b.cast(&rty, &Type::F64);
+        } else if !is_double_ty(&ty) && is_double_ty(&rty) {
+            // Floating value stored into an integer lvalue (e.g. a struct
+            // field or through a pointer): convert, don't store raw bits.
+            self.cast_conv(&rty, &ty);
         }
         self.push();
         self.eval_lvalue(l);
@@ -2064,6 +2091,19 @@ impl<'a> CodeGen<'a> {
                     self.b.local_addr(slot);
                 }
             }
+            Expr::Cond(c, a, b) => {
+                // A conditional yielding an aggregate: both branches must
+                // produce an address, not the first eightbytes of a value.
+                let els = self.new_label("else");
+                let end = self.new_label("condend");
+                self.eval_cond(c);
+                self.b.jump_if_zero(&els);
+                self.eval_lvalue(a);
+                self.b.jmp(&end);
+                self.b.label(&els);
+                self.eval_lvalue(b);
+                self.b.label(&end);
+            }
             other => {
                 if std::env::var_os("CRUSTY_DEBUG").is_some() {
                     let d = format!("{:?}", other);
@@ -2137,6 +2177,7 @@ fn collect_decls(s: &Stmt, out: &mut Vec<SymId>) {
                 collect_decls(&c.body, out);
             }
         }
+        Stmt::Label { body, .. } => collect_decls(body, out),
         _ => {}
     }
 }
@@ -2189,6 +2230,11 @@ fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
             }
         }
         Stmt::Return(Some(e)) => addr_taken_expr(e, out),
+        // A `fail:` label wraps the statements that follow it; without this
+        // arm an address taken only inside such a block is missed and the
+        // variable stays in a register while `&var` reads an uninitialised
+        // stack slot.
+        Stmt::Label { body, .. } => addr_taken_stmt(body, out),
         Stmt::Block(v) => {
             for s in v {
                 addr_taken_stmt(s, out);

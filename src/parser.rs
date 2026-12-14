@@ -662,6 +662,8 @@ impl Parser {
 
     fn parse_struct_spec(&mut self, is_union: bool) -> Result<Type, String> {
         let saved_extern = self.last_extern;
+        let saved_static = self.last_static;
+        let saved_align = self.pending_align;
         let _kw = if is_union { "union" } else { "struct" };
         self.expect_ident()?; // the keyword
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
@@ -707,6 +709,8 @@ impl Parser {
             let ty = Type::Struct { name: Some(n.clone()), fields: Some(f.clone()), is_union };
             self.define_struct(n, ty.clone());
             self.last_extern = saved_extern;
+            self.last_static = saved_static;
+            self.pending_align = saved_align;
             Ok(ty)
         } else if fields.is_none() {
             // Reference to an already-defined struct/union: return the full
@@ -714,13 +718,19 @@ impl Parser {
             if let Some(n) = &name {
                 if let Some(ty) = self.struct_scopes.iter().rev().find_map(|m| m.get(n)) {
                     self.last_extern = saved_extern;
+                    self.last_static = saved_static;
+                    self.pending_align = saved_align;
                     return Ok(ty.clone());
                 }
             }
             self.last_extern = saved_extern;
+            self.last_static = saved_static;
+            self.pending_align = saved_align;
             Ok(Type::Struct { name: name.clone(), fields, is_union })
         } else {
             self.last_extern = saved_extern;
+            self.last_static = saved_static;
+            self.pending_align = saved_align;
             Ok(Type::Struct { name: name.clone(), fields, is_union })
         }
     }
@@ -781,7 +791,12 @@ impl Parser {
             self.advance();
             // CV-qualifiers may follow `*`.
             while self.is_kw("const") || self.is_kw("volatile") || self.is_kw("restrict")
-                || self.is_kw("__restrict") || self.is_kw("__restrict_arr") { self.advance(); }
+                || self.is_kw("__restrict") || self.is_kw("__restrict_arr")
+                || self.is_kw("_Atomic") {
+                let atomic = self.is_kw("_Atomic");
+                self.advance();
+                if atomic && self.is_punct("(") { self.skip_parens()?; }
+            }
             ty = Type::Ptr(Rc::new(ty));
         }
         // Parenthesized plain identifier followed by a suffix, e.g. the
@@ -816,7 +831,12 @@ impl Parser {
             while self.is_punct("*") {
                 self.advance();
                 while self.is_kw("const") || self.is_kw("volatile") || self.is_kw("restrict")
-                    || self.is_kw("__restrict") || self.is_kw("__restrict_arr") { self.advance(); }
+                    || self.is_kw("__restrict") || self.is_kw("__restrict_arr")
+                    || self.is_kw("_Atomic") {
+                    let atomic = self.is_kw("_Atomic");
+                    self.advance();
+                    if atomic && self.is_punct("(") { self.skip_parens()?; }
+                }
                 stars += 1;
             }
             // A name is optional here: casts and `sizeof` use abstract

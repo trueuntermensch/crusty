@@ -576,9 +576,9 @@ fn parse_num(t: &str) -> i64 {
     // already trimmed above; simpler re-trim
     let s = t.trim_end_matches(['u', 'U', 'l', 'L'].as_ref());
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        i64::from_str_radix(hex, 16).unwrap_or(0)
+        u64::from_str_radix(hex, 16).unwrap_or(0) as i64
     } else if s.starts_with('0') && s.len() > 1 && s[1..].chars().all(|c| ('0'..='7').contains(&c)) {
-        i64::from_str_radix(&s[1..], 8).unwrap_or(0)
+        u64::from_str_radix(&s[1..], 8).unwrap_or(0) as i64
     } else {
         s.parse::<i64>().unwrap_or(0)
     }

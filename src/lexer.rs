@@ -15,13 +15,25 @@ pub struct Lexer;
 fn is_ident_start(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' }
 fn is_ident_char(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 
+fn radix_int(digits: &str, radix: u32) -> Tok {
+    match i64::from_str_radix(digits, radix) {
+        Ok(v) => Tok::Int(v),
+        // Values above i64::MAX but within u64 (e.g. 0x8000000000000000)
+        // keep their unsigned type instead of collapsing to zero.
+        Err(_) => match u64::from_str_radix(digits, radix) {
+            Ok(v) => Tok::UInt(v),
+            Err(_) => Tok::Int(0),
+        },
+    }
+}
+
 fn parse_int(text: &str) -> Tok {
     let t = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
     if t.starts_with("0x") || t.starts_with("0X") {
-        return Tok::Int(i64::from_str_radix(&t[2..], 16).unwrap_or(0));
+        return radix_int(&t[2..], 16);
     }
     if t.len() > 1 && t.starts_with('0') && t.chars().all(|c| c.is_ascii_digit()) {
-        return Tok::Int(i64::from_str_radix(t, 8).unwrap_or(0));
+        return radix_int(t, 8);
     }
     match t.parse::<i64>() {
         Ok(v) => Tok::Int(v),

@@ -1,0 +1,6 @@
+assign 1 2 3
+cond 11 12 13
+global 14 15 16
+take 11 12 13
+return 4 13 0
+field 13
