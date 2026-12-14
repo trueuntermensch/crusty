@@ -130,6 +130,9 @@ their standard; GNU spellings and the no-flag default are permissive.
 
 ### Not implemented / partial
 
+- PIC/shared libraries on ARM32 (absolute relocations; ARM executables
+  are linked `-no-pie` with gcc-like drivers)
+
 - `_BitInt(N)`: N <= 64 is implemented (stored in the smallest integer
   container, values truncated and sign-extended to N bits on assignment,
   arithmetic, casts, loads and `++`/`--`); N > 64 is narrowed to 64

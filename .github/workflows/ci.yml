@@ -20,7 +20,7 @@ jobs:
         run: cargo build --release
       - name: Unit tests
         run: cargo test --release
-      - name: Regression suite (63 programs, 3-target assembly, freestanding)
+      - name: Regression suite (77 programs, 3-target assembly, freestanding)
         run: bash tests/run_tests.sh
 
   cross-runtime:

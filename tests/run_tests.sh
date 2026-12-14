@@ -86,7 +86,7 @@ done
 echo
 echo "== dependency generation (-M/-MM list headers like gcc) =="
 dep_ok=0; dep_bad=0
-norm_deps() { sed 's/\\$//' | tr -s ' \n' ' ' | tr ' ' '\n' | grep -v '^$' | sort; }
+norm_deps() { sed 's/\\$//; s|/usr/lib/gcc/[^/][^/]*/[^/][^/]*/include|/usr/lib/gcc/include|g' | tr -s ' \n' ' ' | tr ' ' '\n' | grep -v '^$' | sort; }
 for mode in -M -MM; do
     gcc "$mode" -Itests/deps tests/deps/main.c | norm_deps > "$OUT/dep_gcc.txt"
     "$CRUSTY" "$mode" -Itests/deps tests/deps/main.c | norm_deps > "$OUT/dep_crusty.txt"

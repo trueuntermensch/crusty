@@ -232,6 +232,10 @@ fn run_driver() {
         }
     }
     let linker_bin = linker.unwrap_or_else(|| target.default_linker().into());
+    if (shared || pic) && target == Target::Arm {
+        eprintln!("crusty: PIC/shared libraries are not supported for the ARM32 backend yet (absolute relocations)");
+        exit(2);
+    }
     // Target/PIC travel as explicit parameters (no process-global state):
     // `pic` reaches the x86-64 backend via CodeGen, the target reaches
     // the preprocessor via Cpp::with_target.
@@ -425,6 +429,12 @@ fn run_driver() {
     let mut cmd = Command::new(&linker_bin);
     for o in &objects { cmd.arg(o); }
     if shared { cmd.arg("-shared"); }
+    // ARM32 backend emits absolute relocations; default-PIE gcc drivers
+    // reject those, so link ARM executables non-PIE.
+    if target == Target::Arm && !shared
+        && (linker_bin.contains("gcc") || linker_bin.contains("clang") || linker_bin == "cc") {
+        cmd.arg("-no-pie");
+    }
     cmd.arg("-o").arg(&out_exe);
     for a in &link_args { cmd.arg(a); }
     let status = cmd.status();
