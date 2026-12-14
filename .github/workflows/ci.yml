@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly differential-fuzzing lane (seeds 0..99 / 0..49).
+    - cron: "17 3 * * 1"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install host toolchain pieces used by the test script
+        run: sudo apt-get update && sudo apt-get install -y clang lld gcc g++
+      - name: Build
+        run: cargo build --release
+      - name: Unit tests
+        run: cargo test --release
+      - name: Regression suite (63 programs, 3-target assembly, freestanding)
+        run: bash tests/run_tests.sh
+
+  cross-runtime:
+    # Runtime validation of the AArch64/ARM32 backends under qemu-user for a
+    # portable integer/control-flow subset (the full suite over all targets
+    # is assembly-checked in run_tests.sh; float/long-double output differs
+    # per target and is excluded here).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cross compilers and qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf qemu-user
+      - name: Build
+        run: cargo build --release
+      - name: AArch64 subset under qemu
+        run: |
+          set -e
+          for t in t01_arith t02_control t03_func t04_ptr t07_scope t09_typedef t15_bitops t17_list t18_sort; do
+            ./target/release/crusty --target=aarch64 --linker aarch64-linux-gnu-gcc tests/cases/$t.c -o /tmp/$t.a64
+            qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/$t.a64 > /tmp/$t.a64.out
+            diff -u tests/cases/$t.expected /tmp/$t.a64.out
+            echo "ok $t"
+          done
+      - name: ARM32 subset under qemu
+        run: |
+          set -e
+          for t in t01_arith t02_control t03_func t07_scope; do
+            ./target/release/crusty --target=arm --linker arm-linux-gnueabihf-gcc tests/cases/$t.c -o /tmp/$t.arm
+            qemu-arm -L /usr/arm-linux-gnueabihf /tmp/$t.arm > /tmp/$t.arm.out
+            diff -u tests/cases/$t.expected /tmp/$t.arm.out
+            echo "ok $t"
+          done
+
+  fuzz:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install gcc
+        run: sudo apt-get update && sudo apt-get install -y gcc
+      - name: Build
+        run: cargo build --release
+      - name: Differential fuzz vs gcc -O0
+        run: |
+          python3 tests/fuzz.py 100
+          python3 tests/fuzz_float.py 50
