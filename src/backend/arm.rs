@@ -382,9 +382,12 @@ impl Backend for Arm {
         // is pushed so r11 (mov below) is 16-aligned. The saved entry sp
         // at [r11, #24] is the base of incoming stack arguments (params())
         // and is restored into sp in ret().
-        self.e("mov r11, sp");
+        self.e("mov r12, sp");
         self.e("bic sp, sp, #15");
-        self.e("push {r4, r5, r6, r7, r8, r9, r11, lr}");
+        self.e("push {r4, r5, r6, r7, r8, r9, lr}");
+        self.e("str r11, [sp, #-4]!");
+        self.e("str r12, [sp, #-4]!");
+        self.e("sub sp, sp, #4");
         self.e("mov r11, sp");
         self.sub_sp(frame);
     }
@@ -426,7 +429,7 @@ impl Backend for Arm {
                 Loc::Stack(soff) => {
                     // Incoming stack args are based at the saved entry sp,
                     // which bic on entry may have shifted by up to 8 bytes.
-                    self.e("ldr r12, [r11, #24]");
+                    self.e("ldr r12, [r11, #4]");
                     let src = soff;
                     if p.width[i] == 2 {
                         self.e(format!("ldrd r8, r9, [r12, #{}]", src));
@@ -1155,9 +1158,12 @@ impl Backend for Arm {
             self.e("vmov s0, r0");
         }
         self.e("mov sp, r11");
-        self.e("pop {r4, r5, r6, r7, r8, r9, r11, lr}");
-        // r11 now holds the entry sp (before bic alignment on entry).
-        self.e("mov sp, r11");
+        self.e("ldr r12, [r11, #4]");
+        self.e("ldr lr, [r11, #36]");
+        self.e("add sp, sp, #12");
+        self.e("pop {r4, r5, r6, r7, r8, r9}");
+        self.e("ldr r11, [r11, #8]");
+        self.e("mov sp, r12");
         self.e("bx lr");
     }
 
