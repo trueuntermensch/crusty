@@ -2996,20 +2996,32 @@ impl<'a> CodeGen<'a> {
         // slot occupies several consecutive slots (lower address = first).
         let mut lane_types: Vec<Arg> = Vec::new();
         let mut gid: u32 = 0;
-        for t in &types {
+        let sret_off = if sret.is_some() { 1 } else { 0 };
+        for (ti, t) in types.iter().enumerate() {
             let n = self.arg_lanes(t);
             let mem = self.is_f80(t) || (is_big_struct(t) && type_size(t) > 16);
             if n > 1 { gid += 1; }
+            // RISC-V (LP64D): variadic FP arguments are passed by gp
+            // position (bits in a-regs / stack), not in fa regs; only
+            // fixed parameters use fa. Classify "..." FP lanes as int.
+            let rv_vararg = varargs
+                && self.target == Target::RiscV64
+                && ti >= sret_off + ptypes.len();
             for k in 0..n {
+                let lt = if self.is_f80(t) {
+                    Type::I64
+                } else if n == 1 && matches!(t, Type::Complex(el) if matches!(el.as_ref(), Type::F32)) && self.target == Target::X86_64 {
+                    Type::F64
+                } else if n > 1 {
+                    self.lane_class(t, k)
+                } else {
+                    t.clone()
+                };
                 lane_types.push(Arg {
-                    ty: if self.is_f80(t) {
+                    ty: if rv_vararg && matches!(lt, Type::F32 | Type::F64) {
                         Type::I64
-                    } else if n == 1 && matches!(t, Type::Complex(el) if matches!(el.as_ref(), Type::F32)) && self.target == Target::X86_64 {
-                        Type::F64
-                    } else if n > 1 {
-                        self.lane_class(t, k)
                     } else {
-                        t.clone()
+                        lt
                     },
                     mem,
                     group: if n > 1 { gid } else { 0 },

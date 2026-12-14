@@ -338,7 +338,7 @@ impl Backend for RiscV64 {
             Type::I16 | Type::U16 => self.e("sh a1, 0(a0)"),
             Type::I32 | Type::U32 => self.e("sw a1, 0(a0)"),
             Type::F32 => {
-                self.e("fmv.d fa0, a1");
+                self.e("fmv.d.x fa0, a1");
                 self.e("fcvt.s.d fa0, fa0");
                 self.e("fsw fa0, 0(a0)");
             }
@@ -493,8 +493,8 @@ impl Backend for RiscV64 {
 
     fn binop(&mut self, op: BinOp, double: bool, ty: &Type) {
         if double {
-            self.e("fmv.d fa0, a0");
-            self.e("fmv.d fa1, a1");
+            self.e("fmv.d.x fa0, a0");
+            self.e("fmv.d.x fa1, a1");
             match op {
                 BinOp::Add => self.e("fadd.d fa0, fa1, fa0"),
                 BinOp::Sub => self.e("fsub.d fa0, fa1, fa0"),
@@ -523,8 +523,8 @@ impl Backend for RiscV64 {
 
     fn compare(&mut self, op: BinOp, double: bool, ty: &Type) {
         if double {
-            self.e("fmv.d fa0, a0");
-            self.e("fmv.d fa1, a1");
+            self.e("fmv.d.x fa0, a0");
+            self.e("fmv.d.x fa1, a1");
             match op {
                 BinOp::Eq => self.e("feq.d a0, fa1, fa0"),
                 BinOp::Ne => {
@@ -566,7 +566,7 @@ impl Backend for RiscV64 {
     fn neg(&mut self, ty: &Type) {
         match ty {
             Type::F64 => {
-                self.e("fmv.d fa0, a0");
+                self.e("fmv.d.x fa0, a0");
                 self.e("fneg.d fa0, fa0");
                 self.e("fmv.x.d a0, fa0");
             }
@@ -593,9 +593,9 @@ impl Backend for RiscV64 {
         match ty {
             Type::F64 => {
                 self.e("ld t0, 0(a2)");
-                self.e("fmv.d fa0, t0");
+                self.e("fmv.d.x fa0, t0");
                 self.e("li t1, 4607182418800017408");
-                self.e("fmv.x.d fa1, t1");
+                self.e("fmv.d.x fa1, t1");
                 self.e(if inc { "fadd.d fa0, fa0, fa1" } else { "fsub.d fa0, fa0, fa1" });
                 self.e("fmv.x.d t1, fa0");
                 self.e("sd t1, 0(a2)");
@@ -638,8 +638,8 @@ impl Backend for RiscV64 {
         match ty {
             Type::F64 => {
                 self.e("ld a2, 0(a0)");
-                self.e("fmv.d fa2, a2");
-                self.e("fmv.d fa1, a1");
+                self.e("fmv.d.x fa2, a2");
+                self.e("fmv.d.x fa1, a1");
                 match op {
                     AssignOp::Add => self.e("fadd.d fa2, fa2, fa1"),
                     AssignOp::Sub => self.e("fsub.d fa2, fa2, fa1"),
@@ -711,7 +711,7 @@ impl Backend for RiscV64 {
         let to_d = is_double_ty(to);
         match (from_d, to_d) {
             (true, false) => {
-                self.e("fmv.d fa0, a0");
+                self.e("fmv.d.x fa0, a0");
                 self.e("fcvt.l.d a0, fa0");
             }
             (false, true) => {
@@ -838,7 +838,7 @@ impl Backend for RiscV64 {
                 _ => panic!("complex return of this element type is not supported"),
             }
         } else if matches!(ret, Type::F64) {
-            self.e("fmv.d fa0, a0");
+            self.e("fmv.d.x fa0, a0");
         } else if matches!(ret, Type::F32) {
             self.e("fmv.d.x fa0, a0");
             self.e("fcvt.s.d fa0, fa0");
@@ -860,7 +860,7 @@ impl Backend for RiscV64 {
     }
 
     fn f32_round(&mut self) {
-        self.e("fmv.d fa0, a0");
+        self.e("fmv.d.x fa0, a0");
         self.e("fcvt.s.d fa0, fa0");
         self.e("fcvt.d.s fa0, fa0");
         self.e("fmv.x.d a0, fa0");
