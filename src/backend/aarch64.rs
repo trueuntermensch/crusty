@@ -33,12 +33,12 @@ fn plan(args: &[Arg]) -> Plan {
             let mut j = i;
             let (mut ni, mut nd) = (0usize, 0usize);
             while j < n && args[j].group == g {
-                if is_sse(&args[j].ty) { nd += 1; } else { ni += 1; }
+                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32) { nd += 1; } else { ni += 1; }
                 j += 1;
             }
             if ic + ni <= 8 && dc + nd <= 8 {
                 for k in i..j {
-                    if is_sse(&args[k].ty) {
+                    if is_sse(&args[k].ty) || matches!(args[k].ty, Type::F32) {
                         p.dbl[k] = Some(dc);
                         dc += 1;
                     } else {
@@ -55,7 +55,7 @@ fn plan(args: &[Arg]) -> Plan {
             i = j;
             continue;
         }
-        if is_sse(&args[i].ty) {
+        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32) {
             if dc < 8 {
                 p.dbl[i] = Some(dc);
                 dc += 1;
@@ -202,12 +202,13 @@ impl Backend for Aarch64 {
                 self.off_reg("x9", off);
                 self.e("str x0, [x9]");
             }
-            if matches!(ty.ty, Type::F32) {
-                // Parameter slot holds a real 32-bit float.
+            if matches!(ty.ty, Type::F32) && ty.group == 0 {
+                // Parameter slot holds a real 32-bit float (packed low
+                // half from the incoming s register, stored via str d).
                 self.off_reg("x9", off);
-                self.e("ldr x0, [x9]");
-                self.e("fmov d0, x0");
-                self.e("fcvt s0, d0");
+                self.e("ldr w0, [x9]");
+                self.e("fmov s0, w0");
+                self.e("fcvt d0, s0");
                 self.e("str s0, [x9]");
             }
         }
@@ -343,6 +344,54 @@ impl Backend for Aarch64 {
 
     fn stack_addr(&mut self) {
         self.e("mov x0, sp");
+    }
+
+    fn tls_addr(&mut self, name: &str) {
+        // Global-dynamic model via __tls_get_addr.
+        self.e(format!("adrp x0, :tls_gd:{}", name));
+        self.e(format!("add x0, x0, :tls_gd_lo12:{}", name));
+        self.e("bl __tls_get_addr");
+    }
+
+    fn i128_libcall(&mut self, name: &str, shift: bool) {
+        if shift {
+            // acc x0 = count, [sp] = addrA (consumed)
+            self.e("mov x9, x0");
+            self.e("ldr x10, [sp]");
+            self.e("ldr x0, [x10]");
+            self.e("ldr x1, [x10, #8]");
+            self.e("mov x2, x9");
+            self.e("add sp, sp, #16");
+        } else {
+            // acc x0 = addrB (temp at [sp]), addrA slot below it at
+            // [sp, #16] (both consumed).
+            self.e("mov x9, x0");
+            self.e("ldr x10, [sp, #16]");
+            self.e("ldr x0, [x10]");
+            self.e("ldr x1, [x10, #8]");
+            self.e("ldr x2, [x9]");
+            self.e("ldr x3, [x9, #8]");
+            self.e("add sp, sp, #32");
+        }
+        self.e(format!("bl {}", name));
+        self.e("str x1, [sp, #-16]!");
+        self.e("str x0, [sp, #-16]!");
+        self.e("mov x0, sp");
+    }
+
+    fn i128_from_double(&mut self, signed: bool) {
+        self.e("fmov d0, x0");
+        self.e(format!("bl {}", if signed { "__fixtfdi" } else { "__fixunstfdi" }));
+        self.e("str x1, [sp, #-16]!");
+        self.e("str x0, [sp, #-16]!");
+        self.e("mov x0, sp");
+    }
+
+    fn i128_to_double(&mut self, signed: bool) {
+        self.e("ldr x1, [x0, #8]");
+        self.e("ldr x0, [x0]");
+        self.e(format!("bl {}", if signed { "__floattidf" } else { "__floatuntidf" }));
+        self.e("fmov x0, d0");
     }
 
     fn atomic_load(&mut self, ty: &Type) {
@@ -687,6 +736,12 @@ impl Backend for Aarch64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::I128 | Type::U128) {
+            self.e("str x1, [sp, #-16]!");
+            self.e("str x0, [sp, #-16]!");
+            self.e("mov x0, sp");
+            return;
+        }
         if let Type::Complex(el) = ret {
             match el.as_ref() {
                 Type::F64 => {
@@ -713,7 +768,32 @@ impl Backend for Aarch64 {
     }
 
     fn ret(&mut self, ret: &Type) {
-        if let Type::Complex(el) = ret {
+        if matches!(ret, Type::Struct { .. }) {
+            let lanes = (crate::ast::type_size(ret) + 7) / 8;
+            let (mut dc, mut ic) = (0usize, 0usize);
+            // Reverse order: an integer lane may load into x0 (the base).
+            let mut float_lanes: Vec<bool> = vec![];
+            for k in 0..lanes {
+                float_lanes.push(crate::ast::chunk_float_ty(ret, k).is_some());
+            }
+            for k in (0..lanes).rev() {
+                if float_lanes[k] {
+                    // d-register index = number of float lanes before k
+                    let di = float_lanes[..k].iter().filter(|x| **x).count();
+                    let _ = dc;
+                    self.e(format!("ldr d{}, [x0, #{}]", di, 8 * k));
+                    dc += 1;
+                } else {
+                    let ii = float_lanes[..k].iter().filter(|x| !**x).count();
+                    let _ = ic;
+                    self.e(format!("ldr x{}, [x0, #{}]", ii, 8 * k));
+                    ic += 1;
+                }
+            }
+        } else if matches!(ret, Type::I128 | Type::U128) {
+            self.e("ldr x1, [x0, #8]");
+            self.e("ldr x0, [x0]");
+        } else if let Type::Complex(el) = ret {
             match el.as_ref() {
                 Type::F64 => {
                     self.e("ldr d1, [x0, #8]");

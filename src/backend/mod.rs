@@ -100,6 +100,9 @@ pub trait Backend {
     fn store_ind(&mut self, ty: &Type);
     /// acc = current stack pointer.
     fn stack_addr(&mut self);
+    /// acc = thread-local address of global `name` (TLS model is
+    /// target-specific: initial-exec on x86-64, global-dynamic elsewhere).
+    fn tls_addr(&mut self, name: &str) { let _ = name; panic!("TLS access not supported on this target") }
     // ---- scalar atomics (`__atomic_*` builtins) ----
     // Entry contract: acc = address, second register = operand value
     // (already popped by the caller). Exit: acc = result (old value for
@@ -111,6 +114,17 @@ pub trait Backend {
     fn atomic_exchange(&mut self, ty: &Type) { let _ = ty; panic!("atomic exchange not supported on this target") }
     fn atomic_fetch_op(&mut self, op: crate::ast::BinOp, ty: &Type) { let _ = (op, ty); panic!("atomic fetch-op not supported on this target") }
     fn atomic_cas(&mut self, ty: &Type) { let _ = ty; panic!("atomic compare-exchange not supported on this target") }
+    // ---- 128-bit integer libcalls (libgcc __*ti3) ----
+    // Non-shift entry: acc = address of operand b temp, machine stack
+    // top = address of operand a temp (backend consumes that slot).
+    // Shift entry: acc = shift count, stack top = operand a address
+    // (backend consumes that slot).
+    // Exit: acc = address of a fresh 16-byte result temp.
+    fn i128_libcall(&mut self, _name: &str, _shift: bool) { panic!("128-bit libcalls not supported on this target") }
+    /// acc = double bits -> acc = 128-bit temp address.
+    fn i128_from_double(&mut self, _signed: bool) { panic!("double->i128 conversion not supported on this target") }
+    /// acc = 128-bit temp address -> acc = double bits.
+    fn i128_to_double(&mut self, _signed: bool) { panic!("i128->double conversion not supported on this target") }
 
     /// Number of callee-saved registers available for locals (0 = none).
     fn nregs(&self) -> usize {

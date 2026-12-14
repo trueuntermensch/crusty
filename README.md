@@ -133,16 +133,22 @@ their standard; GNU spellings and the no-flag default are permissive.
 - PIC/shared libraries on ARM32 (absolute relocations; ARM executables
   are linked `-no-pie` with gcc-like drivers)
 
-- `_BitInt(N)`: N <= 64 is implemented (stored in the smallest integer
-  container, values truncated and sign-extended to N bits on assignment,
-  arithmetic, casts, loads and `++`/`--`); N > 64 is narrowed to 64
+- `_BitInt(N)`: N <= 128 is implemented (values truncated and
+  sign-extended to N bits on assignment, arithmetic, casts, loads and
+  `++`/`--`); N > 128 is rejected. `__int128`/`unsigned __int128` use
+  libgcc helpers (`__multi3`, `__divti3`, ...) on x86-64/AArch64; wide
+  arithmetic libcalls are not supported on ARM32
 
 - `long double`: real 80-bit x87 arithmetic on x86-64 (`.tfloat` data,
   x87 temporaries, correct SysV memory passing); on AArch64/ARM32 it is
   `Type::F80` (`sizeof`=16/align=16) with arithmetic performed in `double`
-- true TLS model for `_Thread_local` (currently mapped to static storage,
-  not per-thread); `float` arithmetic is performed
-  in `double` precision and rounded to single precision when stored
+- TLS: `_Thread_local`/`__thread` use a real per-thread model
+  (initial-exec on x86-64, global-dynamic on AArch64/ARM32)
+- `float` arithmetic is performed in `double` precision and rounded
+  to single precision when stored
+- inline asm: top-level and statement `asm` without operands are
+  emitted verbatim; `asm` with operands is rejected with an error
+- `_Complex long double` is not supported
 - `_Alignas(N)` applied to locals, globals, and struct fields (power-of-two N);
   `_Alignas(64)`+ stack locals realign on x86-64 (limited on AArch64/ARM32);
   struct-level `_Alignas` before `struct` is not honored
@@ -191,22 +197,24 @@ the accumulator model and there is no FP-native optimization.
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 77 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 80 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer, initializers, bitfields, `goto`, VLAs, static locals,
 `long double`, compound literals, designated
 initializers, global/string array initializers, large struct returns,
-`_Alignas` layout, and `float` precision). It also runs 6 negative
+`_Alignas` layout, `float` precision, TLS pthreads, inline asm,
+`__int128`/`_BitInt(<=128)`, and crusty<->gcc mixed-ABI objects). It also runs 6 negative
 tests (invalid code must be rejected), assembles the output for all three targets, and links a freestanding
 program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 Unit tests live in the sources (`cargo test`).
 
-- x86-64: 77/77 regression tests pass and match `gcc`/`g++` reference output.
+- x86-64: 80/80 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
   double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64 and ARM32: all 77 tests compile and their assembly is accepted by
-  `clang --target=...`; runtime execution under qemu-user is covered by the
+- AArch64 and ARM32: the regression programs compile and their assembly is
+  accepted by `clang --target=...` (wide `__int128` libcalls are
+  x86-64/AArch64 only); runtime execution under qemu-user is covered by the
   `cross-runtime` CI job for a portable subset.
 
 ### Real-world build: FFmpeg 9.1

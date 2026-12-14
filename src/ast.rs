@@ -9,6 +9,8 @@ pub enum Type {
     Bool,
     I8, I16, I32, I64,
     U8, U16, U32, U64,
+    /// 128-bit integers (`__int128` / `_BitInt(65..=128)` storage).
+    I128, U128,
     F32, F64, F80,
     /// `_Complex` / `__complex__` over a floating element type.
     Complex(TRef),
@@ -145,6 +147,8 @@ pub enum Stmt {
     /// Variable-length array: allocate `size * elem_size` bytes on the stack,
     /// store the base pointer in `sym`.
     Vla { sym: SymId, size: Expr, elem_size: usize },
+    /// Basic inline asm (no operands): template text emitted verbatim.
+    InlineAsm(String),
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +170,8 @@ pub struct Sym {
     pub const_value: Option<i64>,
     /// Explicit `_Alignas(N)`, if any.
     pub align: Option<usize>,
+    /// `_Thread_local` object (TLS storage).
+    pub tls: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +196,8 @@ pub struct GlobalVar {
     pub init: Option<Expr>,
     /// Internal linkage (`static`) or a promoted static local: no `.globl`.
     pub is_static: bool,
+    /// `_Thread_local` object: emitted into `.tbss`/`.tdata`.
+    pub tls: bool,
 }
 
 pub fn type_size(ty: &Type) -> usize {
@@ -200,11 +208,13 @@ pub fn type_size(ty: &Type) -> usize {
         Type::I16 | Type::U16 => 2,
         Type::I32 | Type::U32 => 4,
         Type::I64 | Type::U64 => 8,
+        Type::I128 | Type::U128 => 16,
         Type::BitInt(bits, _) => match bits {
             0..=8 => 1,
             9..=16 => 2,
             17..=32 => 4,
-            _ => 8,
+            33..=64 => 8,
+            _ => 16,
         },
         Type::F32 => 4,
         Type::F64 => 8,
@@ -230,6 +240,7 @@ pub fn type_align(ty: &Type) -> usize {
         Type::I16 | Type::U16 | Type::F32 => 4,
         Type::I32 | Type::U32 => 4,
         Type::I64 | Type::U64 | Type::F64 | Type::Ptr(_) => 8,
+        Type::I128 | Type::U128 => 16,
         Type::BitInt(bits, _) => match bits {
             0..=8 => 1,
             9..=16 => 2,
@@ -329,15 +340,17 @@ pub fn bitint_storage(ty: &Type) -> Type {
             (false, 9..=16) => Type::U16,
             (true, 17..=32) => Type::I32,
             (false, 17..=32) => Type::U32,
-            (true, _) => Type::I64,
-            (false, _) => Type::U64,
+            (true, 33..=64) => Type::I64,
+            (false, 33..=64) => Type::U64,
+            (true, _) => Type::I128,
+            (false, _) => Type::U128,
         },
         t => t.clone(),
     }
 }
 
 pub fn is_int_ty(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool | Type::BitInt(..))
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::I128 | Type::U128 | Type::Bool | Type::BitInt(..))
         || matches!(ty, Type::Atomic(e) if is_int_ty(e))
 }
 
@@ -346,13 +359,136 @@ pub fn is_big_struct(ty: &Type) -> bool {
     matches!(ty, Type::Struct { .. }) && type_size(ty) > 8
 }
 
+/// Float class of an eightbyte chunk of `ty`: `Some(F32)` if every float
+/// member overlapping it is `float`, `Some(F64)` if any is `double`,
+/// `None` if the chunk is not all-float. Operates on the type as written
+/// (nested struct fields must be present).
+pub fn chunk_float_ty(ty: &Type, k: usize) -> Option<Type> {
+    let fields = match ty {
+        Type::Struct { fields: Some(f), .. } => f,
+        _ => return None,
+    };
+    let is_union = matches!(ty, Type::Struct { is_union: true, .. });
+    let (lo, hi) = (8 * k, 8 * k + 8);
+    let mut found: Option<Type> = None;
+    for l in compute_layout(fields, is_union) {
+        if l.bit.is_some() {
+            return None;
+        }
+        let sz = type_size(&l.ty);
+        let (a, b) = (l.byte_off, l.byte_off + sz);
+        if a >= hi || b <= lo || sz == 0 {
+            continue;
+        }
+        match &l.ty {
+            Type::Struct { .. } => {
+                for j in 0..(sz + 7) / 8 {
+                    let (sa, sb) = (a + 8 * j, a + 8 * j + 8);
+                    if sa >= hi || sb <= lo {
+                        continue;
+                    }
+                    match chunk_float_ty(&l.ty, j) {
+                        Some(Type::F64) => found = Some(Type::F64),
+                        Some(_) => { if found.is_none() { found = Some(Type::F32); } }
+                        None => return None,
+                    }
+                }
+            }
+            Type::Array(e, Some(n)) => {
+                if *n == 0 { return None; }
+                match e.as_ref() {
+                    Type::F32 => { if found.is_none() { found = Some(Type::F32); } }
+                    Type::F64 => found = Some(Type::F64),
+                    _ => return None,
+                }
+            }
+            Type::F32 => { if found.is_none() { found = Some(Type::F32); } }
+            Type::F64 => found = Some(Type::F64),
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// True if every eightbyte of `ty` holds only naturally-aligned integer
+/// scalars (register class INTEGER in SysV terms).
+fn chunk_is_int(ty: &Type, k: usize) -> bool {
+    let fields = match ty {
+        Type::Struct { fields: Some(f), .. } => f,
+        _ => return false,
+    };
+    let is_union = matches!(ty, Type::Struct { is_union: true, .. });
+    let (lo, hi) = (8 * k, 8 * k + 8);
+    let mut touched = false;
+    for l in compute_layout(fields, is_union) {
+        if l.bit.is_some() {
+            return false;
+        }
+        let sz = type_size(&l.ty);
+        let (a, b) = (l.byte_off, l.byte_off + sz);
+        if a >= hi || b <= lo || sz == 0 {
+            continue;
+        }
+        touched = true;
+        match &l.ty {
+            Type::Struct { .. } => {
+                for j in 0..(sz + 7) / 8 {
+                    let (sa, sb) = (a + 8 * j, a + 8 * j + 8);
+                    if sa >= hi || sb <= lo {
+                        continue;
+                    }
+                    if !chunk_is_int(&l.ty, j) {
+                        return false;
+                    }
+                }
+            }
+            Type::Array(e, Some(n)) => {
+                if *n == 0 || !is_int_ty(e) && !matches!(e.as_ref(), Type::Ptr(_)) {
+                    return false;
+                }
+                if a % type_align(e).max(1) != 0 {
+                    return false;
+                }
+                let _ = n;
+            }
+            t if is_int_ty(t) || matches!(t, Type::Ptr(_)) => {
+                if a % type_align(t).max(1) != 0 {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    touched
+}
+
+/// Whether a struct return goes through a hidden pointer (sret) under
+/// SysV/AAPCS-style classification: size > 16 or any eightbyte in the
+/// MEMORY class. Register-classifiable structs (<= 16 bytes) are
+/// returned in registers.
+pub fn struct_return_mem(ty: &Type) -> bool {
+    if !matches!(ty, Type::Struct { .. }) {
+        return false;
+    }
+    let size = type_size(ty);
+    if size > 16 {
+        return true;
+    }
+    for k in 0..(size + 7) / 8 {
+        if chunk_float_ty(ty, k).is_none() && !chunk_is_int(ty, k) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn is_double_ty(ty: &Type) -> bool {
     matches!(ty, Type::F32 | Type::F64 | Type::F80)
         || matches!(ty, Type::Atomic(e) if is_double_ty(e))
 }
 
 pub fn is_signed_ty(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Void | Type::BitInt(_, true))
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 | Type::F32 | Type::F64 | Type::Void | Type::BitInt(_, true))
         || matches!(ty, Type::Atomic(e) if is_signed_ty(e))
 }
 

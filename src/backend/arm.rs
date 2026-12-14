@@ -576,6 +576,14 @@ impl Backend for Arm {
         self.e("mov r0, sp");
     }
 
+    fn tls_addr(&mut self, name: &str) {
+        // Global-dynamic model via __tls_get_addr.
+        self.e(format!("movw r0, #:tls_gd_lo16:{}", name));
+        self.e(format!("movt r0, #:tls_gd_hi16:{}", name));
+        self.e("add r0, pc, r0");
+        self.e("bl __tls_get_addr");
+    }
+
     fn atomic_load(&mut self, ty: &Type) {
         match crate::ast::type_size(ty) {
             4 => self.e("ldr r0, [r0]"),
@@ -1015,6 +1023,15 @@ impl Backend for Arm {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::I128 | Type::U128) {
+            self.e("strd r2, r3, [sp, #-8]!");
+            self.e("strd r0, r1, [sp, #-8]!");
+            self.e("mov r0, sp");
+            return;
+        }
+        if matches!(ret, Type::Struct { .. }) {
+            return;
+        }
         if let Type::Complex(el) = ret {
             match el.as_ref() {
                 Type::F64 => {
@@ -1046,7 +1063,15 @@ impl Backend for Arm {
     }
 
     fn ret(&mut self, ret: &Type) {
-        if let Type::Complex(el) = ret {
+        if matches!(ret, Type::Struct { .. }) {
+            let lanes = (crate::ast::type_size(ret) + 7) / 8;
+            for k in (0..lanes).rev() {
+                self.e(format!("ldrd r{}, r{}, [r0, #{}]", 2 * k, 2 * k + 1, 8 * k));
+            }
+        } else if matches!(ret, Type::I128 | Type::U128) {
+            self.e("ldrd r2, r3, [r0, #8]");
+            self.e("ldrd r0, r1, [r0]");
+        } else if let Type::Complex(el) = ret {
             match el.as_ref() {
                 Type::F64 => {
                     self.e("mov r12, r0");

@@ -143,6 +143,20 @@ if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) clang+lld (exi
 
 echo
 echo
+echo
+echo "== mixed ABI (crusty <-> gcc objects) =="
+mixedfail=0
+gcc -c tests/mixed/helper.c -o "$OUT/helper_gcc.o" >/dev/null 2>&1
+"$CRUSTY" -c tests/mixed/helper.c -o "$OUT/helper_crusty.o" >"$OUT/mixed.log" 2>&1
+"$CRUSTY" tests/mixed/main.c "$OUT/helper_gcc.o" -o "$OUT/mixed1" >>"$OUT/mixed.log" 2>&1 && timeout 5 "$OUT/mixed1" >"$OUT/mixed1.out" 2>&1 || mixedfail=1
+gcc -w tests/mixed/main.c "$OUT/helper_crusty.o" -o "$OUT/mixed2" >>"$OUT/mixed.log" 2>&1 && timeout 5 "$OUT/mixed2" >"$OUT/mixed2.out" 2>&1 || mixedfail=1
+printf '3.750000 7.000000\n' > "$OUT/mixed.expected"
+if [ $mixedfail -eq 0 ] && diff -q "$OUT/mixed.expected" "$OUT/mixed1.out" >/dev/null && diff -q "$OUT/mixed.expected" "$OUT/mixed2.out" >/dev/null; then
+    printf '  %s crusty<->gcc struct/float ABI both directions\n' "$(green PASS)"
+else
+    mixedfail=1; printf '  %s mixed ABI mismatch\n' "$(red FAIL)"; sed -n '1,5p' "$OUT/mixed.log" | sed 's/^/      /'
+fi
+
 echo "== std modes (-std selection) =="
 std_bad=0
 ver_of() { # $1 = mode flag (may be empty)
@@ -186,6 +200,7 @@ printf '  regression: %s passed, %s failed\n' "$(green $pass)" "$(red $fail)"
 printf '  negative:   %s rejected, %s wrongly accepted\n' "$(green $negok)" "$(red $negfail)"
 printf '  deps:       %s ok, %s failed\n' "$(green $dep_ok)" "$(red $dep_bad)"
 printf '  shared:     %s ok, %s failed\n' "$(green $sh_ok)" "$(red $sh_bad)"
+printf '  mixed ABI:  %s\n' "$([ $mixedfail -eq 0 ] && echo ok || echo FAIL)"
 printf '  std modes:  %s\n' "$([ $std_bad -eq 0 ] && echo ok || echo FAIL)"
 printf '  assembly:   %s ok, %s failed\n' "$(green $asm_ok)" "$(red $asm_bad)"
 printf '  freestanding: %s ok, %s failed\n' "$(green $fs_ok)" "$(red $fs_bad)"
@@ -204,4 +219,4 @@ if [ "${1:-}" = "--bench" ]; then
     done
 fi
 
-[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $sh_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && [ $std_bad -eq 0 ] && exit 0 || exit 1
+[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $sh_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && [ $std_bad -eq 0 ] && [ $mixedfail -eq 0 ] && exit 0 || exit 1

@@ -24,6 +24,8 @@ pub struct Parser {
     pub long_size: usize,
     /// `static` seen by the most recent parse_type_spec call.
     last_static: bool,
+    /// `_Thread_local` seen by the most recent parse_type_spec call.
+    last_tls: bool,
     /// `_Alignas(N)` seen by the most recent parse_type_spec call.
     pending_align: Option<usize>,
     /// `extern` seen by the most recent parse_type_spec call.
@@ -38,9 +40,8 @@ pub struct Parser {
     depth: usize,
     /// Standard dialect from `-std` (drives feature gating).
     pub std_mode: crate::cpp::StdMode,
-    /// `_BitInt(N)` widths already warned about (speculative re-parses
-    /// would otherwise repeat the warning).
-    warned_bitint: std::collections::HashSet<usize>,
+    /// Top-level `asm("...")` template strings, emitted verbatim.
+    pub top_asm: Vec<String>,
 }
 
 /// Maximum nesting depth accepted by the recursive-descent parser.
@@ -99,6 +100,7 @@ impl Parser {
             in_func: false,
             long_size: if target == crate::backend::Target::Arm { 4 } else { 8 },
             last_static: false,
+            last_tls: false,
             pending_align: None,
             last_extern: false,
             static_counter: 0,
@@ -107,7 +109,7 @@ impl Parser {
             deps,
             depth: 0,
             std_mode,
-            warned_bitint: std::collections::HashSet::new(),
+            top_asm: vec![],
         })
     }
 
@@ -177,6 +179,7 @@ impl Parser {
             defined: false,
             const_value: None,
             align: None,
+            tls: false,
         });
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
         id
@@ -224,6 +227,7 @@ impl Parser {
             defined: false,
             const_value: None,
             align: None,
+            tls: false,
         });
         let idx = self.scopes.len().saturating_sub(2);
         self.scopes[idx].insert(name.to_string(), id);
@@ -323,7 +327,7 @@ impl Parser {
 
     fn check_stmt(&self, s: &Stmt) -> Result<(), String> {
         match s {
-            Stmt::Empty | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } => Ok(()),
+            Stmt::Empty | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::InlineAsm(_) => Ok(()),
             Stmt::Block(v) => { for s in v { self.check_stmt(s)?; } Ok(()) }
             Stmt::Expr(e) | Stmt::Return(Some(e)) => self.check_expr(e),
             Stmt::Return(None) => Ok(()),
@@ -434,6 +438,12 @@ impl Parser {
     fn parse_item(&mut self) -> Result<(), String> {
         while self.skip_c23_attr()? {}
         while self.is_kw("__extension__") { self.advance(); }
+        if self.at_asm_keyword() {
+            let template = self.parse_asm_body()?;
+            if self.is_punct(";") { self.advance(); }
+            self.top_asm.push(template);
+            return Ok(());
+        }
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
             if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
             self.parse_static_assert()?;
@@ -457,6 +467,7 @@ impl Parser {
         };
         let is_extern = self.last_extern;
         let is_static_decl = self.last_static;
+        let is_tls_decl = self.last_tls;
         // Function definition/prototype: [*...] Ident '(' — this also covers
         // pointer return types such as `void *malloc(unsigned long);`.
         let save_fn = self.pos;
@@ -487,14 +498,15 @@ impl Parser {
             let Some(name) = name else { break; }; // struct/enum definitions, etc.
             let sym = self.define(&name, ty.clone(), true);
             self.syms[sym].align = align;
+            self.syms[sym].tls = is_tls_decl;
             if self.is_punct("=") {
                 self.advance();
                 let init = self.parse_initializer()?;
                 let ty = complete_array(ty, &init);
                 self.syms[sym].ty = ty;
-                self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl });
+                self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: is_tls_decl });
             } else if !is_extern {
-                self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl });
+                self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: is_tls_decl });
             }
             self.skip_gnu_attrs()?;
             if self.is_punct(",") { self.advance(); continue; }
@@ -559,7 +571,7 @@ impl Parser {
         let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
         self.syms[fsym].is_func = true;
         self.syms[fsym].defined = true;
-        let sret = if is_big_struct(&ret) {
+        let sret = if struct_return_mem(&ret) {
             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
         } else {
             None
@@ -583,6 +595,7 @@ impl Parser {
     // ---------- types ----------
     fn parse_type_spec(&mut self) -> Result<Type, String> {
         self.last_static = false;
+        self.last_tls = false;
         self.pending_align = None;
         self.last_extern = false;
         while self.skip_c23_attr()? {}
@@ -618,10 +631,10 @@ impl Parser {
                     let e = self.parse_assign()?;
                     self.expect_punct(")")?;
                     let n = self.const_eval(&e).map(|v| v.max(1) as usize).unwrap_or(32);
-                    if n > 64 && self.warned_bitint.insert(n) {
-                        eprintln!("crusty: warning: _BitInt({}) narrowed to _BitInt(64) (at {})", n, self.cur_loc());
+                    if n > 128 {
+                        return Err(format!("_BitInt({}) is not supported (maximum 128 bits)", n));
                     }
-                    ty = Some(Type::BitInt(n.min(64) as u16, !is_unsigned));
+                    ty = Some(Type::BitInt(n as u16, !is_unsigned));
                     saw = true;
                 }
                 "long" => {
@@ -731,9 +744,8 @@ impl Parser {
                     if s == "bool" { self.require_std(5, "bool")?; }
                     ty = Some(Type::Bool); saw = true; self.advance();
                 }
-                // `__int128` is approximated by the widest scalar we support.
-                "__int128" | "__int128_t" => { ty = Some(Type::I64); saw = true; self.advance(); }
-                "__uint128_t" | "__unsigned_int128" => { ty = Some(Type::U64); saw = true; self.advance(); }
+                "__int128" | "__int128_t" => { ty = Some(Type::I128); saw = true; self.advance(); }
+                "__uint128_t" | "__unsigned_int128" => { ty = Some(Type::U128); saw = true; self.advance(); }
                 "__float128" | "_Float128" | "_Float64" | "_Float64x" => { ty = Some(Type::F64); saw = true; self.advance(); }
                 "_Float32" | "_Float32x" | "_Float16" => { ty = Some(Type::F32); saw = true; self.advance(); }
                 "static" => { self.last_static = true; saw_storage = true; self.advance(); }
@@ -757,13 +769,18 @@ impl Parser {
                 "register" => { saw_storage = true; self.advance(); }
                 "const" | "volatile" | "inline" | "restrict"
                 | "__const" | "__const__"
-                | "_Noreturn" | "noreturn" | "_Thread_local" | "thread_local"
+                | "_Noreturn" | "noreturn"
                 | "constexpr" => {
                     match s.as_str() {
                         "_Noreturn" => self.require_std(3, "_Noreturn")?,
-                        "_Thread_local" => self.require_std(3, "_Thread_local")?,
                         _ => {}
                     }
+                    self.advance();
+                }
+                "_Thread_local" | "thread_local" | "__thread" => {
+                    if s == "_Thread_local" { self.require_std(3, "_Thread_local")?; }
+                    self.last_tls = true;
+                    saw_storage = true;
                     self.advance();
                 }
                 "__builtin_va_list" => { ty = Some(Type::Ptr(Rc::new(Type::Void))); saw = true; self.advance(); }
@@ -957,6 +974,34 @@ impl Parser {
     /// Skip GNU declaration attributes/asm labels that may sit between the
     /// type specifier and the declarator, e.g.
     /// `struct S { ... } __attribute__((packed)) var;`.
+    /// Parse a basic inline-asm body: `__asm__ [volatile] ("template")`.
+    /// Operand forms (`: out : in : clobber`) are rejected explicitly.
+    /// Assumes the current token is `__asm__`/`__asm`/`asm`.
+    fn parse_asm_body(&mut self) -> Result<String, String> {
+        self.advance(); // __asm__/__asm/asm
+        while self.is_kw("volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") {
+            self.advance();
+        }
+        self.expect_punct("(")?;
+        let template = match self.advance() {
+            Some(Tok::Str(s)) => s,
+            other => return Err(format!("inline asm: expected string literal template, found {:?}", other)),
+        };
+        if self.is_punct(":") {
+            return Err("inline asm with operands is not supported yet".into());
+        }
+        self.expect_punct(")")?;
+        Ok(template)
+    }
+
+    fn at_asm_keyword(&self) -> bool {
+        if self.is_kw("__asm__") || self.is_kw("__asm") {
+            return true;
+        }
+        self.is_kw("asm")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "(")
+    }
+
     fn skip_gnu_attrs(&mut self) -> Result<(), String> {
         loop {
             if self.is_kw("__attribute__") || self.is_kw("__attribute") {
@@ -1278,6 +1323,11 @@ impl Parser {
         if self.is_punct("{") { return self.parse_block(); }
         if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
         if self.is_kw("__extension__") { self.advance(); return self.parse_stmt(); }
+        if self.at_asm_keyword() {
+            let template = self.parse_asm_body()?;
+            self.expect_punct(";")?;
+            return Ok(Stmt::InlineAsm(template));
+        }
         // C11 `_Static_assert` / C23 `static_assert` (verified).
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
             if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
@@ -1448,6 +1498,7 @@ impl Parser {
     fn parse_local_decl(&mut self) -> Result<Stmt, String> {
         let base = self.parse_type_spec()?;
         let is_static = self.last_static;
+        let is_tls = self.last_tls;
         let align = self.pending_align;
         let mut vars = vec![];
         loop {
@@ -1493,7 +1544,8 @@ impl Parser {
                     "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
                 );
                 self.syms[sym].defined = true;
-                self.globals.push(GlobalVar { sym, init, is_static: true });
+                self.syms[sym].tls = is_tls;
+                self.globals.push(GlobalVar { sym, init, is_static: true, tls: is_tls });
             } else {
                 let sym = match pre_sym {
                     Some(sym) => { self.place_local(sym, ty, align); sym }
@@ -1699,7 +1751,37 @@ impl Parser {
     /// Materialize a complex operand into a fresh temp variable;
     /// returns the temp sym and the assignment statement.
     fn cx_materialize(&mut self, e: Expr, elem: &Type) -> (SymId, Stmt) {
-        let t = self.alloc_local("", Type::Complex(Rc::new(elem.clone())));
+        self.cx_materialize_ty(e, Type::Complex(Rc::new(elem.clone())))
+    }
+
+    /// Does evaluating `e` leave stack temps behind (complex/wide/F80
+    /// subexpressions)? Such call arguments are materialized into named
+    /// temps so outgoing argument slots stay contiguous.
+    fn expr_contains_leaky(&self, e: &Expr) -> bool {
+        let t = self.expr_type(e);
+        if matches!(t, Type::Complex(_) | Type::F80) || crate::codegen::is_wide_type(&t) {
+            return true;
+        }
+        match e {
+            Expr::BinOp(_, l, r) => self.expr_contains_leaky(l) || self.expr_contains_leaky(r),
+            Expr::UnaryOp(_, a) | Expr::Cast(_, a) => self.expr_contains_leaky(a),
+            Expr::IncDec { e: a, .. } => self.expr_contains_leaky(a),
+            Expr::Cond(a, b, c) => self.expr_contains_leaky(a) || self.expr_contains_leaky(b) || self.expr_contains_leaky(c),
+            Expr::Comma(v) => v.iter().any(|x| self.expr_contains_leaky(x)),
+            Expr::Assign(_, l, r) => self.expr_contains_leaky(l) || self.expr_contains_leaky(r),
+            Expr::Index(a, b) => self.expr_contains_leaky(a) || self.expr_contains_leaky(b),
+            Expr::Field(a, _) | Expr::PtrField(a, _) => self.expr_contains_leaky(a),
+            Expr::Call { callee, args, .. } => {
+                self.expr_contains_leaky(callee) || args.iter().any(|a| self.expr_contains_leaky(a))
+            }
+            Expr::StmtExpr { value, .. } => self.expr_contains_leaky(value),
+            Expr::ComplexPart { e: a, .. } => self.expr_contains_leaky(a),
+            _ => false,
+        }
+    }
+
+    fn cx_materialize_ty(&mut self, e: Expr, ty: Type) -> (SymId, Stmt) {
+        let t = self.alloc_local("", ty);
         let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(e)));
         (t, stmt)
     }
@@ -2020,8 +2102,13 @@ impl Parser {
                 // the caller can load their halves from a stable slot
                 // (no stack temps interleaved with outgoing arg slots).
                 for arg in args.iter_mut() {
-                    if let Type::Complex(el) = self.expr_type(arg) {
-                        let (t, stmt) = self.cx_materialize(std::mem::replace(arg, Expr::Int(0)), &el);
+                    let aty = self.expr_type(arg);
+                    if (matches!(aty, Type::Complex(_))
+                        || crate::codegen::is_wide_type(&aty)
+                        || self.expr_contains_leaky(arg))
+                        && !matches!(aty, Type::Struct { .. } | Type::Array(..))
+                    {
+                        let (t, stmt) = self.cx_materialize_ty(std::mem::replace(arg, Expr::Int(0)), aty);
                         *arg = Expr::StmtExpr { stmts: vec![stmt], value: Box::new(Expr::Ident(t)) };
                     }
                 }
@@ -2043,7 +2130,7 @@ impl Parser {
                     },
                 };
                 let ret_buf = match ret {
-                    Some(t) if is_big_struct(&t) => Some(self.alloc_local("", t)),
+                    Some(t) if struct_return_mem(&t) => Some(self.alloc_local("", t)),
                     _ => None,
                 };
                 e = Expr::Call { callee: Box::new(e), args, ret_buf };
@@ -2456,6 +2543,14 @@ impl Parser {
                 else if matches!(a, Type::F32) || matches!(b, Type::F32) { Type::F32 }
                 else if let (Type::BitInt(ab, asg), Type::BitInt(bb, bsg)) = (&a, &b) {
                     Type::BitInt((*ab).max(*bb), *asg && *bsg)
+                } else if matches!(a, Type::I128 | Type::U128) || matches!(b, Type::I128 | Type::U128) {
+                    if matches!(op, BinOp::Shl | BinOp::Shr) {
+                        if matches!(a, Type::I128 | Type::U128) { a.clone() } else { b.clone() }
+                    } else if matches!(a, Type::U128) || matches!(b, Type::U128) {
+                        Type::U128
+                    } else {
+                        Type::I128
+                    }
                 } else if let Type::BitInt(bits, sg) = &a {
                     if *bits > 32 { Type::BitInt(*bits, *sg) } else { b.clone() }
                 } else if let Type::BitInt(bits, sg) = &b {
@@ -2479,7 +2574,9 @@ impl Parser {
                 let decay = |t: Type| match t { Type::Array(e, _) => Type::Ptr(e), other => other };
                 let x = decay(self.expr_type(a));
                 let y = decay(self.expr_type(b));
-                if matches!(x, Type::F80) || matches!(y, Type::F80) { Type::F80 }
+                if crate::codegen::is_wide_type(&x) { x }
+                else if crate::codegen::is_wide_type(&y) { y }
+                else if matches!(x, Type::F80) || matches!(y, Type::F80) { Type::F80 }
                 else if matches!(x, Type::F64) || matches!(y, Type::F64) { Type::F64 }
                 else if matches!(x, Type::Ptr(_)) { x }
                 else if matches!(y, Type::Ptr(_)) { y }

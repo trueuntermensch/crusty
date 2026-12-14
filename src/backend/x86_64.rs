@@ -36,12 +36,12 @@ fn plan(args: &[Arg]) -> Plan {
             let mut j = i;
             let (mut ni, mut ns) = (0usize, 0usize);
             while j < n && args[j].group == g {
-                if is_sse(&args[j].ty) { ns += 1; } else { ni += 1; }
+                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32) { ns += 1; } else { ni += 1; }
                 j += 1;
             }
             if ic + ni <= 6 && sc + ns <= 8 {
                 for k in i..j {
-                    if is_sse(&args[k].ty) {
+                    if is_sse(&args[k].ty) || matches!(args[k].ty, Type::F32) {
                         p.sse[k] = Some(sc);
                         sc += 1;
                     } else {
@@ -524,10 +524,11 @@ impl Backend for X86_64 {
             } else if let Some(st) = p.stack[k] {
                 self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
             }
-            if matches!(ty.ty, Type::F32) {
+            if matches!(ty.ty, Type::F32) && ty.group == 0 {
                 // Incoming value is a packed float (SysV: low half of an
                 // %xmm register, moved to %rax above); widen to the
                 // internal double representation and store a real float.
+                // Struct lanes (group != 0) keep the full eightbyte.
                 // Scratch %xmm15: %xmm1 may still hold a later incoming
                 // float argument not yet spilled by this loop.
                 self.e("movq %rax, %xmm15");
@@ -741,6 +742,57 @@ impl Backend for X86_64 {
 
     fn stack_addr(&mut self) {
         self.e("leaq (%rsp), %rax");
+    }
+
+    fn tls_addr(&mut self, name: &str) {
+        // Initial-exec model: TP-relative offset via GOT.
+        self.e(format!("movq {}@GOTTPOFF(%rip), %rax", name));
+        self.e("addq %fs:0, %rax");
+    }
+
+    fn i128_libcall(&mut self, name: &str, shift: bool) {
+        if shift {
+            // acc = count, [rsp] = operand a address (consumed).
+            self.e("movq (%rsp), %r11");
+            self.e("movq (%r11), %rdi");
+            self.e("movq 8(%r11), %rsi");
+            self.e("movq %rax, %rdx");
+            self.e("addq $8, %rsp");
+        } else {
+            // acc = operand b address; operand a address is below the
+            // b temp at [rsp+16] (consumed with the b temp below).
+            self.e("movq 16(%rsp), %r11");
+            self.e("movq (%r11), %rdi");
+            self.e("movq 8(%r11), %rsi");
+            self.e("movq (%rax), %rdx");
+            self.e("movq 8(%rax), %rcx");
+            self.e("addq $24, %rsp");
+        }
+        self.e(format!("call {}", name));
+        self.e("movq %rax, %r10");
+        self.e("movq %rdx, %rax");
+        self.e("pushq %rax");
+        self.e("movq %r10, %rax");
+        self.e("pushq %rax");
+        self.e("leaq (%rsp), %rax");
+    }
+
+    fn i128_from_double(&mut self, signed: bool) {
+        self.e("movq %rax, %xmm0");
+        self.e(format!("call {}", if signed { "__fixtfdi" } else { "__fixunstfdi" }));
+        self.e("movq %rax, %r10");
+        self.e("movq %rdx, %rax");
+        self.e("pushq %rax");
+        self.e("movq %r10, %rax");
+        self.e("pushq %rax");
+        self.e("leaq (%rsp), %rax");
+    }
+
+    fn i128_to_double(&mut self, signed: bool) {
+        self.e("movq 8(%rax), %rsi");
+        self.e("movq (%rax), %rdi");
+        self.e(format!("call {}", if signed { "__floattidf" } else { "__floatuntidf" }));
+        self.e("movq %xmm0, %rax");
     }
 
     fn atomic_load(&mut self, ty: &Type) {
@@ -1223,6 +1275,12 @@ impl Backend for X86_64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::I128 | Type::U128) {
+            self.e("pushq %rdx");
+            self.e("pushq %rax");
+            self.e("leaq (%rsp), %rax");
+            return;
+        }
         if let Type::Complex(el) = ret {
             // Result pair in %xmm0/%xmm1 (or packed %xmm0 for float
             // complex): materialize a stack temp, acc = its address.
@@ -1257,7 +1315,26 @@ impl Backend for X86_64 {
     }
 
     fn ret(&mut self, ret: &Type) {
-        if let Type::Complex(el) = ret {
+        if matches!(ret, Type::Struct { .. }) {
+            // Register-returned struct: acc = address of the value.
+            // Return registers: INTEGER lanes in %rax/%rdx, SSE in %xmm.
+            let lanes = (crate::ast::type_size(ret) + 7) / 8;
+            let (mut si, mut ic) = (0usize, 0usize);
+            self.e("movq %rax, %r10");
+            for k in 0..lanes {
+                if crate::ast::chunk_float_ty(ret, k).is_some() {
+                    self.e(format!("movq {}(%r10), %xmm{}", 8 * k, si));
+                    si += 1;
+                } else {
+                    let reg = ["%rax", "%rdx"][ic];
+                    self.e(format!("movq {}(%r10), {}", 8 * k, reg));
+                    ic += 1;
+                }
+            }
+        } else if matches!(ret, Type::I128 | Type::U128) {
+            self.e("movq 8(%rax), %rdx");
+            self.e("movq (%rax), %rax");
+        } else if let Type::Complex(el) = ret {
             // acc = address of the complex temp.
             match el.as_ref() {
                 Type::F64 => {

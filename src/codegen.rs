@@ -85,6 +85,9 @@ impl<'a> CodeGen<'a> {
 
     pub fn gen_program_pic(parser: &Parser, target: Target, pic: bool) -> CodeGen<'_> {
         let mut cg = CodeGen::with_pic(parser, target, pic);
+        for line in &parser.top_asm {
+            cg.b.emit(line.clone());
+        }
         for func in &parser.funcs {
             // Prototypes have no body and no definition; empty bodies are real.
             if !parser.syms[func.sym].defined {
@@ -123,13 +126,21 @@ impl<'a> CodeGen<'a> {
         if self.parser.globals.is_empty() {
             return;
         }
-        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool)> = self.parser.globals.iter()
+        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool)> = self.parser.globals.iter()
             .map(|g| {
                 let sym = &self.parser.syms[g.sym];
-                (sym.name.clone(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static)
+                (sym.name.clone(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls)
             })
             .collect();
-        for (name, ty, init, explicit_align, is_static) in globals {
+        let mut in_tls_section = false;
+        for (name, ty, init, explicit_align, is_static, tls) in globals {
+            if tls && !in_tls_section {
+                self.data_lines.push(if init.is_some() { ".section .tdata,\"awT\",@progbits".into() } else { ".section .tbss,\"awT\",@nobits".into() });
+                in_tls_section = true;
+            } else if !tls && in_tls_section {
+                self.data_lines.push(".section .data".into());
+                in_tls_section = false;
+            }
             let align = explicit_align.unwrap_or_else(|| type_align(&ty)).max(1);
             self.data_lines.push(format!(".balign {}", align));
             if !is_static {
@@ -138,10 +149,13 @@ impl<'a> CodeGen<'a> {
             match init {
                 Some(init) => self.emit_global_init(&name, &ty, &init),
                 None => {
-                    let sz = type_size(&ty).max(8);
+                    let sz = if tls { type_size(&ty) } else { type_size(&ty).max(8) };
                     self.data_lines.push(format!("{}: .zero {}", name, sz));
                 }
             }
+        }
+        if in_tls_section {
+            self.data_lines.push(".section .data".into());
         }
     }
 
@@ -593,7 +607,7 @@ impl<'a> CodeGen<'a> {
                 Expr::Ident(_) | Expr::Index(..) | Expr::Field(..) | Expr::PtrField(..)
                     | Expr::UnaryOp(UnOp::Deref, _) | Expr::Str(_)
                     | Expr::CompoundLit { .. }
-            ) || (type_size(ty) > 8 && matches!(val, Expr::Call { .. }));
+            ) || matches!(val, Expr::Call { .. });
             if by_addr {
                 self.eval_lvalue(val);
                 self.b.push();
@@ -812,6 +826,13 @@ impl<'a> CodeGen<'a> {
     /// Truncate the accumulator to the N-bit range of a `_BitInt` type and
     /// propagate the sign (signed) or zero-fill (unsigned) the upper bits.
     fn truncate_bitint(&mut self, ty: &Type) {
+        if is_wide_type(ty) {
+            // acc = temp address (deepest temp at current sp_off).
+            let mark = self.sp_off;
+            self.truncate_wide(mark, ty);
+            self.cx_temp_addr(mark);
+            return;
+        }
         let (bits, signed) = match ty {
             Type::BitInt(b, s) => (*b as u32, *s),
             _ => return,
@@ -849,6 +870,8 @@ impl<'a> CodeGen<'a> {
             // SysV packs float complex into one %xmm; other targets pass
             // homogeneous pairs (two registers).
             if matches!(el.as_ref(), Type::F32) && self.target == Target::X86_64 { 1 } else { 2 }
+        } else if is_wide_type(ty) {
+            2
         } else {
             struct_lanes(ty)
         }
@@ -887,6 +910,12 @@ impl<'a> CodeGen<'a> {
 
     /// Load a value of type `ty` from the address in the accumulator.
     fn load_value(&mut self, ty: &Type) {
+        if is_wide_type(ty) {
+            // acc = address of the wide value; copy to a temp.
+            self.cx_convert_from_acc(&Type::I64, &Type::I64);
+            self.truncate_bitint(ty);
+            return;
+        }
         if self.is_f80(ty) {
             self.b.f80_copy_to_temp();
             self.sp_off += 16;
@@ -905,6 +934,58 @@ impl<'a> CodeGen<'a> {
         if let Type::Atomic(inner) = from {
             let inner = inner.as_ref().clone();
             return self.cast_conv(&inner, to);
+        }
+        if is_wide_type(to) {
+            if is_wide_type(from) {
+                self.cx_convert_from_acc(&Type::I64, &Type::I64);
+                if matches!(to, Type::BitInt(..)) {
+                    let m = self.sp_off;
+                    self.truncate_wide(m, to);
+                    self.cx_temp_addr(m);
+                }
+            } else if is_double_ty(from) {
+                self.align_stack_for_call();
+                self.b.i128_from_double(is_signed_ty(to));
+                self.sp_off += 2 * self.b.slot();
+                if matches!(to, Type::BitInt(..)) {
+                    let m = self.sp_off;
+                    self.truncate_wide(m, to);
+                    self.cx_temp_addr(m);
+                }
+            } else {
+                self.push();
+                let mark = self.cx_new_temp(&Type::I64);
+                self.cx_temp_addr(mark);
+                self.b.add_const(self.cx_temp_size(&Type::I64));
+                self.b.load_ind(&Type::I64);
+                self.cast_conv(from, &Type::I64);
+                self.cx_store_part(mark, 0, &Type::I64);
+                if is_signed_ty(from) && !matches!(from, Type::U64 | Type::U128) {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    self.push();
+                    self.b.imm(63);
+                    self.pop_second();
+                    self.b.binop(BinOp::Shr, false, if is_signed_ty(from) { &Type::I64 } else { &Type::U64 });
+                    self.cx_store_part(mark, 8, &Type::I64);
+                }
+                if matches!(to, Type::BitInt(..)) {
+                    self.truncate_wide(mark, to);
+                }
+                self.cx_temp_addr(mark);
+            }
+            return;
+        }
+        if is_wide_type(from) {
+            if is_double_ty(to) {
+                self.align_stack_for_call();
+                self.b.i128_to_double(is_signed_ty(from));
+                if matches!(to, Type::F32) {
+                    self.b.f32_round();
+                }
+                return;
+            }
+            self.cx_load_part(self.sp_off, 0, &Type::I64);
+            return self.cast_conv(&Type::I64, to);
         }
         if self.b.f80_supported() {
             if matches!(to, Type::F80) {
@@ -1009,50 +1090,20 @@ impl<'a> CodeGen<'a> {
     /// register, everything else in an integer register.
     fn lane_class(&self, ty: &Type, k: usize) -> Type {
         if let Type::Complex(el) = ty { return el.as_ref().clone(); }
-        let _ = k;
-        if self.chunk_is_float(ty, k) { Type::F64 } else { Type::I64 }
+        self.chunk_float_ty(ty, k).unwrap_or(Type::I64)
     }
 
-    fn chunk_is_float(&self, ty: &Type, k: usize) -> bool {
-        let fields = match self.parser.resolve_struct(ty) {
-            Some(f) => f,
-            None => return false,
-        };
+    /// Float class of an eightbyte chunk: `Some(F32)` if every float
+    /// member overlapping it is `float`, `Some(F64)` if any is
+    /// `double`/`long double`, `None` if the chunk is not all-float.
+    /// F32 chunks travel as real floats in the low half of an FP
+    /// register (SysV/AAPCS), matching external callers.
+    fn chunk_float_ty(&self, ty: &Type, k: usize) -> Option<Type> {
+        let fields = self.parser.resolve_struct(ty)?;
+        let name = match ty { Type::Struct { name, .. } => name.clone(), _ => None };
         let is_union = matches!(ty, Type::Struct { is_union: true, .. });
-        let (lo, hi) = (8 * k, 8 * k + 8);
-        let mut touched = false;
-        for l in compute_layout(&fields, is_union) {
-            if l.bit.is_some() {
-                return false;
-            }
-            let sz = type_size(&l.ty);
-            let (a, b) = (l.byte_off, l.byte_off + sz);
-            if a >= hi || b <= lo || sz == 0 {
-                continue;
-            }
-            touched = true;
-            match &l.ty {
-                Type::Struct { .. } => {
-                    for j in 0..(sz + 7) / 8 {
-                        let (sa, sb) = (a + 8 * j, a + 8 * j + 8);
-                        if sa >= hi || sb <= lo {
-                            continue;
-                        }
-                        if !self.chunk_is_float(&l.ty, j) {
-                            return false;
-                        }
-                    }
-                }
-                Type::Array(e, Some(n)) => {
-                    if !matches!(e.as_ref(), Type::F64 | Type::F32) || *n == 0 {
-                        return false;
-                    }
-                }
-                Type::F64 | Type::F32 => {}
-                _ => return false,
-            }
-        }
-        touched
+        let resolved = Type::Struct { name, fields: Some(fields), is_union };
+        crate::ast::chunk_float_ty(&resolved, k)
     }
 
     fn reg_candidate(&self, sym: SymId, taken: &HashSet<SymId>) -> bool {
@@ -1096,6 +1147,23 @@ impl<'a> CodeGen<'a> {
             self.sp_off += 16;
             return;
         }
+        if is_wide_type(&vty) {
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
+                None => self.b.global_addr(&name),
+            }
+            self.cx_convert_from_acc(&Type::I64, &Type::I64);
+            self.truncate_bitint(&vty);
+            return;
+        }
         if matches!(vty, Type::F32) {
             // `float` occupies four bytes in memory and is widened on load.
             let (slot, name, align) = {
@@ -1136,6 +1204,10 @@ impl<'a> CodeGen<'a> {
             } else {
                 self.b.local_load(slot);
             }
+        } else if self.parser.syms[sym].tls {
+            let lty = self.parser.syms[sym].ty.clone();
+            self.b.tls_addr(&name);
+            self.b.load_ind(&lty);
         } else {
             self.b.global_load(&name);
         }
@@ -1151,6 +1223,33 @@ impl<'a> CodeGen<'a> {
 
     fn store_var(&mut self, sym: SymId, from: &Type) {
         let ty = self.parser.syms[sym].ty.clone();
+        if is_wide_type(&ty) {
+            if !is_wide_type(from) {
+                self.cast_conv(from, &ty);
+            }
+            if matches!(ty, Type::BitInt(..)) {
+                let m = self.sp_off;
+                self.truncate_wide(m, &ty);
+                self.cx_temp_addr(m);
+            }
+            self.push();
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => {
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                }
+            }
+            self.pop_second();
+            self.b.copy_ind(&ty);
+            return;
+        }
         if self.is_f80(&ty) {
             if !matches!(from, Type::F80) {
                 self.cast_conv(from, &Type::F80);
@@ -1183,7 +1282,9 @@ impl<'a> CodeGen<'a> {
                     Some(a) => self.b.local_addr_aligned(slot, a),
                     None => self.b.local_addr(slot),
                 },
-                None => self.b.global_addr(&name),
+                None => {
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                }
             }
             self.pop_second();
             self.b.store_ind(&ty);
@@ -1223,6 +1324,11 @@ impl<'a> CodeGen<'a> {
             } else {
                 self.b.local_store(slot);
             }
+        } else if self.parser.syms[sym].tls {
+            self.push();
+            self.b.tls_addr(&name);
+            self.pop_second();
+            self.b.store_ind(&ty);
         } else {
             self.b.global_store(&name);
         }
@@ -1265,6 +1371,11 @@ impl<'a> CodeGen<'a> {
     fn gen_stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Empty => {}
+            Stmt::InlineAsm(s) => {
+                for line in s.lines() {
+                    if !line.is_empty() { self.b.emit(line.to_string()); }
+                }
+            }
             Stmt::Block(stmts) => self.gen_stmts(stmts),
             Stmt::Expr(e) => self.gen_expr_stmt(e),
             Stmt::Decl(vars) => {
@@ -1276,7 +1387,7 @@ impl<'a> CodeGen<'a> {
                             self.emit_local_init(v.sym, init);
                         } else {
                             let ity = self.parser.expr_type(init);
-                            let target_agg = is_big_struct(&self.parser.syms[v.sym].ty.clone());
+                            let target_agg = matches!(self.parser.syms[v.sym].ty, Type::Struct { .. });
                             if target_agg {
                                 if let Some(slot) = self.parser.syms[v.sym].slot {
                                     self.eval_lvalue(init);
@@ -1285,9 +1396,14 @@ impl<'a> CodeGen<'a> {
                                     self.pop_second();
                                     self.b.copy_ind(&ity);
                                 }
-                            } else if matches!(self.parser.syms[v.sym].ty, Type::Complex(_)) {
+                            } else if matches!(self.parser.syms[v.sym].ty, Type::Complex(_)) || is_wide_type(&self.parser.syms[v.sym].ty.clone()) {
                                 let tty = self.parser.syms[v.sym].ty.clone();
-                                self.eval_cx_typed(init, &tty);
+                                let sp_before_init = self.sp_off;
+                                if is_wide_type(&tty) {
+                                    self.eval_wide_typed_m(init, &tty);
+                                } else {
+                                    self.eval_cx_typed(init, &tty);
+                                }
                                 self.push();
                                 if let Some(slot) = self.parser.syms[v.sym].slot {
                                     self.b.local_addr(slot);
@@ -1296,6 +1412,8 @@ impl<'a> CodeGen<'a> {
                                 } else {
                                     self.drop_slots(1);
                                 }
+                                let leaked = self.sp_off - sp_before_init;
+                                if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
                             } else {
                                 self.eval(init);
                                 self.store_var(v.sym, &ity);
@@ -1429,7 +1547,7 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::Return(e) => {
                 // Struct returns larger than 8 bytes copy into the sret buffer.
-                if is_big_struct(&self.cur_ret.clone()) {
+                if crate::ast::struct_return_mem(&self.cur_ret.clone()) {
                     let slot = self.cur_sret.unwrap_or(0);
                     match e {
                         Some(e) => self.eval_lvalue(e),
@@ -1451,6 +1569,13 @@ impl<'a> CodeGen<'a> {
                             }
                         }
                         self.b.f80_return();
+                    } else if matches!(ret_ty, Type::Struct { .. }) {
+                        // Register-returned struct: acc = its address,
+                        // backend ret() loads the lanes into registers.
+                        match e {
+                            Some(e) => self.eval_lvalue(e),
+                            None => self.b.imm(0),
+                        }
                     } else {
                         if let Some(e) = e {
                             self.eval(e);
@@ -1511,6 +1636,12 @@ impl<'a> CodeGen<'a> {
             && !matches!(e, Expr::Assign(..))
         {
             self.eval_cx(e);
+            return;
+        }
+        if is_wide_type(&self.parser.expr_type(e))
+            && !matches!(e, Expr::Assign(..))
+        {
+            self.eval_wide_m(e);
             return;
         }
         match e {
@@ -1733,6 +1864,17 @@ impl<'a> CodeGen<'a> {
     }
 
     fn eval_binop(&mut self, op: BinOp, l: &Expr, r: &Expr) {
+        {
+            let lty0 = self.parser.expr_type(l);
+            let rty0 = self.parser.expr_type(r);
+            if is_wide_type(&lty0) || is_wide_type(&rty0) {
+                let target = if is_wide_type(&lty0) { lty0.clone() } else { rty0.clone() };
+                let ml = self.eval_wide_typed_m(l, &target);
+                let mr = self.eval_wide_typed_m(r, &target);
+                self.wide_cmp(op, ml, mr, is_signed_ty(&target));
+                return;
+            }
+        }
         match op {
             BinOp::LogAnd => {
                 let false_label = self.new_label("andfalse");
@@ -1998,21 +2140,26 @@ impl<'a> CodeGen<'a> {
         self.drop_slots(copy_size / self.b.slot());
     }
 
-    /// After pushing a call argument of `arg_bytes` at the top, temps
-    /// leaked while evaluating it sit between it and the previously
-    /// pushed arguments. Copy those previous argument slots down by
-    /// `leak` bytes so all outgoing slots are contiguous again.
-    /// rsp/sp_off are unchanged (dead temps become slack above them).
-    fn cx_compact_prev_args(&mut self, arg_bytes: usize, leak: usize, seg_bytes: usize) {
-        self.b.stack_addr();
-        self.b.add_const(arg_bytes + leak);
-        self.push();
-        self.b.stack_addr();
-        self.b.add_const(self.b.slot());
-        self.b.add_const(arg_bytes);
-        self.pop_second();
-        let ty = Type::Array(std::rc::Rc::new(Type::U8), Some(seg_bytes));
-        self.b.copy_ind(&ty);
+    /// Pad the stack by 8 bytes if needed so a following call is
+    /// 16-byte aligned (sp_off is a multiple of the slot size).
+    fn align_stack_for_call(&mut self) {
+        if self.sp_off % 16 != 0 {
+            match self.target {
+                Target::X86_64 => self.b.emit("subq $8, %rsp".into()),
+                Target::Aarch64 => self.b.emit("sub sp, sp, #8".into()),
+                Target::Arm => self.b.emit("sub sp, sp, #8".into()),
+            }
+            self.sp_off += 8;
+        }
+    }
+
+    /// Generate a materialized argument's assignment statements, then
+    /// drop any stack temps they leaked so outgoing slots stay contiguous.
+    fn gen_materialized_stmts(&mut self, stmts: &[Stmt]) {
+        let spb = self.sp_off;
+        for s in stmts { self.gen_stmt(s); }
+        let leaked = self.sp_off - spb;
+        if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
     }
 
     fn cx_store_part(&mut self, mark: usize, off: usize, elem: &Type) {
@@ -2032,7 +2179,7 @@ impl<'a> CodeGen<'a> {
 
     /// Copy the complex value at acc (address) into a fresh temp,
     /// converting element type if needed. acc = new temp address.
-    fn cx_convert_from_acc(&mut self, src_elem: &Type, dst_elem: &Type) {
+    fn cx_convert_from_acc(&mut self, src_elem: &Type, dst_elem: &Type) -> usize {
         self.push(); // save src address (below the new temp)
         let mark = self.cx_new_temp(dst_elem);
         let ssz = type_size(src_elem);
@@ -2048,6 +2195,7 @@ impl<'a> CodeGen<'a> {
             self.cx_store_part(mark, doff, dst_elem);
         }
         self.cx_temp_addr(mark);
+        mark
     }
 
     /// Evaluate `e` as a value of complex type `target_ty`;
@@ -2158,6 +2306,341 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    // ---------- 128-bit integers: acc = address of a 16-byte temp ----------
+    // Same temp-address convention as complex (elem = I64 halves).
+    // `mark` = sp_off right after the temp was pushed (deepest point).
+
+    fn wide_binop_marks(&mut self, op: BinOp, ml: usize, mr: usize, dst: usize) {
+        let u = Type::U64;
+        let i64t = Type::I64;
+        // lo part: load left, push, load right, pop_second (second=left)
+        self.cx_load_part(ml, 0, &i64t);
+        self.push();
+        self.cx_load_part(mr, 0, &i64t);
+        self.pop_second();
+        self.b.binop(op, false, &u);
+        self.cx_store_part(dst, 0, &i64t);
+        // carry (add) / borrow (sub) from the low halves
+        if op == BinOp::Add {
+            // carry = (lo_result < lo_a)
+            self.cx_load_part(dst, 0, &i64t);
+            self.push();
+            self.cx_load_part(ml, 0, &i64t);
+            self.pop_second();
+            self.b.compare(BinOp::Lt, false, &u);
+        } else {
+            // borrow = (lo_a < lo_b)
+            self.cx_load_part(ml, 0, &i64t);
+            self.push();
+            self.cx_load_part(mr, 0, &i64t);
+            self.pop_second();
+            self.b.compare(BinOp::Lt, false, &u);
+        }
+        self.push(); // save carry/borrow
+        // hi partial
+        self.cx_load_part(ml, 8, &i64t);
+        self.push();
+        self.cx_load_part(mr, 8, &i64t);
+        self.pop_second();
+        self.b.binop(op, false, &u);
+        self.push(); // save hi partial; stack: [hi_partial][carry]
+        // acc = carry (slot above the top), second = hi_partial
+        self.b.stack_addr();
+        self.b.add_const(self.b.slot());
+        self.b.load_ind(&i64t);
+        self.pop_second();
+        self.b.binop(op, false, &u);
+        self.cx_store_part(dst, 8, &i64t);
+    }
+
+    fn wide_cmp(&mut self, op: BinOp, ml: usize, mr: usize, signed: bool) {
+        let i64t = Type::I64;
+        let hi_ty = if signed { Type::I64 } else { Type::U64 };
+        let load_cmp = |this: &mut Self, off: usize, cmp_op: BinOp, ty: &Type| {
+            this.cx_load_part(ml, off, &i64t);
+            this.push();
+            this.cx_load_part(mr, off, &i64t);
+            this.pop_second();
+            this.b.compare(cmp_op, false, ty);
+        };
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                load_cmp(self, 8, BinOp::Ne, &hi_ty);
+                self.push();
+                load_cmp(self, 0, BinOp::Ne, &Type::U64);
+                self.pop_second();
+                self.b.binop(BinOp::BitOr, false, &i64t);
+                if op == BinOp::Eq {
+                    self.b.logical_not();
+                }
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                // No stack slots are kept across the branches: sp_off is
+                // tracked linearly, so a slot pushed before the branch must
+                // not be dropped on both paths (that desyncs sp_off by one
+                // slot at the merge label). Recompute the hi compare on the
+                // taken path instead.
+                let lhi = self.new_label("widehi");
+                let lend = self.new_label("wideend");
+                load_cmp(self, 8, BinOp::Ne, &hi_ty);
+                self.b.jump_if_nonzero(&lhi);
+                load_cmp(self, 0, op, &Type::U64);
+                self.b.jmp(&lend);
+                self.b.label(&lhi);
+                load_cmp(self, 8, op, &hi_ty);
+                self.b.label(&lend);
+            }
+            _ => panic!("wide compare with {:?}", op),
+        }
+    }
+
+    fn truncate_wide(&mut self, mark: usize, ty: &Type) {
+        let (bits, signed) = match ty {
+            Type::BitInt(b, s) => (*b as u32, *s),
+            _ => return,
+        };
+        if bits >= 128 {
+            return;
+        }
+        let i64t = Type::I64;
+        let u = Type::U64;
+        let mask128: u128 = (1u128 << bits) - 1;
+        let lo_mask = mask128 as u64;
+        let hi_mask = (mask128 >> 64) as u64;
+        for (off, mask) in [(0usize, lo_mask), (8usize, hi_mask)] {
+            self.cx_load_part(mark, off, &i64t);
+            self.push();
+            self.b.imm_bits(mask);
+            self.pop_second();
+            self.b.binop(BinOp::BitAnd, false, &u);
+            self.cx_store_part(mark, off, &i64t);
+        }
+        if signed && bits > 64 {
+            // Fill hi bits [bits-64..64] with the sign bit (bit bits-1).
+            self.cx_load_part(mark, 8, &i64t);
+            self.push();
+            self.b.imm((bits - 65) as i64);
+            self.pop_second();
+            self.b.binop(BinOp::Shr, false, &u); // acc = sign (0/1)
+            self.push();
+            self.b.imm_bits(u64::MAX);
+            self.pop_second();
+            self.b.binop(BinOp::Mul, false, &u); // acc = 0 or ~0
+            self.push();
+            self.b.imm((bits - 64) as i64);
+            self.pop_second();
+            self.b.binop(BinOp::Shl, false, &u); // acc = fill mask
+            self.push();
+            self.cx_load_part(mark, 8, &i64t);
+            self.pop_second();
+            self.b.binop(BinOp::BitOr, false, &u);
+            self.cx_store_part(mark, 8, &i64t);
+        }
+        self.cx_temp_addr(mark);
+    }
+
+    fn eval_wide_typed_m(&mut self, e: &Expr, target_ty: &Type) -> usize {
+        let from = self.parser.expr_type(e);
+        if is_wide_type(&from) {
+            let mark = self.eval_wide_m(e);
+            if matches!(target_ty, Type::BitInt(..)) {
+                self.truncate_wide(mark, target_ty);
+            }
+            self.cx_temp_addr(mark);
+            return mark;
+        }
+        if is_double_ty(&from) {
+            self.eval(e);
+            self.align_stack_for_call();
+            self.b.i128_from_double(is_signed_ty(target_ty));
+            self.sp_off += 2 * self.b.slot();
+            let mark = self.sp_off;
+            if matches!(target_ty, Type::BitInt(..)) {
+                self.truncate_wide(mark, target_ty);
+            }
+            self.cx_temp_addr(mark);
+            return mark;
+        }
+        let mark = self.cx_new_temp(&Type::I64);
+        self.eval(e);
+        self.cast_conv(&from, &Type::I64);
+        self.cx_store_part(mark, 0, &Type::I64);
+        if is_signed_ty(&from) && !matches!(from, Type::U64 | Type::U128) {
+            self.cx_load_part(mark, 0, &Type::I64);
+            self.push();
+            self.b.imm(63);
+            self.pop_second();
+            self.b.binop(BinOp::Shr, false, &from);
+            self.cx_store_part(mark, 8, &Type::I64);
+        }
+        if matches!(target_ty, Type::BitInt(..)) {
+            self.truncate_wide(mark, target_ty);
+        }
+        self.cx_temp_addr(mark);
+        mark
+    }
+
+    fn eval_wide_binop_m(&mut self, op: BinOp, l: &Expr, r: &Expr, ty: &Type) -> usize {
+        let signed = is_signed_ty(ty);
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let ml = self.eval_wide_m(l);
+                let mr = self.eval_wide_m(r);
+                self.wide_binop_marks(op, ml, mr, mr);
+                if matches!(ty, Type::BitInt(..)) {
+                    self.truncate_wide(mr, ty);
+                }
+                self.cx_temp_addr(mr);
+                mr
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let ml = self.eval_wide_m(l);
+                let mr = self.eval_wide_m(r);
+                for off in [0usize, 8] {
+                    self.cx_load_part(ml, off, &Type::I64);
+                    self.push();
+                    self.cx_load_part(mr, off, &Type::I64);
+                    self.pop_second();
+                    self.b.binop(op, false, &Type::U64);
+                    self.cx_store_part(mr, off, &Type::I64);
+                }
+                if matches!(ty, Type::BitInt(..)) {
+                    self.truncate_wide(mr, ty);
+                }
+                self.cx_temp_addr(mr);
+                mr
+            }
+            BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                self.align_stack_for_call();
+                let _ml = self.eval_wide_m(l);
+                self.push(); // addr of a (backend consumes this slot)
+                let _mr = self.eval_wide_m(r);
+                let name = match (op, signed) {
+                    (BinOp::Mul, _) => "__multi3",
+                    (BinOp::Div, true) => "__divti3",
+                    (BinOp::Div, false) => "__udivti3",
+                    (BinOp::Mod, true) => "__modti3",
+                    _ => "__umodti3",
+                };
+                self.b.i128_libcall(name, false);
+                // Backend consumed B temp (16B) + addrA slot, pushed result (2 slots).
+                self.sp_off = (self.sp_off as isize + self.b.slot() as isize - 16).max(0) as usize;
+                let mark = self.sp_off;
+                if matches!(ty, Type::BitInt(..)) {
+                    self.truncate_wide(mark, ty);
+                }
+                self.cx_temp_addr(mark);
+                mark
+            }
+            BinOp::Shl | BinOp::Shr => {
+                self.align_stack_for_call();
+                let ml = self.eval_wide_m(l);
+                self.push(); // addr of a (backend consumes this slot)
+                self.eval(r);
+                let name = match (op, signed) {
+                    (BinOp::Shl, _) => "__ashlti3",
+                    (BinOp::Shr, true) => "__ashrti3",
+                    _ => "__lshrti3",
+                };
+                self.b.i128_libcall(name, true);
+                self.sp_off += self.b.slot();
+                let _ = ml;
+                let mark = self.sp_off;
+                if matches!(ty, Type::BitInt(..)) {
+                    self.truncate_wide(mark, ty);
+                }
+                self.cx_temp_addr(mark);
+                mark
+            }
+            _ => panic!("wide binary op {:?} not supported", op),
+        }
+    }
+
+    fn eval_wide_m(&mut self, e: &Expr) -> usize {
+        let mark = self.eval_wide_m_inner(e);
+        let ty = self.parser.expr_type(e);
+        if matches!(ty, Type::BitInt(..)) {
+            self.truncate_wide(mark, &ty);
+        }
+        self.cx_temp_addr(mark);
+        mark
+    }
+
+    fn eval_wide_m_inner(&mut self, e: &Expr) -> usize {
+        let ty = self.parser.expr_type(e);
+        let i64t = Type::I64;
+        match e {
+            Expr::Ident(_) | Expr::Index(..) | Expr::Field(..) | Expr::PtrField(..)
+            | Expr::UnaryOp(UnOp::Deref, _) => {
+                self.eval_lvalue(e);
+                self.cx_convert_from_acc(&i64t, &i64t)
+            }
+            Expr::CompoundLit { sym, .. } => {
+                let slot = self.sym_slot(*sym);
+                self.b.local_addr(slot);
+                self.cx_convert_from_acc(&i64t, &i64t)
+            }
+            Expr::Call { callee, args, ret_buf } => {
+                self.gen_call(callee, args, *ret_buf);
+                self.sp_off
+            }
+            Expr::Cast(to, inner) => self.eval_wide_typed_m(inner, to),
+            Expr::BinOp(op, l, r) => self.eval_wide_binop_m(*op, l, r, &ty),
+            Expr::Cond(c, a, b) => {
+                let els = self.new_label("welse");
+                let end = self.new_label("wend");
+                self.eval_cond(c);
+                self.b.jump_if_zero(&els);
+                let mark_t = self.eval_wide_typed_m(a, &ty);
+                self.b.jmp(&end);
+                self.b.label(&els);
+                let mark_e = self.eval_wide_typed_m(b, &ty);
+                for off in [0usize, 8] {
+                    self.cx_load_part(mark_e, off, &i64t);
+                    self.cx_store_part(mark_t, off, &i64t);
+                }
+                self.drop_slots((mark_e - mark_t) / self.b.slot());
+                self.b.label(&end);
+                self.cx_temp_addr(mark_t);
+                mark_t
+            }
+            Expr::Comma(v) => {
+                for x in &v[..v.len().saturating_sub(1)] { self.eval(x); }
+                match v.last() {
+                    Some(last) => self.eval_wide_typed_m(last, &ty),
+                    None => self.cx_new_temp(&i64t),
+                }
+            }
+            Expr::StmtExpr { stmts, value } => {
+                for s in stmts { self.gen_stmt(s); }
+                self.eval_wide_typed_m(value, &ty)
+            }
+            Expr::Assign(op, l, r) => {
+                self.eval_assign(*op, l, r);
+                self.sp_off
+            }
+            Expr::UnaryOp(UnOp::Neg, inner) => {
+                let mark = self.eval_wide_m(inner);
+                let zero = self.cx_new_temp(&i64t);
+                self.wide_binop_marks(BinOp::Sub, zero, mark, mark);
+                self.cx_temp_addr(mark);
+                mark
+            }
+            Expr::UnaryOp(UnOp::BitNot, inner) => {
+                let mark = self.eval_wide_m(inner);
+                for off in [0usize, 8] {
+                    self.cx_load_part(mark, off, &i64t);
+                    self.b.bit_not();
+                    self.cx_store_part(mark, off, &i64t);
+                }
+                self.cx_temp_addr(mark);
+                mark
+            }
+            Expr::UnaryOp(_, inner) => self.eval_wide_m(inner),
+            _ => self.eval_wide_typed_m(e, &ty),
+        }
+    }
+
     fn eval_atomic_op(&mut self, e: &Expr) {
         let (kind, ptr, val, expected) = match e {
             Expr::AtomicOp { kind, ptr, val, expected } => (*kind, ptr, val, expected),
@@ -2237,6 +2720,7 @@ impl<'a> CodeGen<'a> {
             if !matches!(op, AssignOp::Set) {
                 panic!("internal error: complex compound assignment reached codegen (parser desugaring missed it)");
             }
+            let sp_before_rhs = self.sp_off;
             let is_lval = matches!(r,
                 Expr::Ident(_) | Expr::Index(..) | Expr::Field(..)
                 | Expr::PtrField(..) | Expr::UnaryOp(UnOp::Deref, _));
@@ -2249,6 +2733,35 @@ impl<'a> CodeGen<'a> {
             self.eval_lvalue(l);
             self.pop_second();
             self.b.copy_ind(&ty);
+            let leaked = self.sp_off - sp_before_rhs;
+            if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
+            return;
+        }
+        if is_wide_type(&ty) {
+            if !matches!(op, AssignOp::Set) {
+                panic!("internal error: wide compound assignment reached codegen (parser desugaring missed it)");
+            }
+            let sp_before_rhs = self.sp_off;
+            let is_lval = matches!(r,
+                Expr::Ident(_) | Expr::Index(..) | Expr::Field(..)
+                | Expr::PtrField(..) | Expr::UnaryOp(UnOp::Deref, _));
+            if is_lval {
+                self.eval_lvalue(r);
+                self.cx_convert_from_acc(&Type::I64, &Type::I64);
+                if matches!(ty, Type::BitInt(..)) {
+                    let m = self.sp_off;
+                    self.truncate_wide(m, &ty);
+                    self.cx_temp_addr(m);
+                }
+            } else {
+                self.eval_wide_typed_m(r, &ty);
+            }
+            self.push();
+            self.eval_lvalue(l);
+            self.pop_second();
+            self.b.copy_ind(&ty);
+            let leaked = self.sp_off - sp_before_rhs;
+            if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
             return;
         }
         // Scalar variables can be updated directly, without taking
@@ -2348,8 +2861,10 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
-        // Structs larger than 8 bytes are copied by address.
-        if matches!(op, AssignOp::Set) && is_big_struct(&ty) {
+        // Structs are copied by address. Register-returned <=8-byte structs
+        // are materialized into a temp by gen_call, so acc is an address
+        // there too, never a packed register value.
+        if matches!(op, AssignOp::Set) && matches!(ty, Type::Struct { .. }) {
             self.eval_lvalue(r);
             self.push();
             self.eval_lvalue(l);
@@ -2420,7 +2935,7 @@ impl<'a> CodeGen<'a> {
         // parameters -- kept as-is so caller and callee agree on the register
         // class / width (the compiler passes F32 in an integer register).
         let targets: Vec<Type> = types.clone();
-        let sret = ret_buf.filter(|_| is_big_struct(&ret));
+        let sret = ret_buf.filter(|_| crate::ast::struct_return_mem(&ret));
         if sret.is_some() {
             types.insert(0, Type::Ptr(std::rc::Rc::new(ret.clone())));
         }
@@ -2463,38 +2978,40 @@ impl<'a> CodeGen<'a> {
         }
         let r = self.b.call_pre(&lane_types, self.sp_off, varargs, direct.is_none());
         self.sp_off += r;
-        let mut pushed_slots: usize = 0;
         if let Some(buf) = sret {
             if let Some(slot) = self.parser.syms[buf].slot {
                 self.b.local_addr(slot);
                 self.push();
-                pushed_slots += 1;
             }
         }
         for (i, arg) in args.iter().enumerate() {
-            let sp_before_arg = self.sp_off;
+            let _sp_before_arg = self.sp_off;
             let from = self.parser.expr_type(arg);
             if self.is_f80(&targets[i]) {
-                self.eval(arg);
+                if let Expr::StmtExpr { stmts, value } = arg {
+                    self.gen_materialized_stmts(stmts);
+                    self.eval(value);
+                } else {
+                    self.eval(arg);
+                }
                 if !matches!(from, Type::F80) {
                     self.cast_conv(&from, &targets[i]);
                 }
                 self.b.f80_arg_push();
-                let leak = self.sp_off - sp_before_arg - 2 * self.b.slot();
-                if leak > 0 && pushed_slots > 0 {
-                    self.cx_compact_prev_args(2 * self.b.slot(), leak, pushed_slots * self.b.slot());
-                }
-                pushed_slots += 2;
                 continue;
             }
-            if let Type::Complex(el) = &targets[i] {
-                let elem = el.as_ref().clone();
+            let cx_elem_opt = match &targets[i] {
+                Type::Complex(el) => Some(el.as_ref().clone()),
+                t if is_wide_type(t) => Some(Type::I64),
+                _ => None,
+            };
+            if let Some(elem) = cx_elem_opt {
                 // Materialized temp variable (parser): load halves
                 // straight from its slot — no stack temp interleaved
                 // with the outgoing argument slots.
                 if let Expr::StmtExpr { stmts, value } = arg {
                     if let Expr::Ident(sym) = value.as_ref() {
-                        for s in stmts { self.gen_stmt(s); }
+                        self.gen_materialized_stmts(stmts);
                         let slot = self.sym_slot(*sym);
                         if matches!(elem, Type::F32) && self.target == Target::X86_64 {
                             self.b.local_addr(slot);
@@ -2518,7 +3035,6 @@ impl<'a> CodeGen<'a> {
                                 self.push();
                             }
                         }
-                        pushed_slots += self.arg_lanes(&targets[i]);
                         continue;
                     }
                 }
@@ -2542,6 +3058,15 @@ impl<'a> CodeGen<'a> {
                     self.push();
                     let dist = self.sp_off - sp_before - self.b.slot();
                     self.cx_slide_down(self.b.slot(), dist);
+                } else if is_wide_type(&targets[i]) {
+                    let sp_before = self.sp_off;
+                    let mark = self.eval_wide_typed_m(arg, &targets[i]);
+                    for off in [0usize, 8] {
+                        self.cx_load_part(mark, off, &Type::I64);
+                        self.push();
+                    }
+                    let dist = self.sp_off - sp_before - 2 * self.b.slot();
+                    if dist > 0 { self.cx_slide_down(2 * self.b.slot(), dist); }
                 } else {
                     let sp_before = self.sp_off;
                     self.eval_cx_typed(arg, &targets[i]);
@@ -2554,7 +3079,6 @@ impl<'a> CodeGen<'a> {
                     let dist = self.sp_off - sp_before - 2 * self.b.slot();
                     self.cx_slide_down(2 * self.b.slot(), dist);
                 }
-                pushed_slots += self.arg_lanes(&targets[i]);
                 continue;
             }
             if struct_lanes(&targets[i]) > 1 {
@@ -2567,15 +3091,14 @@ impl<'a> CodeGen<'a> {
                     self.b.emit(format!("movq {}(%r10), %rax", 8 * k));
                     self.push();
                 }
-                let pushed = struct_lanes(&targets[i]) * self.b.slot();
-                let leak = self.sp_off - sp_before_arg - pushed;
-                if leak > 0 && pushed_slots > 0 {
-                    self.cx_compact_prev_args(pushed, leak, pushed_slots * self.b.slot());
-                }
-                pushed_slots += struct_lanes(&targets[i]);
                 continue;
             }
-            self.eval(arg);
+            if let Expr::StmtExpr { stmts, value } = arg {
+                self.gen_materialized_stmts(stmts);
+                self.eval(value);
+            } else {
+                self.eval(arg);
+            }
             let to = &targets[i];
             let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t);
             if from != *to && numeric(&from) && numeric(to) {
@@ -2588,16 +3111,18 @@ impl<'a> CodeGen<'a> {
                 self.b.emit("cvtsd2ss %xmm1, %xmm1".into());
                 self.b.emit("movd %xmm1, %eax".into());
             }
+            if matches!(to, Type::F32) && self.target == Target::Aarch64 {
+                // AAPCS64 passes float in an s register; our internal
+                // form is double bits in acc.
+                self.b.emit("fmov d0, x0".into());
+                self.b.emit("fcvt s0, d0".into());
+                self.b.emit("fmov w0, s0".into());
+            }
             self.push();
             // Temps leaked while evaluating this argument (complex/F80
             // subexpressions) sit between it and the previous outgoing
             // slots; copy those slots down over the temps so call_direct
             // sees contiguous argument slots.
-            let leak = self.sp_off - sp_before_arg - self.b.slot();
-            if leak > 0 && pushed_slots > 0 {
-                self.cx_compact_prev_args(self.b.slot(), leak, pushed_slots * self.b.slot());
-            }
-            pushed_slots += 1;
         }
         let n_pushed = lane_types.len();
         // XMM regs are caller-saved; spill/reload allocated `double`s.
@@ -2621,6 +3146,67 @@ impl<'a> CodeGen<'a> {
         }
         if matches!(ret, Type::Complex(_)) {
             self.sp_off += if self.target == Target::Aarch64 { 16 } else { type_size(&ret) };
+        }
+        if is_wide_type(&ret) {
+            self.sp_off += 2 * self.b.slot();
+        }
+        if matches!(ret, Type::Struct { .. }) && !crate::ast::struct_return_mem(&ret) {
+            // Register-returned struct: materialize the register lanes
+            // into a stack temp so acc = its address (like complex).
+            // Single-lane (<=8 byte) structs need this too: the packed
+            // register value is not an address.
+            let lanes = (type_size(&ret) + 7) / 8;
+            match self.target {
+                Target::X86_64 => {
+                    // Return INTEGER lanes arrive in %rax/%rdx. Capture via
+                    // the %r10 scratch: moving %rdx into %rax first would
+                    // clobber lane 0 before it is pushed.
+                    const INTREGS: [&str; 2] = ["rax", "rdx"];
+                    let mut insns: Vec<String> = vec![];
+                    let (mut si, mut ic) = (0usize, 0usize);
+                    for k in 0..lanes {
+                        if self.chunk_float_ty(&ret, k).is_some() {
+                            insns.push(format!("movq %xmm{}, %r10", si));
+                            si += 1;
+                        } else {
+                            insns.push(format!("movq %{}, %r10", INTREGS[ic]));
+                            ic += 1;
+                        }
+                    }
+                    for ins in insns.iter().rev() {
+                        self.b.emit(ins.clone());
+                        self.b.emit("pushq %r10".into());
+                        self.sp_off += self.b.slot();
+                    }
+                    self.b.emit("leaq (%rsp), %rax".into());
+                }
+                Target::Aarch64 => {
+                    let mut insns: Vec<String> = vec![];
+                    let (mut dc, mut ic) = (0usize, 0usize);
+                    for k in 0..lanes {
+                        if self.chunk_float_ty(&ret, k).is_some() {
+                            insns.push(format!("str d{}, [sp, #-16]!", dc));
+                            dc += 1;
+                        } else {
+                            insns.push(format!("str x{}, [sp, #-16]!", ic));
+                            ic += 1;
+                        }
+                    }
+                    for ins in insns.iter().rev() {
+                        self.b.emit(ins.clone());
+                        self.sp_off += 16;
+                    }
+                    self.b.emit("mov x0, sp".into());
+                }
+                Target::Arm => {
+                    if lanes == 2 {
+                        self.b.emit("strd r2, r3, [sp, #-8]!".into());
+                    }
+                    self.b.emit("strd r0, r1, [sp, #-8]!".into());
+                    self.sp_off += lanes * 8;
+                    self.b.emit("mov r0, sp".into());
+                }
+            }
         }
         if let Some(buf) = sret {
             if let Some(slot) = self.parser.syms[buf].slot {
@@ -2648,6 +3234,8 @@ impl<'a> CodeGen<'a> {
                     self.b.func_addr(&name);
                 } else if let Some(slot) = s.slot {
                     if let Some(a) = s.align { self.b.local_addr_aligned(slot, a); } else { self.b.local_addr(slot); }
+                } else if s.tls {
+                    self.b.tls_addr(&s.name.clone());
                 } else {
                     self.b.global_addr(&s.name);
                 }
@@ -2934,6 +3522,16 @@ fn is_aggregate(ty: &Type) -> bool {
 
 /// Number of eightbyte slots an argument occupies. Only structs larger than
 /// one slot are split; everything else is a single slot.
+/// 128-bit-wide integer types (value lives in a 16-byte temp).
+pub fn is_wide_type(ty: &Type) -> bool {
+    match ty {
+        Type::I128 | Type::U128 => true,
+        Type::BitInt(bits, _) => *bits > 64,
+        Type::Atomic(e) => is_wide_type(e),
+        _ => false,
+    }
+}
+
 fn struct_lanes(ty: &Type) -> usize {
     if is_big_struct(ty) {
         (type_size(ty) + 7) / 8
