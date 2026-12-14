@@ -997,6 +997,16 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
                 Kind::ArmTlsGd => {
                     // fields stay zero; linker builds the GD pair from relocs
                 }
+                Kind::ArmCall24 | Kind::ArmJump24 => {
+                    // imm24 field holds (addend >> 2); addend includes the
+                    // -8 pipeline compensation (see arm::reloc delta).
+                    let v = (total >> 2) as u64;
+                    a.patch_bits(f.sec, f.field_off, 0, 24, v & 0xffffff);
+                    if f.aux == 1 {
+                        // BLX immediate H bit
+                        a.patch_bits(f.sec, f.field_off, 24, 1, ((total >> 1) & 1) as u64);
+                    }
+                }
                 _ => {
                     let w = if f.blen == 64 { 64 } else if f.blen == 0 { 32 } else { f.blen };
                     a.patch_bits(f.sec, f.field_off, f.bits, w, total as u64);
