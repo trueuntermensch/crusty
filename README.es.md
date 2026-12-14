@@ -2,11 +2,12 @@
 
 # crusty — un compilador de C pequeño en Rust
 
-`crusty` es un compilador de un subconjunto de C99 escrito en Rust (~16k líneas
+`crusty` es un compilador de un subconjunto de C99 escrito en Rust (~24k líneas
 con cinco backends), con soporte parcial de C11/C17/C23 y un preprocesador
 token-stream completo. Emite
-ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386** y **RISC-V64**, y delega el
-ensamblado/enlazado a la cadena de herramientas del sistema, lo que mantiene
+ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386** y **RISC-V64**; ensambla
+su propia salida con un ensamblador integrado (escribe objetos ELF directamente) y
+delega solo el enlazado final a la cadena de herramientas del sistema, lo que mantiene
 al compilador pequeño y portable entre Linux/BSD.
 
 ## Compilación
@@ -45,6 +46,7 @@ sigue LP64D. Prueba rápida: `./quicktest.sh`.
 | AST | `src/ast.rs` | tipos, expresiones, sentencias, tamaños/alineación |
 | Codegen | `src/codegen.rs` | recorrido de AST independiente del destino |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | selección de instrucciones, ABI, peepholes |
+| Ensamblador | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | ensamblador integrado del subconjunto emitido por crusty; escritor de objetos ELF |
 | Driver | `src/main.rs` | CLI, invoca ensamblador/enlazador |
 
 Modelo de valores: el resultado queda en el acumulador (`%rax`/`eax`, `x0`,
@@ -154,6 +156,9 @@ endianness, y `__linux__`/`__unix__`/`__ELF__` más el macro de arquitectura.
 - En ARM32 e i386 `long` es de 32 bits (ILP32; RISC-V64 es LP64D); en ARM32
   los argumentos variádicos de coma flotante usan el ABI de pares de registros
   core.
+- asm inline: el `asm` sin operandos se emite literalmente (los archivos que lo
+  contienen se ensamblan con el driver externo en lugar del ensamblador
+  integrado, con un aviso); el `asm` con operandos se rechaza con error
 
 ## Benchmarks
 
@@ -183,7 +188,7 @@ modelo de acumulador y no hay optimización FP nativa.
 
 | Build | Tamaño |
 |-------|--------|
-| binario del compilador (release) | ~2.0 MB |
+| binario del compilador (release) | ~2.3 MB |
 | binario de `bench_big.c` | ~64 KB |
 
 ## Pruebas de corrección

@@ -2,12 +2,13 @@
 
 # crusty — a small C compiler in Rust
 
-`crusty` is a compact C99-subset compiler written in Rust (~16k lines including
+`crusty` is a compact C99-subset compiler written in Rust (~24k lines including
 five backends), with partial C11/C17/C23 support and a full token-stream
 preprocessor. It emits GNU
-assembly for **x86-64**, **AArch64**, **ARM32**, **i386** and **RISC-V64**, and delegates
-assembly/linking to the system toolchain, which keeps the compiler small and
-portable across Linux/BSD.
+assembly for **x86-64**, **AArch64**, **ARM32**, **i386** and **RISC-V64**, assembles
+its own output with a built-in assembler (ELF objects written directly), and
+delegates only final linking to the system toolchain, which keeps the compiler
+small and portable across Linux/BSD.
 
 ## Build
 
@@ -52,6 +53,7 @@ deleted. Parse errors carry `file:line:column` locations.
 | AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
 | Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | instruction selection, ABI, peepholes |
+| Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in assembler for crusty's own emitted subset; ELF object writer |
 | Driver | `src/main.rs` | CLI, invokes the assembler/linker |
 
 Value model: expression results live in the accumulator (`%rax`/`eax`, `x0`,
@@ -154,7 +156,9 @@ their standard; GNU spellings and the no-flag default are permissive.
 - `float` arithmetic is performed in `double` precision and rounded
   to single precision when stored
 - inline asm: top-level and statement `asm` without operands are
-  emitted verbatim; `asm` with operands is rejected with an error
+  emitted verbatim (files containing them are assembled by the external
+  driver instead of the built-in assembler, with a warning); `asm` with
+  operands is rejected with an error
 - `_Complex long double` is not supported
 - `_Alignas(N)` applied to locals, globals, struct fields, and struct
   types (`struct _Alignas(N) S { ... }` placement, accepted as an
@@ -204,7 +208,7 @@ the accumulator model and there is no FP-native optimization.
 
 | Build | Size |
 |-------|------|
-| compiler binary (release) | ~2.0 MB |
+| compiler binary (release) | ~2.3 MB |
 | `bench_big.c` binary | ~64 KB |
 
 ## Correctness tests

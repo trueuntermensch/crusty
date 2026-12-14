@@ -1,0 +1,1069 @@
+// src/asm.rs - internal assembler for the subset of GNU assembly that
+// crusty's own backends emit. Produces ELF relocatable objects directly
+// (see src/elf.rs), replacing the external `as` step. Anything outside
+// the emitted subset (e.g. verbatim user `asm(...)` lines) is an error;
+// the driver falls back to the external assembler for such files.
+
+use crate::backend::Target;
+use crate::elf;
+use std::collections::{HashMap, HashSet};
+
+pub mod arm;
+pub mod riscv;
+pub mod x86;
+pub mod aarch64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Abs32,
+    Abs64,
+    // x86
+    PcRel32,
+    Plt32,
+    GotPcRel,
+    GotTpOff,
+    TpOff32,
+    Abs32S,
+    // RISC-V
+    RvHi20,
+    RvLo12I,
+    RvLo12S,
+    RvPcrelHi20,
+    RvPcrelLo12,
+    RvCall,
+    RvJal,
+    RvBranch,
+    // AArch64
+    A64AdrP,
+    A64AddLo12,
+    A64LdrLit19,
+    A64Branch26,
+    A64Cond19,
+    A64Cbz19,
+    A64TlsGdAdrP,
+    A64TlsGdLo12,
+    // ARM
+    ArmMovw,
+    ArmMovt,
+    ArmCall24,
+    ArmJump24,
+    ArmPrel31,
+    ArmTlsGd,
+}
+
+#[derive(Clone)]
+pub struct Expr {
+    pub sym: Option<String>,
+    pub add: i64,
+}
+impl Expr {
+    pub fn num(v: i64) -> Expr {
+        Expr { sym: None, add: v }
+    }
+    pub fn is_num(&self) -> bool {
+        self.sym.is_none()
+    }
+}
+
+#[derive(Clone)]
+pub struct Fix {
+    pub sec: usize,
+    /// r_offset for the emitted relocation.
+    pub off: u64,
+    /// Byte offset of the container (instruction or data field).
+    pub field_off: u64,
+    /// Bit position of the field within the u32 at field_off (0 for data).
+    pub bits: u32,
+    /// Field length in bits (0 => full 32/64-bit data field per kind).
+    pub blen: u32,
+    pub kind: Kind,
+    pub sym: String,
+    pub add: i64,
+    /// Partner instruction offset (same section), e.g. RISC-V hi20 for lo12.
+    pub aux: u64,
+}
+
+pub struct Sec {
+    pub name: String,
+    pub typ: u32,
+    pub flags: u64,
+    pub data: Vec<u8>,
+    pub align: u64,
+}
+
+pub struct Asm {
+    pub target: Target,
+    pub secs: Vec<Sec>,
+    pub sec_index: HashMap<String, usize>,
+    pub cur: usize,
+    pub labels: HashMap<String, (usize, u64)>,
+    pub num_labels: Vec<(u32, usize, u64)>,
+    pub globals: HashSet<String>,
+    pub hidden: HashSet<String>,
+    pub sym_types: HashMap<String, u8>,
+    pub sym_sizes: HashMap<String, u64>,
+    pub fixups: Vec<Fix>,
+}
+
+pub fn parse_num(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, t) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let v: i128 = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i128::from_str_radix(h, 16).ok()?
+    } else if let Some(b) = t.strip_prefix("0b") {
+        i128::from_str_radix(b, 2).ok()?
+    } else {
+        t.parse::<i128>().ok()?
+    };
+    Some((if neg { -v } else { v }) as i64)
+}
+
+pub fn parse_expr(s: &str) -> Result<Expr, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty expression".into());
+    }
+    let mut sym: Option<String> = None;
+    let mut add: i64 = 0;
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    let mut first = true;
+    while i < bytes.len() {
+        let mut sign = 1i64;
+        if bytes[i] == b'+' {
+            i += 1;
+        } else if bytes[i] == b'-' {
+            sign = -1;
+            i += 1;
+        } else if !first {
+            return Err(format!("bad expression {}", s));
+        }
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let ndig0 = s[start..].chars().take_while(|c| c.is_ascii_digit()).count();
+        let is_numref = bytes[i].is_ascii_digit()
+            && ndig0 > 0
+            && s.as_bytes().get(start + ndig0).map(|&c| c == b'b' || c == b'f').unwrap_or(false)
+            && s.as_bytes().get(start + ndig0 + 1).map(|&c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$')).unwrap_or(true);
+        if is_numref {
+            // numeric local label reference like 1b / 2f
+            let ndig = s[start..].chars().take_while(|c| c.is_ascii_digit()).count();
+            let name = &s[start..start + ndig + 1];
+            if sym.is_some() {
+                return Err(format!("multiple symbols in {}", s));
+            }
+            if sign < 0 {
+                return Err(format!("negated symbol in {}", s));
+            }
+            sym = Some(name.to_string());
+            i = start + ndig + 1;
+        } else if bytes[i].is_ascii_digit()
+            || (bytes[i] == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X'))
+        {
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let n = parse_num(&s[start..i]).ok_or_else(|| format!("bad number in {}", s))?;
+            add += sign * n;
+        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'.' || bytes[i] == b'$' {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let name = &s[start..i];
+            if sym.is_some() {
+                return Err(format!("multiple symbols in {}", s));
+            }
+            if sign < 0 {
+                return Err(format!("negated symbol in {}", s));
+            }
+            sym = Some(name.to_string());
+        } else {
+            return Err(format!("bad expression {}", s));
+        }
+        first = false;
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+    }
+    Ok(Expr { sym, add })
+}
+
+/// Split operands on top-level commas (no nesting in crusty output except
+/// brackets/braces/parens, which do not contain commas we must split on
+/// except register lists `{r4, r5}` and memory `[r0, #8]` - handled by
+/// depth tracking).
+pub fn split_ops(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    for c in s.chars() {
+        match c {
+            '[' | '(' | '{' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ']' | ')' | '}' => {
+                depth -= 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() || !out.is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn sec_defaults(name: &str) -> (u32, u64) {
+    match name {
+        ".text" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_EXECINSTR),
+        ".data" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_WRITE),
+        ".bss" => (elf::SHT_NOBITS, elf::SHF_ALLOC | elf::SHF_WRITE),
+        ".rodata" => (elf::SHT_PROGBITS, elf::SHF_ALLOC),
+        ".tdata" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS),
+        ".tbss" => (elf::SHT_NOBITS, elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS),
+        _ => (elf::SHT_PROGBITS, elf::SHF_ALLOC),
+    }
+}
+
+impl Asm {
+    pub fn new(target: Target) -> Asm {
+        let mut a = Asm {
+            target,
+            secs: Vec::new(),
+            sec_index: HashMap::new(),
+            cur: 0,
+            labels: HashMap::new(),
+            num_labels: Vec::new(),
+            globals: HashSet::new(),
+            hidden: HashSet::new(),
+            sym_types: HashMap::new(),
+            sym_sizes: HashMap::new(),
+            fixups: Vec::new(),
+        };
+        a.section(".text", None, None);
+        if target == Target::Arm {
+            // .ARM.attributes: aeabi vendor, Tag_CPU_name "7-A", CPU_arch=10
+            // (ARM v7), arch profile 'A', ARM/Thumb ISA use, FP_arch=4 (VFPv3),
+            // Tag_ABI_VFP_args=1. Without this, objdump/ld default to ARMv4
+            // and reject movw/strd/VFP instructions.
+            let data: Vec<u8> = vec![
+                0x41, 0x20, 0x00, 0x00, 0x00, b'a', b'e', b'a', b'b', b'i', 0x00, 0x01, 0x16,
+                0x00, 0x00, 0x00, 0x05, b'7', b'-', b'A', 0x00, 0x06, 0x0a, 0x07, 0x41, 0x08,
+                0x01, 0x09, 0x02, 0x0a, 0x04, 0x22, 0x01,
+            ];
+            let i = a.secs.len();
+            a.secs.push(Sec {
+                name: ".ARM.attributes".to_string(),
+                typ: 0x7000_0003,
+                flags: 0,
+                data,
+                align: 1,
+            });
+            a.sec_index.insert(".ARM.attributes".to_string(), i);
+            a.cur = 0;
+        }
+        if target == Target::RiscV64 {
+            // .riscv.attributes: "rv64imafdc" arch tag + stack align 16.
+            let arch = b"rv64i2p1_m2p0_a2p1_f2p2_d2p2_c2p0\0";
+            let mut data: Vec<u8> = vec![b'A'];
+            // Tag_File(1) + uleb128 size + Tag_Arch(5) string + Tag_StackAlign(4) uleb 16
+            let mut tags: Vec<u8> = vec![5u8];
+            tags.extend_from_slice(arch);
+            // Tag_File(1) + u32le size (incl. tag + size field) + tags
+            let mut inner: Vec<u8> = vec![1u8];
+            inner.extend_from_slice(&((tags.len() + 5) as u32).to_le_bytes());
+            inner.extend_from_slice(&tags);
+            let total = (4 + 6 + inner.len()) as u32;
+            data.extend_from_slice(&total.to_le_bytes());
+            data.extend_from_slice(b"riscv\0");
+            data.extend_from_slice(&inner);
+            let i = a.secs.len();
+            a.secs.push(Sec {
+                name: ".riscv.attributes".to_string(),
+                typ: 0x7000_0003,
+                flags: 0,
+                data,
+                align: 1,
+            });
+            a.sec_index.insert(".riscv.attributes".to_string(), i);
+            a.cur = 0;
+        }
+        a
+    }
+
+    pub fn section(&mut self, name: &str, flags: Option<u64>, typ: Option<u32>) -> usize {
+        if let Some(&i) = self.sec_index.get(name) {
+            self.cur = i;
+            return i;
+        }
+        let (mut t, mut f) = sec_defaults(name);
+        if let Some(fl) = flags {
+            f = fl;
+        }
+        if let Some(ty) = typ {
+            t = ty;
+        }
+        self.secs.push(Sec {
+            name: name.to_string(),
+            typ: t,
+            flags: f,
+            data: Vec::new(),
+            align: 1,
+        });
+        let i = self.secs.len() - 1;
+        self.sec_index.insert(name.to_string(), i);
+        self.cur = i;
+        i
+    }
+
+    pub fn off(&self) -> u64 {
+        self.secs[self.cur].data.len() as u64
+    }
+    pub fn emit(&mut self, b: &[u8]) -> u64 {
+        let o = self.off();
+        self.secs[self.cur].data.extend_from_slice(b);
+        o
+    }
+    pub fn emit_u32(&mut self, w: u32) -> u64 {
+        self.emit(&w.to_le_bytes())
+    }
+    pub fn emit_u64(&mut self, w: u64) -> u64 {
+        self.emit(&w.to_le_bytes())
+    }
+    pub fn pad_to(&mut self, align: u64) {
+        if align <= 1 {
+            return;
+        }
+        let s = &mut self.secs[self.cur];
+        if align > s.align {
+            s.align = align;
+        }
+        let len = s.data.len() as u64;
+        let n = (align - len % align) % align;
+        s.data.resize((len + n) as usize, 0);
+    }
+    pub fn patch_bits(&mut self, sec: usize, field_off: u64, bits: u32, blen: u32, val: u64) {
+        let data = &mut self.secs[sec].data;
+        if blen == 0 || blen >= 32 {
+            // full-word field at field_off (instruction) - handled by caller
+            let o = field_off as usize;
+            if blen == 64 {
+                data[o..o + 8].copy_from_slice(&val.to_le_bytes());
+            } else {
+                data[o..o + 4].copy_from_slice(&(val as u32).to_le_bytes());
+            }
+            return;
+        }
+        let o = field_off as usize;
+        let cur = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+        let mask: u32 = if blen >= 32 { u32::MAX } else { ((1u64 << blen) - 1) as u32 };
+        let new = (cur & !(mask << bits)) | (((val as u32) & mask) << bits);
+        data[o..o + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    pub fn add_fix(&mut self, f: Fix) {
+        self.fixups.push(f);
+    }
+    pub fn fix(
+        &self,
+        off: u64,
+        field_off: u64,
+        bits: u32,
+        blen: u32,
+        kind: Kind,
+        sym: String,
+        add: i64,
+        aux: u64,
+    ) -> Fix {
+        Fix {
+            sec: self.cur,
+            off,
+            field_off,
+            bits,
+            blen,
+            kind,
+            sym,
+            add,
+            aux,
+        }
+    }
+
+    fn directive(&mut self, name: &str, rest: &str) -> Result<(), String> {
+        match name {
+            "section" => {
+                let parts = split_ops(rest);
+                let sec_name = parts.first().cloned().unwrap_or_default();
+                let mut flags = None;
+                let mut typ = None;
+                for p in parts.iter().skip(1) {
+                    let p = p.trim().to_string();
+                    if p.starts_with('"') {
+                        let inner = p.trim_matches('"');
+                        let mut fl = 0u64;
+                        for c in inner.chars() {
+                            fl |= match c {
+                                'a' => elf::SHF_ALLOC,
+                                'w' => elf::SHF_WRITE,
+                                'x' => elf::SHF_EXECINSTR,
+                                'T' => elf::SHF_TLS,
+                                'M' => elf::SHF_MERGE,
+                                'S' => elf::SHF_STRINGS,
+                                _ => 0,
+                            };
+                        }
+                        flags = Some(fl);
+                    } else if let Some(t) = p.strip_prefix('@') {
+                        typ = Some(match t {
+                            "progbits" => elf::SHT_PROGBITS,
+                            "nobits" => elf::SHT_NOBITS,
+                            _ => elf::SHT_PROGBITS,
+                        });
+                    }
+                }
+                self.section(&sec_name, flags, typ);
+                Ok(())
+            }
+            "text" => {
+                self.section(".text", None, None);
+                Ok(())
+            }
+            "data" => {
+                self.section(".data", None, None);
+                Ok(())
+            }
+            "bss" => {
+                self.section(".bss", None, None);
+                Ok(())
+            }
+            "rodata" => {
+                self.section(".rodata", None, None);
+                Ok(())
+            }
+            "globl" | "global" => {
+                for n in split_ops(rest) {
+                    self.globals.insert(n.trim().to_string());
+                }
+                Ok(())
+            }
+            "hidden" => {
+                for n in split_ops(rest) {
+                    self.hidden.insert(n.trim().to_string());
+                    self.globals.insert(n.trim().to_string());
+                }
+                Ok(())
+            }
+            "type" => {
+                let parts = split_ops(rest);
+                if parts.len() >= 2 {
+                    let t = parts[1].trim().trim_start_matches('@').trim_start_matches('%');
+                    let v = match t {
+                        "function" => elf::STT_FUNC,
+                        "object" => elf::STT_OBJECT,
+                        "notype" => elf::STT_NOTYPE,
+                        "tls_object" => 6,
+                        _ => elf::STT_NOTYPE,
+                    };
+                    self.sym_types.insert(parts[0].trim().to_string(), v);
+                }
+                Ok(())
+            }
+            "size" => {
+                let parts = split_ops(rest);
+                if parts.len() >= 2 {
+                    let nm = parts[0].trim().to_string();
+                    let e = parts[1].trim();
+                    let v = if let Some(rest2) = e.strip_prefix('.') {
+                        if let Some(sym) = rest2.strip_prefix('-') {
+                            let so = self.labels.get(sym).map(|&(_, o)| o).unwrap_or(0);
+                            self.off().saturating_sub(so)
+                        } else if let Some(n) = parse_num(e) {
+                            n as u64
+                        } else {
+                            0
+                        }
+                    } else if let Some(n) = parse_num(e) {
+                        n as u64
+                    } else {
+                        0
+                    };
+                    self.sym_sizes.insert(nm, v);
+                }
+                Ok(())
+            }
+            "balign" | "align" => {
+                let n = parse_num(rest.trim()).ok_or("bad .balign")? as u64;
+                self.pad_to(n);
+                Ok(())
+            }
+            "zero" | "space" | "fill" => {
+                let n = parse_num(split_ops(rest).first().cloned().unwrap_or_default().trim())
+                    .ok_or("bad .zero")? as u64;
+                let s = &mut self.secs[self.cur];
+                s.data.resize(s.data.len() + n as usize, 0);
+                Ok(())
+            }
+            "byte" | "word" | "hword" | "short" | "long" | "int" | "quad" | "xword" | "value" => {
+                let (width, kind) = match name {
+                    "byte" => (1u32, Kind::Abs32),
+                    "word" | "hword" | "short" | "value" => (2u32, Kind::Abs32),
+                    "quad" | "xword" => (8u32, Kind::Abs64),
+                    _ => (4u32, Kind::Abs32),
+                };
+                for item in split_ops(rest) {
+                    let item = item.trim().to_string();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    let e = parse_expr(&item)?;
+                    let o = self.off();
+                    match width {
+                        1 => {
+                            self.secs[self.cur].data.push(e.add as u8);
+                        }
+                        2 => {
+                            self.emit(&(e.add as u16).to_le_bytes());
+                        }
+                        4 => {
+                            self.emit(&(e.add as u32).to_le_bytes());
+                        }
+                        _ => {
+                            self.emit(&(e.add as u64).to_le_bytes());
+                        }
+                    }
+                    if let Some(sym) = e.sym {
+                        let kk = if width == 8 { Kind::Abs64 } else { kind };
+                        let f = self.fix(o, o, 0, width * 8, kk, sym, e.add, 0);
+                        self.add_fix(f);
+                    }
+                }
+                Ok(())
+            }
+            "double" | "float" | "tfloat" | "single" => {
+                for item in split_ops(rest) {
+                    let item = item.trim().to_string();
+                    if item.is_empty() {
+                        continue;
+                    }
+                    let v: f64 = item.parse::<f64>().map_err(|_| format!("bad float {}", item))?;
+                    match name {
+                        "double" => {
+                            self.emit(&v.to_bits().to_le_bytes());
+                        }
+                        "float" | "single" => {
+                            self.emit(&(v as f32).to_bits().to_le_bytes());
+                        }
+                        _ => {
+                            self.emit(&encode_f80(v));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "string" | "asciz" | "ascii" => {
+                let bytes = parse_gas_string(rest.trim())?;
+                self.emit(&bytes);
+                if name != "ascii" {
+                    self.secs[self.cur].data.push(0);
+                }
+                Ok(())
+            }
+            "comm" => {
+                let parts = split_ops(rest);
+                if parts.len() < 2 {
+                    return Err(".comm needs name,size".into());
+                }
+                let nm = parts[0].trim().to_string();
+                let size = parse_num(parts[1].trim()).ok_or(".comm bad size")? as u64;
+                let al = if parts.len() >= 3 {
+                    parse_num(parts[2].trim()).unwrap_or(1) as u64
+                } else {
+                    1
+                };
+                self.section(".bss", None, None);
+                self.pad_to(al);
+                let o = self.off();
+                self.secs[self.cur].data.resize((o + size) as usize, 0);
+                self.labels.insert(nm.clone(), (self.cur, o));
+                self.globals.insert(nm);
+                Ok(())
+            }
+            "intel_syntax" | "syntax" | "arch" | "fpu" | "code" | "thumb" | "arm" | "thumb_func"
+            | "eabi_attribute" | "ident" => Ok(()),
+            _ => Err(format!("unsupported directive .{}", name)),
+        }
+    }
+
+    fn instruction(&mut self, mn: &str, ops: &[String], line: &str) -> Result<(), String> {
+        match self.target {
+            Target::RiscV64 => riscv::encode(self, mn, ops, line),
+            Target::Aarch64 => aarch64::encode(self, mn, ops, line),
+            Target::X86_64 | Target::X86 => x86::encode(self, mn, ops, line),
+            Target::Arm => arm::encode(self, mn, ops, line),
+        }
+    }
+}
+
+fn encode_f80(v: f64) -> [u8; 10] {
+    // f64 -> 80-bit extended (explicit integer bit), as stored by .tfloat
+    // (10 bytes; the backend pads slots to 16 with .zero 6).
+    let mut out = [0u8; 10];
+    if v == 0.0 {
+        return out;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) & 1) as u16;
+    let bexp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut exp, mut mant): (u16, u64);
+    if bexp == 0x7ff {
+        // inf / nan
+        exp = 0x7fff;
+        mant = if frac == 0 { 0x8000_0000_0000_0000 } else { 0xc000_0000_0000_0000 | (frac << 11) };
+    } else if bexp == 0 {
+        // subnormal f64: normalize
+        let mut f = frac;
+        let mut e = -1022i32;
+        while f & (1u64 << 52) == 0 {
+            f <<= 1;
+            e -= 1;
+        }
+        exp = (e + 16383) as u16;
+        mant = f << 11;
+    } else {
+        exp = (bexp - 1023 + 16383) as u16;
+        mant = ((1u64 << 63) | (frac << 11)) as u64;
+    }
+    let _ = &mut exp;
+    let _ = &mut mant;
+    out[0..8].copy_from_slice(&mant.to_le_bytes());
+    let se = (sign << 15) | (exp & 0x7fff);
+    out[8..10].copy_from_slice(&se.to_le_bytes());
+    out
+}
+
+pub fn parse_gas_string(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    let inner = if s.starts_with('"') && s.len() >= 2 {
+        // find closing quote handling escapes by scanning
+        let mut end = s.len();
+        let b = s.as_bytes();
+        let mut i = 1;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                end = i;
+                break;
+            }
+            i += 1;
+        }
+        &s[1..end]
+    } else {
+        return Err(format!("bad string {}", s));
+    };
+    let b = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= b.len() {
+            break;
+        }
+        let c = b[i] as char;
+        i += 1;
+        match c {
+            'n' => out.push(b'\n'),
+            't' => out.push(b'\t'),
+            'r' => out.push(b'\r'),
+            'a' => out.push(7),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'v' => out.push(11),
+            'e' => out.push(27),
+            '\\' => out.push(b'\\'),
+            '"' => out.push(b'"'),
+            '\'' => out.push(b'\''),
+            '0'..='7' => {
+                let mut v = (c as u8 - b'0') as u32;
+                for _ in 0..2 {
+                    if i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                        v = v * 8 + (b[i] - b'0') as u32;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(v as u8);
+            }
+            'x' => {
+                let mut v: u32 = 0;
+                let mut any = false;
+                while i < b.len() && (b[i] as char).is_ascii_hexdigit() {
+                    v = v.wrapping_mul(16)
+                        + (b[i] as char).to_digit(16).unwrap();
+                    i += 1;
+                    any = true;
+                }
+                if !any {
+                    return Err("bad \\x escape".into());
+                }
+                out.push(v as u8);
+            }
+            other => {
+                out.push(other as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_label_start(s: &str) -> Option<(String, &str)> {
+    let b = s.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_' || b[0] == b'.' || b[0] == b'$' || b[0].is_ascii_digit()) {
+        return None;
+    }
+    let mut i = 0;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' || b[i] == b'$') {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b':' {
+        // avoid matching `a:` in e.g. `movw r0, #:lower16:x` - label must be at line start, already true
+        Some((s[..i].to_string(), s[i + 1..].trim()))
+    } else {
+        None
+    }
+}
+
+pub fn assemble(target: Target, text: &str) -> Result<Vec<u8>, String> {
+    let mut a = Asm::new(target);
+    for (ln, raw) in text.lines().enumerate() {
+        let mut line = raw.trim().to_string();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        // labels (possibly several, possibly followed by an instruction)
+        while let Some((lab, rest)) = is_label_start(&line) {
+            if lab.starts_with('.') && !lab.starts_with(".L") && lab.len() > 1 && !lab[1..].chars().all(|c| c.is_ascii_alphanumeric() || c=='_' || c=='.' || c=='$') {
+                break;
+            }
+            if !lab.is_empty() && lab.chars().all(|c| c.is_ascii_digit()) {
+                let n: u32 = lab.parse().unwrap_or(0);
+                a.num_labels.push((n, a.cur, a.off()));
+            } else {
+                a.labels.insert(lab, (a.cur, a.off()));
+            }
+            line = rest.to_string();
+            if line.is_empty() {
+                break;
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(d) = line.strip_prefix('.') {
+            let (name, rest) = match d.find(|c: char| c.is_whitespace()) {
+                Some(p) => (&d[..p], d[p..].trim()),
+                None => (d, ""),
+            };
+            a.directive(name, rest).map_err(|e| format!("line {}: {}", ln + 1, e))?;
+            continue;
+        }
+        // instruction: mnemonic is first token
+        let (mn, ops_str) = match line.find(|c: char| c.is_whitespace()) {
+            Some(p) => (line[..p].to_string(), line[p..].trim().to_string()),
+            None => (line.clone(), String::new()),
+        };
+        let ops = split_ops(&ops_str);
+        a.instruction(&mn, &ops, &line)
+            .map_err(|e| format!("line {}: {}: {}", ln + 1, line, e))?;
+    }
+    finish(&mut a)
+}
+
+fn rela_target(t: Target) -> bool {
+    matches!(t, Target::X86_64 | Target::Aarch64 | Target::RiscV64)
+}
+
+fn arch_patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String> {
+    match a.target {
+        Target::RiscV64 => riscv::patch_local(a, f, target_off),
+        Target::Aarch64 => aarch64::patch_local(a, f, target_off),
+        Target::X86_64 | Target::X86 => x86::patch_local(a, f, target_off),
+        Target::Arm => arm::patch_local(a, f, target_off),
+    }
+}
+fn arch_reloc(a: &Asm, f: &Fix) -> (u32, i64) {
+    match a.target {
+        Target::RiscV64 => riscv::reloc(f),
+        Target::Aarch64 => aarch64::reloc(f),
+        Target::X86_64 => x86::reloc(f, true),
+        Target::X86 => x86::reloc(f, false),
+        Target::Arm => arm::reloc(f),
+    }
+}
+
+fn is_numref(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && (b[b.len() - 1] == b'b' || b[b.len() - 1] == b'f')
+        && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit())
+        && !s[..s.len() - 1].is_empty()
+}
+
+fn resolve_sym(a: &Asm, f: &Fix) -> Option<(usize, u64)> {
+    let s = &f.sym;
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        let last = bytes[bytes.len() - 1];
+        let digits = &s[..s.len() - 1];
+        if (last == b'b' || last == b'f') && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            let n: u32 = digits.parse().ok()?;
+            let backward = last == b'b';
+            let mut best: Option<u64> = None;
+            for &(dn, dsec, doff) in &a.num_labels {
+                if dn != n || dsec != f.sec {
+                    continue;
+                }
+                match best {
+                    None => best = Some(doff),
+                    Some(cur) => {
+                        if backward {
+                            if doff <= f.off && doff > cur {
+                                best = Some(doff);
+                            }
+                        } else if doff > f.off && doff < cur {
+                            best = Some(doff);
+                        }
+                    }
+                }
+            }
+            if let Some(off) = best {
+                return Some((f.sec, off));
+            }
+            // fall back to any definition of this number in the section
+            for &(dn, dsec, doff) in &a.num_labels {
+                if dn == n && dsec == f.sec {
+                    return Some((dsec, doff));
+                }
+            }
+            return None;
+        }
+    }
+    a.labels.get(s).copied()
+}
+
+fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
+    let rela = rela_target(a.target);
+    let mut relocs: Vec<elf::Reloc> = Vec::new();
+    // Global symbols referenced but never defined become undefined externs.
+    let mut named_syms: Vec<elf::Symbol> = Vec::new();
+    let mut named_index: HashMap<String, usize> = HashMap::new();
+    let mut get_named = |name: &str, named_syms: &mut Vec<elf::Symbol>, named_index: &mut HashMap<String, usize>| -> usize {
+        if let Some(&i) = named_index.get(name) {
+            return i;
+        }
+        let i = named_syms.len();
+        named_syms.push(elf::Symbol {
+            name: name.to_string(),
+            bind: elf::STB_GLOBAL,
+            typ: elf::STT_NOTYPE,
+            other: 0,
+            sec: None,
+            value: 0,
+            size: 0,
+        });
+        named_index.insert(name.to_string(), i);
+        i
+    };
+
+    let fixups = std::mem::take(&mut a.fixups);
+    // Pre-scan: defined local symbols referenced by fixups get real LOCAL
+    // symtab entries (section-symbol relocs misresolve for TLS GOTTPOFF).
+    let mut local_syms: Vec<elf::Symbol> = Vec::new();
+    let mut local_index: HashMap<String, usize> = HashMap::new();
+    for f in &fixups {
+        if a.globals.contains(&f.sym) || is_numref(&f.sym) {
+            continue;
+        }
+        if let Some((dsec, doff)) = resolve_sym(a, f) {
+            if !local_index.contains_key(&f.sym) {
+                let is_tls = a.secs[dsec].flags & elf::SHF_TLS != 0;
+                let typ = *a.sym_types.get(&f.sym).unwrap_or(&0) as u8;
+                let typ = if typ == 0 && is_tls { 6 } else { typ };
+                local_index.insert(f.sym.clone(), local_syms.len());
+                local_syms.push(elf::Symbol {
+                    name: f.sym.clone(),
+                    bind: elf::STB_LOCAL,
+                    typ,
+                    other: 0,
+                    sec: Some(dsec),
+                    value: doff,
+                    size: *a.sym_sizes.get(&f.sym).unwrap_or(&0),
+                });
+            }
+        }
+    }
+    let nlocals = local_syms.len();
+    let fixups = fixups;
+    for f in &fixups {
+        let defined = resolve_sym(a, f);
+        let is_glob = a.globals.contains(&f.sym);
+        // Locally resolvable?
+        if !is_glob {
+            if let Some((dsec, doff)) = defined {
+                if dsec == f.sec {
+                    if arch_patch_local(a, f, doff)? {
+                        continue;
+                    }
+                }
+            }
+        }
+        let (typ, delta) = arch_reloc(a, f);
+        if f.kind == Kind::RvPcrelLo12 {
+            // Reloc references the partner hi20 instruction (in this section
+            // at f.aux), not the target symbol.
+            relocs.push(elf::Reloc {
+                sec: f.sec,
+                offset: f.off,
+                sym: elf::SymRef::Section(f.sec),
+                typ,
+                addend: f.aux as i64 + delta,
+            });
+            continue;
+        }
+        let (symref, base_add) = match defined {
+            Some((dsec, doff)) if !is_glob => {
+                if let Some(&li) = local_index.get(&f.sym) {
+                    (elf::SymRef::Sym(li), 0i64)
+                } else {
+                    (elf::SymRef::Section(dsec), doff as i64)
+                }
+            }
+            _ => {
+                let idx = get_named(&f.sym, &mut named_syms, &mut named_index);
+                (elf::SymRef::Sym(idx + nlocals), 0i64)
+            }
+        };
+        let total = base_add + f.add + delta;
+        if !rela {
+            // REL: the addend lives in the field itself.
+            match f.kind {
+                Kind::ArmMovw => {
+                    let v = total as u64;
+                    a.patch_bits(f.sec, f.field_off, 0, 12, v & 0xfff);
+                    a.patch_bits(f.sec, f.field_off, 16, 4, (v >> 12) & 0xf);
+                }
+                Kind::ArmMovt => {
+                    let v = (total as u64) >> 16;
+                    a.patch_bits(f.sec, f.field_off, 0, 12, v & 0xfff);
+                    a.patch_bits(f.sec, f.field_off, 16, 4, (v >> 12) & 0xf);
+                }
+                Kind::ArmTlsGd => {
+                    // fields stay zero; linker builds the GD pair from relocs
+                }
+                _ => {
+                    let w = if f.blen == 64 { 64 } else if f.blen == 0 { 32 } else { f.blen };
+                    a.patch_bits(f.sec, f.field_off, f.bits, w, total as u64);
+                }
+            }
+        }
+        relocs.push(elf::Reloc {
+            sec: f.sec,
+            offset: f.off,
+            sym: symref,
+            typ,
+            addend: total,
+        });
+    }
+
+    // Defined globals become symbols; undefined ones referenced by fixups
+    // were added above (in first-reference order, matching SymRef indices).
+    let mut syms: Vec<elf::Symbol> = Vec::new();
+    for entry in local_syms.iter() {
+        syms.push(entry.clone());
+    }
+    for entry in named_syms.iter() {
+        syms.push(entry.clone());
+    }
+    for (name, &i0) in &named_index.clone() {
+        let i = i0 + nlocals;
+        syms[i].typ = *a.sym_types.get(name).unwrap_or(&elf::STT_NOTYPE);
+        syms[i].other = if a.hidden.contains(name) { 2 } else { 0 };
+        if let Some(&(sec, off)) = a.labels.get(name) {
+            if a.globals.contains(name) {
+                syms[i].sec = Some(sec);
+                syms[i].value = off;
+                syms[i].size = *a.sym_sizes.get(name).unwrap_or(&0);
+                if syms[i].typ == elf::STT_NOTYPE && a.secs[sec].flags & elf::SHF_TLS != 0 {
+                    syms[i].typ = 6; // STT_TLS (inferred like GAS)
+                }
+            }
+        }
+    }
+    // Defined-but-unreferenced globals also emitted (appended; unreferenced).
+    let mut extra: Vec<&String> = a.globals.iter().filter(|g| !named_index.contains_key(*g)).collect();
+    extra.sort();
+    for g in extra {
+        if let Some(&(sec, off)) = a.labels.get(g) {
+            syms.push(elf::Symbol {
+                name: g.clone(),
+                bind: elf::STB_GLOBAL,
+                typ: *a.sym_types.get(g).unwrap_or(&elf::STT_NOTYPE),
+                other: if a.hidden.contains(g) { 2 } else { 0 },
+                sec: Some(sec),
+                value: off,
+                size: *a.sym_sizes.get(g).unwrap_or(&0),
+            });
+        }
+    }
+
+    let secs: Vec<elf::Section> = a
+        .secs
+        .iter()
+        .map(|s| elf::Section {
+            name: s.name.clone(),
+            typ: s.typ,
+            flags: s.flags,
+            data: s.data.clone(),
+            align: s.align,
+            entsize: 0,
+        })
+        .collect();
+
+    let (is64, machine, flags) = match a.target {
+        Target::X86_64 => (true, elf::EM_X86_64, 0),
+        Target::Aarch64 => (true, elf::EM_AARCH64, 0),
+        Target::RiscV64 => (true, elf::EM_RISCV, 0),
+        Target::Arm => (false, elf::EM_ARM, 0x0500_0000),
+        Target::X86 => (false, elf::EM_386, 0),
+    };
+    Ok(elf::write(is64, machine, flags, &secs, &syms, &relocs, rela))
+}

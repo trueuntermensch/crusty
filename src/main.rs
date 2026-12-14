@@ -456,20 +456,46 @@ fn run_driver() {
                 exit(1);
             }
         }
-        let asm_path = format!("{}.s", obj_path);
-        if fs::write(&asm_path, &asm_text).is_err() {
-            eprintln!("crusty: cannot write {}", asm_path);
-            exit(1);
+        // Assemble with the internal assembler (enabled per-target as each
+        // backend encoder lands; CRUSTY_INTERNAL_AS=1 forces all targets,
+        // CRUSTY_NO_INTERNAL_AS=1 disables everywhere). Falls back to the
+        // external driver on any unsupported construct (e.g. verbatim user
+        // asm lines).
+        let internal_default = matches!(target, Target::RiscV64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
+        let use_internal = env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
+            && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
+        let mut assembled = false;
+        if use_internal {
+            match crusty::asm::assemble(target, &asm_text) {
+                Ok(bytes) => {
+                    if fs::write(&obj_path, &bytes).is_ok() {
+                        assembled = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crusty: internal assembler: {}, using external assembler", e);
+                }
+            }
         }
-        let mut cmd = Command::new(&linker_bin);
-        if x86_m32 { cmd.arg("-m32"); }
-        cmd.arg("-c").arg(&asm_path).arg("-o").arg(&obj_path);
-        match cmd.status() {
-            Ok(st) if st.success() => {}
-            Ok(st) => { if !keep_asm { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: assembler failed: {}", st); exit(1); }
-            Err(e) => { if !keep_asm { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: cannot run assembler {}: {}", linker_bin, e); exit(1); }
+        if keep_asm {
+            let _ = fs::write(format!("{}.s", obj_path), &asm_text);
         }
-        if !keep_asm { let _ = fs::remove_file(&asm_path); }
+        if !assembled {
+            let asm_path = format!("{}.s", obj_path);
+            if fs::write(&asm_path, &asm_text).is_err() {
+                eprintln!("crusty: cannot write {}", asm_path);
+                exit(1);
+            }
+            let mut cmd = Command::new(&linker_bin);
+            if x86_m32 { cmd.arg("-m32"); }
+            cmd.arg("-c").arg(&asm_path).arg("-o").arg(&obj_path);
+            match cmd.status() {
+                Ok(st) if st.success() => {}
+                Ok(st) => { if !keep_asm { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: assembler failed: {}", st); exit(1); }
+                Err(e) => { if !keep_asm { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: cannot run assembler {}: {}", linker_bin, e); exit(1); }
+            }
+            if !keep_asm { let _ = fs::remove_file(&asm_path); }
+        }
 
         if compile_only {
             eprintln!("crusty: compiled {} -> {}", input, obj_path);
