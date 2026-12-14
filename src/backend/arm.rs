@@ -370,13 +370,20 @@ impl Backend for Arm {
         8
     }
     fn frame_align(&self) -> usize {
-        8
+        16
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         if !is_static { self.e(format!(".globl {}", name)); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
+        // Align the frame pointer to 16 bytes (AAPCS only guarantees 8):
+        // r11 holds the entry sp, sp is aligned down, then the saved block
+        // is pushed so r11 (mov below) is 16-aligned. The saved entry sp
+        // at [r11, #24] is the base of incoming stack arguments (params())
+        // and is restored into sp in ret().
+        self.e("mov r11, sp");
+        self.e("bic sp, sp, #15");
         self.e("push {r4, r5, r6, r7, r8, r9, r11, lr}");
         self.e("mov r11, sp");
         self.sub_sp(frame);
@@ -417,11 +424,14 @@ impl Backend for Arm {
                     }
                 }
                 Loc::Stack(soff) => {
-                    let src = 32 + soff;
+                    // Incoming stack args are based at the saved entry sp,
+                    // which bic on entry may have shifted by up to 8 bytes.
+                    self.e("ldr r12, [r11, #24]");
+                    let src = soff;
                     if p.width[i] == 2 {
-                        self.e(format!("ldrd r8, r9, [r11, #{}]", src));
+                        self.e(format!("ldrd r8, r9, [r12, #{}]", src));
                     } else {
-                        self.e(format!("ldr r8, [r11, #{}]", src));
+                        self.e(format!("ldr r8, [r12, #{}]", src));
                         if is_signed_ty(ty) {
                             self.e("asr r9, r8, #31");
                         } else {
@@ -880,7 +890,7 @@ impl Backend for Arm {
             self.e("vmov d0, r2, r3");
             self.e("mov r4, #0");
             self.e("movw r5, #0");
-            self.e("movt r5, #16352");
+            self.e("movt r5, #16368");
             self.e("vmov d1, r4, r5");
             self.e(format!(
                 "{} d0, d0, d1",
@@ -1145,7 +1155,10 @@ impl Backend for Arm {
             self.e("vmov s0, r0");
         }
         self.e("mov sp, r11");
-        self.e("pop {r4, r5, r6, r7, r8, r9, r11, pc}");
+        self.e("pop {r4, r5, r6, r7, r8, r9, r11, lr}");
+        // r11 now holds the entry sp (before bic alignment on entry).
+        self.e("mov sp, r11");
+        self.e("bx lr");
     }
 
     fn finish(&mut self) {
