@@ -3286,7 +3286,7 @@ impl<'a> CodeGen<'a> {
                     let (mut dc, mut ic) = (0usize, 0usize);
                     for k in 0..lanes {
                         if self.chunk_float_ty(&ret, k).is_some() {
-                            self.b.emit(format!("fsd f{}, {}(sp)", dc, 8 * k));
+                            self.b.emit(format!("fsd f{}, {}(sp)", dc + 10, 8 * k));
                             dc += 1;
                         } else {
                             self.b.emit(format!("sd a{}, {}(sp)", ic, 8 * k));

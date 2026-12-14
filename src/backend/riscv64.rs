@@ -145,7 +145,7 @@ impl RiscV64 {
         for i in 0..n {
             let src = 16 * (n - 1 - i);
             if let Some(k) = p.dbl[i] {
-                self.e(format!("fld f{}, {}(sp)", k, src));
+                self.e(format!("fld f{}, {}(sp)", k + 10, src));
             } else if let Some(k) = p.int[i] {
                 self.e(format!("ld a{}, {}(sp)", k, src));
             } else if let Some(j) = p.stack[i] {
@@ -196,7 +196,7 @@ impl Backend for RiscV64 {
             if let Some(k) = p.int[i] {
                 self.e(format!("sd a{}, 0(t0)", k));
             } else if let Some(k) = p.dbl[i] {
-                self.e(format!("fsd f{}, 0(t0)", k));
+                self.e(format!("fsd f{}, 0(t0)", k + 10));
             } else if let Some(st) = p.stack[i] {
                 self.e(format!("ld a0, {}(s0)", 16 + 8 * st));
                 self.e("sd a0, 0(t0)");
@@ -818,7 +818,7 @@ impl Backend for RiscV64 {
                 let di = fl[..k].iter().filter(|f| **f).count();
                 let ic = k - di;
                 if fl[k] {
-                    self.e(format!("fld f{}, {}(a0)", di, 8 * k));
+                    self.e(format!("fld f{}, {}(a0)", di + 10, 8 * k));
                 } else {
                     self.e(format!("ld a{}, {}(a0)", ic, 8 * k));
                 }
