@@ -572,6 +572,99 @@ impl Backend for Arm {
         }
     }
 
+    fn stack_addr(&mut self) {
+        self.e("mov r0, sp");
+    }
+
+    fn atomic_load(&mut self, ty: &Type) {
+        match crate::ast::type_size(ty) {
+            4 => self.e("ldr r0, [r0]"),
+            2 => self.e("ldrh r0, [r0]"),
+            1 => self.e("ldrb r0, [r0]"),
+            n => panic!("atomic load of {}-byte type is not supported on ARM32", n),
+        }
+    }
+
+    fn atomic_store(&mut self, ty: &Type) {
+        match crate::ast::type_size(ty) {
+            4 => self.e("str r2, [r0]"),
+            2 => self.e("strh r2, [r0]"),
+            1 => self.e("strb r2, [r0]"),
+            n => panic!("atomic store of {}-byte type is not supported on ARM32", n),
+        }
+    }
+
+    fn atomic_exchange(&mut self, ty: &Type) {
+        let (ld, st) = match crate::ast::type_size(ty) {
+            4 => ("ldrex r3, [r0]", "strex r12, r2, [r0]"),
+            2 => ("ldrexh r3, [r0]", "strexh r12, r2, [r0]"),
+            1 => ("ldrexb r3, [r0]", "strexb r12, r2, [r0]"),
+            n => panic!("atomic exchange of {}-byte type is not supported on ARM32", n),
+        };
+        self.e("1:");
+        self.e(ld);
+        self.e(st);
+        self.e("cmp r12, #0");
+        self.e("bne 1b");
+        self.e("mov r0, r3");
+    }
+
+    fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
+        let (ld, st, alu) = match crate::ast::type_size(ty) {
+            4 => ("ldrex r3, [r0]", "strex r12, r1, [r0]", match op {
+                BinOp::Add => "add r1, r3, r2", BinOp::Sub => "sub r1, r3, r2",
+                BinOp::BitAnd => "and r1, r3, r2", BinOp::BitOr => "orr r1, r3, r2",
+                BinOp::BitXor => "eor r1, r3, r2",
+                _ => panic!("atomic fetch-op {:?} is not supported", op),
+            }),
+            2 => ("ldrexh r3, [r0]", "strexh r12, r1, [r0]", match op {
+                BinOp::Add => "add r1, r3, r2", BinOp::Sub => "sub r1, r3, r2",
+                BinOp::BitAnd => "and r1, r3, r2", BinOp::BitOr => "orr r1, r3, r2",
+                BinOp::BitXor => "eor r1, r3, r2",
+                _ => panic!("atomic fetch-op {:?} is not supported", op),
+            }),
+            1 => ("ldrexb r3, [r0]", "strexb r12, r1, [r0]", match op {
+                BinOp::Add => "add r1, r3, r2", BinOp::Sub => "sub r1, r3, r2",
+                BinOp::BitAnd => "and r1, r3, r2", BinOp::BitOr => "orr r1, r3, r2",
+                BinOp::BitXor => "eor r1, r3, r2",
+                _ => panic!("atomic fetch-op {:?} is not supported", op),
+            }),
+            n => panic!("atomic fetch-op of {}-byte type is not supported on ARM32", n),
+        };
+        self.e("1:");
+        self.e(ld);
+        self.e(alu);
+        self.e(st);
+        self.e("cmp r12, #0");
+        self.e("bne 1b");
+        self.e("mov r0, r3");
+    }
+
+    fn atomic_cas(&mut self, ty: &Type) {
+        let (ld_exp, ld_cur, st_cur, st_exp) = match crate::ast::type_size(ty) {
+            4 => ("ldr r1, [r3]", "ldrex r12, [r0]", "strex r12, r2, [r0]", "str r12, [r3]"),
+            2 => ("ldrh r1, [r3]", "ldrexh r12, [r0]", "strexh r12, r2, [r0]", "strh r12, [r3]"),
+            1 => ("ldrb r1, [r3]", "ldrexb r12, [r0]", "strexb r12, r2, [r0]", "strb r12, [r3]"),
+            n => panic!("atomic compare-exchange of {}-byte type is not supported on ARM32", n),
+        };
+        // r0 = ptr, r2 = desired, [sp] = expected address (-> r3).
+        self.e("ldr r3, [sp]");
+        self.e(ld_exp);
+        self.e("1:");
+        self.e(ld_cur);
+        self.e("cmp r12, r1");
+        self.e("bne 2f");
+        self.e(st_cur);
+        self.e("cmp r12, #0");
+        self.e("bne 1b");
+        self.e("mov r0, #1");
+        self.e("b 3f");
+        self.e("2:");
+        self.e(st_exp);
+        self.e("mov r0, #0");
+        self.e("3:");
+    }
+
     fn push(&mut self) {
         self.e("strd r0, r1, [sp, #-8]!");
     }
@@ -922,6 +1015,22 @@ impl Backend for Arm {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if let Type::Complex(el) = ret {
+            match el.as_ref() {
+                Type::F64 => {
+                    self.e("strd r2, r3, [sp, #-8]!");
+                    self.e("strd r0, r1, [sp, #-8]!");
+                }
+                Type::F32 => {
+                    self.e("vmov r2, s0");
+                    self.e("vmov r3, s1");
+                    self.e("strd r2, r3, [sp, #-8]!");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            }
+            self.e("mov r0, sp");
+            return;
+        }
         match ret {
             Type::F64 => self.e("vmov r0, r1, d0"),
             Type::F32 => {
@@ -937,7 +1046,24 @@ impl Backend for Arm {
     }
 
     fn ret(&mut self, ret: &Type) {
-        if matches!(ret, Type::F64) {
+        if let Type::Complex(el) = ret {
+            match el.as_ref() {
+                Type::F64 => {
+                    self.e("mov r12, r0");
+                    self.e("ldm r12, {r0, r1}");
+                    self.e("ldr r2, [r12, #8]");
+                    self.e("ldr r3, [r12, #12]");
+                }
+                Type::F32 => {
+                    self.e("mov r12, r0");
+                    self.e("ldr r2, [r12]");
+                    self.e("vmov s0, r2");
+                    self.e("ldr r2, [r12, #4]");
+                    self.e("vmov s1, r2");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            }
+        } else if matches!(ret, Type::F64) {
             self.e("vmov d0, r0, r1");
         } else if matches!(ret, Type::F32) {
             self.e("vmov s0, r0");

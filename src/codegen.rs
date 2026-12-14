@@ -758,6 +758,8 @@ impl<'a> CodeGen<'a> {
                     Arg {
                         ty: if self.is_f80(ty) {
                             Type::I64
+                        } else if n == 1 && matches!(ty, Type::Complex(el) if matches!(el.as_ref(), Type::F32)) && self.target == Target::X86_64 {
+                            Type::F64
                         } else if n > 1 {
                             self.lane_class(ty, k)
                         } else {
@@ -843,6 +845,10 @@ impl<'a> CodeGen<'a> {
     fn arg_lanes(&self, ty: &Type) -> usize {
         if self.is_f80(ty) {
             2
+        } else if let Type::Complex(el) = ty {
+            // SysV packs float complex into one %xmm; other targets pass
+            // homogeneous pairs (two registers).
+            if matches!(el.as_ref(), Type::F32) && self.target == Target::X86_64 { 1 } else { 2 }
         } else {
             struct_lanes(ty)
         }
@@ -892,6 +898,14 @@ impl<'a> CodeGen<'a> {
 
     /// Conversion to `to`, including `_BitInt` truncation and x87 long double.
     fn cast_conv(&mut self, from: &Type, to: &Type) {
+        if let Type::Atomic(inner) = to {
+            let inner = inner.as_ref().clone();
+            return self.cast_conv(from, &inner);
+        }
+        if let Type::Atomic(inner) = from {
+            let inner = inner.as_ref().clone();
+            return self.cast_conv(&inner, to);
+        }
         if self.b.f80_supported() {
             if matches!(to, Type::F80) {
                 if matches!(from, Type::F80) {
@@ -994,6 +1008,8 @@ impl<'a> CodeGen<'a> {
     /// SysV eightbyte class of a struct: all-float chunks travel in an XMM
     /// register, everything else in an integer register.
     fn lane_class(&self, ty: &Type, k: usize) -> Type {
+        if let Type::Complex(el) = ty { return el.as_ref().clone(); }
+        let _ = k;
         if self.chunk_is_float(ty, k) { Type::F64 } else { Type::I64 }
     }
 
@@ -1269,6 +1285,17 @@ impl<'a> CodeGen<'a> {
                                     self.pop_second();
                                     self.b.copy_ind(&ity);
                                 }
+                            } else if matches!(self.parser.syms[v.sym].ty, Type::Complex(_)) {
+                                let tty = self.parser.syms[v.sym].ty.clone();
+                                self.eval_cx_typed(init, &tty);
+                                self.push();
+                                if let Some(slot) = self.parser.syms[v.sym].slot {
+                                    self.b.local_addr(slot);
+                                    self.pop_second();
+                                    self.b.copy_ind(&tty);
+                                } else {
+                                    self.drop_slots(1);
+                                }
                             } else {
                                 self.eval(init);
                                 self.store_var(v.sym, &ity);
@@ -1479,6 +1506,13 @@ impl<'a> CodeGen<'a> {
             self.eval_lvalue(e);
             return;
         }
+        // Complex values live in a stack temp (acc = its address), like F80.
+        if matches!(self.parser.expr_type(e), Type::Complex(_))
+            && !matches!(e, Expr::Assign(..))
+        {
+            self.eval_cx(e);
+            return;
+        }
         match e {
             Expr::Int(v) => self.b.imm(*v),
             Expr::UInt(v) => self.b.imm(*v as i64),
@@ -1500,6 +1534,24 @@ impl<'a> CodeGen<'a> {
                 }
                 if matches!(ty, Type::BitInt(..)) {
                     self.gen_bitint_incdec(*inc, *pre, e, &ty);
+                    return;
+                }
+                if let Type::Atomic(inner) = &ty {
+                    let inner = inner.as_ref().clone();
+                    let step = pointed_size(&inner) as i64;
+                    let bop = if *inc { BinOp::Add } else { BinOp::Sub };
+                    self.b.imm(step);
+                    self.push();
+                    self.eval_lvalue(e);
+                    self.pop_second();
+                    self.b.atomic_fetch_op(bop, &inner);
+                    self.truncate_bitint(&inner);
+                    if *pre {
+                        self.push();
+                        self.b.imm(step);
+                        self.pop_second();
+                        self.b.binop(bop, false, &inner);
+                    }
                     return;
                 }
                 if let Expr::Ident(sym) = &**e {
@@ -1534,6 +1586,31 @@ impl<'a> CodeGen<'a> {
                 let from = self.parser.expr_type(e);
                 self.cast_conv(&from, ty);
             }
+            Expr::StmtExpr { stmts, value } => {
+                for s in stmts { self.gen_stmt(s); }
+                self.eval(value);
+            }
+            Expr::ComplexLit { .. } => self.eval_cx(e),
+            Expr::ComplexPart { imag, e: inner } => {
+                let ty = self.parser.expr_type(inner);
+                let elem = self.cx_elem(&ty);
+                if !matches!(ty, Type::Complex(_)) {
+                    if *imag { self.b.imm(0); } else { self.eval(inner); }
+                } else {
+                    let off = if *imag { type_size(&elem) } else { 0 };
+                    let is_lval = matches!(inner.as_ref(),
+                        Expr::Ident(_) | Expr::Index(..) | Expr::Field(..)
+                        | Expr::PtrField(..) | Expr::UnaryOp(UnOp::Deref, _));
+                    if is_lval {
+                        self.eval_lvalue(inner);
+                    } else {
+                        self.eval_cx(inner);
+                    }
+                    if off > 0 { self.b.add_const(off); }
+                    self.b.load_ind(&elem);
+                }
+            }
+            Expr::AtomicOp { .. } => self.eval_atomic_op(e),
             Expr::Cond(c, a, b) => {
                 // The result type is the usual arithmetic conversion of both
                 // arms; convert each arm, otherwise e.g. `c ? 1.0 : -1` keeps
@@ -1873,9 +1950,307 @@ impl<'a> CodeGen<'a> {
         self.b.store_ind(&mty);
     }
 
+    // ---------- complex values: acc = address of a stack temp ----------
+    // Temps are pushed slots; `mark` is the sp_off value right after the
+    // temp was pushed (deepest point). The temp address at any later
+    // moment is rsp + (sp_off - mark), recomputed by cx_temp_addr.
+
+    fn cx_elem(&self, ty: &Type) -> Type {
+        match ty { Type::Complex(el) => el.as_ref().clone(), _ => Type::F64 }
+    }
+
+    fn cx_new_temp(&mut self, elem: &Type) -> usize {
+        if matches!(elem, Type::F80) {
+            panic!("_Complex long double values are not supported");
+        }
+        let size = 2 * type_size(elem);
+        let slots = (size + self.b.slot() - 1) / self.b.slot();
+        for _ in 0..slots { self.b.imm(0); self.push(); }
+        self.sp_off
+    }
+
+    fn cx_temp_size(&self, elem: &Type) -> usize {
+        let size = 2 * type_size(elem);
+        (size + self.b.slot() - 1) / self.b.slot() * self.b.slot()
+    }
+
+    fn cx_temp_addr(&mut self, mark: usize) {
+        self.b.stack_addr();
+        let d = self.sp_off.saturating_sub(mark);
+        if d > 0 { self.b.add_const(d); }
+    }
+
+    /// Store acc (a scalar part value) into temp at `off`.
+    /// Slide the top `copy_size` bytes up by `dist` bytes (over a dead
+    /// temp range of `dist` bytes directly above them), dropping the
+    /// redundant top copy. Used after pushing complex call arguments so
+    /// outgoing slots stay contiguous. The ascending chunked copy in
+    /// copy_ind is safe here because dist >= one chunk (8 bytes).
+    fn cx_slide_down(&mut self, copy_size: usize, dist: usize) {
+        self.b.stack_addr();
+        self.push();
+        self.b.stack_addr();
+        self.b.add_const(self.b.slot());
+        self.b.add_const(dist);
+        self.pop_second();
+        let ty = Type::Array(std::rc::Rc::new(Type::U8), Some(copy_size));
+        self.b.copy_ind(&ty);
+        self.drop_slots(copy_size / self.b.slot());
+    }
+
+    /// After pushing a call argument of `arg_bytes` at the top, temps
+    /// leaked while evaluating it sit between it and the previously
+    /// pushed arguments. Copy those previous argument slots down by
+    /// `leak` bytes so all outgoing slots are contiguous again.
+    /// rsp/sp_off are unchanged (dead temps become slack above them).
+    fn cx_compact_prev_args(&mut self, arg_bytes: usize, leak: usize, seg_bytes: usize) {
+        self.b.stack_addr();
+        self.b.add_const(arg_bytes + leak);
+        self.push();
+        self.b.stack_addr();
+        self.b.add_const(self.b.slot());
+        self.b.add_const(arg_bytes);
+        self.pop_second();
+        let ty = Type::Array(std::rc::Rc::new(Type::U8), Some(seg_bytes));
+        self.b.copy_ind(&ty);
+    }
+
+    fn cx_store_part(&mut self, mark: usize, off: usize, elem: &Type) {
+        self.push();
+        self.cx_temp_addr(mark);
+        if off > 0 { self.b.add_const(off); }
+        self.pop_second();
+        self.b.store_ind(elem);
+    }
+
+    /// Load temp part at `off` into acc.
+    fn cx_load_part(&mut self, mark: usize, off: usize, elem: &Type) {
+        self.cx_temp_addr(mark);
+        if off > 0 { self.b.add_const(off); }
+        self.b.load_ind(elem);
+    }
+
+    /// Copy the complex value at acc (address) into a fresh temp,
+    /// converting element type if needed. acc = new temp address.
+    fn cx_convert_from_acc(&mut self, src_elem: &Type, dst_elem: &Type) {
+        self.push(); // save src address (below the new temp)
+        let mark = self.cx_new_temp(dst_elem);
+        let ssz = type_size(src_elem);
+        let dsz = type_size(dst_elem);
+        let tsize = self.cx_temp_size(dst_elem);
+        for (soff, doff) in [(0usize, 0usize), (ssz, dsz)] {
+            self.cx_temp_addr(mark);
+            self.b.add_const(tsize);
+            self.b.load_ind(&Type::I64);
+            if soff > 0 { self.b.add_const(soff); }
+            self.b.load_ind(src_elem);
+            if src_elem != dst_elem { self.cast_conv(src_elem, dst_elem); }
+            self.cx_store_part(mark, doff, dst_elem);
+        }
+        self.cx_temp_addr(mark);
+    }
+
+    /// Evaluate `e` as a value of complex type `target_ty`;
+    /// acc = address of a temp holding it.
+    fn eval_cx_typed(&mut self, e: &Expr, target_ty: &Type) {
+        let dst_elem = self.cx_elem(target_ty);
+        match self.parser.expr_type(e) {
+            Type::Complex(el) => {
+                self.eval_cx(e);
+                if *el != dst_elem {
+                    self.cx_convert_from_acc(&el, &dst_elem);
+                }
+            }
+            from => {
+                // Temp first: cx_new_temp loads imm(0) into acc, which
+                // would clobber the scalar value if evaluated before.
+                let mark = self.cx_new_temp(&dst_elem);
+                self.eval(e);
+                self.cast_conv(&from, &dst_elem);
+                self.cx_store_part(mark, 0, &dst_elem);
+                self.cx_temp_addr(mark);
+            }
+        }
+    }
+
+    fn eval_cx(&mut self, e: &Expr) {
+        let ty = self.parser.expr_type(e);
+        let elem = self.cx_elem(&ty);
+        match e {
+            Expr::ComplexLit { re, im, .. } => {
+                let mark = self.cx_new_temp(&elem);
+                for (part, off) in [(re.as_ref(), 0usize), (im.as_ref(), type_size(&elem))] {
+                    let pty = self.parser.expr_type(part);
+                    self.eval(part);
+                    if pty != elem { self.cast_conv(&pty, &elem); }
+                    self.cx_store_part(mark, off, &elem);
+                }
+                self.cx_temp_addr(mark);
+            }
+            Expr::Ident(_) | Expr::Index(..) | Expr::Field(..) | Expr::PtrField(..)
+            | Expr::UnaryOp(UnOp::Deref, _) => {
+                self.eval_lvalue(e);
+                self.cx_convert_from_acc(&elem, &elem);
+            }
+            Expr::CompoundLit { sym, .. } => {
+                let slot = self.sym_slot(*sym);
+                self.b.local_addr(slot);
+                self.cx_convert_from_acc(&elem, &elem);
+            }
+            Expr::Call { callee, args, ret_buf } => {
+                self.gen_call(callee, args, *ret_buf);
+            }
+            Expr::Cast(to, inner) => {
+                self.eval_cx_typed(inner, to);
+            }
+            Expr::Cond(c, a, b) => {
+                let els = self.new_label("els");
+                let end = self.new_label("cxend");
+                self.eval_cond(c);
+                self.b.jump_if_zero(&els);
+                self.eval_cx_typed(a, &ty);
+                let mark_t = self.sp_off;
+                self.b.jmp(&end);
+                self.b.label(&els);
+                self.eval_cx_typed(b, &ty);
+                let mark_e = self.sp_off;
+                // Copy else-temp (top) down into then-temp.
+                let esz = type_size(&elem);
+                for off in [0usize, esz] {
+                    self.cx_load_part(mark_e, off, &elem);
+                    self.cx_store_part(mark_t, off, &elem);
+                }
+                self.drop_slots((mark_e - mark_t) / self.b.slot());
+                self.b.label(&end);
+                self.cx_temp_addr(mark_t);
+            }
+            Expr::Comma(v) => {
+                for x in &v[..v.len().saturating_sub(1)] { self.eval(x); }
+                if let Some(last) = v.last() { self.eval_cx_typed(last, &ty); }
+            }
+            Expr::StmtExpr { stmts, value } => {
+                for s in stmts { self.gen_stmt(s); }
+                self.eval_cx_typed(value, &ty);
+            }
+            Expr::Assign(op, l, r) => {
+                self.eval_assign(*op, l, r);
+            }
+            Expr::ComplexPart { imag, e: inner } => {
+                // Scalar result: routed here only from eval_cx_typed
+                // contexts; compute the part directly.
+                let inner_ty = self.parser.expr_type(inner);
+                let part_elem = self.cx_elem(&inner_ty);
+                if matches!(inner_ty, Type::Complex(_)) {
+                    let off = if *imag { type_size(&part_elem) } else { 0 };
+                    self.eval_cx(inner);
+                    if off > 0 { self.b.add_const(off); }
+                    self.b.load_ind(&part_elem);
+                } else if *imag {
+                    self.b.imm(0);
+                } else {
+                    self.eval(inner);
+                }
+            }
+            Expr::BinOp(..) => panic!("internal error: complex binary op reached codegen (parser desugaring missed it)"),
+            _ => {
+                self.eval_cx_typed(e, &ty);
+            }
+        }
+    }
+
+    fn eval_atomic_op(&mut self, e: &Expr) {
+        let (kind, ptr, val, expected) = match e {
+            Expr::AtomicOp { kind, ptr, val, expected } => (*kind, ptr, val, expected),
+            _ => unreachable!(),
+        };
+        let pty = match self.parser.expr_type(ptr) {
+            Type::Ptr(el) => el.as_ref().clone(),
+            t => t,
+        };
+        let is_f32 = matches!(pty, Type::F32);
+        match kind {
+            AtomicKind::Load => {
+                self.eval(ptr);
+                if is_f32 {
+                    self.b.load_ind(&pty);
+                } else {
+                    self.b.atomic_load(&pty);
+                    self.truncate_bitint(&pty);
+                }
+            }
+            AtomicKind::Store => {
+                let v = val.as_ref().expect("atomic store needs a value");
+                self.eval(v);
+                self.push();
+                self.eval(ptr);
+                self.pop_second();
+                if is_f32 { self.b.store_ind(&pty); } else { self.b.atomic_store(&pty); }
+            }
+            AtomicKind::Exchange => {
+                let v = val.as_ref().expect("atomic exchange needs a value");
+                self.eval(v);
+                self.push();
+                self.eval(ptr);
+                self.pop_second();
+                if is_f32 { panic!("__atomic_exchange on float is not supported"); }
+                self.b.atomic_exchange(&pty);
+                self.truncate_bitint(&pty);
+            }
+            AtomicKind::Cas => {
+                let v = val.as_ref().expect("atomic cas needs a desired value");
+                let x = expected.as_ref().expect("atomic cas needs an expected pointer");
+                self.eval(x);
+                self.push();
+                self.eval(v);
+                self.push();
+                self.eval(ptr);
+                self.pop_second();
+                if is_f32 { panic!("__atomic_compare_exchange on float is not supported"); }
+                self.b.atomic_cas(&pty);
+                self.drop_slots(1);
+            }
+            AtomicKind::FetchAdd | AtomicKind::FetchSub | AtomicKind::FetchAnd
+            | AtomicKind::FetchOr | AtomicKind::FetchXor => {
+                let v = val.as_ref().expect("atomic fetch-op needs a value");
+                self.eval(v);
+                self.push();
+                self.eval(ptr);
+                self.pop_second();
+                if is_f32 { panic!("__atomic_fetch_* on float is not supported"); }
+                let bop = match kind {
+                    AtomicKind::FetchAdd => BinOp::Add,
+                    AtomicKind::FetchSub => BinOp::Sub,
+                    AtomicKind::FetchAnd => BinOp::BitAnd,
+                    AtomicKind::FetchOr => BinOp::BitOr,
+                    _ => BinOp::BitXor,
+                };
+                self.b.atomic_fetch_op(bop, &pty);
+                self.truncate_bitint(&pty);
+            }
+        }
+    }
+
     fn eval_assign(&mut self, op: AssignOp, l: &Expr, r: &Expr) {
         let ty = self.parser.expr_type(l);
         let rty = self.parser.expr_type(r);
+        if matches!(ty, Type::Complex(_)) {
+            if !matches!(op, AssignOp::Set) {
+                panic!("internal error: complex compound assignment reached codegen (parser desugaring missed it)");
+            }
+            let is_lval = matches!(r,
+                Expr::Ident(_) | Expr::Index(..) | Expr::Field(..)
+                | Expr::PtrField(..) | Expr::UnaryOp(UnOp::Deref, _));
+            if is_lval {
+                self.eval_lvalue(r);
+            } else {
+                self.eval_cx_typed(r, &ty);
+            }
+            self.push();
+            self.eval_lvalue(l);
+            self.pop_second();
+            self.b.copy_ind(&ty);
+            return;
+        }
         // Scalar variables can be updated directly, without taking
         // their address and going through the generic lvalue path.
         if let Expr::Ident(sym) = l {
@@ -2061,6 +2436,8 @@ impl<'a> CodeGen<'a> {
                 lane_types.push(Arg {
                     ty: if self.is_f80(t) {
                         Type::I64
+                    } else if n == 1 && matches!(t, Type::Complex(el) if matches!(el.as_ref(), Type::F32)) && self.target == Target::X86_64 {
+                        Type::F64
                     } else if n > 1 {
                         self.lane_class(t, k)
                     } else {
@@ -2086,13 +2463,16 @@ impl<'a> CodeGen<'a> {
         }
         let r = self.b.call_pre(&lane_types, self.sp_off, varargs, direct.is_none());
         self.sp_off += r;
+        let mut pushed_slots: usize = 0;
         if let Some(buf) = sret {
             if let Some(slot) = self.parser.syms[buf].slot {
                 self.b.local_addr(slot);
                 self.push();
+                pushed_slots += 1;
             }
         }
         for (i, arg) in args.iter().enumerate() {
+            let sp_before_arg = self.sp_off;
             let from = self.parser.expr_type(arg);
             if self.is_f80(&targets[i]) {
                 self.eval(arg);
@@ -2100,6 +2480,81 @@ impl<'a> CodeGen<'a> {
                     self.cast_conv(&from, &targets[i]);
                 }
                 self.b.f80_arg_push();
+                let leak = self.sp_off - sp_before_arg - 2 * self.b.slot();
+                if leak > 0 && pushed_slots > 0 {
+                    self.cx_compact_prev_args(2 * self.b.slot(), leak, pushed_slots * self.b.slot());
+                }
+                pushed_slots += 2;
+                continue;
+            }
+            if let Type::Complex(el) = &targets[i] {
+                let elem = el.as_ref().clone();
+                // Materialized temp variable (parser): load halves
+                // straight from its slot — no stack temp interleaved
+                // with the outgoing argument slots.
+                if let Expr::StmtExpr { stmts, value } = arg {
+                    if let Expr::Ident(sym) = value.as_ref() {
+                        for s in stmts { self.gen_stmt(s); }
+                        let slot = self.sym_slot(*sym);
+                        if matches!(elem, Type::F32) && self.target == Target::X86_64 {
+                            self.b.local_addr(slot);
+                            self.b.load_ind(&Type::F32);
+                            self.b.emit("movq %rax, %xmm1".into());
+                            self.b.emit("cvtsd2ss %xmm1, %xmm1".into());
+                            self.b.local_addr(slot);
+                            self.b.add_const(4);
+                            self.b.load_ind(&Type::F32);
+                            self.b.emit("movq %rax, %xmm2".into());
+                            self.b.emit("cvtsd2ss %xmm2, %xmm2".into());
+                            self.b.emit("unpcklps %xmm2, %xmm1".into());
+                            self.b.emit("movq %xmm1, %rax".into());
+                            self.push();
+                        } else {
+                            let esz = type_size(&elem);
+                            for off in [0usize, esz] {
+                                self.b.local_addr(slot);
+                                if off > 0 { self.b.add_const(off); }
+                                self.b.load_ind(&elem);
+                                self.push();
+                            }
+                        }
+                        pushed_slots += self.arg_lanes(&targets[i]);
+                        continue;
+                    }
+                }
+                if matches!(elem, Type::F32) && self.target == Target::X86_64 {
+                    // SysV packs float complex into one %xmm register.
+                    let sp_before = self.sp_off;
+                    self.eval_cx_typed(arg, &targets[i]);
+                    self.push();
+                    self.b.peek();
+                    self.b.load_ind(&Type::F32);
+                    self.b.emit("movq %rax, %xmm1".into());
+                    self.b.emit("cvtsd2ss %xmm1, %xmm1".into());
+                    self.b.peek();
+                    self.b.add_const(4);
+                    self.b.load_ind(&Type::F32);
+                    self.b.emit("movq %rax, %xmm2".into());
+                    self.b.emit("cvtsd2ss %xmm2, %xmm2".into());
+                    self.b.emit("unpcklps %xmm2, %xmm1".into());
+                    self.b.emit("movq %xmm1, %rax".into());
+                    self.pop_second();
+                    self.push();
+                    let dist = self.sp_off - sp_before - self.b.slot();
+                    self.cx_slide_down(self.b.slot(), dist);
+                } else {
+                    let sp_before = self.sp_off;
+                    self.eval_cx_typed(arg, &targets[i]);
+                    let mark = self.sp_off;
+                    let esz = type_size(&elem);
+                    for off in [0usize, esz] {
+                        self.cx_load_part(mark, off, &elem);
+                        self.push();
+                    }
+                    let dist = self.sp_off - sp_before - 2 * self.b.slot();
+                    self.cx_slide_down(2 * self.b.slot(), dist);
+                }
+                pushed_slots += self.arg_lanes(&targets[i]);
                 continue;
             }
             if struct_lanes(&targets[i]) > 1 {
@@ -2112,6 +2567,12 @@ impl<'a> CodeGen<'a> {
                     self.b.emit(format!("movq {}(%r10), %rax", 8 * k));
                     self.push();
                 }
+                let pushed = struct_lanes(&targets[i]) * self.b.slot();
+                let leak = self.sp_off - sp_before_arg - pushed;
+                if leak > 0 && pushed_slots > 0 {
+                    self.cx_compact_prev_args(pushed, leak, pushed_slots * self.b.slot());
+                }
+                pushed_slots += struct_lanes(&targets[i]);
                 continue;
             }
             self.eval(arg);
@@ -2120,7 +2581,23 @@ impl<'a> CodeGen<'a> {
             if from != *to && numeric(&from) && numeric(to) {
                 self.cast_conv(&from, to);
             }
+            if matches!(to, Type::F32) && self.target == Target::X86_64 {
+                // SysV passes float packed in the low half of an %xmm
+                // register; our internal form is double bits in acc.
+                self.b.emit("movq %rax, %xmm1".into());
+                self.b.emit("cvtsd2ss %xmm1, %xmm1".into());
+                self.b.emit("movd %xmm1, %eax".into());
+            }
             self.push();
+            // Temps leaked while evaluating this argument (complex/F80
+            // subexpressions) sit between it and the previous outgoing
+            // slots; copy those slots down over the temps so call_direct
+            // sees contiguous argument slots.
+            let leak = self.sp_off - sp_before_arg - self.b.slot();
+            if leak > 0 && pushed_slots > 0 {
+                self.cx_compact_prev_args(self.b.slot(), leak, pushed_slots * self.b.slot());
+            }
+            pushed_slots += 1;
         }
         let n_pushed = lane_types.len();
         // XMM regs are caller-saved; spill/reload allocated `double`s.
@@ -2141,6 +2618,9 @@ impl<'a> CodeGen<'a> {
         self.b.after_call(&ret);
         if self.is_f80(&ret) {
             self.sp_off += 16;
+        }
+        if matches!(ret, Type::Complex(_)) {
+            self.sp_off += if self.target == Target::Aarch64 { 16 } else { type_size(&ret) };
         }
         if let Some(buf) = sret {
             if let Some(slot) = self.parser.syms[buf].slot {

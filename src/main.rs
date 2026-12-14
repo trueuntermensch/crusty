@@ -44,6 +44,7 @@ fn run_driver() {
     let mut pic = false;
     let mut forced_includes: Vec<std::path::PathBuf> = Vec::new();
     let mut warned_ignored = false;
+    let mut std_mode = cpp::StdMode::default_permissive();
 
     let args: Vec<String> = env::args().skip(1).collect();
     let mut i = 0;
@@ -161,17 +162,12 @@ fn run_driver() {
                 || s.starts_with("-std=") || s.starts_with("-pedantic") || s == "-pipe"
                 || s.starts_with("-m") || s.starts_with("-f") || s == "-w" => {
                 if let Some(stdv) = s.strip_prefix("-std=") {
-                    const STDS: &[&str] = &[
-                        "c89", "c90", "iso9899:1990", "gnu89", "gnu90",
-                        "c99", "c9x", "iso9899:1999", "gnu99", "gnu9x",
-                        "c11", "c1x", "iso9899:2011", "gnu11", "gnu1x",
-                        "c17", "c18", "iso9899:2017", "gnu17", "gnu18",
-                        "c23", "c2x", "iso9899:2024", "gnu23", "gnu2x",
-                        "c2y", "gnu2y",
-                    ];
-                    if !STDS.contains(&stdv) {
-                        eprintln!("crusty: unknown -std value: {} (supported: c99, c11, c17, c23 and gnu* spellings)", stdv);
-                        exit(2);
+                    match cpp::StdMode::from_name(stdv) {
+                        Some(m) => std_mode = m,
+                        None => {
+                            eprintln!("crusty: unknown -std value: {} (supported: c89, c99, c11, c17, c23 and gnu* spellings)", stdv);
+                            exit(2);
+                        }
                     }
                 }
                 if s.starts_with("-O") {
@@ -185,7 +181,7 @@ fn run_driver() {
                     eprintln!("crusty: -m32 is not supported (use --target=arm for an ILP32 target)");
                     exit(2);
                 }
-                if !warned_ignored {
+                if !s.starts_with("-std=") && !warned_ignored {
                     eprintln!("crusty: warning: ignoring unsupported compiler options (first: {}); crusty has no optimisation/debug levels yet", s);
                     warned_ignored = true;
                 }
@@ -255,7 +251,7 @@ fn run_driver() {
                 Ok(s) => s,
                 Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
             };
-            let mut pp = cpp::Cpp::with_target(include_dirs.clone(), target); pp.set_forced_includes(forced_includes.clone());
+            let mut pp = cpp::Cpp::with_target_and_std(include_dirs.clone(), target, std_mode); pp.set_forced_includes(forced_includes.clone());
             for (n, v) in &defines { pp.define(n, v); }
             for n in &undefs { pp.undef(n); }
             let text = match pp.run(&src, Some(Path::new(input))) {
@@ -292,7 +288,7 @@ fn run_driver() {
                 Ok(s) => s,
                 Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
             };
-            let mut pp = cpp::Cpp::with_target(include_dirs.clone(), target); pp.set_forced_includes(forced_includes.clone());
+            let mut pp = cpp::Cpp::with_target_and_std(include_dirs.clone(), target, std_mode); pp.set_forced_includes(forced_includes.clone());
             for (n, v) in &defines { pp.define(n, v); }
             for n in &undefs { pp.undef(n); }
             let text = match pp.run(&src, Some(Path::new(input))) {
@@ -337,6 +333,7 @@ fn run_driver() {
             undefs.clone(),
             target,
             forced_includes.clone(),
+            std_mode,
         ) {
             Ok(p) => p,
             Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }

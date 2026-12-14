@@ -10,6 +10,10 @@ pub enum Type {
     I8, I16, I32, I64,
     U8, U16, U32, U64,
     F32, F64, F80,
+    /// `_Complex` / `__complex__` over a floating element type.
+    Complex(TRef),
+    /// C11 `_Atomic(T)`: accesses are atomic RMW/load/store operations.
+    Atomic(TRef),
     Ptr(TRef),
     Array(TRef, Option<usize>),
     Func { ret: TRef, params: Vec<TRef>, varargs: bool },
@@ -91,6 +95,29 @@ pub enum Expr {
     VaEnd(Box<Expr>),
     /// `va_copy(dst, src)`.
     VaCopy { dst: Box<Expr>, src: Box<Expr>, state: SymId },
+    /// GNU statement expression `({ stmts; expr; })`.
+    StmtExpr { stmts: Vec<Stmt>, value: Box<Expr> },
+    /// Complex literal `(re, im)` with result type `ty` (a `Complex` type);
+    /// parser desugaring also builds these for complex arithmetic.
+    ComplexLit { ty: Type, re: Box<Expr>, im: Box<Expr> },
+    /// `__real__ e` (imag=false) / `__imag__ e` (imag=true).
+    ComplexPart { imag: bool, e: Box<Expr> },
+    /// `__atomic_*` builtin operation. `expected` is only for Cas
+    /// (pointer to the expected value, updated on failure).
+    AtomicOp { kind: AtomicKind, ptr: Box<Expr>, val: Option<Box<Expr>>, expected: Option<Box<Expr>> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicKind {
+    Load,
+    Store,
+    Exchange,
+    FetchAdd,
+    FetchSub,
+    FetchAnd,
+    FetchOr,
+    FetchXor,
+    Cas,
 }
 
 #[derive(Debug, Clone)]
@@ -182,9 +209,13 @@ pub fn type_size(ty: &Type) -> usize {
         Type::F32 => 4,
         Type::F64 => 8,
         Type::F80 => 16,
+        Type::Complex(e) => 2 * type_size(e),
+        Type::Atomic(e) => type_size(e),
         Type::Ptr(_) => 8,
         Type::Array(e, Some(n)) => type_size(e) * n,
-        Type::Array(e, None) => type_size(e),
+        // Incomplete/flexible array: contributes no bytes (its offset is
+        // the tail padding point); sizeof(struct) uses this.
+        Type::Array(e, None) => { let _ = e; 0 },
         Type::Func { .. } => 0,
         Type::Struct { fields: Some(f), is_union, .. } => layout_struct(f, *is_union).0,
         Type::Struct { .. } => 8,
@@ -206,6 +237,8 @@ pub fn type_align(ty: &Type) -> usize {
             _ => 8,
         },
         Type::F80 => 16,
+        Type::Complex(e) => type_align(e),
+        Type::Atomic(e) => type_align(e),
         Type::Array(e, _) => type_align(e),
         Type::Func { .. } => 1,
         Type::Struct { fields: Some(f), is_union, .. } => layout_struct(f, *is_union).1,
@@ -305,6 +338,7 @@ pub fn bitint_storage(ty: &Type) -> Type {
 
 pub fn is_int_ty(ty: &Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool | Type::BitInt(..))
+        || matches!(ty, Type::Atomic(e) if is_int_ty(e))
 }
 
 /// Struct returns larger than one register use a hidden pointer (sret).
@@ -314,10 +348,12 @@ pub fn is_big_struct(ty: &Type) -> bool {
 
 pub fn is_double_ty(ty: &Type) -> bool {
     matches!(ty, Type::F32 | Type::F64 | Type::F80)
+        || matches!(ty, Type::Atomic(e) if is_double_ty(e))
 }
 
 pub fn is_signed_ty(ty: &Type) -> bool {
     matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64 | Type::Void | Type::BitInt(_, true))
+        || matches!(ty, Type::Atomic(e) if is_signed_ty(e))
 }
 
 #[cfg(test)]
@@ -353,6 +389,19 @@ mod tests {
         assert_eq!(lay[0].byte_off, 0);
         assert_eq!(lay[1].byte_off, 4);
         assert_eq!(lay[2].byte_off, 8);
+    }
+
+    #[test]
+    fn flexible_array_member_has_zero_size() {
+        // struct { int n; int buf[]; } -> sizeof 4, buf at offset 4.
+        let fields = vec![
+            field("n", Type::I32),
+            field("buf", Type::Array(Rc::new(Type::I32), None)),
+        ];
+        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false };
+        assert_eq!(type_size(&ty), 4);
+        let lay = compute_layout(&fields, false);
+        assert_eq!(lay[1].byte_off, 4);
     }
 
     #[test]

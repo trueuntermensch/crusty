@@ -36,9 +36,63 @@ struct Macro {
     body: Vec<Tok>,           // tokens (no NL inside body)
 }
 
+/// C standard dialect selected by `-std`.
+/// `rank`: 1=c89, 2=c99, 3=c11, 4=c17, 5=c23. GNU spellings (`gnu11`…)
+/// accept extensions at any level; the no-flag default is permissive
+/// C23+GNU so existing inputs keep compiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StdMode {
+    rank: u8,
+    gnu: bool,
+}
+
+impl StdMode {
+    pub fn default_permissive() -> Self { StdMode { rank: 5, gnu: true } }
+    pub fn rank(&self) -> u8 { self.rank }
+    pub fn is_gnu(&self) -> bool { self.gnu }
+    /// True if a feature requiring standard rank `min` may be used:
+    /// always in GNU modes, otherwise only at or above its standard.
+    pub fn allows(&self, min_rank: u8) -> bool { self.gnu || self.rank >= min_rank }
+    pub fn from_name(name: &str) -> Option<StdMode> {
+        // GCC spellings: `c11`, `gnu11`, `iso9899:2011`.
+        let owned;
+        let (gnu, base) = match name.strip_prefix("gnu") {
+            Some(rest) => { owned = format!("c{}", rest); (true, owned.as_str()) }
+            None => (false, name),
+        };
+        let rank = match base {
+            "c89" | "c90" | "iso9899:1990" => 1,
+            "c99" | "c9x" | "iso9899:1999" => 2,
+            "c11" | "c1x" | "iso9899:2011" => 3,
+            "c17" | "c18" | "iso9899:2017" => 4,
+            "c23" | "c2x" | "iso9899:2024" | "c2y" => 5,
+            _ => return None,
+        };
+        Some(StdMode { rank, gnu })
+    }
+    /// `__STDC_VERSION__` body for this mode (absent before C99).
+    pub fn version_macro(&self) -> Option<&'static str> {
+        match self.rank {
+            1 => None,
+            2 => Some("199901L"),
+            3 => Some("201112L"),
+            4 => Some("201710L"),
+            _ => Some("202311L"),
+        }
+    }
+    pub fn label(&self) -> String {
+        let base = match self.rank { 1 => "c89", 2 => "c99", 3 => "c11", 4 => "c17", _ => "c23" };
+        if self.gnu { format!("gnu{}", &base[1..]) } else { base.to_string() }
+    }
+}
+
 pub struct Cpp {
     macros: HashMap<String, Macro>,
     include_dirs: Vec<PathBuf>,
+    /// Standard dialect for gating (#embed, feature macros).
+    std_mode: StdMode,
+    /// Canonical paths of files already seen via `#pragma once`.
+    once_files: std::collections::HashSet<PathBuf>,
     /// Files from `-include`, prepended to the main source in `run`.
     forced_includes: Vec<PathBuf>,
     /// Headers opened while preprocessing, in discovery order. The `bool` is
@@ -52,8 +106,59 @@ fn is_id_start(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' }
 fn is_id(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 fn is_num(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'.' || c == b'_' }
 
+/// Translation phase 1 trigraph replacement (`??=`→`#`, `??(`→`[`, …),
+/// applied everywhere including string literals, as the standard requires.
+pub fn replace_trigraphs(src: &str) -> String {
+    if !src.contains("??") { return src.to_string(); }
+    let mut out = String::with_capacity(src.len());
+    let b = src.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'?' && i + 2 < b.len() && b[i + 1] == b'?' {
+            let rep = match b[i + 2] {
+                b'=' => Some('#'), b'/' => Some('\\'), b'\'' => Some('^'),
+                b'(' => Some('['), b')' => Some(']'), b'!' => Some('|'),
+                b'<' => Some('{'), b'>' => Some('}'), b'-' => Some('~'),
+                _ => None,
+            };
+            if let Some(r) = rep { out.push(r); i += 3; continue; }
+        }
+        // copy one UTF-8 char verbatim
+        let ch_len = utf8_len(b[i]);
+        out.push_str(&src[i..(i + ch_len).min(src.len())]);
+        i += ch_len;
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 { 1 } else if first >= 0xF0 { 4 } else if first >= 0xE0 { 3 } else if first >= 0xC0 { 2 } else { 1 }
+}
+
+/// Decode a `\uXXXX`/`\UXXXXXXXX` at `b[*i..]` (i at the backslash);
+/// on success returns the char and advances past the sequence.
+fn decode_ucn(b: &[u8], i: &mut usize) -> Option<char> {
+    if *i + 1 >= b.len() || b[*i] != b'\\' || !matches!(b[*i + 1], b'u' | b'U') { return None; }
+    let ndig = if b[*i + 1] == b'u' { 4 } else { 8 };
+    let mut v: u32 = 0;
+    for k in 0..ndig {
+        let pos = *i + 2 + k;
+        if pos >= b.len() { return None; }
+        let d = (b[pos] as char).to_digit(16)?;
+        v = v * 16 + d;
+    }
+    let ch = char::from_u32(v)?;
+    *i += 2 + ndig;
+    Some(ch)
+}
+
 // ---------- tokenizer ----------
-fn tokenize(src: &str) -> Vec<Tok> {
+fn tokenize(src_in: &str) -> Vec<Tok> {
+    let owned;
+    let src: &str = if src_in.contains("??") {
+        owned = replace_trigraphs(src_in);
+        &owned
+    } else { src_in };
     let b = src.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -113,11 +218,28 @@ fn tokenize(src: &str) -> Vec<Tok> {
             out.push(Tok::Num(String::from_utf8_lossy(&b[start..i]).to_string()));
             adjacent = true; continue;
         }
-        // identifier (+ string literal prefixes)
-        if is_id_start(c) {
+        // identifier (+ string literal prefixes); `\uXXXX`/`\UXXXXXXXX`
+        // universal character names may appear in identifiers too.
+        if is_id_start(c) || c >= 0x80 || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U')) {
             let start = i;
-            while i < n && is_id(b[i]) { i += 1; }
-            let word = String::from_utf8_lossy(&b[start..i]).to_string();
+            let mut word = String::new();
+            let mut saw_ucn = false;
+            while i < n {
+                if b[i] == b'\\' {
+                    let save = i;
+                    if let Some(ch) = decode_ucn(b, &mut i) { word.push(ch); saw_ucn = true; continue; }
+                    i = save;
+                    break;
+                }
+                if is_id(b[i]) { word.push(b[i] as char); i += 1; continue; }
+                if b[i] >= 0x80 {
+                    if let Some(ch) = src[i..].chars().next() { word.push(ch); i += ch.len_utf8(); continue; }
+                }
+                break;
+            }
+            if !saw_ucn {
+                word = String::from_utf8_lossy(&b[start..i]).to_string();
+            }
             // string prefix L"..." u8"..." u"..." U"..." R"..."
             if (word == "L" || word == "u8" || word == "u" || word == "U" || word == "R") && i < n && (b[i] == b'"' || b[i] == b'\'') {
                 // re-process; simplest: backtrack and let next iteration handle quote, mark prefix by merging
@@ -463,11 +585,11 @@ fn process_va_opt(pp: &Cpp, body: &[Tok], va_empty: bool) -> Vec<Tok> {
 }
 
 // ---------- conditionals: evaluate integer constant expr ----------
-fn eval_if(pp: &Cpp, toks: &[Tok]) -> bool {
+fn eval_if(pp: &Cpp, toks: &[Tok], this_file: Option<&Path>) -> bool {
     // expand `defined X` / `defined(X)`, `__has_*`, then macros, then evaluate
     let s = toks_to_string(toks);
     let s = expand_defined(pp, &s);
-    let s = expand_has(pp, &s);
+    let s = expand_has(pp, &s, this_file);
     // expand macros in remaining text
     let ts = clean(tokenize(&s));
     let expanded = expand(pp, &ts, &[]);
@@ -502,18 +624,71 @@ fn expand_defined(pp: &Cpp, s: &str) -> String {
     out
 }
 
-fn expand_has(pp: &Cpp, s: &str) -> String {
+fn expand_has(pp: &Cpp, s: &str, this_file: Option<&Path>) -> String {
     let mut out = s.to_string();
-    for (name, val) in [("__has_attribute", "1"), ("__has_c_attribute", "1"), ("__has_builtin", "1"), ("__has_extension", "1"), ("__has_feature", "0"), ("__has_warning", "1")] {
-        out = replace_call(&out, name, |_| val.to_string());
-    }
+    out = replace_call(&out, "__has_c_attribute", |inner| if attr_known(inner) { "1".to_string() } else { "0".to_string() });
+    out = replace_call(&out, "__has_attribute", |inner| if attr_known(inner) { "1".to_string() } else { "0".to_string() });
+    out = replace_call(&out, "__has_builtin", |inner| if is_known_builtin(inner.trim()) { "1".to_string() } else { "0".to_string() });
+    out = replace_call(&out, "__has_extension", |_| if pp.std_mode.is_gnu() { "1".to_string() } else { "0".to_string() });
     out = replace_call(&out, "__has_include", |inner| {
-        let inner = inner.trim();
-        let header = inner.trim_matches(|c| c == '<' || c == '>' || c == '"');
-        (pp.include_dirs.iter().chain([PathBuf::from("/usr/include"), PathBuf::from("/usr/include/x86_64-linux-gnu")].iter()).any(|d| d.join(header).exists() || Path::new(header).exists()) || Path::new(header).exists()).to_string().replace("true","1").replace("false","0")
+        if file_probe(pp, inner, this_file) { "1".to_string() } else { "0".to_string() }
     });
-    out = replace_call(&out, "__has_embed", |_| "1".to_string());
+    out = replace_call(&out, "__has_embed", |inner| {
+        if file_probe(pp, inner, this_file) { "1".to_string() } else { "0".to_string() }
+    });
+    out = replace_call(&out, "__has_feature", |_| "0".to_string());
+    out = replace_call(&out, "__has_warning", |_| "1".to_string());
     out
+}
+
+/// Existence test for `__has_include(...)` / `__has_embed(...)`: the
+/// argument arrives token-joined with spaces (`< stdio . h >`), so all
+/// whitespace is stripped before the candidate search.
+fn file_probe(pp: &Cpp, inner: &str, this_file: Option<&Path>) -> bool {
+    let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+    let quoted = compact.starts_with('"');
+    let header = compact.trim_matches(|c| c == '<' || c == '>' || c == '"');
+    pp.include_candidates(header, this_file, quoted).iter().any(|(p, _)| p.is_file())
+}
+
+fn attr_known(inner: &str) -> bool {
+    let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+    let last = compact.rsplit("::").next().unwrap_or(&compact);
+    let name = last.split('(').next().unwrap_or(last).trim_matches('"');
+    const KNOWN: &[&str] = &[
+        // Standard C23 attributes.
+        "noreturn", "fallthrough", "unused", "deprecated", "maybe_unused",
+        "unsequenced", "reproducible", "experimental", "fatal",
+        // Common GNU attributes accepted by the parser.
+        "aligned", "packed", "always_inline", "format", "visibility",
+        "nonnull", "wur", "warn_unused_result", "pure", "const", "malloc",
+        "used", "noinline", "hot", "cold", "weak", "alias", "constructor",
+        "destructor", "section", "transparent_union",
+    ];
+    KNOWN.contains(&name)
+}
+
+fn is_known_builtin(name: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "__builtin_expect", "__builtin_expect_with_probability",
+        "__builtin_assume_aligned", "__builtin_constant_p",
+        "__builtin_unreachable", "__builtin_trap", "__builtin_debugtrap",
+        "__builtin_types_compatible_p", "__builtin_offsetof",
+        "__builtin_inf", "__builtin_inff", "__builtin_infl",
+        "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall",
+        "__builtin_nan", "__builtin_nanf", "__builtin_nanl",
+        "__builtin_nans", "__builtin_nansf", "__builtin_nansl",
+        "__builtin_va_start", "__builtin_c23_va_start", "__builtin_va_arg",
+        "__builtin_va_end", "__builtin_va_copy", "__builtin_va_list",
+        "__builtin_choose_expr", "__builtin_tgmath",
+        "__atomic_load", "__atomic_load_n", "__atomic_store", "__atomic_store_n",
+        "__atomic_exchange", "__atomic_exchange_n", "__atomic_fetch_add",
+        "__atomic_fetch_add_n", "__atomic_fetch_sub", "__atomic_fetch_sub_n",
+        "__atomic_fetch_and", "__atomic_fetch_and_n", "__atomic_fetch_or",
+        "__atomic_fetch_or_n", "__atomic_fetch_xor", "__atomic_fetch_xor_n",
+        "__atomic_compare_exchange", "__atomic_compare_exchange_n",
+    ];
+    KNOWN.contains(&name)
 }
 
 fn replace_call(s: &str, name: &str, f: impl Fn(&str) -> String) -> String {
@@ -558,11 +733,22 @@ fn char_value(raw: &str) -> i64 {
         return match b[1] {
             b'n' => 10, b't' => 9, b'r' => 13, b'0' => 0, b'\\' => 92, b'\'' => 39, b'"' => 34,
             b'x' => i64::from_str_radix(&inner[2..], 16).unwrap_or(0),
+            b'u' | b'U' => {
+                let mut idx = 0;
+                match decode_ucn(b, &mut idx) {
+                    Some(ch) => {
+                        let mut buf = [0u8; 4];
+                        ch.encode_utf8(&mut buf).as_bytes().iter().fold(0i64, |a, &x| (a << 8) | x as i64)
+                    }
+                    None => 0,
+                }
+            }
             d if d.is_ascii_digit() => i64::from_str_radix(&inner[1..], 8).unwrap_or(0),
             _ => b[1] as i64,
         };
     }
-    b[0] as i64
+    // Narrow literal: pack up to 4 execution-charset bytes big-endian.
+    b.iter().take(4).fold(0i64, |a, &x| (a << 8) | x as i64)
 }
 
 fn parse_num(t: &str) -> i64 {
@@ -648,6 +834,10 @@ impl Cpp {
     }
 
     pub fn with_target(include_dirs: Vec<PathBuf>, target: crate::backend::Target) -> Cpp {
+        Self::with_target_and_std(include_dirs, target, StdMode::default_permissive())
+    }
+
+    pub fn with_target_and_std(include_dirs: Vec<PathBuf>, target: crate::backend::Target, std_mode: StdMode) -> Cpp {
         let (arch, long_size) = match target {
             crate::backend::Target::Arm => (2usize, 4usize),
             crate::backend::Target::Aarch64 => (1usize, 8usize),
@@ -656,10 +846,27 @@ impl Cpp {
         let mut macros = HashMap::new();
         let mut put = |name: &str, body: &str| { macros.insert(name.into(), Macro { func: false, params: vec![], varargs: false, vararg_name: None, body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect() }); };
         put("__STDC__", "1");
-        put("__STDC_VERSION__", "202311L");
+        if let Some(v) = std_mode.version_macro() { put("__STDC_VERSION__", v); }
         put("__STDC_HOSTED__", "1");
         put("__STDC_UTF_16__", "1");
         put("__STDC_UTF_32__", "1");
+        // Truthful feature macros for what is not (yet) supported:
+        // _Imaginary types are not parsed, _Atomic has no RMW semantics,
+        // and <complex.h> from glibc does not parse. _Thread_local has
+        // no TLS model either, but it is governed by __STDC_NO_ATOMICS__
+        // style rules in practice; threads.h works via libc, so
+        // __STDC_NO_THREADS__ is deliberately not defined.
+        put("__STDC_NO_IMAGINARY__", "1");
+        // __atomic_* builtins are implemented (scalar types); the
+        // <stdatomic.h> generic macros can now expand. The order
+        // constants below are the compiler-provided ones system
+        // headers expect (`memory_order_relaxed = __ATOMIC_RELAXED`).
+        put("__ATOMIC_RELAXED", "0");
+        put("__ATOMIC_CONSUME", "1");
+        put("__ATOMIC_ACQUIRE", "2");
+        put("__ATOMIC_RELEASE", "3");
+        put("__ATOMIC_ACQ_REL", "4");
+        put("__ATOMIC_SEQ_CST", "5");
         // Integer limits used by GCC's <limits.h> and <stdint.h>.
         put("__SCHAR_MAX__", "127");
         put("__SHRT_MAX__", "32767");
@@ -735,6 +942,10 @@ impl Cpp {
             put("__UINTMAX_TYPE__", "long unsigned int");
             put("__INT64_TYPE__", "long int");
             put("__UINT64_TYPE__", "long unsigned int");
+            put("__INT_LEAST64_TYPE__", "long int");
+            put("__UINT_LEAST64_TYPE__", "long unsigned int");
+            put("__INT_FAST64_TYPE__", "long int");
+            put("__UINT_FAST64_TYPE__", "long unsigned int");
             put("__SIZEOF_LONG__", "8");
             put("__SIZEOF_POINTER__", "8");
             put("__SIZEOF_SIZE_T__", "8");
@@ -758,6 +969,10 @@ impl Cpp {
             put("__UINTMAX_TYPE__", "long long unsigned int");
             put("__INT64_TYPE__", "long long int");
             put("__UINT64_TYPE__", "long long unsigned int");
+            put("__INT_LEAST64_TYPE__", "long long int");
+            put("__UINT_LEAST64_TYPE__", "long long unsigned int");
+            put("__INT_FAST64_TYPE__", "long long int");
+            put("__UINT_FAST64_TYPE__", "long long unsigned int");
             put("__SIZEOF_LONG__", "4");
             put("__SIZEOF_POINTER__", "4");
             put("__SIZEOF_SIZE_T__", "4");
@@ -774,6 +989,25 @@ impl Cpp {
         put("__DATE__", &format!("\"{}\"", date));
         put("__TIME__", &format!("\"{}\"", time));
         put("__WCHAR_TYPE__", "int");
+        // Builtin type-name macros system headers spell typedefs with
+        // (`typedef __CHAR16_TYPE__ char16_t;`), resp. the GNU version
+        // markers glibc's <tgmath.h> et al. gate feature selection on.
+        put("__CHAR16_TYPE__", "unsigned short");
+        put("__CHAR32_TYPE__", "unsigned int");
+        put("__INT_LEAST8_TYPE__", "signed char");
+        put("__UINT_LEAST8_TYPE__", "unsigned char");
+        put("__INT_LEAST16_TYPE__", "short int");
+        put("__UINT_LEAST16_TYPE__", "unsigned short int");
+        put("__INT_LEAST32_TYPE__", "int");
+        put("__UINT_LEAST32_TYPE__", "unsigned int");
+        put("__INT_FAST8_TYPE__", "signed char");
+        put("__UINT_FAST8_TYPE__", "unsigned char");
+        put("__INT_FAST16_TYPE__", "short int");
+        put("__UINT_FAST16_TYPE__", "unsigned short int");
+        put("__INT_FAST32_TYPE__", "int");
+        put("__UINT_FAST32_TYPE__", "unsigned int");
+        put("__GNUC__", "11");
+        put("__GNUC_MINOR__", "4");
         put("__WINT_TYPE__", "unsigned int");
         put("__INT8_TYPE__", "signed char");
         put("__INT16_TYPE__", "short int");
@@ -807,7 +1041,7 @@ impl Cpp {
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);
-        Cpp { macros, include_dirs, forced_includes: Vec::new(), deps: Vec::new(), depth: 0, counter: 0 }
+        Cpp { macros, include_dirs, std_mode, once_files: std::collections::HashSet::new(), forced_includes: Vec::new(), deps: Vec::new(), depth: 0, counter: 0 }
     }
 
     /// Define an object-like macro (used for command-line `-D`).
@@ -865,7 +1099,8 @@ impl Cpp {
 
         while i < lines.len() {
             let line = lines[i].clone();
-            let is_directive = line.first() == Some(&Tok::Punct("#".into()));
+            let is_directive = line.first() == Some(&Tok::Punct("#".into()))
+                || line.first() == Some(&Tok::Punct("%:".into()));
             if is_directive {
                 if !pending.is_empty() {
                     let p = clean(std::mem::take(&mut pending));
@@ -880,8 +1115,8 @@ impl Cpp {
                 match dir.as_str() {
                     "ifdef" => { let name = ident_of(arg); let cond = name.map(|n| self.macros.contains_key(&n)).unwrap_or(false); conds.push(Cond { parent_active: act, taken: cond, active: act && cond }); }
                     "ifndef" => { let name = ident_of(arg); let cond = !name.map(|n| self.macros.contains_key(&n)).unwrap_or(true); conds.push(Cond { parent_active: act, taken: cond, active: act && cond }); }
-                    "if" => { let cond = act && eval_if(self, arg); conds.push(Cond { parent_active: act, taken: cond, active: cond }); }
-                    "elif" => { if let Some(c) = conds.last_mut() { let cond = c.parent_active && !c.taken && eval_if(self, arg); c.active = cond; c.taken = c.taken || cond; } }
+                    "if" => { let cond = act && eval_if(self, arg, this_file); conds.push(Cond { parent_active: act, taken: cond, active: cond }); }
+                    "elif" => { if let Some(c) = conds.last_mut() { let cond = c.parent_active && !c.taken && eval_if(self, arg, this_file); c.active = cond; c.taken = c.taken || cond; } }
                     "elifdef" => { if let Some(c) = conds.last_mut() { let cond = c.parent_active && !c.taken && ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(false); c.active = cond; c.taken = c.taken || cond; } }
                     "elifndef" => { if let Some(c) = conds.last_mut() { let cond = c.parent_active && !c.taken && !ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(true); c.active = cond; c.taken = c.taken || cond; } }
                     "else" => { if let Some(c) = conds.last_mut() { c.active = c.parent_active && !c.taken; c.taken = true; } }
@@ -890,11 +1125,18 @@ impl Cpp {
                     "undef" if act => { if let Some(Tok::Ident(name)) = arg.first() { self.macros.remove(name); } }
                     "include" if act => { let inc = self.do_include(arg, this_file)?; out.extend(inc); out.push(Tok::Punct(";".into())); out.push(Tok::Punct(";".into())); }
                     "include_next" if act => { let inc = self.do_include_next(arg, this_file)?; out.extend(inc); out.push(Tok::Punct(";".into())); out.push(Tok::Punct(";".into())); }
-                    "embed" if act => { let bytes = self.read_embed(arg, this_file)?; let list = bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","); out.extend(clean(tokenize(&list)).into_iter().filter(|t| !matches!(t, Tok::EOF))); }
+                    "embed" if act => { let toks = self.read_embed(arg, this_file)?; out.extend(toks); }
                     "error" if act => return Err(format!("#error {}", toks_to_string(arg))),
                     "warning" if act => { eprintln!("#warning {}", toks_to_string(arg)); }
                     "line" => {}
-                    "pragma" => {}
+                    "pragma" => {
+                        if matches!(arg.first(), Some(Tok::Ident(s)) if s == "once") {
+                            if let Some(f) = this_file {
+                                let canon = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
+                                self.once_files.insert(canon);
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 out.push(Tok::NL);
@@ -973,6 +1215,9 @@ impl Cpp {
         };
         if self.depth > 128 { return Err("#include recursion too deep".into()); }
         let (text, path, sys) = self.read_include(&name, this_file, quoted)?;
+        // `#pragma once`: a file that declared it is processed only once.
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if self.once_files.contains(&canon) { return Ok(vec![]); }
         if !self.deps.iter().any(|(p, _)| p == &path) {
             self.deps.push((path.clone(), sys));
         }
@@ -1051,13 +1296,68 @@ impl Cpp {
         Err(format!("#include_next: cannot open {}", name))
     }
 
-    fn read_embed(&self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<u8>, String> {
+    /// `#embed "file" [prefix(toks)] [suffix(toks)] [limit(N)] [if(expr)]`
+    /// (C23). Returns the full replacement token stream.
+    fn read_embed(&self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
+        if !self.std_mode.allows(5) {
+            return Err("#embed requires C23 or later".into());
+        }
         let name = match arg { [Tok::Str(s), ..] => s.trim_matches('"').to_string(), _ => return Ok(vec![]) };
+        let mut limit: Option<usize> = None;
+        let mut prefix: Vec<Tok> = vec![];
+        let mut suffix: Vec<Tok> = vec![];
+        let mut j = 1usize;
+        while j < arg.len() {
+            let pname = match &arg[j] { Tok::Ident(s) => s.clone(), _ => { j += 1; continue; } };
+            if !matches!(pname.as_str(), "prefix" | "suffix" | "limit" | "if") {
+                return Err(format!("#embed: unknown parameter {}", pname));
+            }
+            let is_paren = matches!(arg.get(j + 1), Some(Tok::Punct(p)) if p == "(") || matches!(arg.get(j + 1), Some(Tok::FuncParen));
+            if !is_paren { return Err(format!("#embed: parameter {} requires (...)", pname)); }
+            let mut depth = 0usize;
+            let mut close = arg.len();
+            for k in (j + 1)..arg.len() {
+                match &arg[k] {
+                    Tok::Punct(p) if p == "(" => depth += 1,
+                    Tok::FuncParen => depth += 1,
+                    Tok::Punct(p) if p == ")" => { depth -= 1; if depth == 0 { close = k; break; } }
+                    _ => {}
+                }
+            }
+            if close == arg.len() { return Err(format!("#embed: unterminated {}(...)", pname)); }
+            let inner = &arg[j + 2..close];
+            match pname.as_str() {
+                "prefix" => { prefix = clean(tokenize(&toks_to_string(inner))).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect(); }
+                "suffix" => { suffix = clean(tokenize(&toks_to_string(inner))).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect(); }
+                "limit" => {
+                    let txt = toks_to_string(inner);
+                    let v = parse_num(txt.trim());
+                    if v < 0 { return Err("#embed: limit must be non-negative".into()); }
+                    limit = Some(v as usize);
+                }
+                "if" => {
+                    if !eval_if(self, inner, this_file) { return Ok(vec![]); }
+                }
+                _ => unreachable!(),
+            }
+            j = close + 1;
+        }
         let mut candidates = vec![];
         if let Some(dir) = this_file.and_then(|f| f.parent()) { candidates.push(dir.join(&name)); }
         candidates.push(PathBuf::from(&name));
         for d in &self.include_dirs { candidates.push(d.join(&name)); }
-        for c in candidates { if let Ok(b) = std::fs::read(&c) { return Ok(b); } }
+        for c in candidates {
+            if let Ok(mut b) = std::fs::read(&c) {
+                if let Some(n) = limit { b.truncate(n); }
+                let list = b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+                let mut out = prefix;
+                if !list.is_empty() {
+                    out.extend(clean(tokenize(&list)).into_iter().filter(|t| !matches!(t, Tok::EOF)));
+                }
+                out.extend(suffix);
+                return Ok(out);
+            }
+        }
         Err(format!("#embed: cannot open {}", name))
     }
 }

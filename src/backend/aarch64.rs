@@ -341,6 +341,107 @@ impl Backend for Aarch64 {
         }
     }
 
+    fn stack_addr(&mut self) {
+        self.e("mov x0, sp");
+    }
+
+    fn atomic_load(&mut self, ty: &Type) {
+        match crate::ast::type_size(ty) {
+            8 => self.e("ldr x0, [x0]"),
+            4 => self.e("ldr w0, [x0]"),
+            2 => self.e("ldrh w0, [x0]"),
+            1 => self.e("ldrb w0, [x0]"),
+            n => panic!("atomic load of {}-byte type is not supported", n),
+        }
+    }
+
+    fn atomic_store(&mut self, ty: &Type) {
+        match crate::ast::type_size(ty) {
+            8 => self.e("str x1, [x0]"),
+            4 => self.e("str w1, [x0]"),
+            2 => self.e("strh w1, [x0]"),
+            1 => self.e("strb w1, [x0]"),
+            n => panic!("atomic store of {}-byte type is not supported", n),
+        }
+    }
+
+    fn atomic_exchange(&mut self, ty: &Type) {
+        let (ld, st, r) = match crate::ast::type_size(ty) {
+            8 => ("ldaxr x2, [x0]", "stlxr w3, x1, [x0]", "x2"),
+            4 => ("ldaxr w2, [x0]", "stlxr w3, w1, [x0]", "w2"),
+            2 => ("ldaxrh w2, [x0]", "stlxrh w3, w1, [x0]", "w2"),
+            1 => ("ldaxrb w2, [x0]", "stlxrb w3, w1, [x0]", "w2"),
+            n => panic!("atomic exchange of {}-byte type is not supported", n),
+        };
+        let _ = r;
+        self.e("1:");
+        self.e(ld);
+        self.e(st);
+        self.e("cbnz w3, 1b");
+        self.e("mov x0, x2");
+    }
+
+    fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
+        let (ld, st, alu) = match crate::ast::type_size(ty) {
+            8 => ("ldaxr x2, [x0]", "stlxr w3, x4, [x0]", match op {
+                BinOp::Add => "add x4, x2, x1", BinOp::Sub => "sub x4, x2, x1",
+                BinOp::BitAnd => "and x4, x2, x1", BinOp::BitOr => "orr x4, x2, x1",
+                BinOp::BitXor => "eor x4, x2, x1",
+                _ => panic!("atomic fetch-op {:?} is not supported", op),
+            }),
+            4 => ("ldaxr w2, [x0]", "stlxr w3, w4, [x0]", match op {
+                BinOp::Add => "add w4, w2, w1", BinOp::Sub => "sub w4, w2, w1",
+                BinOp::BitAnd => "and w4, w2, w1", BinOp::BitOr => "orr w4, w2, w1",
+                BinOp::BitXor => "eor w4, w2, w1",
+                _ => panic!("atomic fetch-op {:?} is not supported", op),
+            }),
+            2 => ("ldaxrh w2, [x0]", "stlxrh w3, w4, [x0]", match op {
+                BinOp::Add => "add w4, w2, w1", BinOp::Sub => "sub w4, w2, w1",
+                BinOp::BitAnd => "and w4, w2, w1", BinOp::BitOr => "orr w4, w2, w1",
+                BinOp::BitXor => "eor w4, w2, w1",
+                _ => panic!("atomic fetch-op {:?} is not supported", op),
+            }),
+            1 => ("ldaxrb w2, [x0]", "stlxrb w3, w4, [x0]", match op {
+                BinOp::Add => "add w4, w2, w1", BinOp::Sub => "sub w4, w2, w1",
+                BinOp::BitAnd => "and w4, w2, w1", BinOp::BitOr => "orr w4, w2, w1",
+                BinOp::BitXor => "eor w4, w2, w1",
+                _ => panic!("atomic fetch-op {:?} is not supported", op),
+            }),
+            n => panic!("atomic fetch-op of {}-byte type is not supported", n),
+        };
+        self.e("1:");
+        self.e(ld);
+        self.e(alu);
+        self.e(st);
+        self.e("cbnz w3, 1b");
+        self.e("mov x0, x2");
+    }
+
+    fn atomic_cas(&mut self, ty: &Type) {
+        let (ld_exp, ld_cur, st_cur, st_exp, oreg) = match crate::ast::type_size(ty) {
+            8 => ("ldr x3, [x2]", "ldaxr x4, [x0]", "stlxr w5, x1, [x0]", "str x4, [x2]", "x4"),
+            4 => ("ldr w3, [x2]", "ldaxr w4, [x0]", "stlxr w5, w1, [x0]", "str w4, [x2]", "w4"),
+            2 => ("ldrh w3, [x2]", "ldaxrh w4, [x0]", "stlxrh w5, w1, [x0]", "strh w4, [x2]", "w4"),
+            1 => ("ldrb w3, [x2]", "ldaxrb w4, [x0]", "stlxrb w5, w1, [x0]", "strb w4, [x2]", "w4"),
+            n => panic!("atomic compare-exchange of {}-byte type is not supported", n),
+        };
+        let cur = oreg;
+        self.e("ldr x2, [sp]");
+        self.e(ld_exp);
+        self.e("1:");
+        self.e(ld_cur);
+        self.e(format!("cmp {}, x3", cur));
+        self.e("b.ne 2f");
+        self.e(st_cur);
+        self.e("cbnz w5, 1b");
+        self.e("mov x0, #1");
+        self.e("b 3f");
+        self.e("2:");
+        self.e(st_exp);
+        self.e("mov x0, #0");
+        self.e("3:");
+    }
+
     fn push(&mut self) {
         self.e("str x0, [sp, #-16]!");
     }
@@ -586,6 +687,23 @@ impl Backend for Aarch64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if let Type::Complex(el) = ret {
+            match el.as_ref() {
+                Type::F64 => {
+                    self.e("sub sp, sp, #16");
+                    self.e("str d0, [sp]");
+                    self.e("str d1, [sp, #8]");
+                }
+                Type::F32 => {
+                    self.e("sub sp, sp, #16");
+                    self.e("str s0, [sp]");
+                    self.e("str s1, [sp, #4]");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            }
+            self.e("mov x0, sp");
+            return;
+        }
         if is_sse(ret) {
             self.e("fmov x0, d0");
         } else if matches!(ret, Type::F32) {
@@ -595,7 +713,19 @@ impl Backend for Aarch64 {
     }
 
     fn ret(&mut self, ret: &Type) {
-        if is_sse(ret) {
+        if let Type::Complex(el) = ret {
+            match el.as_ref() {
+                Type::F64 => {
+                    self.e("ldr d1, [x0, #8]");
+                    self.e("ldr d0, [x0]");
+                }
+                Type::F32 => {
+                    self.e("ldr s1, [x0, #4]");
+                    self.e("ldr s0, [x0]");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            }
+        } else if is_sse(ret) {
             self.e("fmov d0, x0");
         } else if matches!(ret, Type::F32) {
             self.e("fmov d0, x0");

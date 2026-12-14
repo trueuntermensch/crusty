@@ -21,7 +21,10 @@ for src in tests/cases/*.c tests/cases/*.cpp; do
     exp="tests/cases/$name.expected"
     exe="$OUT/$name"
     log="$OUT/$name.compile.log"
-    if ! "$CRUSTY" "$src" -o "$exe" >"$log" 2>&1; then
+    # Convention: *_lm.c links libm, *_pthread.c links pthread.
+    extra=""
+    case "$src" in *_lm.c) extra="-lm" ;; *_pthread.c) extra="-pthread" ;; esac
+    if ! "$CRUSTY" "$src" -o "$exe" $extra >"$log" 2>&1; then
         fail=$((fail+1)); printf '  %s %s\n' "$(red FAIL)" "$name (compile)"; sed -n '1,3p' "$log" | sed 's/^/      /'
         continue
     fi
@@ -55,7 +58,9 @@ for src in tests/cases/*.c tests/cases/*.cpp; do
         t14_decls) cc="gcc -std=gnu89 -w" ;;
         *) case "$src" in *.cpp) cc="g++ -std=c++17" ;; *) cc="gcc -std=c11 -w" ;; esac ;;
     esac
-    if ! $cc "$src" -o "$ref" >/dev/null 2>&1; then
+    extra=""
+    case "$src" in *_lm.c) extra="-lm" ;; *_pthread.c) extra="-pthread" ;; esac
+    if ! $cc "$src" -o "$ref" $extra >/dev/null 2>&1; then
         echo "  $(yellow REF-FAIL) $name"; refbad=$((refbad+1)); continue
     fi
     timeout 10 "$ref" >"$OUT/$name.refout" 2>&1
@@ -137,11 +142,51 @@ else rc=255; fi
 if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) clang+lld (exit 16)"; else fs_bad=$((fs_bad+1)); echo "  $(red FAIL) clang+lld (exit $rc)"; fi
 
 echo
+echo
+echo "== std modes (-std selection) =="
+std_bad=0
+ver_of() { # $1 = mode flag (may be empty)
+    if "$CRUSTY" $1 tests/stdver.c -o "$OUT/stdver_bin" >"$OUT/stdver.log" 2>&1; then
+        timeout 5 "$OUT/stdver_bin" 2>/dev/null
+    else
+        echo "COMPILE_FAIL"
+    fi
+}
+expect_ver() { # $1 = mode flag, $2 = expected __STDC_VERSION__
+    got=$(ver_of "$1")
+    if [ "$got" = "$2" ]; then printf '  %s %s -> %s\n' "$(green PASS)" "${1:-default}" "$2";
+    else std_bad=$((std_bad+1)); printf '  %s %s want %s got %s\n' "$(red FAIL)" "${1:-default}" "$2" "$got"; fi
+}
+expect_ver "" 202311
+expect_ver "-std=c99" 199901
+expect_ver "-std=c11" 201112
+expect_ver "-std=c17" 201710
+expect_ver "-std=c23" 202311
+expect_ver "-std=gnu11" 201112
+if "$CRUSTY" -std=c99 tests/std_typeof.c -o "$OUT/std_typeof_bin" >/dev/null 2>&1; then
+    std_bad=$((std_bad+1)); printf '  %s typeof accepted under -std=c99 (must reject)\n' "$(red FAIL)"
+else
+    printf '  %s typeof rejected under -std=c99\n' "$(green PASS)"
+fi
+for mode in "-std=c23" "-std=gnu11" ""; do
+    if "$CRUSTY" $mode tests/std_typeof.c -o "$OUT/std_typeof_bin" >/dev/null 2>&1 && timeout 5 "$OUT/std_typeof_bin"; then
+        printf '  %s typeof accepted under %s\n' "$(green PASS)" "${mode:-default}"
+    else
+        std_bad=$((std_bad+1)); printf '  %s typeof rejected under %s (must accept)\n' "$(red FAIL)" "${mode:-default}"
+    fi
+done
+if "$CRUSTY" -std=banana tests/stdver.c -o "$OUT/stdver_bin" >/dev/null 2>&1; then
+    std_bad=$((std_bad+1)); printf '  %s -std=banana accepted (must reject)\n' "$(red FAIL)"
+else
+    printf '  %s -std=banana rejected\n' "$(green PASS)"
+fi
+
 echo "== summary =="
 printf '  regression: %s passed, %s failed\n' "$(green $pass)" "$(red $fail)"
 printf '  negative:   %s rejected, %s wrongly accepted\n' "$(green $negok)" "$(red $negfail)"
 printf '  deps:       %s ok, %s failed\n' "$(green $dep_ok)" "$(red $dep_bad)"
 printf '  shared:     %s ok, %s failed\n' "$(green $sh_ok)" "$(red $sh_bad)"
+printf '  std modes:  %s\n' "$([ $std_bad -eq 0 ] && echo ok || echo FAIL)"
 printf '  assembly:   %s ok, %s failed\n' "$(green $asm_ok)" "$(red $asm_bad)"
 printf '  freestanding: %s ok, %s failed\n' "$(green $fs_ok)" "$(red $fs_bad)"
 
@@ -159,4 +204,4 @@ if [ "${1:-}" = "--bench" ]; then
     done
 fi
 
-[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $sh_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && exit 0 || exit 1
+[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $sh_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && [ $std_bad -eq 0 ] && exit 0 || exit 1

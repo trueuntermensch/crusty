@@ -5,6 +5,8 @@ pub enum Tok {
     Int(i64),
     UInt(u64),
     Float(f64),
+    /// Imaginary literal (`2.0i`, GNU/C11 Annex G spelling).
+    Imag(f64),
     Str(String),
     Char(i64),
     Punct(String),
@@ -110,6 +112,21 @@ fn unescape(s: &str) -> String {
                     }
                     if let Some(c) = char::from_u32(v) { out.push(c); }
                 }
+                // Universal character names: \uXXXX / \UXXXXXXXX (UTF-8 out).
+                b'u' | b'U' => {
+                    let ndig = if e == b'u' { 4 } else { 8 };
+                    let mut v: u32 = 0;
+                    let mut ok = true;
+                    for _ in 0..ndig {
+                        if i < b.len() && b[i].is_ascii_hexdigit() {
+                            v = v * 16 + (b[i] as char).to_digit(16).unwrap();
+                            i += 1;
+                        } else { ok = false; break; }
+                    }
+                    if ok {
+                        if let Some(c) = char::from_u32(v) { out.push(c); }
+                    }
+                }
                 _ if b'0' <= e && e <= b'7' => {
                     i -= 1;
                     let mut v: u32 = 0;
@@ -138,7 +155,14 @@ impl Lexer {
 
     /// Like `lex`, but also returns the source span of every token
     /// (parallel vectors, same length).
-    pub fn lex_with_spans(src: &str) -> Result<(Vec<Tok>, Vec<Span>), String> {
+    pub fn lex_with_spans(src_in: &str) -> Result<(Vec<Tok>, Vec<Span>), String> {
+        // Trigraphs are translation phase 1 (the preprocessor normally
+        // already replaced them; do it here too for direct lexer users).
+        let owned;
+        let src: &str = if src_in.contains("??") {
+            owned = crate::cpp::replace_trigraphs(src_in);
+            &owned
+        } else { src_in };
         let b = src.as_bytes();
         let n = b.len();
         let mut i = 0usize;
@@ -201,20 +225,51 @@ impl Lexer {
                     i += 1;
                 }
                 starts.push(start);
-                out.push(Tok::Char(unescape(&s).chars().next().unwrap_or('\0') as i64));
+                // Narrow char literal value: UTF-8 bytes packed big-endian
+                // (gcc/clang semantics for multi-char and UCN literals,
+                // e.g. '\u00e9' == 0xC3A9; single ASCII char unchanged).
+                let text = unescape(&s);
+                let mut v: i64 = 0;
+                for &bb in text.as_bytes().iter().take(4) { v = (v << 8) | bb as i64; }
+                out.push(Tok::Char(v));
                 continue;
             }
-            if is_ident_start(c) {
+            if is_ident_start(c) || c >= 0x80 || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U')) {
                 let start = i;
-                while i < n && is_ident_char(b[i]) { i += 1; }
+                let mut word = String::new();
+                while i < n {
+                    if b[i] == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U') {
+                        let ndig = if b[i + 1] == b'u' { 4 } else { 8 };
+                        let mut v: u32 = 0;
+                        let mut ok = true;
+                        for k in 0..ndig {
+                            let pos = i + 2 + k;
+                            if pos < n && b[pos].is_ascii_hexdigit() {
+                                v = v * 16 + (b[pos] as char).to_digit(16).unwrap();
+                            } else { ok = false; break; }
+                        }
+                        if ok {
+                            if let Some(ch) = char::from_u32(v) { word.push(ch); }
+                            i += 2 + ndig;
+                            continue;
+                        }
+                        break;
+                    }
+                    if is_ident_char(b[i]) { word.push(b[i] as char); i += 1; continue; }
+                    if b[i] >= 0x80 {
+                        if let Some(ch) = src[i..].chars().next() { word.push(ch); i += ch.len_utf8(); continue; }
+                    }
+                    break;
+                }
                 starts.push(start);
-                out.push(Tok::Ident(src[start..i].to_string()));
+                out.push(Tok::Ident(word));
                 continue;
             }
             if c.is_ascii_digit()
                 || (c == b'.' && i + 1 < n && b[i + 1].is_ascii_digit())
             {
                 let start = i;
+                let mut imag = false;
                 if c == b'0' && i + 1 < n && (b[i + 1] == b'x' || b[i + 1] == b'X') {
                     i += 2;
                     while i < n && b[i].is_ascii_hexdigit() { i += 1; }
@@ -235,16 +290,27 @@ impl Lexer {
                     } else {
                         while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
                     }
+                    // Imaginary suffix (`2.0i`, `1.0fi`, `1.0iF`): handled below.
+                    if i < n && matches!(b[i], b'i' | b'I' | b'j' | b'J') {
+                        imag = true; i += 1;
+                        if i < n && matches!(b[i], b'f' | b'F') { i += 1; }
+                    }
                 }
                 let text = &src[start..i];
-                let has_dot = text.contains('.');
-                let has_exp = text.contains('e') || text.contains('E');
-                starts.push(start);
-                if has_dot || has_exp {
-                    let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse()
-                        .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
-                    out.push(Tok::Float(v));
-                } else {
+                    let has_dot = text.contains('.');
+                    let has_exp = text.contains('e') || text.contains('E');
+                    starts.push(start);
+                    if has_dot || has_exp || imag {
+                        if imag {
+                        let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F' | 'i' | 'I' | 'j' | 'J')).parse()
+                            .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
+                        out.push(Tok::Imag(v));
+                        } else {
+                        let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse()
+                            .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
+                        out.push(Tok::Float(v));
+                        }
+                    } else {
                     out.push(parse_int(text).map_err(|e| { let (l, c2) = line_col(src, start); format!("{} (line {}, column {})", e, l, c2) })?);
                 }
                 continue;
@@ -256,14 +322,25 @@ impl Lexer {
             }
             // punctuators (longest match first)
             let two: &[&str] = &[
-                "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+                "%:%:", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
                 "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "...",
+                "<:", ":>", "<%", "%>", "%:",
             ];
             let mut matched = false;
             for p in two {
                 if src[i..].starts_with(p) {
                     starts.push(i);
-                    out.push(Tok::Punct(p.to_string()));
+                    // Digraphs are alternative punctuator spellings.
+                    let emit = match *p {
+                        "<:" => "[",
+                        ":>" => "]",
+                        "<%" => "{",
+                        "%>" => "}",
+                        "%:" => "#",
+                        "%:%:" => "##",
+                        other => other,
+                    };
+                    out.push(Tok::Punct(emit.to_string()));
                     i += p.len();
                     matched = true;
                     break;

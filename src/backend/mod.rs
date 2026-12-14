@@ -98,6 +98,19 @@ pub trait Backend {
     fn add_scaled(&mut self, scale: usize);
     fn load_ind(&mut self, ty: &Type);
     fn store_ind(&mut self, ty: &Type);
+    /// acc = current stack pointer.
+    fn stack_addr(&mut self);
+    // ---- scalar atomics (`__atomic_*` builtins) ----
+    // Entry contract: acc = address, second register = operand value
+    // (already popped by the caller). Exit: acc = result (old value for
+    // exchange/fetch, address for store, 0/1 for cas). `atomic_cas`
+    // additionally expects the expected-value address on top of the
+    // machine stack; it is not consumed by the backend.
+    fn atomic_load(&mut self, ty: &Type) { let _ = ty; panic!("atomic load not supported on this target") }
+    fn atomic_store(&mut self, ty: &Type) { let _ = ty; panic!("atomic store not supported on this target") }
+    fn atomic_exchange(&mut self, ty: &Type) { let _ = ty; panic!("atomic exchange not supported on this target") }
+    fn atomic_fetch_op(&mut self, op: crate::ast::BinOp, ty: &Type) { let _ = (op, ty); panic!("atomic fetch-op not supported on this target") }
+    fn atomic_cas(&mut self, ty: &Type) { let _ = ty; panic!("atomic compare-exchange not supported on this target") }
 
     /// Number of callee-saved registers available for locals (0 = none).
     fn nregs(&self) -> usize {

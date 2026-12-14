@@ -14,6 +14,8 @@ pub struct Parser {
     pub syms: Vec<Sym>,
     pub scopes: Vec<HashMap<String, SymId>>,
     pub struct_scopes: Vec<HashMap<String, Type>>,
+    /// C23 fixed-underlying-type enums: tag -> repr type.
+    pub enum_scopes: HashMap<String, Type>,
     pub funcs: Vec<FuncDef>,
     pub globals: Vec<GlobalVar>,
     pub frame_size: usize,
@@ -34,6 +36,8 @@ pub struct Parser {
     pub deps: Vec<(std::path::PathBuf, bool)>,
     /// Current recursive-descent nesting depth (expressions/statements).
     depth: usize,
+    /// Standard dialect from `-std` (drives feature gating).
+    pub std_mode: crate::cpp::StdMode,
     /// `_BitInt(N)` widths already warned about (speculative re-parses
     /// would otherwise repeat the warning).
     warned_bitint: std::collections::HashSet<usize>,
@@ -56,7 +60,7 @@ impl Parser {
     }
 
     pub fn new_with_includes(src: String, this_file: Option<std::path::PathBuf>, include_dirs: Vec<std::path::PathBuf>) -> Result<Parser, String> {
-        Self::new_with_options(src, this_file, include_dirs, vec![], vec![], crate::backend::Target::X86_64, vec![])
+        Self::new_with_options(src, this_file, include_dirs, vec![], vec![], crate::backend::Target::X86_64, vec![], crate::cpp::StdMode::default_permissive())
     }
 
     /// Like `new_with_includes`, but applies command-line `-D`/`-U` first.
@@ -70,8 +74,9 @@ impl Parser {
         undefs: Vec<String>,
         target: crate::backend::Target,
         forced_includes: Vec<std::path::PathBuf>,
+        std_mode: crate::cpp::StdMode,
     ) -> Result<Parser, String> {
-        let mut pp = crate::cpp::Cpp::with_target(include_dirs, target);
+        let mut pp = crate::cpp::Cpp::with_target_and_std(include_dirs, target, std_mode);
         pp.set_forced_includes(forced_includes);
         for (n, v) in &defines { pp.define(n, v); }
         for n in &undefs { pp.undef(n); }
@@ -87,6 +92,7 @@ impl Parser {
             syms: vec![],
             scopes: vec![HashMap::new()],
             struct_scopes: vec![HashMap::new()],
+            enum_scopes: HashMap::new(),
             funcs: vec![],
             globals: vec![],
             frame_size: 0,
@@ -100,8 +106,20 @@ impl Parser {
             pending_vla: None,
             deps,
             depth: 0,
+            std_mode,
             warned_bitint: std::collections::HashSet::new(),
         })
+    }
+
+    /// Gate a standard-spelled feature on the selected `-std` level.
+    /// GNU modes and the permissive default allow everything; the
+    /// `__`-prefixed GNU spellings are not gated (implementation namespace).
+    fn require_std(&self, min_rank: u8, feat: &str) -> Result<(), String> {
+        if self.std_mode.allows(min_rank) {
+            Ok(())
+        } else {
+            Err(format!("{} requires a newer C standard than -std={} provides", feat, self.std_mode.label()))
+        }
     }
 
     // ---------- token helpers ----------
@@ -398,12 +416,26 @@ impl Parser {
             Expr::VaCopy { dst, src, .. } => {
                 self.check_expr(dst)?; self.check_expr(src)
             }
+            Expr::StmtExpr { stmts, value } => {
+                for s in stmts { self.check_stmt(s)?; }
+                self.check_expr(value)
+            }
+            Expr::ComplexLit { re, im, .. } => { self.check_expr(re)?; self.check_expr(im) }
+            Expr::ComplexPart { e, .. } => self.check_expr(e),
+            Expr::AtomicOp { ptr, val, expected, .. } => {
+                self.check_expr(ptr)?;
+                if let Some(v) = val { self.check_expr(v)?; }
+                if let Some(x) = expected { self.check_expr(x)?; }
+                Ok(())
+            }
         }
     }
 
     fn parse_item(&mut self) -> Result<(), String> {
-        while self.skip_c23_attr() {}
+        while self.skip_c23_attr()? {}
+        while self.is_kw("__extension__") { self.advance(); }
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
+            if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
             self.parse_static_assert()?;
             return Ok(());
         }
@@ -414,6 +446,7 @@ impl Parser {
             let name = name.ok_or("typedef without name")?;
             let id = self.define(&name, ty, false);
             self.syms[id].is_typedef = true;
+            self.skip_gnu_attrs()?;
             self.expect_punct(";")?;
             return Ok(());
         }
@@ -463,6 +496,7 @@ impl Parser {
             } else if !is_extern {
                 self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl });
             }
+            self.skip_gnu_attrs()?;
             if self.is_punct(",") { self.advance(); continue; }
             break;
         }
@@ -494,10 +528,12 @@ impl Parser {
             };
             let sym = self.alloc_local(_n.as_deref().unwrap_or(""), ty);
             params.push(sym);
+            self.skip_gnu_attrs()?;
             if self.is_punct(",") { self.advance(); continue; }
             break;
         }
         self.expect_punct(")")?;
+        self.skip_gnu_attrs()?;
         let visible: Vec<SymId> = params
             .iter()
             .cloned()
@@ -549,11 +585,13 @@ impl Parser {
         self.last_static = false;
         self.pending_align = None;
         self.last_extern = false;
-        while self.skip_c23_attr() {}
+        while self.skip_c23_attr()? {}
         let mut ty: Option<Type> = None;
         let mut saw = false;
         let mut saw_storage = false;
         let mut is_unsigned = false;
+        let mut complex_pending = false;
+        let mut atomic_pending = false;
         loop {
             let s = match self.cur() {
                 Some(Tok::Ident(s)) => s.clone(),
@@ -574,6 +612,7 @@ impl Parser {
                 "int" => { if ty.is_none() { ty = Some(Type::I32); } saw = true; self.advance(); }
                 // `_BitInt(N)`: map to the smallest storage that holds N bits.
                 "_BitInt" => {
+                    self.require_std(5, "_BitInt")?;
                     self.advance();
                     self.expect_punct("(")?;
                     let e = self.parse_assign()?;
@@ -622,8 +661,41 @@ impl Parser {
                 }
                 "union" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(true)?); saw = true; }
                 "enum" => { if ty.is_some() { break; } ty = Some(self.parse_enum_spec()?); saw = true; }
+                // GNU `__auto_type`: deduce from the declarator's
+                // initializer by lookahead (used by glibc <stdatomic.h>).
+                "__auto_type" => {
+                    self.advance();
+                    let base_pos = self.pos;
+                    let mut found_eq = None;
+                    let mut depth = 0i32;
+                    let mut j = self.pos;
+                    while j < self.toks.len() {
+                        match &self.toks[j] {
+                            Tok::Punct(p) if p == "(" || p == "[" => depth += 1,
+                            Tok::Punct(p) if p == ")" || p == "]" => depth -= 1,
+                            Tok::Punct(p) if p == "=" && depth == 0 => { found_eq = Some(j); break; }
+                            Tok::Punct(p) if (p == ";" || p == ",") && depth == 0 => break,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    let deduced = match found_eq {
+                        Some(eq) => {
+                            self.pos = eq + 1;
+                            match self.parse_assign() {
+                                Ok(e) => self.expr_type(&e),
+                                Err(_) => Type::I32,
+                            }
+                        }
+                        None => Type::I32,
+                    };
+                    self.pos = base_pos;
+                    ty = Some(deduced);
+                    saw = true;
+                }
                 // C23 `typeof` / `typeof_unqual`.
                 "typeof" | "typeof_unqual" | "__typeof__" | "__typeof" => {
+                    if s == "typeof" || s == "typeof_unqual" { self.require_std(5, "typeof/typeof_unqual")?; }
                     self.advance();
                     self.expect_punct("(")?;
                     let save = self.pos;
@@ -631,28 +703,69 @@ impl Parser {
                         inner
                     } else {
                         self.pos = save;
-                        let e = self.parse_assign()?;
+                        // Full expression (commas allowed, e.g.
+                        // `__typeof__((void)0, *p)` in system headers).
+                        let e = self.parse_expr()?;
                         self.expr_type(&e)
                     };
                     self.expect_punct(")")?;
                     ty = Some(t); saw = true;
                 }
+                // `_Complex` / `__complex__` qualifier (before or after the
+                // floating type: `_Complex double`, `double _Complex`).
+                "_Complex" | "__complex__" | "complex" => {
+                    self.advance();
+                    match ty.clone() {
+                        Some(t) if matches!(t, Type::F32 | Type::F64 | Type::F80) => {
+                            ty = Some(Type::Complex(Rc::new(t)));
+                        }
+                        _ => { complex_pending = true; }
+                    }
+                    saw = true;
+                }
                 // `_Bool` (C99) / `bool` (C23); stored as 1-byte int.
                 // (No 0/1 normalization on assignment yet.)
-                "_Bool" | "bool" => { ty = Some(Type::Bool); saw = true; self.advance(); }
+                "_Bool" | "bool" => {
+                    // `bool` is a keyword only from C23 (typedef lookup
+                    // above wins in older modes, e.g. via <stdbool.h>).
+                    if s == "bool" { self.require_std(5, "bool")?; }
+                    ty = Some(Type::Bool); saw = true; self.advance();
+                }
                 // `__int128` is approximated by the widest scalar we support.
                 "__int128" | "__int128_t" => { ty = Some(Type::I64); saw = true; self.advance(); }
                 "__uint128_t" | "__unsigned_int128" => { ty = Some(Type::U64); saw = true; self.advance(); }
-                "__float128" => { ty = Some(Type::F64); saw = true; self.advance(); }
+                "__float128" | "_Float128" | "_Float64" | "_Float64x" => { ty = Some(Type::F64); saw = true; self.advance(); }
+                "_Float32" | "_Float32x" | "_Float16" => { ty = Some(Type::F32); saw = true; self.advance(); }
                 "static" => { self.last_static = true; saw_storage = true; self.advance(); }
                 "extern" => { self.last_extern = true; saw_storage = true; self.advance(); }
                 "auto" => { saw_storage = true; self.advance(); }
+                // C11 `_Atomic`: functional `_Atomic(T)` or pending qualifier.
+                "_Atomic" => {
+                    self.require_std(3, "_Atomic")?;
+                    self.advance();
+                    if self.is_punct("(") {
+                        self.advance();
+                        let inner = self.parse_type_name()?;
+                        self.expect_punct(")")?;
+                        ty = Some(Type::Atomic(Rc::new(inner)));
+                    } else {
+                        atomic_pending = true;
+                    }
+                    saw = true;
+                }
                 // C11/C23 keywords accepted and ignored (no semantics).
                 "register" => { saw_storage = true; self.advance(); }
                 "const" | "volatile" | "inline" | "restrict"
                 | "__const" | "__const__"
                 | "_Noreturn" | "noreturn" | "_Thread_local" | "thread_local"
-                | "_Atomic" | "constexpr" => { self.advance(); }
+                | "constexpr" => {
+                    match s.as_str() {
+                        "_Noreturn" => self.require_std(3, "_Noreturn")?,
+                        "_Thread_local" => self.require_std(3, "_Thread_local")?,
+                        _ => {}
+                    }
+                    self.advance();
+                }
                 "__builtin_va_list" => { ty = Some(Type::Ptr(Rc::new(Type::Void))); saw = true; self.advance(); }
                 // C23 `[[...]]` attributes: parsed and ignored.
                 "__attribute__" => { self.advance(); self.skip_parens()?; }
@@ -668,6 +781,7 @@ impl Parser {
                 | "__BEGIN_NAMESPACE_C99" | "__END_NAMESPACE_C99" => { self.advance(); }
                 // C11 `_Alignas` / C23 `alignas`.
                 "_Alignas" | "alignas" => {
+                    if s == "_Alignas" { self.require_std(3, "_Alignas")?; }
                     self.advance();
                     self.expect_punct("(")?;
                     let save = self.pos;
@@ -697,6 +811,18 @@ impl Parser {
         }
             return Err(format!("no type specifier (found {:?})", self.cur()));
         }
+        if complex_pending {
+            ty = Some(match ty {
+                Some(t) if matches!(t, Type::F32 | Type::F64 | Type::F80) => Type::Complex(Rc::new(t)),
+                _ => Type::Complex(Rc::new(Type::F64)),
+            });
+        }
+        if atomic_pending {
+            ty = Some(match ty {
+                Some(t) => Type::Atomic(Rc::new(t)),
+                None => Type::Atomic(Rc::new(Type::I32)),
+            });
+        }
         if is_unsigned {
             ty = Some(match ty {
                 Some(Type::I8) => Type::U8,
@@ -715,9 +841,13 @@ impl Parser {
         let saved_align = self.pending_align;
         let _kw = if is_union { "union" } else { "struct" };
         self.expect_ident()?; // the keyword
+        // GNU attributes may sit between keyword, tag and body:
+        // `struct __attribute__((packed)) S { ... }`.
+        self.skip_gnu_attrs()?;
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
             Some(self.expect_ident()?)
         } else { None };
+        self.skip_gnu_attrs()?;
         let mut fields: Option<Vec<StructField>> = None;
         if self.is_punct("{") {
             self.expect_punct("{")?;
@@ -787,9 +917,19 @@ impl Parser {
     fn parse_enum_spec(&mut self) -> Result<Type, String> {
         let saved_extern = self.last_extern;
         self.expect_ident()?; // "enum"
-        let _name = if matches!(self.cur(), Some(Tok::Ident(_))) && !self.is_punct("{") {
+        let tag = if matches!(self.cur(), Some(Tok::Ident(_))) && !self.is_punct("{") && !self.is_punct(":") {
             Some(self.expect_ident()?)
         } else { None };
+        // C23 fixed underlying type: `enum E : unsigned char { ... }`.
+        let mut fixed: Option<Type> = None;
+        if self.is_punct(":") {
+            self.advance();
+            self.require_std(5, "fixed underlying type of enum")?;
+            fixed = Some(self.parse_type_spec()?);
+        }
+        let repr = fixed.clone().unwrap_or_else(|| {
+            tag.as_ref().and_then(|t| self.enum_scopes.get(t)).cloned().unwrap_or(Type::I32)
+        });
         if self.is_punct("{") {
             self.expect_punct("{")?;
             let mut val: i64 = 0;
@@ -801,16 +941,17 @@ impl Parser {
                     let e = self.parse_assign()?;
                     if let Some(v) = self.const_eval(&e) { val = v; }
                 }
-                let id2 = self.define(&id, Type::I32, false);
+                let id2 = self.define(&id, repr.clone(), false);
                 self.syms[id2].const_value = Some(val);
                 val += 1;
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
             }
             self.expect_punct("}")?;
+            if let Some(t) = &tag { self.enum_scopes.insert(t.clone(), repr.clone()); }
         }
         self.last_extern = saved_extern;
-        Ok(Type::I32)
+        Ok(repr)
     }
 
     /// Skip GNU declaration attributes/asm labels that may sit between the
@@ -1014,8 +1155,9 @@ impl Parser {
     }
 
     // C23 `[[...]]` attribute: skip it (no semantics). `[` `[` ... `]` `]`.
-    fn skip_c23_attr(&mut self) -> bool {
+    fn skip_c23_attr(&mut self) -> Result<bool, String> {
         if self.is_punct("[") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[") {
+            self.require_std(5, "[[...]] attributes")?;
             self.advance();
             self.advance();
             let mut depth = 1;
@@ -1029,8 +1171,8 @@ impl Parser {
                 }
                 self.advance();
             }
-            true
-        } else { false }
+            Ok(true)
+        } else { Ok(false) }
     }
 
     /// C integer constant-expression evaluator. `None` if not constant.
@@ -1135,8 +1277,10 @@ impl Parser {
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         if self.is_punct("{") { return self.parse_block(); }
         if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
+        if self.is_kw("__extension__") { self.advance(); return self.parse_stmt(); }
         // C11 `_Static_assert` / C23 `static_assert` (verified).
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
+            if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
             self.parse_static_assert()?;
             return Ok(Stmt::Empty);
         }
@@ -1442,6 +1586,53 @@ impl Parser {
         if let Some(op) = ops.iter().find(|op| self.is_punct(op)) {
             self.advance();
             let r = self.parse_assign()?;
+            // Complex compound assignment: rewrite `z += w` as
+            // `z = z + w` through the complex binop desugaring.
+            if *op != "=" && matches!(self.expr_type(&l), Type::Complex(_)) {
+                let bop = match *op {
+                    "+=" => BinOp::Add,
+                    "-=" => BinOp::Sub,
+                    "*=" => BinOp::Mul,
+                    "/=" => BinOp::Div,
+                    _ => return Err(format!("operator {} is not defined for _Complex operands", op)),
+                };
+                let lt = self.expr_type(&l);
+                let rt = self.expr_type(&r);
+                let v = self.cx_desugar_binop(bop, l.clone(), r, &lt, &rt)?;
+                return Ok(Expr::Assign(AssignOp::Set, Box::new(l), Box::new(v)));
+            }
+            // Atomic compound assignment via an atomic fetch-op:
+            // the fetch itself performs the update atomically.
+            if *op != "=" {
+                if let Type::Atomic(inner) = self.expr_type(&l) {
+                    let (kind, bop) = match *op {
+                        "+=" => (AtomicKind::FetchAdd, BinOp::Add),
+                        "-=" => (AtomicKind::FetchSub, BinOp::Sub),
+                        "&=" => (AtomicKind::FetchAnd, BinOp::BitAnd),
+                        "|=" => (AtomicKind::FetchOr, BinOp::BitOr),
+                        "^=" => (AtomicKind::FetchXor, BinOp::BitXor),
+                        _ => (AtomicKind::Load, BinOp::Add),
+                    };
+                    if !matches!(kind, AtomicKind::Load) {
+                        let tr = self.alloc_local("", self.expr_type(&r));
+                        let told = self.alloc_local("", inner.as_ref().clone());
+                        let stmts = vec![
+                            Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tr)), Box::new(r))),
+                            Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(told)),
+                                Box::new(Expr::AtomicOp {
+                                    kind,
+                                    ptr: Box::new(Expr::UnaryOp(UnOp::Addr, Box::new(l.clone()))),
+                                    val: Some(Box::new(Expr::Ident(tr))),
+                                    expected: None,
+                                }))),
+                        ];
+                        return Ok(Expr::StmtExpr {
+                            stmts,
+                            value: Box::new(Expr::BinOp(bop, Box::new(Expr::Ident(told)), Box::new(Expr::Ident(tr)))),
+                        });
+                    }
+                }
+            }
             let aop = match *op {
                 "=" => AssignOp::Set,
                 "+=" => AssignOp::Add,
@@ -1505,6 +1696,107 @@ impl Parser {
         })
     }
 
+    /// Materialize a complex operand into a fresh temp variable;
+    /// returns the temp sym and the assignment statement.
+    fn cx_materialize(&mut self, e: Expr, elem: &Type) -> (SymId, Stmt) {
+        let t = self.alloc_local("", Type::Complex(Rc::new(elem.clone())));
+        let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(e)));
+        (t, stmt)
+    }
+
+    fn cx_part_ident(sym: SymId, imag: bool) -> Expr {
+        Expr::ComplexPart { imag, e: Box::new(Expr::Ident(sym)) }
+    }
+
+    /// `__real__ e` / `__imag__ e`, materializing non-variable operands
+    /// once (their parts are then pure loads).
+    fn cx_part_expr(&mut self, imag: bool, e: Expr) -> Expr {
+        if matches!(e, Expr::Ident(_)) {
+            return Expr::ComplexPart { imag, e: Box::new(e) };
+        }
+        let elem = match self.expr_type(&e) {
+            Type::Complex(el) => el.as_ref().clone(),
+            _ => Type::F64,
+        };
+        let (t, stmt) = self.cx_materialize(e, &elem);
+        Expr::StmtExpr {
+            stmts: vec![stmt],
+            value: Box::new(Self::cx_part_ident(t, imag)),
+        }
+    }
+
+    fn cx_desugar_neg(&mut self, e: Expr) -> Result<Expr, String> {
+        let elem = match self.expr_type(&e) {
+            Type::Complex(el) => el.as_ref().clone(),
+            _ => Type::F64,
+        };
+        if matches!(elem, Type::F80) {
+            return Err("arithmetic on _Complex long double is not supported".into());
+        }
+        let (t, stmt) = self.cx_materialize(e, &elem);
+        let neg = |imag: bool| Expr::UnaryOp(UnOp::Neg, Box::new(Self::cx_part_ident(t, imag)));
+        Ok(Expr::StmtExpr {
+            stmts: vec![stmt],
+            value: Box::new(Expr::ComplexLit {
+                ty: Type::Complex(Rc::new(elem)),
+                re: Box::new(neg(false)),
+                im: Box::new(neg(true)),
+            }),
+        })
+    }
+
+    /// Desugar complex binary arithmetic/equality into scalar ops on
+    /// __real__/__imag__ parts over materialized temps (GNU statement
+    /// expression form). `lt`/`rt` are the operand types.
+    fn cx_desugar_binop(&mut self, op: BinOp, l: Expr, r: Expr, lt: &Type, rt: &Type) -> Result<Expr, String> {
+        let elem = match (lt, rt) {
+            (Type::Complex(el), _) => el.as_ref().clone(),
+            (_, Type::Complex(el)) => el.as_ref().clone(),
+            _ => unreachable!(),
+        };
+        if matches!(elem, Type::F80) {
+            return Err("arithmetic on _Complex long double is not supported".into());
+        }
+        let (tl, sl) = self.cx_materialize(l, &elem);
+        let (tr, sr) = self.cx_materialize(r, &elem);
+        let mut stmts = vec![sl, sr];
+        let lr = Self::cx_part_ident(tl, false);
+        let li = Self::cx_part_ident(tl, true);
+        let rr = Self::cx_part_ident(tr, false);
+        let ri = Self::cx_part_ident(tr, true);
+        let bop = |o: BinOp, a: Expr, b: Expr| Expr::BinOp(o, Box::new(a), Box::new(b));
+        let value = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                let (re, im) = match op {
+                    BinOp::Add => (bop(BinOp::Add, lr.clone(), rr.clone()), bop(BinOp::Add, li.clone(), ri.clone())),
+                    BinOp::Sub => (bop(BinOp::Sub, lr.clone(), rr.clone()), bop(BinOp::Sub, li.clone(), ri.clone())),
+                    BinOp::Mul => (
+                        bop(BinOp::Sub, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())),
+                        bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), ri.clone()), bop(BinOp::Mul, li.clone(), rr.clone())),
+                    ),
+                    _ => {
+                        let denom = bop(BinOp::Add, bop(BinOp::Mul, rr.clone(), rr.clone()), bop(BinOp::Mul, ri.clone(), ri.clone()));
+                        (
+                            bop(BinOp::Div, bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())), denom.clone()),
+                            bop(BinOp::Div, bop(BinOp::Sub, bop(BinOp::Mul, li.clone(), rr.clone()), bop(BinOp::Mul, lr.clone(), ri.clone())), denom),
+                        )
+                    }
+                };
+                let tres = self.alloc_local("", Type::Complex(Rc::new(elem.clone())));
+                stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
+                    ty: Type::Complex(Rc::new(elem)),
+                    re: Box::new(re),
+                    im: Box::new(im),
+                }))));
+                Expr::Ident(tres)
+            }
+            BinOp::Eq => bop(BinOp::LogAnd, bop(BinOp::Eq, lr, rr), bop(BinOp::Eq, li, ri)),
+            BinOp::Ne => bop(BinOp::LogOr, bop(BinOp::Ne, lr, rr), bop(BinOp::Ne, li, ri)),
+            _ => return Err(format!("operator {:?} is not defined for _Complex operands", op)),
+        };
+        Ok(Expr::StmtExpr { stmts, value: Box::new(value) })
+    }
+
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
         loop {
@@ -1512,7 +1804,13 @@ impl Parser {
             if prec < min_prec { break; }
             self.advance();
             let rhs = self.parse_binary(prec + 1)?;
-            lhs = Expr::BinOp(op, Box::new(lhs), Box::new(rhs));
+            let lt = self.expr_type(&lhs);
+            let rt = self.expr_type(&rhs);
+            if matches!(lt, Type::Complex(_)) || matches!(rt, Type::Complex(_)) {
+                lhs = self.cx_desugar_binop(op, lhs, rhs, &lt, &rt)?;
+            } else {
+                lhs = Expr::BinOp(op, Box::new(lhs), Box::new(rhs));
+            }
         }
         Ok(lhs)
     }
@@ -1526,6 +1824,22 @@ impl Parser {
     }
 
     fn parse_unary_inner(&mut self) -> Result<Expr, String> {
+        // GNU `__extension__` prefix: accepted and ignored.
+        if self.is_kw("__extension__") {
+            self.advance();
+            return self.parse_unary();
+        }
+        // GNU statement expression `({ stmts; expr; })`.
+        if self.is_punct("(") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "{") {
+            self.advance();
+            let block = self.parse_block()?;
+            let mut stmts = match block { Stmt::Block(v) => v, _ => vec![] };
+            self.expect_punct(")")?;
+            let value = if matches!(stmts.last(), Some(Stmt::Expr(_))) {
+                match stmts.pop().unwrap() { Stmt::Expr(e) => e, _ => unreachable!() }
+            } else { Expr::Int(0) };
+            return self.parse_postfix_from(Expr::StmtExpr { stmts, value: Box::new(value) });
+        }
         if self.is_punct("(") {
             let save = self.pos;
             self.advance();
@@ -1559,6 +1873,13 @@ impl Parser {
             let e = self.parse_unary()?;
             return Ok(Expr::IncDec { inc: false, pre: true, e: Box::new(e) });
         }
+        // GNU `__real__` / `__imag__` operators.
+        if self.is_kw("__real__") || self.is_kw("__imag__") {
+            let imag = self.is_kw("__imag__");
+            self.advance();
+            let e = self.parse_unary()?;
+            return Ok(self.cx_part_expr(imag, e));
+        }
         let op = match self.cur() {
             Some(Tok::Punct(p)) => match p.as_str() {
                 "-" => Some(UnOp::Neg),
@@ -1574,6 +1895,9 @@ impl Parser {
         if let Some(op) = op {
             self.advance();
             let e = self.parse_unary()?;
+            if op == UnOp::Neg && matches!(self.expr_type(&e), Type::Complex(_)) {
+                return self.cx_desugar_neg(e);
+            }
             return Ok(Expr::UnaryOp(op, Box::new(e)));
         }
         if self.is_kw("sizeof") {
@@ -1594,6 +1918,7 @@ impl Parser {
         }
         // C11 `_Alignof` / C23 `alignof`.
         if self.is_kw("_Alignof") || self.is_kw("alignof") {
+            if self.is_kw("alignof") { self.require_std(5, "alignof")?; } else { self.require_std(3, "_Alignof")?; }
             self.advance();
             self.expect_punct("(")?;
             let save = self.pos;
@@ -1610,6 +1935,7 @@ impl Parser {
         }
         // C11 `_Generic` (simple exact-type match; controlling expr not evaluated).
         if self.is_kw("_Generic") {
+            self.require_std(3, "_Generic")?;
             self.advance();
             self.expect_punct("(")?;
             let controlling = self.parse_assign()?;
@@ -1690,6 +2016,15 @@ impl Parser {
                         }
                     }
                 }
+                // Materialize complex arguments into temp variables so
+                // the caller can load their halves from a stable slot
+                // (no stack temps interleaved with outgoing arg slots).
+                for arg in args.iter_mut() {
+                    if let Type::Complex(el) = self.expr_type(arg) {
+                        let (t, stmt) = self.cx_materialize(std::mem::replace(arg, Expr::Int(0)), &el);
+                        *arg = Expr::StmtExpr { stmts: vec![stmt], value: Box::new(Expr::Ident(t)) };
+                    }
+                }
                 let ret = match &e {
                     Expr::Ident(sym) => match &self.syms[*sym].ty {
                         Type::Func { ret, .. } => Some(ret.as_ref().clone()),
@@ -1729,6 +2064,21 @@ impl Parser {
             }
         }
         Ok(e)
+    }
+
+    /// Parse `(expr, expr, ...)` call arguments (all must be expressions).
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+        self.expect_punct("(")?;
+        let mut args = vec![];
+        if !self.is_punct(")") {
+            loop {
+                args.push(self.parse_assign()?);
+                if !self.is_punct(",") { break; }
+                self.advance();
+            }
+        }
+        self.expect_punct(")")?;
+        Ok(args)
     }
 
     /// Handle the handful of `__builtin_*` calls that real code relies on.
@@ -1855,13 +2205,156 @@ impl Parser {
                 let state = self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(24)));
                 Ok(Some(Expr::VaCopy { dst: Box::new(dst), src: Box::new(src), state }))
             }
+            "__builtin_tgmath" => {
+                // `__builtin_tgmath(f, d, l, cf, c, cl, arg)`: dispatch to
+                // the function matching arg's (complex) floating type.
+                self.advance();
+                let args = self.parse_call_args()?;
+                // Two GCC forms: (f, d, l, cf, c, cl, arg) and the
+                // real-only (f, d, l, arg) used for creal/cimag.
+                let complex_form = match args.len() { 7 => true, 4 => false, _ => return Ok(None) };
+                let mut it = args.into_iter();
+                let nfunc = if complex_form { 6 } else { 3 };
+                let names: Vec<Expr> = (0..nfunc).map(|_| it.next().unwrap()).collect();
+                let arg = it.next().unwrap();
+                let idx = match self.expr_type(&arg) {
+                    Type::Complex(el) => match el.as_ref() {
+                        Type::F32 => if complex_form { 3 } else { 0 },
+                        Type::F80 => if complex_form { 5 } else { 2 },
+                        _ => if complex_form { 4 } else { 1 },
+                    },
+                    Type::F32 => 0,
+                    Type::F80 => 2,
+                    _ => 1,
+                };
+                let callee = names.into_iter().nth(idx).unwrap();
+                let arg = if let Type::Complex(el) = self.expr_type(&arg) {
+                    let (t, stmt) = self.cx_materialize(arg, &el);
+                    Expr::StmtExpr { stmts: vec![stmt], value: Box::new(Expr::Ident(t)) }
+                } else { arg };
+                Ok(Some(Expr::Call { callee: Box::new(callee), args: vec![arg], ret_buf: None }))
+            }
+            "__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let arg = match it.next() { Some(a) => a, None => return Ok(None) };
+                let (nbytes, work_ty, result_ty): (usize, Type, Type) = match name {
+                    "__builtin_bswap16" => (2, Type::U32, Type::U16),
+                    "__builtin_bswap32" => (4, Type::U32, Type::U32),
+                    _ => (8, Type::U64, Type::U64),
+                };
+                let t = self.alloc_local("", work_ty.clone());
+                let cast_id = || Expr::Cast(work_ty.clone(), Box::new(Expr::Ident(t)));
+                let mut acc: Option<Expr> = None;
+                for i in 0..nbytes {
+                    let src_shift = (i * 8) as i64;
+                    let dst_shift = ((nbytes - 1 - i) * 8) as i64;
+                    let byte = Expr::BinOp(BinOp::BitAnd,
+                        Box::new(Expr::BinOp(BinOp::Shr, Box::new(cast_id()), Box::new(Expr::Int(src_shift)))),
+                        Box::new(Expr::Int(0xff)));
+                    let term = if dst_shift > 0 {
+                        Expr::BinOp(BinOp::Shl, Box::new(byte), Box::new(Expr::Int(dst_shift)))
+                    } else { byte };
+                    acc = Some(match acc {
+                        None => term,
+                        Some(a) => Expr::BinOp(BinOp::BitOr, Box::new(a), Box::new(term)),
+                    });
+                }
+                let value = match acc {
+                    Some(v) if result_ty != work_ty => Expr::Cast(result_ty, Box::new(v)),
+                    Some(v) => v,
+                    None => Expr::Int(0),
+                };
+                Ok(Some(Expr::StmtExpr {
+                    stmts: vec![Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(arg)))],
+                    value: Box::new(value),
+                }))
+            }
+            "__builtin_choose_expr" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let (c, x, y) = (it.next(), it.next(), it.next());
+                match (c, x, y) {
+                    (Some(c), Some(x), Some(y)) => {
+                        Ok(Some(match self.const_eval(&c) {
+                            Some(v) if v != 0 => x,
+                            Some(_) => y,
+                            None => Expr::Cond(Box::new(c), Box::new(x), Box::new(y)),
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            "__atomic_load_n" | "__atomic_load" | "__atomic_store_n" | "__atomic_store"
+            | "__atomic_exchange_n" | "__atomic_exchange"
+            | "__atomic_fetch_add" | "__atomic_fetch_add_n"
+            | "__atomic_fetch_sub" | "__atomic_fetch_sub_n"
+            | "__atomic_fetch_and" | "__atomic_fetch_and_n"
+            | "__atomic_fetch_or" | "__atomic_fetch_or_n"
+            | "__atomic_fetch_xor" | "__atomic_fetch_xor_n"
+            | "__atomic_compare_exchange_n" | "__atomic_compare_exchange" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let a0 = it.next();
+                let a1 = it.next();
+                let a2 = it.next();
+                let a3 = it.next();
+                let (a0, a1) = match (a0, a1) { (Some(x), Some(y)) => (x, y), _ => return Ok(None) };
+                let deref = |e: Expr| Expr::UnaryOp(UnOp::Deref, Box::new(e));
+                let aop = |kind: AtomicKind, ptr: Expr, val: Option<Expr>| {
+                    Expr::AtomicOp { kind, ptr: Box::new(ptr), val: val.map(Box::new), expected: None }
+                };
+                let out = match name {
+                    "__atomic_load_n" => aop(AtomicKind::Load, a0, None),
+                    "__atomic_load" => {
+                        let load = aop(AtomicKind::Load, a0, None);
+                        Expr::Assign(AssignOp::Set, Box::new(deref(a1)), Box::new(load))
+                    }
+                    "__atomic_store_n" => aop(AtomicKind::Store, a0, Some(a1)),
+                    "__atomic_store" => aop(AtomicKind::Store, a0, Some(deref(a1))),
+                    "__atomic_exchange_n" => aop(AtomicKind::Exchange, a0, Some(a1)),
+                    "__atomic_exchange" => {
+                        let a2 = match a2 { Some(x) => x, None => return Ok(None) };
+                        let elem = match self.expr_type(&a0) {
+                            Type::Ptr(el) => el.as_ref().clone(),
+                            _ => Type::I64,
+                        };
+                        let tmp = self.alloc_local("", elem);
+                        Expr::Comma(vec![
+                            Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tmp)), Box::new(aop(AtomicKind::Exchange, a0, Some(deref(a1))))),
+                            Expr::Assign(AssignOp::Set, Box::new(deref(a2)), Box::new(Expr::Ident(tmp))),
+                            Expr::Ident(tmp),
+                        ])
+                    }
+                    "__atomic_compare_exchange_n" => {
+                        let a2 = match a2 { Some(x) => x, None => return Ok(None) };
+                        Expr::AtomicOp { kind: AtomicKind::Cas, ptr: Box::new(a0), val: Some(Box::new(a2)), expected: Some(Box::new(a1)) }
+                    }
+                    "__atomic_compare_exchange" => {
+                        let a2 = match a2 { Some(x) => x, None => return Ok(None) };
+                        let _ = a3;
+                        Expr::AtomicOp { kind: AtomicKind::Cas, ptr: Box::new(a0), val: Some(Box::new(deref(a2))), expected: Some(Box::new(a1)) }
+                    }
+                    _ => {
+                        let kind = match name {
+                            "__atomic_fetch_add" | "__atomic_fetch_add_n" => AtomicKind::FetchAdd,
+                            "__atomic_fetch_sub" | "__atomic_fetch_sub_n" => AtomicKind::FetchSub,
+                            "__atomic_fetch_and" | "__atomic_fetch_and_n" => AtomicKind::FetchAnd,
+                            "__atomic_fetch_or" | "__atomic_fetch_or_n" => AtomicKind::FetchOr,
+                            _ => AtomicKind::FetchXor,
+                        };
+                        aop(kind, a0, Some(a1))
+                    }
+                };
+                Ok(Some(out))
+            }
             _ => Ok(None),
         }
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
         if let Some(Tok::Ident(name)) = self.cur().cloned() {
-            if name.starts_with("__builtin_") {
+            if name.starts_with("__builtin_") || name.starts_with("__atomic_") {
                 if let Some(e) = self.parse_builtin(&name)? {
                     return Ok(e);
                 }
@@ -1869,12 +2362,20 @@ impl Parser {
         }
         if self.is_kw("true") { self.advance(); return Ok(Expr::Int(1)); }
         if self.is_kw("false") { self.advance(); return Ok(Expr::Int(0)); }
-        if self.is_kw("nullptr") { self.advance(); return Ok(Expr::Int(0)); }
+        if self.is_kw("nullptr") { self.require_std(5, "nullptr")?; self.advance(); return Ok(Expr::Int(0)); }
         let t = self.cur().cloned();
         match t {
             Some(Tok::Int(v)) => { self.advance(); Ok(Expr::Int(v)) }
             Some(Tok::UInt(v)) => { self.advance(); Ok(Expr::UInt(v)) }
             Some(Tok::Float(v)) => { self.advance(); Ok(Expr::Float(v)) }
+            Some(Tok::Imag(v)) => {
+                self.advance();
+                Ok(Expr::ComplexLit {
+                    ty: Type::Complex(Rc::new(Type::F64)),
+                    re: Box::new(Expr::Float(0.0)),
+                    im: Box::new(Expr::Float(v)),
+                })
+            }
             Some(Tok::Char(v)) => { self.advance(); Ok(Expr::Char(v)) }
             Some(Tok::Str(s)) => { self.advance(); Ok(Expr::Str(s)) }
             Some(Tok::Ident(name)) => {
@@ -2000,6 +2501,25 @@ impl Parser {
             Expr::CompoundLit { sym, .. } => self.syms[*sym].ty.clone(),
             Expr::VaStart { .. } | Expr::VaEnd(_) | Expr::VaCopy { .. } => Type::Void,
             Expr::VaArg(_, ty) => ty.clone(),
+            Expr::StmtExpr { value, .. } => self.expr_type(value),
+            Expr::ComplexLit { ty, .. } => ty.clone(),
+            Expr::ComplexPart { e, .. } => match self.expr_type(e) {
+                Type::Complex(el) => el.as_ref().clone(),
+                _ => Type::F64,
+            },
+            Expr::AtomicOp { kind, ptr, .. } => {
+                let pointee = match self.expr_type(ptr) {
+                    Type::Ptr(el) => el.as_ref().clone(),
+                    _ => Type::I64,
+                };
+                match kind {
+                    AtomicKind::Load | AtomicKind::Exchange | AtomicKind::FetchAdd
+                    | AtomicKind::FetchSub | AtomicKind::FetchAnd | AtomicKind::FetchOr
+                    | AtomicKind::FetchXor => pointee,
+                    AtomicKind::Store => Type::Void,
+                    AtomicKind::Cas => Type::Bool,
+                }
+            }
         }
     }
 

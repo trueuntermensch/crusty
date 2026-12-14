@@ -58,7 +58,7 @@ fn plan(args: &[Arg]) -> Plan {
             i = j;
             continue;
         }
-        if is_sse(&args[i].ty) {
+        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32) {
             if sc < 8 {
                 p.sse[i] = Some(sc);
                 sc += 1;
@@ -87,6 +87,7 @@ pub struct X86_64 {
     nregs: usize,
     nfregs: usize,
     va_seq: u32,
+    seq: usize,
     reserved_stack: Vec<usize>,
 }
 
@@ -124,6 +125,7 @@ impl X86_64 {
             nregs: 0,
             nfregs: 0,
             va_seq: 0,
+            seq: 0,
             reserved_stack: Vec::new(),
         }
     }
@@ -523,11 +525,15 @@ impl Backend for X86_64 {
                 self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
             }
             if matches!(ty.ty, Type::F32) {
-                // Incoming value is double-typed internally; store a real
-                // 32-bit float into the parameter slot.
-                self.e("movq %rax, %xmm1");
-                self.e("cvtsd2ss %xmm1, %xmm1");
-                self.e(format!("movss %xmm1, -{}(%rbp)", slot));
+                // Incoming value is a packed float (SysV: low half of an
+                // %xmm register, moved to %rax above); widen to the
+                // internal double representation and store a real float.
+                // Scratch %xmm15: %xmm1 may still hold a later incoming
+                // float argument not yet spilled by this loop.
+                self.e("movq %rax, %xmm15");
+                self.e("cvtss2sd %xmm15, %xmm15");
+                self.e("cvtsd2ss %xmm15, %xmm15");
+                self.e(format!("movss %xmm15, -{}(%rbp)", slot));
             } else {
                 self.e(format!("movq %rax, -{}(%rbp)", slot));
             }
@@ -731,6 +737,114 @@ impl Backend for X86_64 {
             }
             _ => self.e("movq %rcx, (%rax)"),
         }
+    }
+
+    fn stack_addr(&mut self) {
+        self.e("leaq (%rsp), %rax");
+    }
+
+    fn atomic_load(&mut self, ty: &Type) {
+        match crate::ast::type_size(ty) {
+            8 => self.e("movq (%rax), %rax"),
+            4 => self.e("movl (%rax), %eax"),
+            2 => self.e("movzwl (%rax), %eax"),
+            1 => self.e("movzbl (%rax), %eax"),
+            n => panic!("atomic load of {}-byte type is not supported", n),
+        }
+    }
+
+    fn atomic_store(&mut self, ty: &Type) {
+        match crate::ast::type_size(ty) {
+            8 => self.e("movq %rcx, (%rax)"),
+            4 => self.e("movl %ecx, (%rax)"),
+            2 => self.e("movw %cx, (%rax)"),
+            1 => self.e("movb %cl, (%rax)"),
+            n => panic!("atomic store of {}-byte type is not supported", n),
+        }
+    }
+
+    fn atomic_exchange(&mut self, ty: &Type) {
+        match crate::ast::type_size(ty) {
+            8 => { self.e("xchgq %rcx, (%rax)"); self.e("movq %rcx, %rax"); }
+            4 => { self.e("xchgl %ecx, (%rax)"); self.e("movl %ecx, %eax"); }
+            2 => { self.e("xchgw %cx, (%rax)"); self.e("movzwl %cx, %eax"); }
+            1 => { self.e("xchgb %cl, (%rax)"); self.e("movzbl %cl, %eax"); }
+            n => panic!("atomic exchange of {}-byte type is not supported", n),
+        }
+    }
+
+    fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
+        let size = crate::ast::type_size(ty);
+        let (xadd_op, res_op): (&str, &str) = match size {
+            8 => ("lock xaddq %rcx, (%rax)", "movq %rcx, %rax"),
+            4 => ("lock xaddl %ecx, (%rax)", "movl %ecx, %eax"),
+            2 => ("lock xaddw %cx, (%rax)", "movzwl %cx, %eax"),
+            1 => ("lock xaddb %cl, (%rax)", "movzbl %cl, %eax"),
+            n => panic!("atomic fetch-op of {}-byte type is not supported", n),
+        };
+        match op {
+            BinOp::Add => { self.e(xadd_op); self.e(res_op); }
+            BinOp::Sub => {
+                match size {
+                    8 => self.e("negq %rcx"),
+                    4 => self.e("negl %ecx"),
+                    2 => self.e("negw %cx"),
+                    _ => self.e("negb %cl"),
+                }
+                self.e(xadd_op); self.e(res_op);
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                self.seq += 1;
+                let lab = format!(".Lat{}", self.seq);
+                let (load_old, op_reg, cmpx) = match size {
+                    8 => ("movq (%r8), %rax", "%rsi", "lock cmpxchgq %rsi, (%r8)"),
+                    4 => ("movl (%r8), %eax", "%esi", "lock cmpxchgl %esi, (%r8)"),
+                    2 => ("movzwl (%r8), %eax", "%si", "lock cmpxchgw %si, (%r8)"),
+                    _ => ("movzbl (%r8), %eax", "%sil", "lock cmpxchgb %sil, (%r8)"),
+                };
+                let alu = match op {
+                    BinOp::BitAnd => match size { 8 => "andq %rdx, %rsi", 4 => "andl %edx, %esi", 2 => "andw %dx, %si", _ => "andb %dl, %sil" },
+                    BinOp::BitOr => match size { 8 => "orq %rdx, %rsi", 4 => "orl %edx, %esi", 2 => "orw %dx, %si", _ => "orb %dl, %sil" },
+                    _ => match size { 8 => "xorq %rdx, %rsi", 4 => "xorl %edx, %esi", 2 => "xorw %dx, %si", _ => "xorb %dl, %sil" },
+                };
+                let _ = op_reg;
+                self.e("movq %rax, %r8");
+                self.e("movq %rcx, %rdx");
+                self.e(format!("{}:", lab));
+                self.e(load_old);
+                self.e("movq %rax, %rsi");
+                self.e(alu);
+                self.e(cmpx);
+                self.e(format!("jne {}", lab));
+            }
+            _ => panic!("atomic fetch-op {:?} is not supported", op),
+        }
+    }
+
+    fn atomic_cas(&mut self, ty: &Type) {
+        let size = crate::ast::type_size(ty);
+        let (load_exp, cmpx, store_act) = match size {
+            8 => ("movq (%rsi), %rax", "lock cmpxchgq %rdx, (%r8)", "movq %rax, (%rsi)"),
+            4 => ("movl (%rsi), %eax", "lock cmpxchgl %edx, (%r8)", "movl %eax, (%rsi)"),
+            2 => ("movzwl (%rsi), %eax", "lock cmpxchgw %dx, (%r8)", "movw %ax, (%rsi)"),
+            1 => ("movzbl (%rsi), %eax", "lock cmpxchgb %dl, (%r8)", "movb %al, (%rsi)"),
+            n => panic!("atomic compare-exchange of {}-byte type is not supported", n),
+        };
+        self.seq += 1;
+        let ok = format!(".Lcasok{}", self.seq);
+        let done = format!(".Lcasdone{}", self.seq);
+        self.e("movq %rax, %r8");
+        self.e("movq (%rsp), %rsi");
+        self.e("movq %rcx, %rdx");
+        self.e(load_exp);
+        self.e(cmpx);
+        self.e(format!("je {}", ok));
+        self.e(store_act);
+        self.e("xorl %eax, %eax");
+        self.e(format!("jmp {}", done));
+        self.e(format!("{}:", ok));
+        self.e("movl $1, %eax");
+        self.e(format!("{}:", done));
     }
 
     fn push(&mut self) {
@@ -1109,6 +1223,26 @@ impl Backend for X86_64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if let Type::Complex(el) = ret {
+            // Result pair in %xmm0/%xmm1 (or packed %xmm0 for float
+            // complex): materialize a stack temp, acc = its address.
+            match el.as_ref() {
+                Type::F64 => {
+                    self.e("movq %xmm1, %rax");
+                    self.e("pushq %rax");
+                    self.e("movq %xmm0, %rax");
+                    self.e("pushq %rax");
+                    self.e("leaq (%rsp), %rax");
+                }
+                Type::F32 => {
+                    self.e("movq %xmm0, %rax");
+                    self.e("pushq %rax");
+                    self.e("leaq (%rsp), %rax");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            }
+            return;
+        }
         if matches!(ret, Type::F80) {
             self.f80_after_call();
             return;
@@ -1123,7 +1257,20 @@ impl Backend for X86_64 {
     }
 
     fn ret(&mut self, ret: &Type) {
-        if is_sse(ret) {
+        if let Type::Complex(el) = ret {
+            // acc = address of the complex temp.
+            match el.as_ref() {
+                Type::F64 => {
+                    self.e("movq 8(%rax), %xmm1");
+                    self.e("movq (%rax), %xmm0");
+                }
+                Type::F32 => {
+                    self.e("movq (%rax), %rax");
+                    self.e("movq %rax, %xmm0");
+                }
+                _ => panic!("complex return of this element type is not supported"),
+            }
+        } else if is_sse(ret) {
             self.e("movq %rax, %xmm0");
         } else if matches!(ret, Type::F32) {
             self.e("movq %rax, %xmm0");
