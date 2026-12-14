@@ -22,7 +22,7 @@ struct Plan {
 
 fn width_of(ty: &Type) -> usize {
     match ty {
-        Type::I64 | Type::U64 | Type::F64 => 2,
+        Type::I64 | Type::U64 | Type::F64 | Type::F80 => 2,
         _ => 1,
     }
 }
@@ -46,7 +46,7 @@ fn plan(args: &[Arg], varargs: bool) -> Plan {
             st += 8;
             continue;
         }
-        if matches!(args[i].ty, Type::F64) && !varargs {
+        if matches!(args[i].ty, Type::F64 | Type::F80) && !varargs {
             if vfp < 8 {
                 p.loc[i] = Loc::Vfp(vfp);
                 vfp += 1;

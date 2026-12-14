@@ -305,7 +305,10 @@ impl<'a> CodeGen<'a> {
                     let v = self.float_const(val).unwrap_or(0.0);
                     Some((format!(".tfloat {}", v), 10))
                 } else {
-                    None
+                    // No x87 F80: the 16-byte slot holds the double bits in
+                    // its low half (the cursor pads the remaining 8 bytes).
+                    let bits = self.float_const(val).map(f64::to_bits).unwrap_or(0);
+                    Some((format!(".quad {}", bits), 8))
                 }
             }
             Type::I64 | Type::U64 => Some((format!(".quad {}", self.int_const(val)), 8)),
@@ -1744,7 +1747,8 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 self.eval_lvalue(e);
-                self.b.incdec(*inc, *pre, &ty);
+                let eff_ty = if matches!(ty, Type::F80) && !self.b.f80_supported() { Type::F64 } else { ty.clone() };
+                self.b.incdec(*inc, *pre, &eff_ty);
             }
             Expr::Assign(op, l, r) => self.eval_assign(*op, l, r),
             Expr::Cast(ty, e) => {
@@ -2041,6 +2045,11 @@ impl<'a> CodeGen<'a> {
                 if self.is_f80(&ty) {
                     self.eval_f80(e);
                     self.b.f80_neg();
+                    return;
+                }
+                if matches!(ty, Type::F80) && !self.b.f80_supported() {
+                    self.eval(e);
+                    self.b.neg(&Type::F64);
                     return;
                 }
                 self.eval(e);
@@ -2817,8 +2826,12 @@ impl<'a> CodeGen<'a> {
                     }
                     if is_double_ty(&ty) && !is_double_ty(&rty) {
                         self.b.cast(&rty, &Type::F64);
+                        // acc now holds F64 bits already; do not let
+                        // store_var convert from the original type again.
+                        self.store_var(*sym, &Type::F64);
+                    } else {
+                        self.store_var(*sym, &rty);
                     }
-                    self.store_var(*sym, &rty);
                     return;
                 }
                 if self.is_f80(&ty) {
@@ -2920,7 +2933,8 @@ impl<'a> CodeGen<'a> {
         self.push();
         self.eval_lvalue(l);
         self.pop_second();
-        self.b.assign_op(op, &ty);
+        let eff_ty = if !matches!(op, AssignOp::Set) && matches!(ty, Type::F80) && !self.b.f80_supported() { Type::F64 } else { ty.clone() };
+        self.b.assign_op(op, &eff_ty);
     }
 
     fn call_sig(&self, callee: &Expr) -> (Type, bool, Vec<Type>) {
