@@ -956,7 +956,7 @@ impl<'a> CodeGen<'a> {
                     self.b.f32_round();
                     return;
                 }
-                (Type::F80, Type::Bool) => {
+                (Type::F80, Type::Bool) | (Type::F64, Type::Bool) | (Type::F32, Type::Bool) => {
                     self.push();
                     self.b.imm(0.0f64.to_bits() as i64);
                     self.pop_second();
