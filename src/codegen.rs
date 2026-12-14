@@ -3189,20 +3189,19 @@ impl<'a> CodeGen<'a> {
                     self.b.emit("leaq (%rsp), %rax".into());
                 }
                 Target::Aarch64 => {
-                    let mut insns: Vec<String> = vec![];
+                    // Packed layout: lane k at byte offset 8*k, matching
+                    // struct field loads (which use byte offsets).
+                    self.b.emit(format!("sub sp, sp, #{}", 16 * lanes));
+                    self.sp_off += 16 * lanes;
                     let (mut dc, mut ic) = (0usize, 0usize);
                     for k in 0..lanes {
                         if self.chunk_float_ty(&ret, k).is_some() {
-                            insns.push(format!("str d{}, [sp, #-16]!", dc));
+                            self.b.emit(format!("str d{}, [sp, #{}]", dc, 8 * k));
                             dc += 1;
                         } else {
-                            insns.push(format!("str x{}, [sp, #-16]!", ic));
+                            self.b.emit(format!("str x{}, [sp, #{}]", ic, 8 * k));
                             ic += 1;
                         }
-                    }
-                    for ins in insns.iter().rev() {
-                        self.b.emit(ins.clone());
-                        self.sp_off += 16;
                     }
                     self.b.emit("mov x0, sp".into());
                 }

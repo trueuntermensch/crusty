@@ -380,16 +380,20 @@ impl Backend for Aarch64 {
             self.e("add sp, sp, #32");
         }
         self.e(format!("bl {}", name));
-        self.e("str x1, [sp, #-16]!");
+        // Packed result layout (hi at +8), matching cx_load_part offsets;
+        // the padding slot above keeps the 2-slot stack accounting.
+        self.e("str xzr, [sp, #-16]!");
         self.e("str x0, [sp, #-16]!");
+        self.e("str x1, [sp, #8]");
         self.e("mov x0, sp");
     }
 
     fn i128_from_double(&mut self, signed: bool) {
         self.e("fmov d0, x0");
         self.e(format!("bl {}", if signed { "__fixtfdi" } else { "__fixunstfdi" }));
-        self.e("str x1, [sp, #-16]!");
+        self.e("str xzr, [sp, #-16]!");
         self.e("str x0, [sp, #-16]!");
+        self.e("str x1, [sp, #8]");
         self.e("mov x0, sp");
     }
 
@@ -743,8 +747,10 @@ impl Backend for Aarch64 {
 
     fn after_call(&mut self, ret: &Type) {
         if matches!(ret, Type::I128 | Type::U128) {
-            self.e("str x1, [sp, #-16]!");
+            // Packed result layout (hi at +8); padding slot keeps accounting.
+            self.e("str xzr, [sp, #-16]!");
             self.e("str x0, [sp, #-16]!");
+            self.e("str x1, [sp, #8]");
             self.e("mov x0, sp");
             return;
         }
