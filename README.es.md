@@ -170,6 +170,7 @@ endianness, y `__linux__`/`__unix__`/`__ELF__` más el macro de arquitectura.
 
 Máquina: Intel Core i5-13400F, Artix Linux, gcc 16.2.1, clang 23.1.5,
 binutils 2.47, Rust 1.100.1. `tests/bench_big.c` tiene 300 funciones / 333 líneas.
+Reproducir: `sh bench.sh`.
 
 ### Velocidad de compilación
 
@@ -182,8 +183,8 @@ binutils 2.47, Rust 1.100.1. `tests/bench_big.c` tiene 300 funciones / 333 líne
 
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
-| `fib(32)` recursivo | 10 ms | 14 ms | 3 ms | 6 ms |
-| bucle entero, 1e8 iteraciones | 36 ms | 161 ms | 39 ms | 57 ms |
+| `fib(32)` recursivo | 10 ms | 13 ms | 3 ms | 6 ms |
+| bucle entero, 1e8 iteraciones | 35 ms | 158 ms | 38 ms | 19 ms |
 | bucle double, 2e7 iteraciones | 20 ms | 40 ms | 10 ms | 20 ms |
 
 `crusty` compila rápido e iguala o supera a `gcc -O0` tanto en código entero

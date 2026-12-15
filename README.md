@@ -190,6 +190,7 @@ their standard; GNU spellings and the no-flag default are permissive.
 
 Machine: Intel Core i5-13400F, Artix Linux, gcc 16.2.1, clang 23.1.5,
 binutils 2.47, Rust 1.100.1. `tests/bench_big.c` has 300 functions / 333 lines.
+Reproduce with `sh bench.sh`.
 
 ### Compile speed
 
@@ -202,8 +203,8 @@ binutils 2.47, Rust 1.100.1. `tests/bench_big.c` has 300 functions / 333 lines.
 
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
-| `fib(32)` recursion | 10 ms | 14 ms | 3 ms | 6 ms |
-| integer loop, 1e8 iterations | 36 ms | 161 ms | 39 ms | 57 ms |
+| `fib(32)` recursion | 10 ms | 13 ms | 3 ms | 6 ms |
+| integer loop, 1e8 iterations | 35 ms | 158 ms | 38 ms | 19 ms |
 | double loop, 2e7 iterations | 20 ms | 40 ms | 10 ms | 20 ms |
 
 `crusty` is fast to compile and matches or beats `gcc -O0` on integer and
