@@ -58,6 +58,7 @@ struct RReloc {
     sym: usize,
     typ: u32,
     addend: i64,
+    rela: bool,
 }
 
 struct Obj {
@@ -254,6 +255,7 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
                 sym,
                 typ,
                 addend: add,
+                rela,
             });
         }
     }
@@ -1242,6 +1244,22 @@ impl<'x> Resolver<'x> {
     }
 }
 
+fn rel_field_addend(r: &Resolver, oi: usize, rel: &RReloc) -> i64 {
+    // Read the current field contents from the input object section data.
+    let o = &r.objs[oi];
+    let sec = &o.secs[rel.sec];
+    let off = rel.offset as usize;
+    if sec.typ == SHT_NOBITS || off + 4 > sec.data.len() {
+        return 0;
+    }
+    let w = u32::from_le_bytes([sec.data[off], sec.data[off + 1], sec.data[off + 2], sec.data[off + 3]]);
+    match (r.target, rel.typ) {
+        (Target::Arm, 43) => (((w >> 16) & 0xf) << 12 | (w & 0xfff)) as i64,
+        (Target::Arm, 44) => ((((w >> 16) & 0xf) << 12 | (w & 0xfff)) as i64) << 16,
+        _ => w as i32 as i64,
+    }
+}
+
 fn wr_bytes(r: &mut Resolver, oi: usize, sec: usize, off: u64, bytes: &[u8]) {
     let oidx = r.sec_map[&(oi, sec)];
     let os = &mut r.out_secs[oidx];
@@ -1270,7 +1288,12 @@ fn apply_reloc(r: &mut Resolver, oi: usize, rel: &RReloc) -> Result<(), String> 
     }
     let sym = &r.objs[oi].syms[rel.sym];
     let s_val = r.sym_value(oi, rel.sym)?;
-    let a = rel.addend;
+    // REL relocations carry the addend in the field itself.
+    let a = if rel.rela {
+        rel.addend
+    } else {
+        rel_field_addend(r, oi, rel)
+    };
     match r.target {
         Target::X86_64 => apply_x86_64(r, oi, rel, sym, s_val, a, p),
         Target::X86 => apply_i386(r, oi, rel, sym, s_val, a, p),
