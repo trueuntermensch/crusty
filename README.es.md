@@ -183,12 +183,13 @@ binutils 2.47, Rust 1.100.1. `tests/bench_big.c` tiene 300 funciones / 333 líne
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
 | `fib(32)` recursivo | 13 ms | 14 ms | 3 ms | 6 ms |
-| bucle entero, 1e8 iteraciones | 41 ms | 161 ms | 39 ms | 57 ms |
-| bucle double, 2e7 iteraciones | 148 ms | 40 ms | 10 ms | 20 ms |
+| bucle entero, 1e8 iteraciones | 38 ms | 161 ms | 39 ms | 57 ms |
+| bucle double, 2e7 iteraciones | 20 ms | 40 ms | 10 ms | 20 ms |
 
-`crusty` compila rápido y compite con `gcc -O0` en código entero; los bucles FP
-siguen siendo más lentos porque las operaciones `float`/`double` pasan por el
-modelo de acumulador y no hay optimización FP nativa.
+`crusty` compila rápido e iguala o supera a `gcc -O0` tanto en código entero
+como en bucles de coma flotante (evaluación FP directa en registros xmm); no
+tiene un optimizador general, así que `gcc -O2` sigue ganando en código con
+muchas llamadas como fib.
 
 ### Tamaño
 

@@ -203,12 +203,12 @@ binutils 2.47, Rust 1.100.1. `tests/bench_big.c` has 300 functions / 333 lines.
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
 | `fib(32)` recursion | 13 ms | 14 ms | 3 ms | 6 ms |
-| integer loop, 1e8 iterations | 41 ms | 161 ms | 39 ms | 57 ms |
-| double loop, 2e7 iterations | 148 ms | 40 ms | 10 ms | 20 ms |
+| integer loop, 1e8 iterations | 38 ms | 161 ms | 39 ms | 57 ms |
+| double loop, 2e7 iterations | 20 ms | 40 ms | 10 ms | 20 ms |
 
-`crusty` is fast to compile and competitive with `gcc -O0` on integer code;
-FP-heavy loops remain slower because `float`/`double` operations go through
-the accumulator model and there is no FP-native optimization.
+`crusty` is fast to compile and matches or beats `gcc -O0` on integer and
+floating-point loops alike (direct xmm evaluation for FP arithmetic); it has
+no general optimizer, so `gcc -O2` still wins on call-heavy code such as fib.
 
 ### Size
 

@@ -23,6 +23,20 @@ pub struct CodeGen<'a> {
     /// Hidden register save area + named gp/fp counts for the current variadic function.
     va_info: Option<(usize, u32, u32)>,
     cur_name: String,
+    pic: bool,
+    /// Deduped f64 bit-pattern constants for the x86-64 direct FP path.
+    fp_consts: Vec<(String, u64)>,
+    fp_const_map: std::collections::HashMap<u64, String>,
+}
+
+fn fp_arith_ins(op: BinOp) -> Option<&'static str> {
+    match op {
+        BinOp::Add => Some("addsd"),
+        BinOp::Sub => Some("subsd"),
+        BinOp::Mul => Some("mulsd"),
+        BinOp::Div => Some("divsd"),
+        _ => None,
+    }
 }
 
 impl<'a> CodeGen<'a> {
@@ -56,6 +70,9 @@ impl<'a> CodeGen<'a> {
             fp_syms: Vec::new(),
             va_info: None,
             cur_name: String::new(),
+            pic,
+            fp_consts: Vec::new(),
+            fp_const_map: std::collections::HashMap::new(),
         }
     }
 
@@ -70,6 +87,9 @@ impl<'a> CodeGen<'a> {
         }
         out.push_str(".section .rodata\n");
         out.push_str(".balign 8\n.LCneg:\n.double -1.0\n");
+        for (label, bits) in &self.fp_consts {
+            out.push_str(&format!("{label}:\n.quad {}\n", *bits as i64));
+        }
         for (label, s) in &self.rodata {
             out.push_str(&format!("{}:\n.string {}\n", label, quote_c(s)));
         }
@@ -1159,6 +1179,232 @@ impl<'a> CodeGen<'a> {
             )
     }
 
+    // ---------- x86-64 direct FP evaluation (fast path) ----------
+    fn fp_const_label(&mut self, bits: u64) -> String {
+        if let Some(l) = self.fp_const_map.get(&bits) {
+            return l.clone();
+        }
+        let label = format!(".Lk{}", self.fp_consts.len() + 1);
+        self.fp_consts.push((label.clone(), bits));
+        self.fp_const_map.insert(bits, label.clone());
+        label
+    }
+
+    fn fp_ident_can_load(&self, sym: SymId) -> bool {
+        let s = &self.parser.syms[sym];
+        let ty = &s.ty;
+        if matches!(ty, Type::F64) {
+            if self.freg_of.get(sym).copied().flatten().is_some() {
+                return true;
+            }
+            if s.slot.is_some() && s.align.is_none() {
+                return true;
+            }
+            return s.is_global && !s.tls && !self.pic;
+        }
+        if matches!(ty, Type::F32) {
+            if s.slot.is_some() && s.align.is_none() {
+                return true;
+            }
+            return s.is_global && !s.tls && !self.pic;
+        }
+        if is_int_ty(ty) {
+            if s.const_value.is_some() {
+                return true;
+            }
+            if s.slot.is_some() && s.align.is_none() {
+                return true;
+            }
+            if self.reg_of.get(sym).copied().flatten().is_some() {
+                return true;
+            }
+            return s.is_global && !s.tls && !self.pic && type_size(ty) <= 4;
+        }
+        false
+    }
+
+    fn fp_can_load(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Float(_) | Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) => true,
+            Expr::Sizeof { .. } => self.parser.const_eval(e).is_some(),
+            Expr::Ident(sym) => self.fp_ident_can_load(*sym),
+            Expr::Cast(to, inner) => {
+                matches!(to, Type::F64 | Type::F32) && self.fp_can_load(inner)
+            }
+            _ => false,
+        }
+    }
+
+    fn fp_load_ident_xmm(&mut self, sym: SymId, dest: &str) {
+        let (ty, slot, name, is_global) = {
+            let s = &self.parser.syms[sym];
+            (s.ty.clone(), s.slot, s.name.clone(), s.is_global)
+        };
+        if matches!(ty, Type::F64 | Type::F32) {
+            if matches!(ty, Type::F64) {
+                if let Some(n) = self.freg_of.get(sym).copied().flatten() {
+                    self.b.emit(format!("movsd %xmm{}, {}", 8 + n, dest));
+                    return;
+                }
+            }
+            let ins = if matches!(ty, Type::F32) { "cvtss2sd" } else { "movsd" };
+            match slot {
+                Some(slot) => self.b.emit(format!("{} -{}(%rbp), {}", ins, slot, dest)),
+                None => self.b.emit(format!("{} {}(%rip), {}", ins, name, dest)),
+            }
+            return;
+        }
+        // integer -> double conversion
+        if let Some(v) = self.parser.syms[sym].const_value {
+            let label = self.fp_const_label((v as f64).to_bits());
+            self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+            return;
+        }
+        if let Some(n) = self.reg_of.get(sym).copied().flatten() {
+            if n < 4 {
+                // CREGS in the x86-64 backend are %r12..%r15 here.
+                self.b.emit(format!("cvtsi2sd %r{}, {}", 12 + n, dest));
+                return;
+            }
+            self.load_var(sym);
+            self.b.emit(format!("cvtsi2sd %rax, {}", dest));
+            return;
+        }
+        if let Some(slot) = slot.filter(|_| type_size(&ty) <= 4) {
+            self.b.emit(format!("cvtsi2sd -{}(%rbp), {}", slot, dest));
+            return;
+        }
+        if is_global && !self.pic && type_size(&ty) <= 4 {
+            self.b.emit(format!("cvtsi2sd {}(%rip), {}", name, dest));
+            return;
+        }
+        self.load_var(sym);
+        self.b.emit(format!("cvtsi2sd %rax, {}", dest));
+    }
+
+    fn fp_load_xmm(&mut self, e: &Expr, dest: &str) -> bool {
+        if !self.fp_can_load(e) {
+            return false;
+        }
+        match e {
+            Expr::Float(f) => {
+                let label = self.fp_const_label(f.to_bits());
+                self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+            }
+            Expr::Int(v) => {
+                let label = self.fp_const_label((*v as f64).to_bits());
+                self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+            }
+            Expr::UInt(v) => {
+                let label = self.fp_const_label((*v as f64).to_bits());
+                self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+            }
+            Expr::Char(v) => {
+                let label = self.fp_const_label((*v as f64).to_bits());
+                self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+            }
+            Expr::Sizeof { .. } => {
+                let v = self.parser.const_eval(e).unwrap_or(0);
+                let label = self.fp_const_label((v as f64).to_bits());
+                self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+            }
+            Expr::Ident(sym) => self.fp_load_ident_xmm(*sym, dest),
+            Expr::Cast(to, inner) => {
+                let inner_ty = self.parser.expr_type(inner);
+                if !self.fp_load_xmm(inner, dest) {
+                    return false;
+                }
+                if matches!(to, Type::F32) && !matches!(inner_ty, Type::F32) {
+                    // round to single precision, keep widened double repr
+                    self.b.emit(format!("cvtsd2ss {0}, {0}", dest));
+                    self.b.emit(format!("cvtss2sd {0}, {0}", dest));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn fp_third_reg(a: &str, b: &str) -> &'static str {
+        for r in ["%xmm0", "%xmm1", "%xmm2"] {
+            if r != a && r != b {
+                return r;
+            }
+        }
+        "%xmm2"
+    }
+
+    fn fp_can_eval(&self, e: &Expr, dest: &str, scratch: &str, depth: u32) -> bool {
+        if self.fp_can_load(e) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        if let Expr::BinOp(op, l, r) = e {
+            if fp_arith_ins(*op).is_some()
+                && matches!(self.parser.expr_type(e), Type::F64)
+            {
+                let third = Self::fp_third_reg(dest, scratch);
+                return self.fp_can_eval(r, scratch, third, depth - 1) && self.fp_can_load(l);
+            }
+        }
+        false
+    }
+
+    fn fp_eval_to(&mut self, e: &Expr, dest: &str, scratch: &str, depth: u32) -> bool {
+        if self.fp_load_xmm(e, dest) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        if let Expr::BinOp(op, l, r) = e {
+            if let Some(ins) = fp_arith_ins(*op) {
+                if !matches!(self.parser.expr_type(e), Type::F64) {
+                    return false;
+                }
+                let third = Self::fp_third_reg(dest, scratch);
+                if !self.fp_can_eval(r, scratch, third, depth - 1) {
+                    return false;
+                }
+                if !self.fp_can_load(l) {
+                    return false;
+                }
+                self.fp_eval_to(r, scratch, third, depth - 1);
+                self.fp_load_xmm(l, dest);
+                self.b.emit(format!("{} {}, {}", ins, scratch, dest));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn fp_can_store(&self, sym: SymId) -> bool {
+        let s = &self.parser.syms[sym];
+        if matches!(s.ty, Type::F64) && self.freg_of.get(sym).copied().flatten().is_some() {
+            return true;
+        }
+        if s.slot.is_some() && s.align.is_none() {
+            return true;
+        }
+        s.is_global && !s.tls && !self.pic
+    }
+
+    fn fp_store_xmm0(&mut self, sym: SymId) {
+        let (slot, name) = {
+            let s = &self.parser.syms[sym];
+            (s.slot, s.name.clone())
+        };
+        if let Some(n) = self.freg_of.get(sym).copied().flatten() {
+            self.b.emit(format!("movsd %xmm0, %xmm{}", 8 + n));
+        } else if let Some(slot) = slot {
+            self.b.emit(format!("movsd %xmm0, -{}(%rbp)", slot));
+        } else {
+            self.b.emit(format!("movsd %xmm0, {}(%rip)", name));
+        }
+    }
+
     fn load_var(&mut self, sym: SymId) {
         if let Some(v) = self.parser.syms[sym].const_value {
             self.b.imm(v);
@@ -1494,17 +1740,21 @@ impl<'a> CodeGen<'a> {
                 self.b.label(&end_label);
             }
             Stmt::While { cond, body } => {
-                let start = self.new_label("whilecond");
+                // Rotated loop: condition tested at the bottom, one
+                // conditional branch per iteration.
+                let start = self.new_label("whilebody");
+                let cond_label = self.new_label("whilecond");
                 let end = self.new_label("whileend");
+                self.b.jmp(&cond_label);
                 self.b.label(&start);
-                self.eval_cond(cond);
-                self.b.jump_if_zero(&end);
                 self.break_stack.push(end.clone());
-                self.cont_stack.push(start.clone());
+                self.cont_stack.push(cond_label.clone());
                 self.gen_stmt(body);
                 self.break_stack.pop();
                 self.cont_stack.pop();
-                self.b.jmp(&start);
+                self.b.label(&cond_label);
+                self.eval_cond(cond);
+                self.b.jump_if_nonzero(&start);
                 self.b.label(&end);
             }
             Stmt::DoWhile { body, cond } => {
@@ -1526,25 +1776,40 @@ impl<'a> CodeGen<'a> {
                 if let Some(init) = init {
                     self.gen_stmt(init);
                 }
-                let start = self.new_label("forcond");
                 let end = self.new_label("forend");
                 let step_label = self.new_label("forstep");
-                self.b.label(&start);
                 if let Some(cond) = cond {
+                    // Rotated loop: condition tested at the bottom.
+                    let body_label = self.new_label("forbody");
+                    let cond_label = self.new_label("forcond");
+                    self.b.jmp(&cond_label);
+                    self.b.label(&body_label);
+                    self.break_stack.push(end.clone());
+                    self.cont_stack.push(step_label.clone());
+                    self.gen_stmt(body);
+                    self.break_stack.pop();
+                    self.cont_stack.pop();
+                    self.b.label(&step_label);
+                    if let Some(step) = step {
+                        self.gen_expr_stmt(step);
+                    }
+                    self.b.label(&cond_label);
                     self.eval_cond(cond);
-                    self.b.jump_if_zero(&end);
+                    self.b.jump_if_nonzero(&body_label);
+                    self.b.label(&end);
+                } else {
+                    self.b.label(&step_label);
+                    self.break_stack.push(end.clone());
+                    self.cont_stack.push(step_label.clone());
+                    self.gen_stmt(body);
+                    self.break_stack.pop();
+                    self.cont_stack.pop();
+                    if let Some(step) = step {
+                        self.gen_expr_stmt(step);
+                    }
+                    self.b.jmp(&step_label);
+                    self.b.label(&end);
                 }
-                self.break_stack.push(end.clone());
-                self.cont_stack.push(step_label.clone());
-                self.gen_stmt(body);
-                self.break_stack.pop();
-                self.cont_stack.pop();
-                self.b.label(&step_label);
-                if let Some(step) = step {
-                    self.gen_expr_stmt(step);
-                }
-                self.b.jmp(&start);
-                self.b.label(&end);
             }
             Stmt::Switch { tag, cases } => {
                 self.eval(tag);
@@ -1990,6 +2255,26 @@ impl<'a> CodeGen<'a> {
                 };
                 let dbl = is_double_ty(&lty) || is_double_ty(&rty);
                 let want = if is_cmp { dbl } else { is_double_ty(&self.parser.expr_type(&Expr::BinOp(op, Box::new(l.clone()), Box::new(r.clone())))) };
+                // x86-64 direct FP path: evaluate operands straight into
+                // xmm registers, avoiding accumulator push/pop + shuffles.
+                if !is_cmp
+                    && want
+                    && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                    && self.target == Target::X86_64
+                {
+                    let res_ty = self.parser.expr_type(&Expr::BinOp(op, Box::new(l.clone()), Box::new(r.clone())));
+                    if matches!(res_ty, Type::F64)
+                        && self.fp_can_eval(r, "%xmm1", "%xmm0", 2)
+                        && self.fp_can_eval(l, "%xmm0", "%xmm2", 1)
+                    {
+                        self.fp_eval_to(r, "%xmm1", "%xmm0", 2);
+                        self.fp_eval_to(l, "%xmm0", "%xmm2", 1);
+                        let ins = fp_arith_ins(op).unwrap();
+                        self.b.emit(format!("{} %xmm1, %xmm0", ins));
+                        self.b.emit("movq %xmm0, %rax".into());
+                        return;
+                    }
+                }
                 self.eval_num(l, want);
                 self.push();
                 self.eval_num(r, want);
@@ -2849,6 +3134,37 @@ impl<'a> CodeGen<'a> {
                         self.sp_off = base + 16;
                         self.store_var(*sym, &ty);
                         return;
+                    }
+                }
+                // x86-64 direct FP compound assignment: s op= rhs entirely
+                // in xmm registers when both sides are directly loadable.
+                if self.target == Target::X86_64 && matches!(ty, Type::F64) {
+                    if let Some(bop) = assign_binop(op) {
+                        if matches!(bop, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                            let l_expr = Expr::Ident(*sym);
+                            let freg = self.freg_of.get(*sym).copied().flatten();
+                            let can_direct_home =
+                                freg.is_some() && self.fp_can_eval(r, "%xmm1", "%xmm0", 2);
+                            if can_direct_home {
+                                // Operate directly on the home xmm register:
+                                // no load/store round-trip through %xmm0.
+                                self.fp_eval_to(r, "%xmm1", "%xmm0", 2);
+                                let ins = fp_arith_ins(bop).unwrap();
+                                self.b.emit(format!("{} %xmm1, %xmm{}", ins, 8 + freg.unwrap()));
+                                return;
+                            }
+                            if self.fp_can_load(&l_expr)
+                                && self.fp_can_store(*sym)
+                                && self.fp_can_eval(r, "%xmm1", "%xmm0", 2)
+                            {
+                                self.fp_eval_to(r, "%xmm1", "%xmm0", 2);
+                                self.fp_load_xmm(&l_expr, "%xmm0");
+                                let ins = fp_arith_ins(bop).unwrap();
+                                self.b.emit(format!("{} %xmm1, %xmm0", ins));
+                                self.fp_store_xmm0(*sym);
+                                return;
+                            }
+                        }
                     }
                 }
                 if let Some(bop) = assign_binop(op) {
