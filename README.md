@@ -224,7 +224,7 @@ code such as fib.
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 85 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 86 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer, initializers, bitfields, `goto`, VLAs, static locals,
@@ -236,7 +236,7 @@ tests (invalid code must be rejected), assembles the output for x86-64/AArch64/A
 program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 Unit tests live in the sources (`cargo test`).
 
-- x86-64: 85/85 regression tests pass and match `gcc`/`g++` reference output.
+- x86-64: 86/86 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
   double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
 - AArch64, ARM32, i386 and RISC-V64: CI cross-builds and links the portable

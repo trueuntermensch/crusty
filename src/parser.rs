@@ -3860,8 +3860,32 @@ impl Parser {
                     if *bits > 32 { Type::BitInt(*bits, *sg) } else { b.clone() }
                 } else if let Type::BitInt(bits, sg) = &b {
                     if *bits > 32 { Type::BitInt(*bits, *sg) } else { a.clone() }
+                } else {
+                    // Usual arithmetic conversions (integer promotions,
+                    // then the common-type ladder) — losing unsignedness
+                    // here miscompiles nested ops like `(uhash + i) % cap`.
+                    fn promoted(t: &Type) -> Type {
+                        match t {
+                            Type::I8 | Type::I16 | Type::U8 | Type::U16 | Type::Bool => Type::I32,
+                            other => other.clone(),
+                        }
+                    }
+                    let pa = promoted(&a);
+                    let pb = promoted(&b);
+                    if matches!(pa, Type::U64) || matches!(pb, Type::U64) {
+                        Type::U64
+                    } else if matches!(pa, Type::I64) || matches!(pb, Type::I64) {
+                        Type::I64
+                    } else if matches!(pa, Type::U32) || matches!(pb, Type::U32) {
+                        Type::U32
+                    } else if matches!(pa, Type::Ptr(_)) {
+                        pa
+                    } else if matches!(pb, Type::Ptr(_)) {
+                        pb
+                    } else {
+                        Type::I32
+                    }
                 }
-                else if self.long_size == 4 { Type::I32 } else { Type::I64 }
             }
             Expr::UnaryOp(op, e) => match op {
                 UnOp::Deref => match self.expr_type(e) {

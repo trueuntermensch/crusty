@@ -3978,6 +3978,18 @@ impl<'a> CodeGen<'a> {
             self.b.freg_restore(*i, *slot);
         }
         self.b.after_call(&ret);
+        // Foreign callees only guarantee the low bits of a narrow
+        // integer return (upper accumulator bits are undefined), so
+        // extend to the canonical form — otherwise signed compares on
+        // negative results break (e.g. `wait(&st) > 0` spins forever
+        // when wait() returns -1 in %eax with zeroed upper bits).
+        match &ret {
+            Type::Bool => self.cast_conv(&ret, &Type::U8),
+            Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32 => {
+                self.cast_conv(&ret, &ret)
+            }
+            _ => {}
+        }
         if self.is_f80(&ret) {
             self.sp_off += 16;
         }
