@@ -3632,12 +3632,14 @@ impl Parser {
             Expr::Str(_) => Type::Array(Rc::new(Type::I8), Some(0)),
             Expr::Ident(sym) => self.syms[*sym].ty.clone(),
             Expr::Call { callee, .. } => {
-                if let Expr::Ident(sym) = callee.as_ref() {
-                    match &self.syms[*sym].ty {
+                match &self.expr_type(callee) {
+                    Type::Func { ret, .. } => ret.as_ref().clone(),
+                    Type::Ptr(inner) => match inner.as_ref() {
                         Type::Func { ret, .. } => ret.as_ref().clone(),
                         _ => Type::I64,
-                    }
-                } else { Type::I64 }
+                    },
+                    _ => Type::I64,
+                }
             }
             Expr::BinOp(op, l, r) => {
                 let a = self.expr_type(l);
