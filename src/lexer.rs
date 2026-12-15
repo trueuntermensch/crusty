@@ -270,9 +270,70 @@ impl Lexer {
             {
                 let start = i;
                 let mut imag = false;
+                let mut hex_int = false;
                 if c == b'0' && i + 1 < n && (b[i + 1] == b'x' || b[i + 1] == b'X') {
                     i += 2;
+                    let int_start = i;
                     while i < n && b[i].is_ascii_hexdigit() { i += 1; }
+                    let int_end = i;
+                    let mut frac_start = i;
+                    let mut frac_end = i;
+                    let mut has_dot = false;
+                    if i < n && b[i] == b'.' {
+                        has_dot = true;
+                        i += 1;
+                        frac_start = i;
+                        while i < n && b[i].is_ascii_hexdigit() { i += 1; }
+                        frac_end = i;
+                    }
+                    let mut has_p = false;
+                    let mut exp: i64 = 0;
+                    if i < n && (b[i] == b'p' || b[i] == b'P') {
+                        has_p = true;
+                        i += 1;
+                        let mut eneg = false;
+                        if i < n && (b[i] == b'+' || b[i] == b'-') { eneg = b[i] == b'-'; i += 1; }
+                        let es = i;
+                        let mut ev: i64 = 0;
+                        while i < n && b[i].is_ascii_digit() {
+                            ev = ev.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+                            i += 1;
+                        }
+                        if es == i {
+                            let (l, c2) = line_col(src, start);
+                            return Err(format!("invalid floating literal: {} (line {}, column {})", &src[start..i], l, c2));
+                        }
+                        exp = if eneg { -ev } else { ev };
+                    }
+                    if has_dot || has_p {
+                        // Hexadecimal floating constant: exponent required.
+                        if (frac_end - frac_start) + (int_end - int_start) == 0 || (has_dot && !has_p) {
+                            let (l, c2) = line_col(src, start);
+                            return Err(format!("invalid floating literal: {} (line {}, column {})", &src[start..i], l, c2));
+                        }
+                        while i < n && matches!(b[i], b'f' | b'F' | b'l' | b'L') { i += 1; }
+                        let mut himag = false;
+                        if i < n && matches!(b[i], b'i' | b'I' | b'j' | b'J') {
+                            himag = true;
+                            i += 1;
+                            if i < n && (b[i] == b'f' || b[i] == b'F') { i += 1; }
+                        }
+                        let mut mant: u128 = 0;
+                        let mut adj: i64 = 0;
+                        for &bb in b[int_start..int_end].iter().chain(b[frac_start..frac_end].iter()) {
+                            let d = (bb as char).to_digit(16).unwrap() as u128;
+                            match mant.checked_mul(16).and_then(|m| m.checked_add(d)) {
+                                Some(m2) => mant = m2,
+                                None => adj += 4,
+                            }
+                        }
+                        let e2 = exp - 4 * ((frac_end - frac_start) as i64) + adj;
+                        let v = mant as f64 * 2f64.powi(e2.clamp(-100000, 100000) as i32);
+                        starts.push(start);
+                        out.push(if himag { Tok::Imag(v) } else { Tok::Float(v) });
+                        continue;
+                    }
+                    hex_int = true;
                     while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
                 } else {
                     while i < n && b[i].is_ascii_digit() { i += 1; }
@@ -297,8 +358,8 @@ impl Lexer {
                     }
                 }
                 let text = &src[start..i];
-                    let has_dot = text.contains('.');
-                    let has_exp = text.contains('e') || text.contains('E');
+                    let has_dot = !hex_int && text.contains('.');
+                    let has_exp = !hex_int && (text.contains('e') || text.contains('E'));
                     starts.push(start);
                     if has_dot || has_exp || imag {
                         if imag {
