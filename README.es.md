@@ -91,7 +91,8 @@ completa ni inlining.
 
 C11/C23: `_Bool`/`bool` (normalización 0/1), `_Static_assert` (verificado),
 `_Noreturn`, `_Thread_local`, `_Alignof`, `_Alignas`, `_Generic`, `_Atomic`,
-`constexpr`, `typeof`, `nullptr`, `true`/`false`, `static_assert`, `[[...]]`,
+`auto` (deducción de tipo C23), `constexpr` (inicialización constante, de solo
+lectura), `typeof`, `nullptr`, `true`/`false`, `static_assert`, `[[...]]`,
 `__attribute__`. C17 no necesita nada extra.
 
 ### Preprocesador

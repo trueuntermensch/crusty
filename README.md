@@ -102,7 +102,8 @@ generated code close to `gcc -O0`.
 
 C11/C23 additions: `_Bool`/`bool` (with 0/1 normalization), `_Static_assert`
 (verified), `_Noreturn`, `_Thread_local`, `_Alignof`, `_Alignas`, `_Generic`,
-`_Atomic`, `constexpr`, `typeof`, `nullptr`, `true`/`false`,
+`_Atomic`, `auto` (C23 deduction), `constexpr` (constant-initialized,
+read-only), `typeof`, `nullptr`, `true`/`false`,
 `static_assert`, `[[...]]`, `__attribute__`. C17 needs nothing extra.
 
 ### Preprocessor

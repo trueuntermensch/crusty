@@ -88,7 +88,8 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 — LP64D. Быст�
 
 C11/C23: `_Bool`/`bool` (нормализация 0/1), `_Static_assert` (проверяется),
 `_Noreturn`, `_Thread_local`, `_Alignof`, `_Alignas`, `_Generic`, `_Atomic`,
-`constexpr`, `typeof`, `nullptr`, `true`/`false`, `static_assert`, `[[...]]`,
+`auto` (вывод типа C23), `constexpr` (константная инициализация, read-only),
+`typeof`, `nullptr`, `true`/`false`, `static_assert`, `[[...]]`,
 `__attribute__`. C17 не требует дополнений.
 
 ### Препроцессор

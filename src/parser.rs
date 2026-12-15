@@ -30,6 +30,12 @@ pub struct Parser {
     pending_align: Option<usize>,
     /// `extern` seen by the most recent parse_type_spec call.
     last_extern: bool,
+    /// C23 `auto` type deduction seen by the most recent parse_type_spec call.
+    last_auto: bool,
+    /// C23 `constexpr` seen by the most recent parse_type_spec call.
+    last_constexpr: bool,
+    /// Symbols declared `constexpr` (for constness checks).
+    constexpr_syms: std::collections::HashSet<SymId>,
     static_counter: usize,
     cur_func: String,
     /// VLA size expression stashed by parse_suffixes.
@@ -103,6 +109,9 @@ impl Parser {
             last_tls: false,
             pending_align: None,
             last_extern: false,
+            last_auto: false,
+            last_constexpr: false,
+            constexpr_syms: std::collections::HashSet::new(),
             static_counter: 0,
             cur_func: String::new(),
             pending_vla: None,
@@ -460,6 +469,12 @@ impl Parser {
         if self.is_kw("typedef") {
             self.advance();
             let base = self.parse_type_spec()?;
+            if self.last_auto {
+                return Err("'auto' cannot be used in a typedef".into());
+            }
+            if self.last_constexpr {
+                return Err("'constexpr' cannot be used in a typedef".into());
+            }
             let (name, ty) = self.parse_declarator(base)?;
             let name = name.ok_or("typedef without name")?;
             let id = self.define(&name, ty, false);
@@ -476,6 +491,40 @@ impl Parser {
         let is_extern = self.last_extern;
         let is_static_decl = self.last_static;
         let is_tls_decl = self.last_tls;
+        let is_constexpr = self.last_constexpr;
+        if self.last_auto {
+            // C23 deduced declaration at file scope: plain identifier,
+            // single declarator, initializer required.
+            self.skip_gnu_attrs()?;
+            if self.is_punct("*") || self.is_punct("(") || self.is_punct("[") {
+                return Err("'auto' requires a plain identifier as declarator".into());
+            }
+            let name = self.expect_ident()?;
+            self.skip_gnu_attrs()?;
+            if !self.is_punct("=") {
+                return Err("'auto' requires an initialized declaration".into());
+            }
+            self.advance();
+            let init = self.parse_initializer()?;
+            if matches!(init, Expr::InitList(_)) {
+                return Err("'auto' cannot deduce a type from a braced initializer list".into());
+            }
+            let ty = self.deduce_auto_ty(&init);
+            if self.is_punct(",") {
+                return Err("'auto' may only be used with a single declarator".into());
+            }
+            let sym = self.define(&name, ty.clone(), true);
+            self.syms[sym].align = self.pending_align;
+            self.syms[sym].tls = is_tls_decl;
+            if is_constexpr {
+                self.check_constexpr_init(&ty, &init)?;
+                self.constexpr_syms.insert(sym);
+                if let Some(v) = self.const_eval(&init) { self.syms[sym].const_value = Some(v); }
+            }
+            self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: is_tls_decl });
+            self.expect_punct(";")?;
+            return Ok(());
+        }
         // Function definition/prototype: [*...] Ident '(' — this also covers
         // pointer return types such as `void *malloc(unsigned long);`.
         let save_fn = self.pos;
@@ -495,6 +544,9 @@ impl Parser {
                 }
                 self.advance(); // name
                 let fstatic = self.last_static;
+                if is_constexpr {
+                    return Err("'constexpr' cannot be used on a function declaration".into());
+                }
                 return self.parse_func_def(ret, fname, fstatic);
             }
         }
@@ -511,8 +563,15 @@ impl Parser {
                 self.advance();
                 let init = self.parse_initializer()?;
                 let ty = complete_array(ty, &init);
+                if is_constexpr {
+                    self.check_constexpr_init(&ty, &init)?;
+                    self.constexpr_syms.insert(sym);
+                    if let Some(v) = self.const_eval(&init) { self.syms[sym].const_value = Some(v); }
+                }
                 self.syms[sym].ty = ty;
                 self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: is_tls_decl });
+            } else if is_constexpr {
+                return Err("'constexpr' requires an initialized declaration".into());
             } else if !is_extern {
                 self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: is_tls_decl });
             }
@@ -539,6 +598,12 @@ impl Parser {
             if self.is_punct("...") { self.advance(); varargs = true; break; }
             if self.is_punct(",") { self.advance(); continue; }
             let ty = self.parse_type_spec()?;
+            if self.last_auto {
+                return Err("storage class specified for parameter (C23 'auto' deduction is not allowed on parameters)".into());
+            }
+            if self.last_constexpr {
+                return Err("'constexpr' is not allowed on parameters".into());
+            }
             let (_n, ty) = self.parse_declarator(ty)?;
             // Array and function parameters adjust to pointers.
             let ty = match ty {
@@ -606,6 +671,8 @@ impl Parser {
         self.last_tls = false;
         self.pending_align = None;
         self.last_extern = false;
+        self.last_auto = false;
+        self.last_constexpr = false;
         while self.skip_c23_attr()? {}
         let mut ty: Option<Type> = None;
         let mut saw = false;
@@ -613,6 +680,7 @@ impl Parser {
         let mut is_unsigned = false;
         let mut complex_pending = false;
         let mut atomic_pending = false;
+        let mut auto_seen = false;
         loop {
             let s = match self.cur() {
                 Some(Tok::Ident(s)) => s.clone(),
@@ -758,7 +826,16 @@ impl Parser {
                 "_Float32" | "_Float32x" | "_Float16" => { ty = Some(Type::F32); saw = true; self.advance(); }
                 "static" => { self.last_static = true; saw_storage = true; self.advance(); }
                 "extern" => { self.last_extern = true; saw_storage = true; self.advance(); }
-                "auto" => { saw_storage = true; self.advance(); }
+                "auto" => {
+                    // C23 type deduction when no type was given yet; as a
+                    // storage-class qualifier with an explicit type it
+                    // keeps the old C89 meaning.
+                    if ty.is_none() {
+                        auto_seen = true;
+                    }
+                    saw_storage = true;
+                    self.advance();
+                }
                 // C11 `_Atomic`: functional `_Atomic(T)` or pending qualifier.
                 "_Atomic" => {
                     self.require_std(3, "_Atomic")?;
@@ -773,12 +850,18 @@ impl Parser {
                     }
                     saw = true;
                 }
+                // C23 `constexpr`: constant-initialized, read-only objects.
+                "constexpr" => {
+                    self.require_std(5, "constexpr")?;
+                    self.last_constexpr = true;
+                    saw_storage = true;
+                    self.advance();
+                }
                 // C11/C23 keywords accepted and ignored (no semantics).
                 "register" => { saw_storage = true; self.advance(); }
                 "const" | "volatile" | "inline" | "restrict"
                 | "__const" | "__const__"
-                | "_Noreturn" | "noreturn"
-                | "constexpr" => {
+                | "_Noreturn" | "noreturn" => {
                     match s.as_str() {
                         "_Noreturn" => self.require_std(3, "_Noreturn")?,
                         _ => {}
@@ -826,6 +909,10 @@ impl Parser {
         if !saw {
             // Old-style implicit `int`: `static x;`, `extern y;`.
             if saw_storage && matches!(self.cur(), Some(Tok::Ident(_))) {
+                if auto_seen {
+                    self.require_std(5, "'auto' type deduction")?;
+                }
+                self.last_auto = auto_seen;
                 return Ok(Type::I32);
             }
         if std::env::var_os("CRUSTY_DEBUG").is_some() {
@@ -857,6 +944,10 @@ impl Parser {
                 other => other.unwrap_or(Type::U32),
             });
         }
+        if auto_seen && ty.is_none() {
+            self.require_std(5, "'auto' type deduction")?;
+        }
+        self.last_auto = auto_seen && ty.is_none();
         Ok(ty.unwrap_or(Type::Void))
     }
 
@@ -910,6 +1001,12 @@ impl Parser {
                     continue;
                 }
                 let base = self.parse_type_spec()?;
+                if self.last_auto {
+                    return Err("'auto' is not allowed in a struct/union member declaration".into());
+                }
+                if self.last_constexpr {
+                    return Err("'constexpr' is not allowed in a struct/union member declaration".into());
+                }
                 let falign = self.pending_align;
                 loop {
                     let (fname, fty) = self.parse_declarator(base.clone())?;
@@ -1325,6 +1422,119 @@ impl Parser {
         }
     }
 
+    /// Is `e` a constant expression usable to initialize a C23 `constexpr`
+    /// object (integer/float literals, constexpr objects, sizeof,
+    /// addresses of static-storage objects, arithmetic over constants)?
+    fn is_constant_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Float(_) | Expr::Str(_) => true,
+            Expr::Ident(sym) => {
+                self.constexpr_syms.contains(sym) || self.syms.get(*sym).map(|s| s.const_value.is_some()).unwrap_or(false)
+            }
+            Expr::Cast(_, a) => self.is_constant_expr(a),
+            Expr::Sizeof { .. } => true,
+            Expr::UnaryOp(op, a) => match op {
+                UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot => self.is_constant_expr(a),
+                UnOp::Addr => self.is_address_constant(a),
+                UnOp::Deref => false,
+            },
+            Expr::BinOp(_, a, b) => self.is_constant_expr(a) && self.is_constant_expr(b),
+            Expr::Cond(c, a, b) => {
+                self.is_constant_expr(c) && self.is_constant_expr(a) && self.is_constant_expr(b)
+            }
+            Expr::InitList(entries) => entries.iter().all(|en| self.is_constant_expr(&en.value)),
+            _ => false,
+        }
+    }
+
+    fn is_address_constant(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Ident(sym) => self.syms.get(*sym).map(|s| s.is_global).unwrap_or(false),
+            Expr::Str(_) => true,
+            _ => false,
+        }
+    }
+
+    fn is_null_const(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Int(0) | Expr::UInt(0) | Expr::Char(0) => true,
+            Expr::Cast(_, a) => self.is_null_const(a),
+            Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value) == Some(0),
+            _ => false,
+        }
+    }
+
+    /// Validate a C23 `constexpr` initializer against the declared type:
+    /// must be a constant expression; pointer objects (and pointer
+    /// elements of aggregates) must be initialized with a null constant.
+    fn check_constexpr_init(&self, ty: &Type, e: &Expr) -> Result<(), String> {
+        if !self.is_constant_expr(e) {
+            return Err("constexpr initializer is not a constant expression".into());
+        }
+        match ty {
+            Type::Ptr(_) => {
+                if !self.is_null_const(e) {
+                    return Err("'constexpr' pointer initializer is not null".into());
+                }
+            }
+            Type::Array(elem, _) => {
+                if let Expr::InitList(entries) = e {
+                    for en in entries {
+                        self.check_constexpr_init(elem, &en.value)?;
+                    }
+                }
+            }
+            Type::Struct { fields: Some(fields), .. } => {
+                if let Expr::InitList(entries) = e {
+                    let mut idx = 0usize;
+                    for en in entries {
+                        let fty = match en.designator.first() {
+                            Some(DesignatorStep::Field(n)) => fields
+                                .iter()
+                                .find(|f| &f.name == n)
+                                .map(|f| f.ty.clone()),
+                            Some(DesignatorStep::Index(j)) => fields.get(*j).map(|f| f.ty.clone()),
+                            None => {
+                                let t = fields.get(idx).map(|f| f.ty.clone());
+                                idx += 1;
+                                t
+                            }
+                        };
+                        if let Some(ft) = fty {
+                            self.check_constexpr_init(&ft, &en.value)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_constexpr_target(&self, e: &Expr, what: &str) -> Result<(), String> {
+        if let Expr::Ident(sym) = e {
+            if self.constexpr_syms.contains(sym) {
+                return Err(format!(
+                    "{} of read-only variable '{}'",
+                    what,
+                    self.syms[*sym].name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// C23 `auto` deduction: type of the initializer with array/function
+    /// decay (top-level qualifiers are not represented in our Type, so
+    /// they are dropped naturally, as the standard requires).
+    fn deduce_auto_ty(&self, init: &Expr) -> Type {
+        match self.expr_type(init) {
+            Type::Array(elem, _) => Type::Ptr(elem),
+            t @ Type::Func { .. } => Type::Ptr(std::rc::Rc::new(t)),
+            other => other,
+        }
+    }
+
     fn skip_parens(&mut self) -> Result<(), String> {
         self.expect_punct("(")?;
         let mut depth = 1;
@@ -1540,10 +1750,29 @@ impl Parser {
         let base = self.parse_type_spec()?;
         let is_static = self.last_static;
         let is_tls = self.last_tls;
+        let is_constexpr = self.last_constexpr;
+        let is_auto = self.last_auto;
         let align = self.pending_align;
         let mut vars = vec![];
         loop {
-            let (name, ty) = self.parse_declarator(base.clone())?;
+            let (name, ty) = if is_auto {
+                // C23: `auto` requires a plain identifier declarator.
+                self.skip_gnu_attrs()?;
+                if self.is_punct("*") || self.is_punct("(") || self.is_punct("[") {
+                    return Err("'auto' requires a plain identifier as declarator".into());
+                }
+                if !matches!(self.cur(), Some(Tok::Ident(_))) {
+                    return Err("'auto' requires a plain identifier as declarator".into());
+                }
+                let name = self.expect_ident()?;
+                self.skip_gnu_attrs()?;
+                (Some(name), Type::Void)
+            } else {
+                self.parse_declarator(base.clone())?
+            };
+            if is_auto && !self.is_punct("=") {
+                return Err("'auto' requires an initialized declaration".into());
+            }
             let vla = self.pending_vla.take();
             let mut init = None;
             let mut ty = ty;
@@ -1559,9 +1788,31 @@ impl Parser {
             if self.is_punct("=") {
                 self.advance();
                 let i = self.parse_initializer()?;
-                ty = complete_array(ty, &i);
+                if is_auto {
+                    if matches!(i, Expr::InitList(_)) {
+                        return Err("'auto' cannot deduce a type from a braced initializer list".into());
+                    }
+                    ty = self.deduce_auto_ty(&i);
+                    if self.is_punct(",") {
+                        return Err("'auto' may only be used with a single declarator".into());
+                    }
+                } else {
+                    ty = complete_array(ty, &i);
+                }
                 init = Some(i);
             }
+            let cexpr_val = if is_constexpr {
+                if matches!(ty, Type::Func { .. }) {
+                    return Err("'constexpr' cannot be used on a function declaration".into());
+                }
+                let Some(init_ref) = &init else {
+                    return Err("'constexpr' requires an initialized declaration".into());
+                };
+                self.check_constexpr_init(&ty, init_ref)?;
+                self.const_eval(init_ref)
+            } else {
+                None
+            };
             // VLA `int a[n];`: `a` is a pointer to runtime alloca storage.
             if let Some(size_expr) = vla {
                 let elem = match &ty {
@@ -1580,6 +1831,10 @@ impl Parser {
             if is_static {
                 // Static locals live in `.data`, not in the stack frame.
                 let sym = self.define(name.as_deref().unwrap_or(""), ty.clone(), true);
+                if is_constexpr {
+                    self.constexpr_syms.insert(sym);
+                    if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
+                }
                 self.static_counter += 1;
                 self.syms[sym].name = format!(
                     "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
@@ -1592,6 +1847,10 @@ impl Parser {
                     Some(sym) => { self.place_local(sym, ty, align); sym }
                     None => self.alloc_local_aligned(name.as_deref().unwrap_or(""), ty, align),
                 };
+                if is_constexpr {
+                    self.constexpr_syms.insert(sym);
+                    if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
+                }
                 vars.push(VarDef { sym, init });
             }
             if self.is_punct(",") { self.advance(); continue; }
@@ -1678,6 +1937,7 @@ impl Parser {
         let ops = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
         if let Some(op) = ops.iter().find(|op| self.is_punct(op)) {
             self.advance();
+            self.check_constexpr_target(&l, "assignment")?;
             let r = self.parse_assign()?;
             // Complex compound assignment: rewrite `z += w` as
             // `z = z + w` through the complex binop desugaring.
@@ -1989,11 +2249,13 @@ impl Parser {
         if self.is_punct("++") {
             self.advance();
             let e = self.parse_unary()?;
+            self.check_constexpr_target(&e, "increment")?;
             return Ok(Expr::IncDec { inc: true, pre: true, e: Box::new(e) });
         }
         if self.is_punct("--") {
             self.advance();
             let e = self.parse_unary()?;
+            self.check_constexpr_target(&e, "decrement")?;
             return Ok(Expr::IncDec { inc: false, pre: true, e: Box::new(e) });
         }
         // GNU `__real__` / `__imag__` operators.
@@ -2186,6 +2448,7 @@ impl Parser {
             } else if self.is_punct("++") || self.is_punct("--") {
                 let inc = self.is_punct("++");
                 self.advance();
+                self.check_constexpr_target(&e, if inc { "increment" } else { "decrement" })?;
                 e = Expr::IncDec { inc, pre: false, e: Box::new(e) };
             } else {
                 break;

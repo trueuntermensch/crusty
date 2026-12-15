@@ -54,7 +54,7 @@ for src in tests/cases/*.c tests/cases/*.cpp; do
         echo "  $(yellow REF-SKIP) $name (crusty-specific C++ syntax layer; no gcc/g++ equivalent)"; continue
     fi
     case "$name" in
-        t13_c23|*embed*|*bitint*) cc="gcc -std=c23 -w" ;;
+        t13_c23|*embed*|*bitint*|t82_*|t83_*) cc="gcc -std=c23 -w" ;;
         t14_decls) cc="gcc -std=gnu89 -w" ;;
         *) case "$src" in *.cpp) cc="g++ -std=c++17" ;; *) cc="gcc -std=c11 -w" ;; esac ;;
     esac
