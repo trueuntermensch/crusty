@@ -319,8 +319,302 @@ impl Parser {
         }
         let mut idx = 0;
         self.globals.retain(|_| { let k = keep[idx]; idx += 1; k });
+        self.fold_program();
         self.check_program()?;
         Ok(())
+    }
+
+    // ---------- constant folding / algebraic simplification ----------
+    fn fold_program(&mut self) {
+        for i in 0..self.funcs.len() {
+            let body = std::mem::take(&mut self.funcs[i].body);
+            self.funcs[i].body = body.into_iter().map(|s| self.fold_stmt(s)).collect();
+        }
+        for i in 0..self.globals.len() {
+            if let Some(init) = self.globals[i].init.take() {
+                self.globals[i].init = Some(self.fold_expr(init));
+            }
+        }
+    }
+
+    fn fold_stmt(&self, s: Stmt) -> Stmt {
+        match s {
+            Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| self.fold_stmt(x)).collect()),
+            Stmt::Decl(vars) => Stmt::Decl(
+                vars.into_iter()
+                    .map(|mut vd| {
+                        if let Some(i) = vd.init.take() {
+                            vd.init = Some(self.fold_expr(i));
+                        }
+                        vd
+                    })
+                    .collect(),
+            ),
+            Stmt::Expr(e) => Stmt::Expr(self.fold_expr(e)),
+            Stmt::If { cond, then, els } => Stmt::If {
+                cond: self.fold_expr(cond),
+                then: Box::new(self.fold_stmt(*then)),
+                els: els.map(|e| Box::new(self.fold_stmt(*e))),
+            },
+            Stmt::While { cond, body } => Stmt::While {
+                cond: self.fold_expr(cond),
+                body: Box::new(self.fold_stmt(*body)),
+            },
+            Stmt::DoWhile { body, cond } => Stmt::DoWhile {
+                body: Box::new(self.fold_stmt(*body)),
+                cond: self.fold_expr(cond),
+            },
+            Stmt::For { init, cond, step, body } => Stmt::For {
+                init: init.map(|i| Box::new(self.fold_stmt(*i))),
+                cond: cond.map(|c| self.fold_expr(c)),
+                step: step.map(|s| self.fold_expr(s)),
+                body: Box::new(self.fold_stmt(*body)),
+            },
+            Stmt::Switch { tag, cases } => Stmt::Switch {
+                tag: self.fold_expr(tag),
+                cases: cases
+                    .into_iter()
+                    .map(|c| CaseDef {
+                        exprs: c.exprs.into_iter().map(|e| self.fold_expr(e)).collect(),
+                        body: self.fold_stmt(c.body),
+                    })
+                    .collect(),
+            },
+            Stmt::Return(e) => Stmt::Return(e.map(|x| self.fold_expr(x))),
+            Stmt::Label { name, body } => Stmt::Label {
+                name,
+                body: Box::new(self.fold_stmt(*body)),
+            },
+            Stmt::Vla { sym, size, elem_size } => Stmt::Vla {
+                sym,
+                size: self.fold_expr(size),
+                elem_size,
+            },
+            other => other,
+        }
+    }
+
+    fn is_pure_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Float(_) | Expr::Str(_) | Expr::Ident(_) => true,
+            Expr::BinOp(_, a, b) => self.is_pure_expr(a) && self.is_pure_expr(b),
+            Expr::UnaryOp(_, a) => self.is_pure_expr(a),
+            Expr::Cast(_, a) => self.is_pure_expr(a),
+            Expr::Cond(a, b, c) => self.is_pure_expr(a) && self.is_pure_expr(b) && self.is_pure_expr(c),
+            Expr::Sizeof { e, .. } => e.as_ref().map_or(true, |x| self.is_pure_expr(x)),
+            Expr::Index(a, b) => self.is_pure_expr(a) && self.is_pure_expr(b),
+            Expr::Field(a, _) | Expr::PtrField(a, _) => self.is_pure_expr(a),
+            Expr::Comma(v) => v.iter().all(|x| self.is_pure_expr(x)),
+            Expr::InitList(es) => es.iter().all(|en| self.is_pure_expr(&en.value)),
+            Expr::CompoundLit { entries, .. } => entries.iter().all(|en| self.is_pure_expr(&en.value)),
+            _ => false,
+        }
+    }
+
+    fn fold_binop(&self, op: BinOp, e: &Expr) -> Option<Expr> {
+        let (l, r) = match e {
+            Expr::BinOp(_, l, r) => (l, r),
+            _ => return None,
+        };
+        let ty = self.expr_type(e);
+        // Integer constant folding (type-guarded so sizeof semantics hold).
+        if is_int_ty(&ty) {
+            if let Some(v) = self.const_eval(e) {
+                let repl = Expr::Int(v);
+                if self.expr_type(&repl) == ty {
+                    return Some(repl);
+                }
+            }
+        }
+        // Float literal folding (double domain only).
+        if matches!(ty, Type::F64) {
+            if let (Expr::Float(a), Expr::Float(b)) = (&**l, &**r) {
+                let v = match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    _ => f64::NAN,
+                };
+                if !v.is_nan() || matches!(op, BinOp::Div) {
+                    return Some(Expr::Float(v));
+                }
+            }
+        }
+        let zero_int = matches!(&**r, Expr::Int(0) | Expr::Char(0));
+        let zero_int_l = matches!(&**l, Expr::Int(0) | Expr::Char(0));
+        let one_int = matches!(&**r, Expr::Int(1) | Expr::Char(1));
+        let one_int_l = matches!(&**l, Expr::Int(1) | Expr::Char(1));
+        let zero_f = matches!(&**r, Expr::Float(f) if *f == 0.0);
+        let one_f = matches!(&**r, Expr::Float(f) if *f == 1.0);
+        let one_f_l = matches!(&**l, Expr::Float(f) if *f == 1.0);
+        let neg1_int = matches!(&**r, Expr::Int(-1));
+        let neg1_int_l = matches!(&**l, Expr::Int(-1));
+        let same_ident = matches!((&**l, &**r), (Expr::Ident(a), Expr::Ident(b)) if a == b);
+        let int0 = || {
+            let repl = Expr::Int(0);
+            if self.expr_type(&repl) == ty {
+                Some(repl)
+            } else {
+                None
+            }
+        };
+        match op {
+            BinOp::Add => {
+                if is_int_ty(&ty) && zero_int {
+                    return Some((**l).clone());
+                }
+                if is_int_ty(&ty) && zero_int_l {
+                    return Some((**r).clone());
+                }
+            }
+            BinOp::Sub => {
+                if (is_int_ty(&ty) && zero_int) || (matches!(ty, Type::F64) && zero_f) {
+                    return Some((**l).clone());
+                }
+                if is_int_ty(&ty) && same_ident && self.is_pure_expr(l) {
+                    return int0();
+                }
+            }
+            BinOp::Mul => {
+                if (is_int_ty(&ty) && one_int) || (matches!(ty, Type::F64) && one_f) {
+                    return Some((**l).clone());
+                }
+                if (is_int_ty(&ty) && one_int_l) || (matches!(ty, Type::F64) && one_f_l) {
+                    return Some((**r).clone());
+                }
+                if is_int_ty(&ty) && zero_int && self.is_pure_expr(l) {
+                    return int0();
+                }
+                if is_int_ty(&ty) && zero_int_l && self.is_pure_expr(r) {
+                    return int0();
+                }
+            }
+            BinOp::Div => {
+                if (is_int_ty(&ty) && one_int) || (matches!(ty, Type::F64) && one_f) {
+                    return Some((**l).clone());
+                }
+            }
+            BinOp::BitOr | BinOp::BitXor => {
+                if is_int_ty(&ty) && zero_int {
+                    return Some((**l).clone());
+                }
+                if is_int_ty(&ty) && zero_int_l {
+                    return Some((**r).clone());
+                }
+                if matches!(op, BinOp::BitXor) && is_int_ty(&ty) && same_ident && self.is_pure_expr(l) {
+                    return int0();
+                }
+            }
+            BinOp::BitAnd => {
+                if is_int_ty(&ty) && neg1_int {
+                    return Some((**l).clone());
+                }
+                if is_int_ty(&ty) && neg1_int_l {
+                    return Some((**r).clone());
+                }
+            }
+            BinOp::Shl | BinOp::Shr => {
+                if is_int_ty(&ty) && zero_int {
+                    return Some((**l).clone());
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn fold_expr(&self, e: Expr) -> Expr {
+        match e {
+            Expr::BinOp(op, l, r) => {
+                let l = self.fold_expr(*l);
+                let r = self.fold_expr(*r);
+                let joined = Expr::BinOp(op, Box::new(l), Box::new(r));
+                self.fold_binop(op, &joined).unwrap_or(joined)
+            }
+            Expr::UnaryOp(op, a) => {
+                let a = self.fold_expr(*a);
+                let joined = Expr::UnaryOp(op, Box::new(a));
+                if matches!(op, UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot) {
+                    if let Some(v) = self.const_eval(&joined) {
+                        let repl = Expr::Int(v);
+                        if self.expr_type(&repl) == self.expr_type(&joined) {
+                            return repl;
+                        }
+                    }
+                }
+                joined
+            }
+            Expr::Cast(to, inner) => {
+                let inner = self.fold_expr(*inner);
+                let ity = self.expr_type(&inner);
+                if ity == to {
+                    return inner;
+                }
+                match (&to, &inner) {
+                    (Type::F64, Expr::Int(v)) => return Expr::Float(*v as f64),
+                    (Type::F64, Expr::UInt(v)) => return Expr::Float(*v as f64),
+                    (Type::F64, Expr::Char(v)) => return Expr::Float(*v as f64),
+                    (Type::F32, Expr::Float(f)) => return Expr::Float((*f as f32) as f64),
+                    _ => {}
+                }
+                Expr::Cast(to, Box::new(inner))
+            }
+            Expr::Cond(c, a, b) => {
+                let c = self.fold_expr(*c);
+                let a = self.fold_expr(*a);
+                let b = self.fold_expr(*b);
+                if let Some(v) = self.const_eval(&c) {
+                    return if v != 0 { a } else { b };
+                }
+                Expr::Cond(Box::new(c), Box::new(a), Box::new(b))
+            }
+            Expr::Call { callee, args, ret_buf } => Expr::Call {
+                callee,
+                args: args.into_iter().map(|x| self.fold_expr(x)).collect(),
+                ret_buf,
+            },
+            Expr::Assign(op, l, r) => Expr::Assign(op, Box::new(self.fold_expr(*l)), Box::new(self.fold_expr(*r))),
+            Expr::IncDec { inc, pre, e } => Expr::IncDec { inc, pre, e: Box::new(self.fold_expr(*e)) },
+            Expr::Index(a, b) => Expr::Index(Box::new(self.fold_expr(*a)), Box::new(self.fold_expr(*b))),
+            Expr::Field(a, n) => Expr::Field(Box::new(self.fold_expr(*a)), n),
+            Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.fold_expr(*a)), n),
+            Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| self.fold_expr(x)).collect()),
+            Expr::InitList(es) => Expr::InitList(
+                es.into_iter()
+                    .map(|en| InitEntry { designator: en.designator, value: self.fold_expr(en.value) })
+                    .collect(),
+            ),
+            Expr::CompoundLit { sym, entries } => Expr::CompoundLit {
+                sym,
+                entries: entries
+                    .into_iter()
+                    .map(|en| InitEntry { designator: en.designator, value: self.fold_expr(en.value) })
+                    .collect(),
+            },
+            Expr::Sizeof { ty, e } => Expr::Sizeof {
+                ty,
+                e: e.map(|x| Box::new(self.fold_expr(*x))),
+            },
+            Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
+                stmts: stmts.into_iter().map(|s| self.fold_stmt(s)).collect(),
+                value: Box::new(self.fold_expr(*value)),
+            },
+            Expr::ComplexLit { ty, re, im } => Expr::ComplexLit {
+                ty,
+                re: Box::new(self.fold_expr(*re)),
+                im: Box::new(self.fold_expr(*im)),
+            },
+            Expr::ComplexPart { imag, e } => Expr::ComplexPart { imag, e: Box::new(self.fold_expr(*e)) },
+            Expr::AtomicOp { kind, ptr, val, expected } => Expr::AtomicOp {
+                kind,
+                ptr: Box::new(self.fold_expr(*ptr)),
+                val: val.map(|x| Box::new(self.fold_expr(*x))),
+                expected: expected.map(|x| Box::new(self.fold_expr(*x))),
+            },
+            Expr::VaArg(ap, ty) => Expr::VaArg(Box::new(self.fold_expr(*ap)), ty),
+            other => other,
+        }
     }
 
     /// Reject member accesses on a fully-known struct/union that name a

@@ -199,6 +199,24 @@ else
     printf '  %s -std=banana rejected\n' "$(green PASS)"
 fi
 
+echo
+echo "== optimisation levels (-O0/-O2 smoke) =="
+opt_ok=0; opt_bad=0
+for lvl in O0 O2; do
+    for name in t01_arith t06_float t15_bitops; do
+        exe="$OUT/$name.$lvl"
+        if ! "$CRUSTY" -$lvl "tests/cases/$name.c" -o "$exe" >"$OUT/$name.$lvl.log" 2>&1; then
+            opt_bad=$((opt_bad+1)); printf '  %s %s %s (compile)\n' "$(red FAIL)" "$lvl" "$name"; continue
+        fi
+        timeout 10 "$exe" >"$OUT/$name.$lvl.out" 2>&1
+        if [ $? -ne 0 ] || ! diff -q "tests/cases/$name.expected" "$OUT/$name.$lvl.out" >/dev/null 2>&1; then
+            opt_bad=$((opt_bad+1)); printf '  %s %s %s (output)\n' "$(red FAIL)" "$lvl" "$name"
+        else
+            opt_ok=$((opt_ok+1)); printf '  %s %s %s\n' "$(green PASS)" "$lvl" "$name"
+        fi
+    done
+done
+
 echo "== summary =="
 printf '  regression: %s passed, %s failed\n' "$(green $pass)" "$(red $fail)"
 printf '  negative:   %s rejected, %s wrongly accepted\n' "$(green $negok)" "$(red $negfail)"
@@ -208,6 +226,7 @@ printf '  mixed ABI:  %s\n' "$([ $mixedfail -eq 0 ] && echo ok || echo FAIL)"
 printf '  std modes:  %s\n' "$([ $std_bad -eq 0 ] && echo ok || echo FAIL)"
 printf '  assembly:   %s ok, %s failed\n' "$(green $asm_ok)" "$(red $asm_bad)"
 printf '  freestanding: %s ok, %s failed\n' "$(green $fs_ok)" "$(red $fs_bad)"
+printf '  opt levels:   %s ok, %s failed\n' "$(green $opt_ok)" "$(red $opt_bad)"
 
 if [ "${1:-}" = "--bench" ]; then
     echo
@@ -223,4 +242,4 @@ if [ "${1:-}" = "--bench" ]; then
     done
 fi
 
-[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $sh_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && [ $std_bad -eq 0 ] && [ $mixedfail -eq 0 ] && exit 0 || exit 1
+[ $fail -eq 0 ] && [ $negfail -eq 0 ] && [ $dep_bad -eq 0 ] && [ $sh_bad -eq 0 ] && [ $asm_bad -eq 0 ] && [ $fs_bad -eq 0 ] && [ $std_bad -eq 0 ] && [ $mixedfail -eq 0 ] && [ $opt_bad -eq 0 ] && exit 0 || exit 1

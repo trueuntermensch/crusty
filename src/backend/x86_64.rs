@@ -144,6 +144,23 @@ impl X86_64 {
             while i < src.len() {
                 let l = &src[i];
 
+                // Duplicate consecutive sign-extension: second is a no-op.
+                if (l.starts_with("movslq %") || l.starts_with("movsbq %") || l.starts_with("movswq %"))
+                    && i + 1 < src.len() && src[i + 1] == *l {
+                    out.push(l.clone());
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                // Self-move: movq %rX, %rX
+                if let Some((a, b)) = l.strip_prefix("movq ").and_then(|s| s.split_once(", ")) {
+                    if a == b && a.starts_with('%') {
+                        i += 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+
                 // movq A, %rcx; movq $C, %rax; xchgq; sarq/shrq %cl, %rax
                 if i + 3 < src.len() && src[i + 2] == "xchgq %rax, %rcx" {
                     if let Some(a) = src[i]
@@ -503,7 +520,7 @@ impl Backend for X86_64 {
         // callee registers go under them, so the epilogue must reset
         // %rsp to the bottom of the saved block.
         if self.nregs > 0 {
-            for r in CREGS {
+            for r in CREGS.iter().take(self.nregs) {
                 self.e(format!("pushq {}", r));
             }
         }
@@ -1209,8 +1226,9 @@ impl Backend for X86_64 {
         // `sp_off` counts bytes already pushed by enclosing expressions/calls
         // (e.g. an earlier argument of an outer call). Reserve the outgoing
         // stack arguments plus as much padding as needed so that %rsp is
-        // 16-byte aligned at the `call` instruction.
-        let pad = (sp_off + 16 - (stack % 16)) % 16;
+        // 16-byte aligned at the `call` instruction. Saved callee registers
+        // pushed in the prologue shift the base by (8*nregs) mod 16.
+        let pad = (sp_off + (8 * self.nregs) % 16 + 16 - (stack % 16)) % 16;
         let r = stack + pad;
         self.reserved_stack.push(r);
         if r > 0 {
@@ -1358,11 +1376,10 @@ impl Backend for X86_64 {
             self.e("cvtsd2ss %xmm0, %xmm0");
         }
         if self.nregs > 0 {
-            self.e(format!("leaq -{}(%rbp), %rsp", self.frame + 32));
-            self.e("popq %r15");
-            self.e("popq %r14");
-            self.e("popq %r13");
-            self.e("popq %r12");
+            self.e(format!("leaq -{}(%rbp), %rsp", self.frame + 8 * self.nregs));
+            for r in CREGS.iter().take(self.nregs).rev() {
+                self.e(format!("popq {}", r));
+            }
             // Saved registers live below the locals, so just drop the
             // whole frame.
             self.e("movq %rbp, %rsp");

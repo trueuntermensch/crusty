@@ -66,6 +66,7 @@ fn run_driver() {
     let mut include_dirs: Vec<std::path::PathBuf> = Vec::new();
     let mut link_args: Vec<String> = Vec::new();
     let mut nostdlib = false;
+    let mut opt_level: u8 = 2;
     let mut inputs: Vec<String> = Vec::new();
     let mut defines: Vec<(String, String)> = Vec::new();
     let mut undefs: Vec<String> = Vec::new();
@@ -213,10 +214,15 @@ fn run_driver() {
                 }
                 if s.starts_with("-O") {
                     let v = &s[2..];
-                    if !matches!(v, "" | "0" | "1" | "2" | "3" | "4" | "s" | "z" | "g" | "fast") {
-                        eprintln!("crusty: unknown optimisation level: {}", s);
-                        exit(2);
-                    }
+                    opt_level = match v {
+                        "0" => 0,
+                        "" | "1" => 1,
+                        "2" | "3" | "4" | "s" | "z" | "g" | "fast" => 2,
+                        _ => {
+                            eprintln!("crusty: unknown optimisation level: {}", s);
+                            exit(2);
+                        }
+                    };
                 }
                 if s == "-m32" {
                     if target_explicit && target != Target::X86 {
@@ -234,7 +240,7 @@ fn run_driver() {
                     target = Target::X86_64;
                     target_explicit = true;
                 }
-                if !s.starts_with("-std=") && !warned_ignored {
+                if !s.starts_with("-std=") && !s.starts_with("-O") && !warned_ignored {
                     eprintln!("crusty: warning: ignoring unsupported compiler options (first: {}); crusty has no optimisation/debug levels yet", s);
                     warned_ignored = true;
                 }
@@ -421,7 +427,7 @@ fn run_driver() {
             continue;
         }
 
-        let cg = codegen::CodeGen::gen_program_pic(&parser, target, shared || pic);
+        let cg = codegen::CodeGen::gen_program_opt(&parser, target, shared || pic, opt_level);
         let asm_text = cg.finish();
 
         let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());

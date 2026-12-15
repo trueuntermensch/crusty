@@ -24,6 +24,10 @@ pub struct CodeGen<'a> {
     va_info: Option<(usize, u32, u32)>,
     cur_name: String,
     pic: bool,
+    /// Bytes pushed for saved callee registers mod 16 (x86-64 call alignment base).
+    align_base: usize,
+    /// Optimisation level from -O: 0=none, 1=folding only, 2=+regalloc/sign opt.
+    opt_level: u8,
     /// Deduped f64 bit-pattern constants for the x86-64 direct FP path.
     fp_consts: Vec<(String, u64)>,
     fp_const_map: std::collections::HashMap<u64, String>,
@@ -71,6 +75,8 @@ impl<'a> CodeGen<'a> {
             va_info: None,
             cur_name: String::new(),
             pic,
+            align_base: 0,
+            opt_level: 2,
             fp_consts: Vec::new(),
             fp_const_map: std::collections::HashMap::new(),
         }
@@ -106,7 +112,12 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_program_pic(parser: &Parser, target: Target, pic: bool) -> CodeGen<'_> {
+        Self::gen_program_opt(parser, target, pic, 2)
+    }
+
+    pub fn gen_program_opt(parser: &Parser, target: Target, pic: bool, opt_level: u8) -> CodeGen<'_> {
         let mut cg = CodeGen::with_pic(parser, target, pic);
+        cg.opt_level = opt_level;
         for line in &parser.top_asm {
             cg.b.emit(line.clone());
         }
@@ -725,9 +736,13 @@ impl<'a> CodeGen<'a> {
         self.freg_of = vec![None; self.parser.syms.len()];
         self.fp_syms = Vec::new();
         let mut nregs = 0;
-        // Only functions with loops get registers: the save/restore
-        // cost is not worth it for small call-heavy functions.
-        if self.b.nregs() > 0 && stmts_have_loop(&func.body) {
+        // Functions with loops get registers; at -O2 call-containing
+        // functions do too (callee-saved copies beat slot traffic across
+        // calls). The save/restore cost is not worth it otherwise for
+        // small leaf functions.
+        if self.b.nregs() > 0
+            && (stmts_have_loop(&func.body) || (self.opt_level >= 2 && stmts_have_call(&func.body)))
+        {
             let mut taken = HashSet::new();
             for s in &func.body {
                 addr_taken_stmt(s, &mut taken);
@@ -774,6 +789,7 @@ impl<'a> CodeGen<'a> {
         }
         self.b.set_nregs(nregs);
         self.b.set_nfregs(nfregs);
+        self.align_base = if self.target == Target::X86_64 { (8 * nregs) % 16 } else { 0 };
         let frame = align_up(func.frame_size, self.b.frame_align());
         self.b.func_begin(&func.name, frame, func.is_static);
         let mut params: Vec<(usize, Type)> = func
@@ -827,11 +843,44 @@ impl<'a> CodeGen<'a> {
         for sym in &func.params {
             if let Some(r) = self.reg_of[*sym] {
                 self.b.local_load(self.sym_slot(*sym));
+                if self.target == Target::X86_64 {
+                    match self.parser.syms[*sym].ty {
+                        Type::I32 => self.b.emit("movslq %eax, %rax".into()),
+                        Type::I16 => self.b.emit("movswq %ax, %rax".into()),
+                        Type::I8 => self.b.emit("movsbq %al, %rax".into()),
+                        _ => {}
+                    }
+                }
                 self.b.reg_store(r);
             }
             if let Some(r) = self.freg_of[*sym] {
                 self.b.local_load(self.sym_slot(*sym));
                 self.b.freg_store(r);
+            }
+        }
+        // Sign-extend narrow signed parameters in their slots (incoming
+        // values are zero-extended by the ABI), enabling extend-free
+        // loads at -O2.
+        if self.opt_level >= 2 && self.target == Target::X86_64 {
+            for sym in &func.params {
+                if self.reg_of[*sym].is_none() && self.freg_of[*sym].is_none() {
+                    let slot = self.sym_slot(*sym);
+                    match self.parser.syms[*sym].ty {
+                        Type::I32 => {
+                            self.b.emit(format!("movslq -{}(%rbp), %rax", slot));
+                            self.b.emit(format!("movq %rax, -{}(%rbp)", slot));
+                        }
+                        Type::I16 => {
+                            self.b.emit(format!("movswq -{}(%rbp), %rax", slot));
+                            self.b.emit(format!("movq %rax, -{}(%rbp)", slot));
+                        }
+                        Type::I8 => {
+                            self.b.emit(format!("movsbq -{}(%rbp), %rax", slot));
+                            self.b.emit(format!("movq %rax, -{}(%rbp)", slot));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         self.gen_stmts(&func.body);
@@ -1503,7 +1552,16 @@ impl<'a> CodeGen<'a> {
         if matches!(ty, Type::Bool) {
             self.b.bool_normalize();
         } else if is_int_ty(&ty) {
-            self.cast_conv(&ty, &ty);
+            // Slots hold sign-extended values for narrow signed locals
+            // (store_var extends on store), so the load-time extension
+            // is redundant at -O2 for slot-resident variables.
+            let skip_extend = self.opt_level >= 2
+                && self.target == Target::X86_64
+                && slot.is_some()
+                && matches!(ty, Type::I8 | Type::I16 | Type::I32);
+            if !skip_extend {
+                self.cast_conv(&ty, &ty);
+            }
         }
     }
 
@@ -1585,6 +1643,17 @@ impl<'a> CodeGen<'a> {
         } else if is_int_ty(&ty) {
             // truncate to the declared width, then sign/zero-extend
             self.cast_conv(from, &ty);
+            // Keep narrow signed locals sign-extended in their slots so
+            // loads can skip the extension at -O2 (and register copies
+            // are correct at every level).
+            if self.target == Target::X86_64 && self.parser.syms[sym].slot.is_some() {
+                match ty {
+                    Type::I32 => self.b.emit("movslq %eax, %rax".into()),
+                    Type::I16 => self.b.emit("movswq %ax, %rax".into()),
+                    Type::I8 => self.b.emit("movsbq %al, %rax".into()),
+                    _ => {}
+                }
+            }
         } else if is_double_ty(&ty) && !is_double_ty(from) {
             self.b.cast(from, &Type::F64);
         }
@@ -2474,7 +2543,7 @@ impl<'a> CodeGen<'a> {
     /// Pad the stack by 8 bytes if needed so a following call is
     /// 16-byte aligned (sp_off is a multiple of the slot size).
     fn align_stack_for_call(&mut self) {
-        if self.sp_off % 16 != 0 {
+        if (self.sp_off + self.align_base) % 16 != 0 {
             match self.target {
                 Target::X86_64 => self.b.emit("subq $8, %rsp".into()),
                 Target::Aarch64 => self.b.emit("sub sp, sp, #8".into()),
@@ -3731,6 +3800,59 @@ fn stmt_has_label(s: &Stmt) -> bool {
             init.as_ref().map_or(false, |i| stmt_has_label(i)) || stmt_has_label(body)
         }
         Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(&c.body)),
+        _ => false,
+    }
+}
+
+fn stmts_have_call(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_call)
+}
+
+fn stmt_has_call(s: &Stmt) -> bool {
+    match s {
+        Stmt::Block(v) => stmts_have_call(v),
+        Stmt::Decl(vars) => vars.iter().any(|v| v.init.as_ref().map_or(false, expr_has_call)),
+        Stmt::Expr(e) => expr_has_call(e),
+        Stmt::If { cond, then, els } => {
+            expr_has_call(cond) || stmt_has_call(then) || els.as_ref().map_or(false, |e| stmt_has_call(e))
+        }
+        Stmt::While { cond, body } => expr_has_call(cond) || stmt_has_call(body),
+        Stmt::DoWhile { body, cond } => stmt_has_call(body) || expr_has_call(cond),
+        Stmt::For { init, cond, step, body } => {
+            init.as_ref().map_or(false, |i| stmt_has_call(i))
+                || cond.as_ref().map_or(false, expr_has_call)
+                || step.as_ref().map_or(false, expr_has_call)
+                || stmt_has_call(body)
+        }
+        Stmt::Switch { tag, cases } => {
+            expr_has_call(tag)
+                || cases.iter().any(|c| c.exprs.iter().any(expr_has_call) || stmt_has_call(&c.body))
+        }
+        Stmt::Return(e) => e.as_ref().map_or(false, expr_has_call),
+        Stmt::Label { body, .. } => stmt_has_call(body),
+        Stmt::Vla { size, .. } => expr_has_call(size),
+        _ => false,
+    }
+}
+
+fn expr_has_call(e: &Expr) -> bool {
+    match e {
+        Expr::Call { .. } => true,
+        Expr::BinOp(_, a, b) => expr_has_call(a) || expr_has_call(b),
+        Expr::UnaryOp(_, a) => expr_has_call(a),
+        Expr::Cast(_, a) => expr_has_call(a),
+        Expr::Cond(a, b, c) => expr_has_call(a) || expr_has_call(b) || expr_has_call(c),
+        Expr::Assign(_, a, b) => expr_has_call(a) || expr_has_call(b),
+        Expr::IncDec { e, .. } => expr_has_call(e),
+        Expr::Index(a, b) => expr_has_call(a) || expr_has_call(b),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has_call(a),
+        Expr::Comma(v) => v.iter().any(expr_has_call),
+        Expr::InitList(es) => es.iter().any(|en| expr_has_call(&en.value)),
+        Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_has_call(&en.value)),
+        Expr::StmtExpr { stmts, value } => stmts_have_call(stmts) || expr_has_call(value),
+        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| expr_has_call(x)),
+        Expr::ComplexLit { re, im, .. } => expr_has_call(re) || expr_has_call(im),
+        Expr::ComplexPart { e, .. } => expr_has_call(e),
         _ => false,
     }
 }

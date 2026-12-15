@@ -187,9 +187,12 @@ binutils 2.47, Rust 1.100.1. `tests/bench_big.c` tiene 300 funciones / 333 líne
 | bucle double, 2e7 iteraciones | 20 ms | 40 ms | 10 ms | 20 ms |
 
 `crusty` compila rápido e iguala o supera a `gcc -O0` tanto en código entero
-como en bucles de coma flotante (evaluación FP directa en registros xmm); no
-tiene un optimizador general, así que `gcc -O2` sigue ganando en código con
-muchas llamadas como fib.
+como en bucles de coma flotante (evaluación FP directa en registros xmm).
+Los niveles `-O0`/`-O1`/`-O2` activan optimizaciones (plegado de constantes
+y simplificaciones algebraicas en el parser; asignación de registros para
+funciones con llamadas y eliminación de la extensión de signo en `-O2`, el
+nivel predeterminado); `gcc -O2` sigue ganando en código con muchas
+llamadas como fib.
 
 ### Tamaño
 
