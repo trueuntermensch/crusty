@@ -920,20 +920,22 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
     };
 
     // ---- apply relocations ----
-    // two passes for RISC-V pcrel_lo
+    // two passes for RISC-V pcrel_lo (needs hi20 already applied); every
+    // relocation must be applied exactly once (REL addends live in fields)
     for pass in 0..2 {
-        let mut i = 0usize;
-        while i < r.objs.len() {
+        for i in 0..r.objs.len() {
             let relocs = r.objs[i].relocs.clone();
             for rel in &relocs {
-                if target == Target::RiscV64 && rel.typ == 24 && pass == 0 {
+                let is_lo12 = target == Target::RiscV64 && rel.typ == 24;
+                if pass == 0 && is_lo12 {
+                    continue;
+                }
+                if pass == 1 && !is_lo12 {
                     continue;
                 }
                 apply_reloc(&mut r, i, rel)?;
             }
-            i += 1;
         }
-        let _ = pass;
     }
 
     // ---- emit EXEC ----
