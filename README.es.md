@@ -169,22 +169,22 @@ endianness, y `__linux__`/`__unix__`/`__ELF__` más el macro de arquitectura.
 ## Benchmarks
 
 Máquina: Intel Core i5-13400F, Artix Linux, gcc 16.2.1, clang 23.1.5,
-binutils 2.47, Rust 1.100.0. `tests/bench_big.c` tiene 300 funciones / 333 líneas.
+binutils 2.47, Rust 1.100.1. `tests/bench_big.c` tiene 300 funciones / 333 líneas.
 
 ### Velocidad de compilación
 
 | Entrada | crusty | gcc -O0 | gcc -O2 | clang -O0 |
 |---------|-----|---------|---------|-----------|
-| `bench_big.c` (300 funciones) | **14 ms** | 123 ms | 635 ms | 56 ms |
-| bucle entero (`quicktest.sh`) | **13 ms** | 24 ms | 30 ms | 34 ms |
+| `bench_big.c` (300 funciones) | **15 ms** | 104 ms | 676 ms | 34 ms |
+| bucle entero (`quicktest.sh`) | **11 ms** | 20 ms | 22 ms | 30 ms |
 
 ### Runtime (mejor de 3)
 
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
-| `fib(32)` recursivo | 14 ms | 13 ms | 5 ms | 10 ms |
-| bucle entero, 1e8 iteraciones | 41 ms | 132 ms | 41 ms | 54 ms |
-| bucle double, 2e7 iteraciones | 133 ms | 37 ms | 12 ms | 19 ms |
+| `fib(32)` recursivo | 13 ms | 14 ms | 3 ms | 6 ms |
+| bucle entero, 1e8 iteraciones | 41 ms | 161 ms | 39 ms | 57 ms |
+| bucle double, 2e7 iteraciones | 148 ms | 40 ms | 10 ms | 20 ms |
 
 `crusty` compila rápido y compite con `gcc -O0` en código entero; los bucles FP
 siguen siendo más lentos porque las operaciones `float`/`double` pasan por el
@@ -194,12 +194,12 @@ modelo de acumulador y no hay optimización FP nativa.
 
 | Build | Tamaño |
 |-------|--------|
-| binario del compilador (release) | ~2.3 MB |
-| binario de `bench_big.c` | ~64 KB |
+| binario del compilador (release) | ~2.4 MB |
+| binario de `bench_big.c` | ~89 KB |
 
 ## Pruebas de corrección
 
-`tests/run_tests.sh` ejecuta 81 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 83 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
 matriz, inicializadores, bitfields, `goto`, VLA, `long double`, TLS, asm
@@ -208,7 +208,7 @@ negativas (el código inválido debe ser rechazado), ensambla la salida para
 x86-64/AArch64/ARM32 y enlaza un
 programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
 
-- x86-64: 81/81 regresiones pasan y coinciden con `gcc`/`g++`.
+- x86-64: 83/83 regresiones pasan y coinciden con `gcc`/`g++`.
 - Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
   double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
 - AArch64, ARM32, i386 y RISC-V64: el CI compila y enlaza el subconjunto

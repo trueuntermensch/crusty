@@ -189,22 +189,22 @@ their standard; GNU spellings and the no-flag default are permissive.
 ## Benchmarks
 
 Machine: Intel Core i5-13400F, Artix Linux, gcc 16.2.1, clang 23.1.5,
-binutils 2.47, Rust 1.100.0. `tests/bench_big.c` has 300 functions / 333 lines.
+binutils 2.47, Rust 1.100.1. `tests/bench_big.c` has 300 functions / 333 lines.
 
 ### Compile speed
 
 | Input | crusty | gcc -O0 | gcc -O2 | clang -O0 |
 |-------|-----|---------|---------|-----------|
-| `bench_big.c` (300 functions) | **14 ms** | 123 ms | 635 ms | 56 ms |
-| integer loop (`quicktest.sh`) | **13 ms** | 24 ms | 30 ms | 34 ms |
+| `bench_big.c` (300 functions) | **15 ms** | 104 ms | 676 ms | 34 ms |
+| integer loop (`quicktest.sh`) | **11 ms** | 20 ms | 22 ms | 30 ms |
 
 ### Runtime (best of 3)
 
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
-| `fib(32)` recursion | 14 ms | 13 ms | 5 ms | 10 ms |
-| integer loop, 1e8 iterations | 41 ms | 132 ms | 41 ms | 54 ms |
-| double loop, 2e7 iterations | 133 ms | 37 ms | 12 ms | 19 ms |
+| `fib(32)` recursion | 13 ms | 14 ms | 3 ms | 6 ms |
+| integer loop, 1e8 iterations | 41 ms | 161 ms | 39 ms | 57 ms |
+| double loop, 2e7 iterations | 148 ms | 40 ms | 10 ms | 20 ms |
 
 `crusty` is fast to compile and competitive with `gcc -O0` on integer code;
 FP-heavy loops remain slower because `float`/`double` operations go through
@@ -214,12 +214,12 @@ the accumulator model and there is no FP-native optimization.
 
 | Build | Size |
 |-------|------|
-| compiler binary (release) | ~2.3 MB |
-| `bench_big.c` binary | ~64 KB |
+| compiler binary (release) | ~2.4 MB |
+| `bench_big.c` binary | ~89 KB |
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 81 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 83 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer, initializers, bitfields, `goto`, VLAs, static locals,
@@ -231,7 +231,7 @@ tests (invalid code must be rejected), assembles the output for x86-64/AArch64/A
 program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
 Unit tests live in the sources (`cargo test`).
 
-- x86-64: 81/81 regression tests pass and match `gcc`/`g++` reference output.
+- x86-64: 83/83 regression tests pass and match `gcc`/`g++` reference output.
 - Differential fuzzing: 100/100 random integer programs and 50/50 random
   double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
 - AArch64, ARM32, i386 and RISC-V64: CI cross-builds and links the portable
