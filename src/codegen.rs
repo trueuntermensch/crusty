@@ -370,9 +370,22 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Address of a compound literal object: static storage goes
+    /// through its global symbol, block-scope through its stack slot.
+    fn compound_lit_addr(&mut self, sym: SymId) {
+        if self.parser.syms[sym].is_global {
+            let name = self.parser.syms[sym].name.clone();
+            self.b.global_addr(&name);
+        } else {
+            let slot = self.sym_slot(sym);
+            self.b.local_addr(slot);
+        }
+    }
+
     /// Resolve a constant address expression to `(symbol, byte offset)`.
     fn sym_addr(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
+            Expr::CompoundLit { sym, .. } => Some((self.parser.syms[*sym].name.clone(), 0)),
             Expr::Ident(sym) => Some((self.parser.syms[*sym].name.clone(), 0)),
             Expr::Str(_) => None,
             Expr::UnaryOp(UnOp::Addr, inner) => self.sym_addr_lvalue(inner),
@@ -412,6 +425,7 @@ impl<'a> CodeGen<'a> {
 
     fn sym_addr_lvalue(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
+            Expr::CompoundLit { sym, .. } => Some((self.parser.syms[*sym].name.clone(), 0)),
             Expr::Ident(sym) => Some((self.parser.syms[*sym].name.clone(), 0)),
             Expr::Index(base, idx) => {
                 let (name, off) = self.sym_addr_value(base)?;
@@ -2281,8 +2295,10 @@ impl<'a> CodeGen<'a> {
             }
             Expr::InitList(_) => {}
             Expr::CompoundLit { sym, entries } => {
-                let init = Expr::InitList(entries.clone());
-                self.emit_local_init(*sym, &init);
+                if !self.parser.syms[*sym].is_global {
+                    let init = Expr::InitList(entries.clone());
+                    self.emit_local_init(*sym, &init);
+                }
                 self.load_var(*sym);
             }
             Expr::VaStart { ap, state } => {
@@ -2425,9 +2441,37 @@ impl<'a> CodeGen<'a> {
                         return;
                     }
                 }
+                // Usual arithmetic conversions for integer operands: convert
+                // both sides to the common type before the op so mixed
+                // signedness/width compares and divisions are exact
+                // (e.g. `(uint32_t)x != -1` compares against 0xFFFFFFFF,
+                // `(int)-8 / (uint32_t)2` is an unsigned division).
+                let conv_ty: Option<Type> = if !want
+                    && !matches!(op, BinOp::Shl | BinOp::Shr)
+                    && ptr_scale.is_none()
+                    && ptr_diff.is_none()
+                    && (is_int_ty(&lty) || matches!(lty, Type::Bool))
+                    && (is_int_ty(&rty) || matches!(rty, Type::Bool))
+                    && !matches!(lty, Type::BitInt(..))
+                    && !matches!(rty, Type::BitInt(..))
+                {
+                    Some(usual_common_ty(&lty, &rty))
+                } else {
+                    None
+                };
                 self.eval_num(l, want);
+                if let Some(ct) = &conv_ty {
+                    if &lty != ct {
+                        self.cast_conv(&lty, ct);
+                    }
+                }
                 self.push();
                 self.eval_num(r, want);
+                if let Some(ct) = &conv_ty {
+                    if &rty != ct {
+                        self.cast_conv(&rty, ct);
+                    }
+                }
                 if let Some(sz) = ptr_scale {
                     if sz != 1 {
                         self.push();
@@ -2438,14 +2482,20 @@ impl<'a> CodeGen<'a> {
                 }
                 self.pop_second();
                 if is_cmp {
-                    self.b.compare(op, want, &lty);
+                    self.b.compare(op, want, conv_ty.as_ref().unwrap_or(&lty));
                 } else {
                     let res = self.parser.expr_type(&Expr::BinOp(
                         op,
                         Box::new(l.clone()),
                         Box::new(r.clone()),
                     ));
-                    let ty = if is_double_ty(&lty) { lty.clone() } else { bitint_storage(&lty) };
+                    let ty = if let Some(ct) = &conv_ty {
+                        ct.clone()
+                    } else if is_double_ty(&lty) {
+                        lty.clone()
+                    } else {
+                        bitint_storage(&lty)
+                    };
                     self.b.binop(op, want, &ty);
                     if let Some(sz) = ptr_diff {
                         if sz > 1 {
@@ -2724,8 +2774,7 @@ impl<'a> CodeGen<'a> {
                 self.cx_convert_from_acc(&elem, &elem);
             }
             Expr::CompoundLit { sym, .. } => {
-                let slot = self.sym_slot(*sym);
-                self.b.local_addr(slot);
+                self.compound_lit_addr(*sym);
                 self.cx_convert_from_acc(&elem, &elem);
             }
             Expr::Call { callee, args, ret_buf } => {
@@ -3059,8 +3108,7 @@ impl<'a> CodeGen<'a> {
                 self.cx_convert_from_acc(&i64t, &i64t)
             }
             Expr::CompoundLit { sym, .. } => {
-                let slot = self.sym_slot(*sym);
-                self.b.local_addr(slot);
+                self.compound_lit_addr(*sym);
                 self.cx_convert_from_acc(&i64t, &i64t)
             }
             Expr::Call { callee, args, ret_buf } => {
@@ -3318,11 +3366,31 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 if let Some(bop) = assign_binop(op) {
+                    // Usual arithmetic conversions with the LHS type.
+                    let common: Option<Type> = if is_int_ty(&ty)
+                        && is_int_ty(&rty)
+                        && !matches!(bop, BinOp::Shl | BinOp::Shr)
+                        && !matches!(ty, Type::BitInt(..))
+                        && !matches!(rty, Type::BitInt(..))
+                    {
+                        Some(usual_common_ty(&ty, &rty))
+                    } else {
+                        None
+                    };
                     self.load_var(*sym);
+                    if let Some(ct) = &common {
+                        if &ty != ct {
+                            self.cast_conv(&ty, ct);
+                        }
+                    }
                     self.push();
                     self.eval(r);
                     if is_double_ty(&ty) && !is_double_ty(&rty) {
                         self.b.cast(&rty, &Type::F64);
+                    } else if let Some(ct) = &common {
+                        if &rty != ct {
+                            self.cast_conv(&rty, ct);
+                        }
                     }
                     if matches!(bop, BinOp::Add | BinOp::Sub) {
                         if let Type::Ptr(e) = &ty {
@@ -3336,7 +3404,7 @@ impl<'a> CodeGen<'a> {
                         }
                     }
                     self.pop_second();
-                    self.b.binop(bop, is_double_ty(&ty), &ty);
+                    self.b.binop(bop, is_double_ty(&ty), common.as_ref().unwrap_or(&ty));
                     self.store_var(*sym, &ty);
                     return;
                 }
@@ -4054,11 +4122,11 @@ impl<'a> CodeGen<'a> {
             }
             Expr::UnaryOp(UnOp::Deref, inner) => self.eval(inner),
             Expr::CompoundLit { sym, entries } => {
-                let init = Expr::InitList(entries.clone());
-                self.emit_local_init(*sym, &init);
-                if let Some(slot) = self.parser.syms[*sym].slot {
-                    self.b.local_addr(slot);
+                if !self.parser.syms[*sym].is_global {
+                    let init = Expr::InitList(entries.clone());
+                    self.emit_local_init(*sym, &init);
                 }
+                self.compound_lit_addr(*sym);
             }
             Expr::Cond(c, a, b) => {
                 // A conditional yielding an aggregate: both branches must
@@ -4649,6 +4717,28 @@ fn is_aggregate(ty: &Type) -> bool {
 /// Number of eightbyte slots an argument occupies. Only structs larger than
 /// one slot are split; everything else is a single slot.
 /// 128-bit-wide integer types (value lives in a 16-byte temp).
+/// C11 usual arithmetic conversions common type for two integer types
+/// (LP64: int=32, long=long long=64). Sub-int types promote to I32.
+pub fn usual_common_ty(l: &Type, r: &Type) -> Type {
+    fn promoted(t: &Type) -> Type {
+        match t {
+            Type::I8 | Type::I16 | Type::U8 | Type::U16 | Type::Bool => Type::I32,
+            other => other.clone(),
+        }
+    }
+    let a = promoted(l);
+    let b = promoted(r);
+    if matches!(a, Type::U64) || matches!(b, Type::U64) {
+        Type::U64
+    } else if matches!(a, Type::I64) || matches!(b, Type::I64) {
+        Type::I64
+    } else if matches!(a, Type::U32) || matches!(b, Type::U32) {
+        Type::U32
+    } else {
+        Type::I32
+    }
+}
+
 pub fn is_wide_type(ty: &Type) -> bool {
     match ty {
         Type::I128 | Type::U128 => true,

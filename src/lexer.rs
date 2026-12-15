@@ -67,9 +67,26 @@ fn radix_int(digits: &str, radix: u32, text: &str) -> Result<Tok, String> {
 }
 
 fn parse_int(text: &str) -> Result<Tok, String> {
+    // An explicit u/U suffix makes the literal unsigned even when the
+    // value fits in a signed type (e.g. `2u` is unsigned int, not int).
+    let unsigned_suffix = text
+        .bytes()
+        .rev()
+        .take_while(|&c| matches!(c, b'u' | b'U' | b'l' | b'L'))
+        .any(|c| c == b'u' || c == b'U');
+    parse_int_inner(text).map(|tok| match tok {
+        Tok::Int(v) if unsigned_suffix => Tok::UInt(v as u64),
+        t => t,
+    })
+}
+
+fn parse_int_inner(text: &str) -> Result<Tok, String> {
     let t = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
     if t.starts_with("0x") || t.starts_with("0X") {
         return radix_int(&t[2..], 16, text);
+    }
+    if t.starts_with("0b") || t.starts_with("0B") {
+        return radix_int(&t[2..], 2, text);
     }
     if t.len() > 1 && t.starts_with('0') && t.chars().all(|c| c.is_ascii_digit()) {
         return radix_int(t, 8, text);
@@ -271,7 +288,14 @@ impl Lexer {
                 let start = i;
                 let mut imag = false;
                 let mut hex_int = false;
-                if c == b'0' && i + 1 < n && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+                if c == b'0' && i + 1 < n && matches!(b[i + 1], b'x' | b'X' | b'b' | b'B') {
+                    if matches!(b[i + 1], b'b' | b'B') {
+                        // C23 binary literal: 0b1010[uuLL]
+                        i += 2;
+                        while i < n && matches!(b[i], b'0' | b'1') { i += 1; }
+                        while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
+                        hex_int = true;
+                    } else {
                     i += 2;
                     let int_start = i;
                     while i < n && b[i].is_ascii_hexdigit() { i += 1; }
@@ -335,6 +359,7 @@ impl Lexer {
                     }
                     hex_int = true;
                     while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
+                    }
                 } else {
                     while i < n && b[i].is_ascii_digit() { i += 1; }
                     if i < n && b[i] == b'.' {

@@ -205,7 +205,7 @@ como fib.
 
 ## Pruebas de corrección
 
-`tests/run_tests.sh` ejecuta 84 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 85 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
 matriz, inicializadores, bitfields, `goto`, VLA, `long double`, TLS, asm
@@ -214,7 +214,7 @@ negativas (el código inválido debe ser rechazado), ensambla la salida para
 x86-64/AArch64/ARM32 y enlaza un
 programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
 
-- x86-64: 84/84 regresiones pasan y coinciden con `gcc`/`g++`.
+- x86-64: 85/85 regresiones pasan y coinciden con `gcc`/`g++`.
 - Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
   double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
 - AArch64, ARM32, i386 y RISC-V64: el CI compila y enlaza el subconjunto

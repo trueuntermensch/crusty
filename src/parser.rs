@@ -359,6 +359,22 @@ impl Parser {
         sym
     }
 
+    /// Compound literal with static storage duration (file scope, or
+    /// inside a static object's initializer): a real .data object.
+    fn alloc_static_compound(&mut self, ty: Type, entries: Vec<InitEntry>) -> SymId {
+        self.static_counter += 1;
+        let name = format!(".Lcompound{}", self.static_counter);
+        let sym = self.define(&name, ty, true);
+        self.syms[sym].defined = true;
+        self.globals.push(GlobalVar {
+            sym,
+            init: Some(Expr::InitList(entries)),
+            is_static: true,
+            tls: false,
+        });
+        sym
+    }
+
     /// Give an already-defined local its stack slot (used when the name must be
     /// visible inside its own initializer, e.g. `T *p = alloc(sizeof(*p))`).
     fn place_local(&mut self, sym: SymId, ty: Type, align: Option<usize>) {
@@ -2173,12 +2189,76 @@ impl Parser {
     }
 
     /// C integer constant-expression evaluator. `None` if not constant.
+    /// Truncate `v` to the width of `ty` and sign/zero-extend it back to
+    /// the canonical i64 form (the C value of the literal as that type).
+    fn canon_const(v: i64, ty: &Type) -> i64 {
+        let (bits, signed): (u32, bool) = match ty {
+            Type::I8 => (8, true),
+            Type::U8 => (8, false),
+            Type::I16 => (16, true),
+            Type::U16 => (16, false),
+            Type::I32 => (32, true),
+            Type::U32 => (32, false),
+            Type::I64 => (64, true),
+            Type::U64 => (64, false),
+            Type::Bool => return (v != 0) as i64,
+            Type::BitInt(b, s) => (*b as u32, *s),
+            _ => return v,
+        };
+        if bits >= 64 {
+            return v;
+        }
+        if bits == 0 {
+            return 0;
+        }
+        let u = (v as u64) & ((1u64 << bits) - 1);
+        if signed && (u >> (bits - 1)) & 1 == 1 {
+            (u as i64) | (-1i64 << bits)
+        } else {
+            u as i64
+        }
+    }
+
+    fn promoted_const_ty(t: &Type) -> Type {
+        match t {
+            Type::I8 | Type::I16 | Type::U8 | Type::U16 | Type::Bool => Type::I32,
+            other => other.clone(),
+        }
+    }
+
+    fn common_const_ty(a: &Type, b: &Type) -> Type {
+        let a = Self::promoted_const_ty(a);
+        let b = Self::promoted_const_ty(b);
+        if matches!(a, Type::U64) || matches!(b, Type::U64) {
+            Type::U64
+        } else if matches!(a, Type::I64) || matches!(b, Type::I64) {
+            Type::I64
+        } else if matches!(a, Type::U32) || matches!(b, Type::U32) {
+            Type::U32
+        } else {
+            Type::I32
+        }
+    }
+
+    fn const_is_signed_ty(ty: &Type) -> bool {
+        matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) || matches!(ty, Type::BitInt(_, true))
+    }
+
     pub fn const_eval(&self, e: &Expr) -> Option<i64> {
         match e {
             Expr::Int(v) | Expr::Char(v) => Some(*v),
             Expr::UInt(v) => Some(*v as i64),
             Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value),
-            Expr::Cast(_, inner) => self.const_eval(inner),
+            Expr::Cast(to, inner) => {
+                let v = self.const_eval(inner)?;
+                match to {
+                    Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32
+                    | Type::I64 | Type::U64 | Type::Bool | Type::BitInt(..) => {
+                        Some(Self::canon_const(v, to))
+                    }
+                    _ => Some(v),
+                }
+            }
             Expr::Sizeof { ty, e } => {
                 if let Some(t) = ty { Some(type_size(&self.resolve_ty(t)) as i64) }
                 else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i64) }
@@ -2187,11 +2267,12 @@ impl Parser {
             }
             Expr::UnaryOp(op, a) => {
                 let v = self.const_eval(a)?;
+                let pt = Self::promoted_const_ty(&self.expr_type(a));
                 match op {
-                    UnOp::Neg => Some(v.wrapping_neg()),
-                    UnOp::Plus => Some(v),
+                    UnOp::Neg => Some(Self::canon_const((v as u64).wrapping_neg() as i64, &pt)),
+                    UnOp::Plus => Some(Self::canon_const(v, &pt)),
                     UnOp::Not => Some(if v == 0 { 1 } else { 0 }),
-                    UnOp::BitNot => Some(!v),
+                    UnOp::BitNot => Some(Self::canon_const(!(v as u64) as i64, &pt)),
                     UnOp::Deref | UnOp::Addr => None,
                 }
             }
@@ -2208,6 +2289,106 @@ impl Parser {
                 }
                 let x = self.const_eval(a)?;
                 let y = self.const_eval(b)?;
+                // Integer operands: evaluate in the usual-conversion
+                // common type (or the promoted left type for shifts) so
+                // mixed signedness/width constants fold exactly like
+                // runtime code (e.g. `-1 < 1u` is false).
+                let la = self.expr_type(a);
+                let lb = self.expr_type(b);
+                let int_ok = |t: &Type| {
+                    matches!(
+                        t,
+                        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16
+                            | Type::U32 | Type::U64 | Type::Bool
+                    )
+                };
+                if int_ok(&la) && int_ok(&lb) {
+                    match op {
+                        BinOp::Shl | BinOp::Shr => {
+                            let lc = Self::promoted_const_ty(&la);
+                            let cx = Self::canon_const(x, &lc);
+                            let cnt = y as u32;
+                            let r: i64 = match op {
+                                BinOp::Shl => (cx as u64).wrapping_shl(cnt) as i64,
+                                _ => {
+                                    if Self::const_is_signed_ty(&lc) {
+                                        cx.wrapping_shr(cnt)
+                                    } else {
+                                        ((cx as u64).wrapping_shr(cnt)) as i64
+                                    }
+                                }
+                            };
+                            return Some(Self::canon_const(r, &lc));
+                        }
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            let c = Self::common_const_ty(&la, &lb);
+                            let cx = Self::canon_const(x, &c);
+                            let cy = Self::canon_const(y, &c);
+                            let res = if Self::const_is_signed_ty(&c) {
+                                match op {
+                                    BinOp::Eq => cx == cy,
+                                    BinOp::Ne => cx != cy,
+                                    BinOp::Lt => cx < cy,
+                                    BinOp::Le => cx <= cy,
+                                    BinOp::Gt => cx > cy,
+                                    _ => cx >= cy,
+                                }
+                            } else {
+                                let (ux, uy) = (cx as u64, cy as u64);
+                                match op {
+                                    BinOp::Eq => ux == uy,
+                                    BinOp::Ne => ux != uy,
+                                    BinOp::Lt => ux < uy,
+                                    BinOp::Le => ux <= uy,
+                                    BinOp::Gt => ux > uy,
+                                    _ => ux >= uy,
+                                }
+                            };
+                            return Some(res as i64);
+                        }
+                        _ => {
+                            let c = Self::common_const_ty(&la, &lb);
+                            let cx = Self::canon_const(x, &c);
+                            let cy = Self::canon_const(y, &c);
+                            let r: i64 = match op {
+                                BinOp::Add => (cx as u64).wrapping_add(cy as u64) as i64,
+                                BinOp::Sub => (cx as u64).wrapping_sub(cy as u64) as i64,
+                                BinOp::Mul => (cx as u64).wrapping_mul(cy as u64) as i64,
+                                BinOp::Div => {
+                                    if Self::const_is_signed_ty(&c) {
+                                        if cy == 0 {
+                                            return None;
+                                        }
+                                        cx.wrapping_div(cy)
+                                    } else {
+                                        if (cy as u64) == 0 {
+                                            return None;
+                                        }
+                                        ((cx as u64) / (cy as u64)) as i64
+                                    }
+                                }
+                                BinOp::Mod => {
+                                    if Self::const_is_signed_ty(&c) {
+                                        if cy == 0 {
+                                            return None;
+                                        }
+                                        cx.wrapping_rem(cy)
+                                    } else {
+                                        if (cy as u64) == 0 {
+                                            return None;
+                                        }
+                                        ((cx as u64) % (cy as u64)) as i64
+                                    }
+                                }
+                                BinOp::BitAnd => ((cx as u64) & (cy as u64)) as i64,
+                                BinOp::BitOr => ((cx as u64) | (cy as u64)) as i64,
+                                BinOp::BitXor => ((cx as u64) ^ (cy as u64)) as i64,
+                                _ => unreachable!(),
+                            };
+                            return Some(Self::canon_const(r, &c));
+                        }
+                    }
+                }
                 let v = match op {
                     BinOp::Add => x.wrapping_add(y),
                     BinOp::Sub => x.wrapping_sub(y),
@@ -3050,7 +3231,11 @@ impl Parser {
                             other => vec![InitEntry { designator: vec![], value: other }],
                         };
                         let ty = complete_array(ty, &Expr::InitList(entries.clone()));
-                        let sym = self.alloc_local("", ty);
+                        let sym = if !self.in_func {
+                            self.alloc_static_compound(ty.clone(), entries.clone())
+                        } else {
+                            self.alloc_local("", ty.clone())
+                        };
                         let lit = Expr::CompoundLit { sym, entries };
                         return self.parse_postfix_from(lit);
                     }
