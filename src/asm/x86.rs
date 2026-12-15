@@ -804,6 +804,18 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
             a.emit(&[0x90]);
             return Ok(());
         }
+        "mfence" => {
+            a.emit(&[0x0f, 0xae, 0xf0]);
+            return Ok(());
+        }
+        "lfence" => {
+            a.emit(&[0x0f, 0xae, 0xe8]);
+            return Ok(());
+        }
+        "sfence" => {
+            a.emit(&[0x0f, 0xae, 0xf8]);
+            return Ok(());
+        }
         "pushq" | "pushl" | "pushw" | "push" => {
             let op = parse(&ops[0])?;
             match op {

@@ -120,6 +120,7 @@ pub enum AtomicKind {
     FetchOr,
     FetchXor,
     Cas,
+    Fence,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +145,10 @@ pub enum Stmt {
     Continue,
     Goto { label: String },
     Label { name: String, body: Box<Stmt> },
+    /// Nested `case`/`default` label inside a block in a case body (Duff
+    /// device); `None` is `default`. Split into CaseDefs by
+    /// parse_switch_body; leftover occurrences are no-ops in codegen.
+    CaseLabel(Option<Expr>),
     /// Variable-length array: allocate `size * elem_size` bytes on the stack,
     /// store the base pointer in `sym`.
     Vla { sym: SymId, size: Expr, elem_size: usize },
@@ -154,6 +159,7 @@ pub enum Stmt {
 #[derive(Debug, Clone)]
 pub struct CaseDef {
     pub exprs: Vec<Expr>,
+    pub is_default: bool,
     pub body: Stmt,
 }
 
@@ -243,7 +249,8 @@ pub fn type_align(ty: &Type) -> usize {
         Type::Void => 1,
         Type::Bool => 1,
         Type::I8 | Type::U8 => 1,
-        Type::I16 | Type::U16 | Type::F32 => 4,
+        Type::I16 | Type::U16 => 2,
+        Type::F32 => 4,
         Type::I32 | Type::U32 => 4,
         Type::I64 | Type::U64 | Type::F64 | Type::Ptr(_) => 8,
         Type::I128 | Type::U128 => 16,

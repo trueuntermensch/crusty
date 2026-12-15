@@ -284,7 +284,7 @@ impl Backend for Aarch64 {
     fn load_ind(&mut self, ty: &Type) {
         match ty {
             Type::I8 => self.e("ldrsb x0, [x0]"),
-            Type::U8 => self.e("ldrb w0, [x0]"),
+            Type::U8 | Type::Bool => self.e("ldrb w0, [x0]"),
             Type::I16 => self.e("ldrsh x0, [x0]"),
             Type::U16 => self.e("ldrh w0, [x0]"),
             Type::I32 => self.e("ldrsw x0, [x0]"),

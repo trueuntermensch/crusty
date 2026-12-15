@@ -10,7 +10,8 @@ pub struct CodeGen<'a> {
     target: Target,
     pub labels: usize,
     pub break_stack: Vec<String>,
-    pub cont_stack: Vec<String>,
+    pub cont_stack: Vec<(String, usize)>,
+    pub sw_depth: usize,
     pub data_lines: Vec<String>,
     pub rodata: Vec<(String, String)>,
     pub str_n: usize,
@@ -65,6 +66,7 @@ impl<'a> CodeGen<'a> {
             labels: 0,
             break_stack: vec![],
             cont_stack: vec![],
+            sw_depth: 0,
             data_lines: vec![],
             rodata: vec![],
             str_n: 0,
@@ -838,6 +840,8 @@ impl<'a> CodeGen<'a> {
                 }
                 d.is_empty()
             }
+            && func.frame_size == 0
+            && !stmts_have_call(&func.body)
             && !stmt_has_frameless_blocker_stmts(&func.body, &self.parser.syms);
         self.b.set_no_frame(frameless);
         self.align_base = if self.target == Target::X86_64 {
@@ -1629,14 +1633,32 @@ impl<'a> CodeGen<'a> {
                 else if is_int_ty(&lty) { self.cast_conv(&lty, &lty); }
                 return;
             } else {
-                self.b.local_load(slot);
+                // Width-aware load for narrow objects: the slot may have been
+                // written through a pointer (e.g. an `int *` out-parameter),
+                // which stores only the object's own bytes, leaving garbage
+                // in the slot's upper bytes.
+                let lty = self.parser.syms[sym].ty.clone();
+                let base = match &lty { Type::Atomic(inner) => (**inner).clone(), _ => lty.clone() };
+                if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool) {
+                    self.b.local_addr(slot);
+                    self.b.load_ind(&base);
+                } else {
+                    self.b.local_load(slot);
+                }
             }
         } else if self.parser.syms[sym].tls {
             let lty = self.parser.syms[sym].ty.clone();
             self.b.tls_addr(&name);
             self.b.load_ind(&lty);
         } else {
-            self.b.global_load(&name);
+            let lty = self.parser.syms[sym].ty.clone();
+            let base = match &lty { Type::Atomic(inner) => (**inner).clone(), _ => lty.clone() };
+            if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool) {
+                self.b.global_addr(&name);
+                self.b.load_ind(&base);
+            } else {
+                self.b.global_load(&name);
+            }
         }
         // Narrow integer objects are stored 8-byte-wide in their slot; bring
         // the loaded value back to the declared C type (sign/zero extension).
@@ -1909,7 +1931,7 @@ impl<'a> CodeGen<'a> {
                 self.b.jmp(&cond_label);
                 self.b.label(&start);
                 self.break_stack.push(end.clone());
-                self.cont_stack.push(cond_label.clone());
+                self.cont_stack.push((cond_label.clone(), self.sw_depth));
                 self.gen_stmt(body);
                 self.break_stack.pop();
                 self.cont_stack.pop();
@@ -1924,7 +1946,7 @@ impl<'a> CodeGen<'a> {
                 let end = self.new_label("dowhend");
                 self.b.label(&start);
                 self.break_stack.push(end.clone());
-                self.cont_stack.push(cond_label.clone());
+                self.cont_stack.push((cond_label.clone(), self.sw_depth));
                 self.gen_stmt(body);
                 self.break_stack.pop();
                 self.cont_stack.pop();
@@ -1948,7 +1970,7 @@ impl<'a> CodeGen<'a> {
                     self.b.jmp(&cond_label);
                     self.b.label(&body_label);
                     self.break_stack.push(end.clone());
-                    self.cont_stack.push(step_label.clone());
+                    self.cont_stack.push((step_label.clone(), self.sw_depth));
                     self.gen_stmt(body);
                     self.break_stack.pop();
                     self.cont_stack.pop();
@@ -1963,7 +1985,7 @@ impl<'a> CodeGen<'a> {
                 } else {
                     self.b.label(&step_label);
                     self.break_stack.push(end.clone());
-                    self.cont_stack.push(step_label.clone());
+                    self.cont_stack.push((step_label.clone(), self.sw_depth));
                     self.gen_stmt(body);
                     self.break_stack.pop();
                     self.cont_stack.pop();
@@ -1980,6 +2002,7 @@ impl<'a> CodeGen<'a> {
                 // two copies keep the stack aligned for calls inside case bodies
                 self.push();
                 self.push();
+                self.sw_depth += 2;
                 let ty = self.parser.expr_type(tag);
                 let end_label = self.new_label("swend");
                 self.break_stack.push(end_label.clone());
@@ -1996,14 +2019,14 @@ impl<'a> CodeGen<'a> {
                         self.b.compare(BinOp::Eq, false, &ty);
                         self.b.jump_if_nonzero(label);
                     }
-                    if case.exprs.is_empty() {
-                        self.b.jmp(label);
-                    }
                 }
-                // Without a `default:` the tag may match nothing; skip all
-                // case bodies instead of falling into the first one.
-                if !cases.iter().any(|c| c.exprs.is_empty()) {
-                    self.b.jmp(&end_label);
+                // Without a matching case, jump to `default:` if present;
+                // otherwise skip all case bodies instead of falling into
+                // the first one. (Non-default empty-exprs CaseDefs, e.g.
+                // statements before the first label, are not dispatch targets.)
+                match cases.iter().zip(labels.iter()).find(|(c, _)| c.is_default) {
+                    Some((_, label)) => self.b.jmp(label),
+                    None => self.b.jmp(&end_label),
                 }
                 for (case, label) in cases.iter().zip(labels.iter()) {
                     self.b.label(label);
@@ -2012,9 +2035,14 @@ impl<'a> CodeGen<'a> {
                 }
                 self.b.label(&end_label);
                 self.drop_slots(2);
+                self.sw_depth -= 2;
                 self.break_stack.pop();
             }
             Stmt::Return(e) => {
+                if self.sw_depth > 0 {
+                    let d = self.sw_depth;
+                    self.b.drop_slots(d);
+                }
                 // Struct returns larger than 8 bytes copy into the sret buffer.
                 if crate::ast::struct_return_mem(&self.cur_ret.clone()) {
                     let slot = self.cur_sret.unwrap_or(0);
@@ -2073,6 +2101,7 @@ impl<'a> CodeGen<'a> {
                 self.store_var(*sym, &from);
             }
             Stmt::Goto { label } => { self.b.jmp(&format!(".Lgt_{}_{}", self.cur_name, label)); }
+            Stmt::CaseLabel(_) => {}
             Stmt::Label { name, body } => {
                 self.b.label(&format!(".Lgt_{}_{}", self.cur_name, name));
                 self.gen_stmt(body);
@@ -2083,7 +2112,11 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Stmt::Continue => {
-                if let Some(l) = self.cont_stack.last().cloned() {
+                if let Some((l, d)) = self.cont_stack.last().cloned() {
+                    let extra = self.sw_depth.saturating_sub(d);
+                    if extra > 0 {
+                        self.b.drop_slots(extra);
+                    }
                     self.b.jmp(&l);
                 }
             }
@@ -3183,6 +3216,14 @@ impl<'a> CodeGen<'a> {
         };
         let is_f32 = matches!(pty, Type::F32);
         match kind {
+            AtomicKind::Fence => {
+                match self.target {
+                    Target::X86_64 | Target::X86 => self.b.emit("mfence".into()),
+                    Target::Aarch64 | Target::Arm => self.b.emit("dmb sy".into()),
+                    Target::RiscV64 => self.b.emit("fence rw, rw".into()),
+                }
+                self.b.imm(0);
+            }
             AtomicKind::Load => {
                 self.eval(ptr);
                 if is_f32 {

@@ -4,6 +4,10 @@ pub enum Tok {
     Ident(String),
     Int(i64),
     UInt(u64),
+    /// `l`/`ll`-suffixed literals (typed long / long long by the parser).
+    Long(i64),
+    /// `ul`/`ull`-suffixed literals.
+    ULong(u64),
     Float(f64),
     /// Imaginary literal (`2.0i`, GNU/C11 Annex G spelling).
     Imag(f64),
@@ -56,6 +60,11 @@ fn is_ident_char(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 
 fn radix_int(digits: &str, radix: u32, text: &str) -> Result<Tok, String> {
     match i64::from_str_radix(digits, radix) {
+        // Hex/octal literals that fit unsigned int but not int are
+        // unsigned int (C11 6.4.4.1), e.g. 0x80000000.
+        Ok(v) if radix != 10 && v > i32::MAX as i64 && v <= u32::MAX as i64 => {
+            Ok(Tok::UInt(v as u64))
+        }
         Ok(v) => Ok(Tok::Int(v)),
         // Values above i64::MAX but within u64 (e.g. 0x8000000000000000)
         // keep their unsigned type instead of collapsing to zero.
@@ -67,15 +76,21 @@ fn radix_int(digits: &str, radix: u32, text: &str) -> Result<Tok, String> {
 }
 
 fn parse_int(text: &str) -> Result<Tok, String> {
-    // An explicit u/U suffix makes the literal unsigned even when the
-    // value fits in a signed type (e.g. `2u` is unsigned int, not int).
-    let unsigned_suffix = text
-        .bytes()
-        .rev()
-        .take_while(|&c| matches!(c, b'u' | b'U' | b'l' | b'L'))
-        .any(|c| c == b'u' || c == b'U');
+    // Suffix class drives the literal's C type: u -> unsigned int,
+    // l/ll -> long/long long, ul/ull -> unsigned long/long long
+    // (e.g. `2u` is unsigned int, `1ul` is unsigned long).
+    let (mut has_u, mut has_l) = (false, false);
+    for c in text.bytes().rev() {
+        match c {
+            b'u' | b'U' => has_u = true,
+            b'l' | b'L' => has_l = true,
+            _ => break,
+        }
+    }
     parse_int_inner(text).map(|tok| match tok {
-        Tok::Int(v) if unsigned_suffix => Tok::UInt(v as u64),
+        Tok::Int(v) if has_u && has_l => Tok::ULong(v as u64),
+        Tok::Int(v) if has_u => Tok::UInt(v as u64),
+        Tok::Int(v) if has_l => Tok::Long(v),
         t => t,
     })
 }
@@ -113,7 +128,6 @@ fn unescape(s: &str) -> String {
                 b'n' => out.push('\n'),
                 b't' => out.push('\t'),
                 b'r' => out.push('\r'),
-                b'0' => out.push('\0'),
                 b'\\' => out.push('\\'),
                 b'"' => out.push('"'),
                 b'\'' => out.push('\''),

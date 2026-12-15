@@ -237,6 +237,15 @@ fn sf_of(s: &str) -> Result<u32, String> {
 pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), String> {
     // ---- moves (wide immediate) ----
     match mn {
+        "dmb" | "dsb" | "isb" => {
+            let w: u32 = match mn {
+                "dmb" => 0xD5033ABF,
+                "dsb" => 0xD5033A9F,
+                _ => 0xD5033FDF,
+            };
+            a.emit_u32(w);
+            return Ok(());
+        }
         "movz" | "movk" | "movn" => {
             let sf = sf_of(&ops[0])?;
             let rd = reg64(&ops[0])?;

@@ -739,7 +739,7 @@ impl Backend for X86_64 {
             Type::I16 => self.e("movswq (%rax), %rax"),
             Type::U16 => self.e("movzwq (%rax), %rax"),
             Type::I8 => self.e("movsbq (%rax), %rax"),
-            Type::U8 => self.e("movzbq (%rax), %rax"),
+            Type::U8 | Type::Bool => self.e("movzbq (%rax), %rax"),
             Type::F32 => {
                 // `float` objects are 4 bytes in memory; the internal value
                 // representation is a rounded double.

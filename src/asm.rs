@@ -178,7 +178,7 @@ pub fn parse_expr(s: &str) -> Result<Expr, String> {
                 i += 1;
             }
             let n = parse_num(&s[start..i]).ok_or_else(|| format!("bad number in {}", s))?;
-            add += sign * n;
+            add = add.wrapping_add(sign.wrapping_mul(n));
         } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'.' || bytes[i] == b'$' {
             while i < bytes.len()
                 && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.' || bytes[i] == b'$')

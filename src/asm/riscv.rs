@@ -234,6 +234,10 @@ fn branch_fix(a: &mut Asm, off: u64, kind: Kind, target: &str) -> Result<(), Str
 }
 
 pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), String> {
+    if mn == "fence" {
+        a.emit_u32(0x0FF0000F);
+        return Ok(());
+    }
     // R-type integer
     let r_int: Option<(u32, u32, u32)> = match mn {
         "add" => Some((0x33, 0, 0)),
