@@ -6,9 +6,10 @@
 five backends), with partial C11/C17/C23 support and a full token-stream
 preprocessor. It emits GNU
 assembly for **x86-64**, **AArch64**, **ARM32**, **i386** and **RISC-V64**, assembles
-its own output with a built-in assembler (ELF objects written directly), and
-delegates only final linking to the system toolchain, which keeps the compiler
-small and portable across Linux/BSD.
+its own output with a built-in assembler (ELF objects written directly), links
+freestanding programs with a built-in linker, and delegates hosted linking to
+the system toolchain, which keeps the compiler small and portable across
+Linux/BSD.
 
 ## Build
 
@@ -54,6 +55,7 @@ deleted. Parse errors carry `file:line:column` locations.
 | Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | instruction selection, ABI, peepholes |
 | Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in assembler for crusty's own emitted subset; ELF object writer |
+| Linker | `src/link.rs` | built-in static linker for freestanding (`-nostdlib`) programs; archives pulled on demand |
 | Driver | `src/main.rs` | CLI, invokes the assembler/linker |
 
 Value model: expression results live in the accumulator (`%rax`/`eax`, `x0`,
@@ -155,6 +157,9 @@ their standard; GNU spellings and the no-flag default are permissive.
   i386/RISC-V64)
 - `float` arithmetic is performed in `double` precision and rounded
   to single precision when stored
+- the built-in linker is freestanding-only (static, no libc/crt files, no
+  dynamic linking); hosted programs and anything it cannot handle fall back
+  to the external linker with a warning
 - inline asm: top-level and statement `asm` without operands are
   emitted verbatim (files containing them are assembled by the external
   driver instead of the built-in assembler, with a warning); `asm` with

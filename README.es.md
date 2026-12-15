@@ -6,8 +6,9 @@
 con cinco backends), con soporte parcial de C11/C17/C23 y un preprocesador
 token-stream completo. Emite
 ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386** y **RISC-V64**; ensambla
-su propia salida con un ensamblador integrado (escribe objetos ELF directamente) y
-delega solo el enlazado final a la cadena de herramientas del sistema, lo que mantiene
+su propia salida con un ensamblador integrado (escribe objetos ELF directamente),
+enlaza los programas freestanding con un enlazador integrado y delega el enlazado
+hosted a la cadena de herramientas del sistema, lo que mantiene
 al compilador pequeño y portable entre Linux/BSD.
 
 ## Compilación
@@ -47,6 +48,7 @@ sigue LP64D. Prueba rápida: `./quicktest.sh`.
 | Codegen | `src/codegen.rs` | recorrido de AST independiente del destino |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | selección de instrucciones, ABI, peepholes |
 | Ensamblador | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | ensamblador integrado del subconjunto emitido por crusty; escritor de objetos ELF |
+| Enlazador | `src/link.rs` | enlazador estático integrado para programas freestanding (`-nostdlib`); archivos `.a` bajo demanda |
 | Driver | `src/main.rs` | CLI, invoca ensamblador/enlazador |
 
 Modelo de valores: el resultado queda en el acumulador (`%rax`/`eax`, `x0`,
@@ -156,6 +158,9 @@ endianness, y `__linux__`/`__unix__`/`__ELF__` más el macro de arquitectura.
 - En ARM32 e i386 `long` es de 32 bits (ILP32; RISC-V64 es LP64D); en ARM32
   los argumentos variádicos de coma flotante usan el ABI de pares de registros
   core.
+- el enlazador integrado es solo para freestanding (estático, sin libc/crt ni
+  enlazado dinámico); los programas hosted y los casos no soportados pasan al
+  enlazador externo con un aviso
 - asm inline: el `asm` sin operandos se emite literalmente (los archivos que lo
   contienen se ensamblan con el driver externo en lugar del ensamblador
   integrado, con un aviso); el `asm` con operandos se rechaza con error

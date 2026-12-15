@@ -140,6 +140,10 @@ if clang -c tests/freestanding/start.s -o "$OUT/start_c.o" >/dev/null 2>&1 \
     "$OUT/free_lld"; rc=$?
 else rc=255; fi
 if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) clang+lld (exit 16)"; else fs_bad=$((fs_bad+1)); echo "  $(red FAIL) clang+lld (exit $rc)"; fi
+if "$CRUSTY" tests/freestanding/free.c "$OUT/start.o" -nostdlib -o "$OUT/free_int" >/dev/null 2>&1; then
+    "$OUT/free_int"; rc=$?
+else rc=255; fi
+if [ "$rc" -eq 16 ]; then fs_ok=$((fs_ok+1)); echo "  $(green OK) crusty internal link (exit 16)"; else fs_bad=$((fs_bad+1)); echo "  $(red FAIL) crusty internal link (exit $rc)"; fi
 
 echo
 echo

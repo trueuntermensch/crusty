@@ -65,6 +65,7 @@ fn run_driver() {
     let mut parse_only = false;
     let mut include_dirs: Vec<std::path::PathBuf> = Vec::new();
     let mut link_args: Vec<String> = Vec::new();
+    let mut nostdlib = false;
     let mut inputs: Vec<String> = Vec::new();
     let mut defines: Vec<(String, String)> = Vec::new();
     let mut undefs: Vec<String> = Vec::new();
@@ -169,6 +170,11 @@ fn run_driver() {
                 include_dirs.push(std::path::PathBuf::from(args[i].clone()));
             }
             "-pthread" => link_args.push("-pthread".into()),
+            "-nostdlib" | "-nodefaultlibs" => {
+                nostdlib = true;
+                link_args.push(args[i].clone());
+            }
+            "-static" => link_args.push("-static".into()),
             "-D" => {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: -D requires a value"); exit(2); }
@@ -517,6 +523,36 @@ fn run_driver() {
         let stem = Path::new(&inputs[0]).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
         if stem.is_empty() || stem == inputs[0] { "a.out".into() } else { format!("{}.out", stem) }
     });
+    // Internal freestanding linker: attempted for -nostdlib builds and
+    // whenever the objects define _start (no crt needed); falls back to
+    // the external linker on any unsupported input.
+    let try_internal = !shared
+        && env::var_os("CRUSTY_NO_INTERNAL_LINK").is_none()
+        && (nostdlib
+            || env::var_os("CRUSTY_INTERNAL_LINK").is_some()
+            || crusty::link::defines_entry(&objects));
+    if try_internal {
+        match crusty::link::link(&objects, target) {
+            Ok(bytes) => {
+                if fs::write(&out_exe, &bytes).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&out_exe, fs::Permissions::from_mode(0o755));
+                    }
+                    for o in &temp_objects { let _ = fs::remove_file(o); }
+                    if let Some(dir) = &obj_dir { let _ = fs::remove_dir_all(dir); }
+                    if inputs.len() == 1 { eprintln!("crusty: compiled {} -> {}", inputs[0], out_exe); }
+                    else { eprintln!("crusty: linked {} objects -> {}", objects.len(), out_exe); }
+                    return;
+                }
+                eprintln!("crusty: internal linker: cannot write {}, using external linker", out_exe);
+            }
+            Err(e) => {
+                eprintln!("crusty: internal linker: {}, using external linker", e);
+            }
+        }
+    }
     let mut cmd = Command::new(&linker_bin);
     for o in &objects { cmd.arg(o); }
     if shared { cmd.arg("-shared"); }

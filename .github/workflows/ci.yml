@@ -76,6 +76,23 @@ jobs:
             echo "ok $t"
           done
 
+      - name: Freestanding internal link under qemu
+        run: |
+          set -e
+          check16() { rc=0; "$@" || rc=$?; if [ $rc -ne 16 ]; then echo "FAIL: exit $rc != 16"; exit 1; fi; echo "ok internal-link $2"; }
+          clang --target=aarch64-linux-gnu -c tests/freestanding/start_aarch64.s -o /tmp/start_a64.o
+          ./target/release/crusty --target=aarch64 tests/freestanding/free.c /tmp/start_a64.o -nostdlib -o /tmp/free_a64
+          check16 qemu-aarch64 /tmp/free_a64 aarch64
+          clang --target=arm-linux-gnueabihf -march=armv7-a -c tests/freestanding/start_arm.s -o /tmp/start_arm.o
+          ./target/release/crusty --target=arm tests/freestanding/free.c /tmp/start_arm.o $(arm-linux-gnueabihf-gcc -print-libgcc-file-name) -nostdlib -o /tmp/free_arm
+          check16 qemu-arm /tmp/free_arm arm
+          clang --target=riscv64-linux-gnu -march=rv64gc -c tests/freestanding/start_riscv64.s -o /tmp/start_rv.o
+          ./target/release/crusty --target=riscv64 tests/freestanding/free.c /tmp/start_rv.o -nostdlib -o /tmp/free_rv
+          check16 qemu-riscv64 /tmp/free_rv riscv64
+          i686-linux-gnu-gcc -c tests/freestanding/start_i386.s -o /tmp/start_32.o
+          ./target/release/crusty --target=i386 tests/freestanding/free.c /tmp/start_32.o -nostdlib -o /tmp/free_32
+          check16 qemu-i386 /tmp/free_32 i386
+
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
