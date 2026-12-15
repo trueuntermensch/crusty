@@ -1546,7 +1546,10 @@ fn apply_arm(
             // A is extracted from the imm24 field (REL)
             let cur_imm = (cur & 0xffffff) as i32;
             let a_field = ((cur_imm << 8) >> 8) as i64 * 4;
-            let v = s + a_field + a - p;
+            // REL: addend already extracted from the field (passed via `a`
+            // only for RELA; for REL the field extraction above is the
+            // addend, and `a` holds the raw word - do not add it again).
+            let v = if rel.rela { s + a - p } else { s + a_field - p };
             let mut nw = set_bits(cur, 0, 24, ((v >> 2) as u32) & 0xffffff);
             // BLX immediate: H bit at bit24 when cond==1111 and bits27:25==101
             if (cur >> 28) == 0xf && ((cur >> 25) & 0x7) == 0b101 {
