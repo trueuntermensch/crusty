@@ -418,6 +418,7 @@ fn run_driver() {
             Ok(p) => p,
             Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
         };
+        parser.opt_level = opt_level;
         if let Err(e) = parser.parse_program() {
             eprintln!("crusty: parse error: {}", e);
             exit(1);

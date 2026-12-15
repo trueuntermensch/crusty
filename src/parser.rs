@@ -48,6 +48,8 @@ pub struct Parser {
     pub std_mode: crate::cpp::StdMode,
     /// Top-level `asm("...")` template strings, emitted verbatim.
     pub top_asm: Vec<String>,
+    /// Optimisation level from `-O` (drives AST inlining; folding is always on).
+    pub opt_level: u8,
 }
 
 /// Maximum nesting depth accepted by the recursive-descent parser.
@@ -56,6 +58,104 @@ pub struct Parser {
 const MAX_DEPTH: usize = 512;
 
 struct ParamList { types: Vec<TRef>, varargs: bool }
+
+/// Slot allocation for inlined temporaries: mirrors `place_local` sizing.
+fn alloc_inline_slot(frame_next: &mut usize, ty: &Type, align: Option<usize>) -> usize {
+    let nat = align_up(type_size(ty), 8).max(8);
+    let a = align.unwrap_or(8).max(8).max(type_align(ty));
+    *frame_next = align_up(*frame_next, a);
+    *frame_next += align_up(nat, a);
+    if align.is_some() || a > 8 {
+        *frame_next += a;
+    }
+    *frame_next
+}
+
+/// True when the subtree contains something that blocks AST inlining of
+/// the enclosing function (compound literals / statement expressions
+/// with hidden syms, materialized struct-return calls, direct
+/// self-calls), or when the node budget is exceeded.
+fn scan_stmt_inline(s: &Stmt, self_sym: SymId, count: &mut usize) -> bool {
+    *count += 1;
+    if *count > 64 {
+        return true;
+    }
+    match s {
+        Stmt::Block(v) => v.iter().any(|x| scan_stmt_inline(x, self_sym, count)),
+        Stmt::Decl(vars) => vars
+            .iter()
+            .any(|v| v.init.as_ref().map_or(false, |e| scan_expr_inline(e, self_sym, count))),
+        Stmt::Expr(e) => scan_expr_inline(e, self_sym, count),
+        Stmt::If { cond, then, els } => {
+            scan_expr_inline(cond, self_sym, count)
+                || scan_stmt_inline(then, self_sym, count)
+                || els.as_ref().map_or(false, |e| scan_stmt_inline(e, self_sym, count))
+        }
+        Stmt::While { cond, body } => scan_expr_inline(cond, self_sym, count) || scan_stmt_inline(body, self_sym, count),
+        Stmt::DoWhile { body, cond } => scan_stmt_inline(body, self_sym, count) || scan_expr_inline(cond, self_sym, count),
+        Stmt::For { init, cond, step, body } => {
+            init.as_ref().map_or(false, |i| scan_stmt_inline(i, self_sym, count))
+                || cond.as_ref().map_or(false, |c| scan_expr_inline(c, self_sym, count))
+                || step.as_ref().map_or(false, |s| scan_expr_inline(s, self_sym, count))
+                || scan_stmt_inline(body, self_sym, count)
+        }
+        Stmt::Switch { tag, cases } => {
+            scan_expr_inline(tag, self_sym, count)
+                || cases.iter().any(|c| {
+                    c.exprs.iter().any(|e| scan_expr_inline(e, self_sym, count))
+                        || scan_stmt_inline(&c.body, self_sym, count)
+                })
+        }
+        Stmt::Return(e) => e.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count)),
+        Stmt::Label { body, .. } => scan_stmt_inline(body, self_sym, count),
+        Stmt::Vla { size, .. } => scan_expr_inline(size, self_sym, count),
+        _ => false,
+    }
+}
+
+fn scan_expr_inline(e: &Expr, self_sym: SymId, count: &mut usize) -> bool {
+    *count += 1;
+    if *count > 64 {
+        return true;
+    }
+    match e {
+        Expr::CompoundLit { .. } | Expr::StmtExpr { .. } => true,
+        Expr::Call { callee, args, ret_buf } => {
+            if ret_buf.is_some() {
+                return true;
+            }
+            if matches!(callee.as_ref(), Expr::Ident(s) if *s == self_sym) {
+                return true;
+            }
+            scan_expr_inline(callee, self_sym, count)
+                || args.iter().any(|a| scan_expr_inline(a, self_sym, count))
+        }
+        Expr::BinOp(_, a, b) => scan_expr_inline(a, self_sym, count) || scan_expr_inline(b, self_sym, count),
+        Expr::UnaryOp(_, a) => scan_expr_inline(a, self_sym, count),
+        Expr::Cast(_, a) => scan_expr_inline(a, self_sym, count),
+        Expr::Cond(a, b, c) => {
+            scan_expr_inline(a, self_sym, count)
+                || scan_expr_inline(b, self_sym, count)
+                || scan_expr_inline(c, self_sym, count)
+        }
+        Expr::Assign(_, a, b) => scan_expr_inline(a, self_sym, count) || scan_expr_inline(b, self_sym, count),
+        Expr::IncDec { e, .. } => scan_expr_inline(e, self_sym, count),
+        Expr::Index(a, b) => scan_expr_inline(a, self_sym, count) || scan_expr_inline(b, self_sym, count),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => scan_expr_inline(a, self_sym, count),
+        Expr::Comma(v) => v.iter().any(|x| scan_expr_inline(x, self_sym, count)),
+        Expr::InitList(es) => es.iter().any(|en| scan_expr_inline(&en.value, self_sym, count)),
+        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count)),
+        Expr::ComplexLit { re, im, .. } => scan_expr_inline(re, self_sym, count) || scan_expr_inline(im, self_sym, count),
+        Expr::ComplexPart { e, .. } => scan_expr_inline(e, self_sym, count),
+        Expr::AtomicOp { ptr, val, expected, .. } => {
+            scan_expr_inline(ptr, self_sym, count)
+                || val.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count))
+                || expected.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count))
+        }
+        Expr::VaArg(ap, _) => scan_expr_inline(ap, self_sym, count),
+        _ => false,
+    }
+}
 
 impl Parser {
     pub fn new(src: String) -> Result<Parser, String> {
@@ -119,6 +219,7 @@ impl Parser {
             depth: 0,
             std_mode,
             top_asm: vec![],
+            opt_level: 2,
         })
     }
 
@@ -320,6 +421,9 @@ impl Parser {
         let mut idx = 0;
         self.globals.retain(|_| { let k = keep[idx]; idx += 1; k });
         self.fold_program();
+        if self.opt_level >= 2 {
+            self.inline_program();
+        }
         self.check_program()?;
         Ok(())
     }
@@ -613,6 +717,422 @@ impl Parser {
                 expected: expected.map(|x| Box::new(self.fold_expr(*x))),
             },
             Expr::VaArg(ap, ty) => Expr::VaArg(Box::new(self.fold_expr(*ap)), ty),
+            other => other,
+        }
+    }
+
+    // ---------- small-function inlining (AST level, -O2) ----------
+    fn inline_program(&mut self) {
+        let mut targets: HashMap<SymId, usize> = HashMap::new();
+        for (idx, f) in self.funcs.iter().enumerate() {
+            if self.func_inlinable(f) {
+                targets.insert(f.sym, idx);
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        for ci in 0..self.funcs.len() {
+            let caller_sym = self.funcs[ci].sym;
+            let mut frame_next = self.funcs[ci].frame_size;
+            let body = std::mem::take(&mut self.funcs[ci].body);
+            let body: Vec<Stmt> = body
+                .into_iter()
+                .map(|s| self.inline_stmt(s, caller_sym, &targets, &mut frame_next))
+                .collect();
+            self.funcs[ci].body = body;
+            self.funcs[ci].frame_size = frame_next;
+        }
+    }
+
+    fn func_inlinable(&self, f: &FuncDef) -> bool {
+        let s = &self.syms[f.sym];
+        if !s.defined {
+            return false;
+        }
+        match &s.ty {
+            Type::Func { varargs, .. } if !varargs => {}
+            _ => return false,
+        }
+        if f.sret.is_some() || f.va_area.is_some() || f.params.len() > 8 {
+            return false;
+        }
+        if crate::ast::struct_return_mem(&f.ret) {
+            return false;
+        }
+        if matches!(f.ret, Type::F80 | Type::Complex(_)) || crate::codegen::is_wide_type(&f.ret) {
+            return false;
+        }
+        if f.params.iter().any(|p| {
+            let ty = &self.syms[*p].ty;
+            matches!(ty, Type::Struct { .. } | Type::Array(..) | Type::Func { .. } | Type::F80 | Type::Complex(_))
+                || crate::codegen::is_wide_type(ty)
+        }) {
+            return false;
+        }
+        if f.body.is_empty() {
+            return false;
+        }
+        let mut count = 0usize;
+        for stmt in &f.body[..f.body.len() - 1] {
+            match stmt {
+                Stmt::Decl(vars) => {
+                    if vars.iter().any(|v| self.syms[v.sym].is_global) {
+                        return false;
+                    }
+                    if scan_stmt_inline(stmt, f.sym, &mut count) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        match f.body.last() {
+            Some(Stmt::Return(Some(e))) => !scan_expr_inline(e, f.sym, &mut count) && count <= 64,
+            _ => false,
+        }
+    }
+
+    fn clone_sym_in_frame(&mut self, old: SymId, frame_next: &mut usize) -> SymId {
+        let mut ns = self.syms[old].clone();
+        let slot = alloc_inline_slot(frame_next, &ns.ty.clone(), ns.align);
+        ns.slot = Some(slot);
+        self.syms.push(ns);
+        self.syms.len() - 1
+    }
+
+    fn try_inline_call(&mut self, tidx: usize, args: Vec<Expr>, frame_next: &mut usize) -> Option<Expr> {
+        let (params, decl_groups, ret_expr) = {
+            let f = &self.funcs[tidx];
+            let ret = match f.body.last() {
+                Some(Stmt::Return(Some(e))) => e.clone(),
+                _ => return None,
+            };
+            let mut decls: Vec<Vec<VarDef>> = Vec::new();
+            for stmt in &f.body[..f.body.len() - 1] {
+                match stmt {
+                    Stmt::Decl(v) => decls.push(v.clone()),
+                    _ => return None,
+                }
+            }
+            (f.params.clone(), decls, ret)
+        };
+        if args.len() != params.len() {
+            return None;
+        }
+        let mut map: HashMap<SymId, SymId> = HashMap::new();
+        let mut stmts: Vec<Stmt> = Vec::new();
+        for (psym, arg) in params.iter().zip(args) {
+            let temp = self.clone_sym_in_frame(*psym, frame_next);
+            map.insert(*psym, temp);
+            stmts.push(Stmt::Decl(vec![VarDef { sym: temp, init: Some(arg) }]));
+        }
+        for vd_list in decl_groups {
+            let mut new_vars = Vec::new();
+            for vd in vd_list {
+                let ns = self.clone_sym_in_frame(vd.sym, frame_next);
+                map.insert(vd.sym, ns);
+                let init = vd.init.map(|e| self.remap_expr(e, &map));
+                new_vars.push(VarDef { sym: ns, init });
+            }
+            stmts.push(Stmt::Decl(new_vars));
+        }
+        let value = self.remap_expr(ret_expr, &map);
+        Some(Expr::StmtExpr { stmts, value: Box::new(value) })
+    }
+
+    fn remap_expr(&self, e: Expr, map: &HashMap<SymId, SymId>) -> Expr {
+        match e {
+            Expr::Ident(s) => Expr::Ident(map.get(&s).copied().unwrap_or(s)),
+            Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(self.remap_expr(*l, map)), Box::new(self.remap_expr(*r, map))),
+            Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.remap_expr(*a, map))),
+            Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.remap_expr(*a, map))),
+            Expr::Cond(a, b, c) => Expr::Cond(
+                Box::new(self.remap_expr(*a, map)),
+                Box::new(self.remap_expr(*b, map)),
+                Box::new(self.remap_expr(*c, map)),
+            ),
+            Expr::Call { callee, args, ret_buf } => Expr::Call {
+                callee: Box::new(self.remap_expr(*callee, map)),
+                args: args.into_iter().map(|a| self.remap_expr(a, map)).collect(),
+                ret_buf,
+            },
+            Expr::Assign(op, l, r) => Expr::Assign(op, Box::new(self.remap_expr(*l, map)), Box::new(self.remap_expr(*r, map))),
+            Expr::IncDec { inc, pre, e } => Expr::IncDec { inc, pre, e: Box::new(self.remap_expr(*e, map)) },
+            Expr::Index(a, b) => Expr::Index(Box::new(self.remap_expr(*a, map)), Box::new(self.remap_expr(*b, map))),
+            Expr::Field(a, n) => Expr::Field(Box::new(self.remap_expr(*a, map)), n),
+            Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.remap_expr(*a, map)), n),
+            Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| self.remap_expr(x, map)).collect()),
+            Expr::InitList(es) => Expr::InitList(
+                es.into_iter()
+                    .map(|en| InitEntry { designator: en.designator, value: self.remap_expr(en.value, map) })
+                    .collect(),
+            ),
+            Expr::CompoundLit { sym, entries } => Expr::CompoundLit {
+                sym,
+                entries: entries
+                    .into_iter()
+                    .map(|en| InitEntry { designator: en.designator, value: self.remap_expr(en.value, map) })
+                    .collect(),
+            },
+            Expr::Sizeof { ty, e } => Expr::Sizeof { ty, e: e.map(|x| Box::new(self.remap_expr(*x, map))) },
+            Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
+                stmts: stmts
+                    .into_iter()
+                    .map(|s| self.remap_stmt(s, map))
+                    .collect(),
+                value: Box::new(self.remap_expr(*value, map)),
+            },
+            Expr::ComplexLit { ty, re, im } => Expr::ComplexLit {
+                ty,
+                re: Box::new(self.remap_expr(*re, map)),
+                im: Box::new(self.remap_expr(*im, map)),
+            },
+            Expr::ComplexPart { imag, e } => Expr::ComplexPart { imag, e: Box::new(self.remap_expr(*e, map)) },
+            Expr::AtomicOp { kind, ptr, val, expected } => Expr::AtomicOp {
+                kind,
+                ptr: Box::new(self.remap_expr(*ptr, map)),
+                val: val.map(|x| Box::new(self.remap_expr(*x, map))),
+                expected: expected.map(|x| Box::new(self.remap_expr(*x, map))),
+            },
+            Expr::VaArg(ap, ty) => Expr::VaArg(Box::new(self.remap_expr(*ap, map)), ty),
+            other => other,
+        }
+    }
+
+    fn remap_stmt(&self, s: Stmt, map: &HashMap<SymId, SymId>) -> Stmt {
+        match s {
+            Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| self.remap_stmt(x, map)).collect()),
+            Stmt::Decl(vars) => Stmt::Decl(
+                vars.into_iter()
+                    .map(|vd| VarDef {
+                        sym: map.get(&vd.sym).copied().unwrap_or(vd.sym),
+                        init: vd.init.map(|e| self.remap_expr(e, map)),
+                    })
+                    .collect(),
+            ),
+            Stmt::Expr(e) => Stmt::Expr(self.remap_expr(e, map)),
+            Stmt::If { cond, then, els } => Stmt::If {
+                cond: self.remap_expr(cond, map),
+                then: Box::new(self.remap_stmt(*then, map)),
+                els: els.map(|e| Box::new(self.remap_stmt(*e, map))),
+            },
+            Stmt::While { cond, body } => Stmt::While {
+                cond: self.remap_expr(cond, map),
+                body: Box::new(self.remap_stmt(*body, map)),
+            },
+            Stmt::DoWhile { body, cond } => Stmt::DoWhile {
+                body: Box::new(self.remap_stmt(*body, map)),
+                cond: self.remap_expr(cond, map),
+            },
+            Stmt::For { init, cond, step, body } => Stmt::For {
+                init: init.map(|i| Box::new(self.remap_stmt(*i, map))),
+                cond: cond.map(|c| self.remap_expr(c, map)),
+                step: step.map(|s| self.remap_expr(s, map)),
+                body: Box::new(self.remap_stmt(*body, map)),
+            },
+            Stmt::Switch { tag, cases } => Stmt::Switch {
+                tag: self.remap_expr(tag, map),
+                cases: cases
+                    .into_iter()
+                    .map(|c| CaseDef {
+                        exprs: c.exprs.into_iter().map(|e| self.remap_expr(e, map)).collect(),
+                        body: self.remap_stmt(c.body, map),
+                    })
+                    .collect(),
+            },
+            Stmt::Return(e) => Stmt::Return(e.map(|x| self.remap_expr(x, map))),
+            Stmt::Label { name, body } => Stmt::Label {
+                name,
+                body: Box::new(self.remap_stmt(*body, map)),
+            },
+            Stmt::Vla { sym, size, elem_size } => Stmt::Vla {
+                sym: map.get(&sym).copied().unwrap_or(sym),
+                size: self.remap_expr(size, map),
+                elem_size,
+            },
+            other => other,
+        }
+    }
+
+    fn inline_stmt(
+        &mut self,
+        s: Stmt,
+        caller: SymId,
+        targets: &HashMap<SymId, usize>,
+        frame_next: &mut usize,
+    ) -> Stmt {
+        match s {
+            Stmt::Block(v) => Stmt::Block(
+                v.into_iter()
+                    .map(|x| self.inline_stmt(x, caller, targets, frame_next))
+                    .collect(),
+            ),
+            Stmt::Decl(vars) => Stmt::Decl(
+                vars.into_iter()
+                    .map(|mut vd| {
+                        if let Some(i) = vd.init.take() {
+                            vd.init = Some(self.inline_expr(i, caller, targets, frame_next));
+                        }
+                        vd
+                    })
+                    .collect(),
+            ),
+            Stmt::Expr(e) => Stmt::Expr(self.inline_expr(e, caller, targets, frame_next)),
+            Stmt::If { cond, then, els } => Stmt::If {
+                cond: self.inline_expr(cond, caller, targets, frame_next),
+                then: Box::new(self.inline_stmt(*then, caller, targets, frame_next)),
+                els: els.map(|e| Box::new(self.inline_stmt(*e, caller, targets, frame_next))),
+            },
+            Stmt::While { cond, body } => Stmt::While {
+                cond: self.inline_expr(cond, caller, targets, frame_next),
+                body: Box::new(self.inline_stmt(*body, caller, targets, frame_next)),
+            },
+            Stmt::DoWhile { body, cond } => Stmt::DoWhile {
+                body: Box::new(self.inline_stmt(*body, caller, targets, frame_next)),
+                cond: self.inline_expr(cond, caller, targets, frame_next),
+            },
+            Stmt::For { init, cond, step, body } => Stmt::For {
+                init: init.map(|i| Box::new(self.inline_stmt(*i, caller, targets, frame_next))),
+                cond: cond.map(|c| self.inline_expr(c, caller, targets, frame_next)),
+                step: step.map(|s| self.inline_expr(s, caller, targets, frame_next)),
+                body: Box::new(self.inline_stmt(*body, caller, targets, frame_next)),
+            },
+            Stmt::Switch { tag, cases } => Stmt::Switch {
+                tag: self.inline_expr(tag, caller, targets, frame_next),
+                cases: cases
+                    .into_iter()
+                    .map(|c| CaseDef {
+                        exprs: c
+                            .exprs
+                            .into_iter()
+                            .map(|e| self.inline_expr(e, caller, targets, frame_next))
+                            .collect(),
+                        body: self.inline_stmt(c.body, caller, targets, frame_next),
+                    })
+                    .collect(),
+            },
+            Stmt::Return(e) => Stmt::Return(e.map(|x| self.inline_expr(x, caller, targets, frame_next))),
+            Stmt::Label { name, body } => Stmt::Label {
+                name,
+                body: Box::new(self.inline_stmt(*body, caller, targets, frame_next)),
+            },
+            Stmt::Vla { sym, size, elem_size } => Stmt::Vla {
+                sym,
+                size: self.inline_expr(size, caller, targets, frame_next),
+                elem_size,
+            },
+            other => other,
+        }
+    }
+
+    fn inline_expr(
+        &mut self,
+        e: Expr,
+        caller: SymId,
+        targets: &HashMap<SymId, usize>,
+        frame_next: &mut usize,
+    ) -> Expr {
+        match e {
+            Expr::Call { callee, args, ret_buf } => {
+                let args: Vec<Expr> = args
+                    .into_iter()
+                    .map(|a| self.inline_expr(a, caller, targets, frame_next))
+                    .collect();
+                if ret_buf.is_none() {
+                    if let Expr::Ident(fsym) = &*callee {
+                        let fsym = *fsym;
+                        if fsym != caller {
+                            if let Some(&tidx) = targets.get(&fsym) {
+                                if self.funcs[tidx].params.len() == args.len() {
+                                    if let Some(done) = self.try_inline_call(tidx, args.clone(), frame_next) {
+                                        return done;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Expr::Call { callee, args, ret_buf }
+            }
+            Expr::BinOp(op, l, r) => Expr::BinOp(
+                op,
+                Box::new(self.inline_expr(*l, caller, targets, frame_next)),
+                Box::new(self.inline_expr(*r, caller, targets, frame_next)),
+            ),
+            Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
+            Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
+            Expr::Cond(a, b, c) => Expr::Cond(
+                Box::new(self.inline_expr(*a, caller, targets, frame_next)),
+                Box::new(self.inline_expr(*b, caller, targets, frame_next)),
+                Box::new(self.inline_expr(*c, caller, targets, frame_next)),
+            ),
+            Expr::Assign(op, l, r) => Expr::Assign(
+                op,
+                Box::new(self.inline_expr(*l, caller, targets, frame_next)),
+                Box::new(self.inline_expr(*r, caller, targets, frame_next)),
+            ),
+            Expr::IncDec { inc, pre, e } => Expr::IncDec {
+                inc,
+                pre,
+                e: Box::new(self.inline_expr(*e, caller, targets, frame_next)),
+            },
+            Expr::Index(a, b) => Expr::Index(
+                Box::new(self.inline_expr(*a, caller, targets, frame_next)),
+                Box::new(self.inline_expr(*b, caller, targets, frame_next)),
+            ),
+            Expr::Field(a, n) => Expr::Field(Box::new(self.inline_expr(*a, caller, targets, frame_next)), n),
+            Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.inline_expr(*a, caller, targets, frame_next)), n),
+            Expr::Comma(v) => Expr::Comma(
+                v.into_iter()
+                    .map(|x| self.inline_expr(x, caller, targets, frame_next))
+                    .collect(),
+            ),
+            Expr::InitList(es) => Expr::InitList(
+                es.into_iter()
+                    .map(|en| InitEntry {
+                        designator: en.designator,
+                        value: self.inline_expr(en.value, caller, targets, frame_next),
+                    })
+                    .collect(),
+            ),
+            Expr::CompoundLit { sym, entries } => Expr::CompoundLit {
+                sym,
+                entries: entries
+                    .into_iter()
+                    .map(|en| InitEntry {
+                        designator: en.designator,
+                        value: self.inline_expr(en.value, caller, targets, frame_next),
+                    })
+                    .collect(),
+            },
+            Expr::Sizeof { ty, e } => Expr::Sizeof {
+                ty,
+                e: e.map(|x| Box::new(self.inline_expr(*x, caller, targets, frame_next))),
+            },
+            Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
+                stmts: stmts
+                    .into_iter()
+                    .map(|s| self.inline_stmt(s, caller, targets, frame_next))
+                    .collect(),
+                value: Box::new(self.inline_expr(*value, caller, targets, frame_next)),
+            },
+            Expr::ComplexLit { ty, re, im } => Expr::ComplexLit {
+                ty,
+                re: Box::new(self.inline_expr(*re, caller, targets, frame_next)),
+                im: Box::new(self.inline_expr(*im, caller, targets, frame_next)),
+            },
+            Expr::ComplexPart { imag, e } => Expr::ComplexPart {
+                imag,
+                e: Box::new(self.inline_expr(*e, caller, targets, frame_next)),
+            },
+            Expr::AtomicOp { kind, ptr, val, expected } => Expr::AtomicOp {
+                kind,
+                ptr: Box::new(self.inline_expr(*ptr, caller, targets, frame_next)),
+                val: val.map(|x| Box::new(self.inline_expr(*x, caller, targets, frame_next))),
+                expected: expected.map(|x| Box::new(self.inline_expr(*x, caller, targets, frame_next))),
+            },
+            Expr::VaArg(ap, ty) => Expr::VaArg(Box::new(self.inline_expr(*ap, caller, targets, frame_next)), ty),
             other => other,
         }
     }

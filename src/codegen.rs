@@ -30,6 +30,8 @@ pub struct CodeGen<'a> {
     opt_level: u8,
     /// Deduped f64 bit-pattern constants for the x86-64 direct FP path.
     fp_consts: Vec<(String, u64)>,
+    /// Loop-invariant FP constants held in callee-saved xmm regs (x86-64).
+    fp_const_regs: std::collections::HashMap<u64, u32>,
     fp_const_map: std::collections::HashMap<u64, String>,
 }
 
@@ -78,6 +80,7 @@ impl<'a> CodeGen<'a> {
             align_base: 0,
             opt_level: 2,
             fp_consts: Vec::new(),
+            fp_const_regs: std::collections::HashMap::new(),
             fp_const_map: std::collections::HashMap::new(),
         }
     }
@@ -787,10 +790,48 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
+        // Loop-invariant FP constants get callee-saved xmm12+ registers
+        // (loaded once in the prologue instead of per iteration).
+        self.fp_const_regs.clear();
+        if self.target == Target::X86_64 && stmts_have_loop(&func.body) {
+            let mut seen: Vec<u64> = Vec::new();
+            for s in &func.body {
+                collect_fp_consts_stmt(s, &mut seen);
+            }
+            for (idx, bits) in seen.into_iter().enumerate().take(4) {
+                self.fp_const_regs.insert(bits, 12 + idx as u32);
+                self.fp_const_label(bits);
+            }
+        }
         self.b.set_nregs(nregs);
         self.b.set_nfregs(nfregs);
-        self.align_base = if self.target == Target::X86_64 { (8 * nregs) % 16 } else { 0 };
-        let frame = align_up(func.frame_size, self.b.frame_align());
+        self.b.set_nconst_regs(self.fp_const_regs.len());
+        // Frameless (x86-64): no %rbp setup when no stack slot is ever
+        // addressed — all params live in callee registers, no locals,
+        // no sret/va/VLA/inline-asm/alloca.
+        let frameless = self.target == Target::X86_64
+            && self.cur_sret.is_none()
+            && func.va_area.is_none()
+            && func
+                .params
+                .iter()
+                .all(|s| self.reg_of[*s].is_some() && self.arg_lanes(&self.parser.syms[*s].ty) == 1)
+            && !self.freg_of.iter().any(|f| f.is_some())
+            && {
+                let mut d = Vec::new();
+                for s in &func.body {
+                    collect_decls(s, &mut d);
+                }
+                d.is_empty()
+            }
+            && !stmt_has_frameless_blocker_stmts(&func.body, &self.parser.syms);
+        self.b.set_no_frame(frameless);
+        self.align_base = if self.target == Target::X86_64 {
+            (8 * nregs + if frameless { 8 } else { 0 }) % 16
+        } else {
+            0
+        };
+        let frame = if frameless { 0 } else { align_up(func.frame_size, self.b.frame_align()) };
         self.b.func_begin(&func.name, frame, func.is_static);
         let mut params: Vec<(usize, Type)> = func
             .params
@@ -830,6 +871,31 @@ impl<'a> CodeGen<'a> {
             self.parser.syms[func.sym].ty,
             Type::Func { varargs: true, .. }
         );
+        // x86-64: register-allocated scalar params move straight into
+        // their callee register in backend.params (no slot round-trip).
+        let mut direct_params: HashSet<SymId> = HashSet::new();
+        if self.target == Target::X86_64 {
+            let mut plan: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
+            let mut lane = if self.cur_sret.is_some() {
+                self.arg_lanes(&func.ret)
+            } else {
+                0
+            };
+            for sym in &func.params {
+                let n = self.arg_lanes(&self.parser.syms[*sym].ty);
+                if n == 1 {
+                    if let Some(r) = self.reg_of[*sym] {
+                        plan.push((lane, Some(r), None));
+                        direct_params.insert(*sym);
+                    } else if let Some(r) = self.freg_of[*sym] {
+                        plan.push((lane, None, Some(r)));
+                        direct_params.insert(*sym);
+                    }
+                }
+                lane += n;
+            }
+            self.b.reg_param_plan(&plan);
+        }
         self.b.params(&lane_params, varargs);
         self.va_info = None;
         if let Some(area_sym) = func.va_area {
@@ -841,6 +907,9 @@ impl<'a> CodeGen<'a> {
         }
         // Move register-allocated parameters out of their stack slots.
         for sym in &func.params {
+            if direct_params.contains(sym) {
+                continue;
+            }
             if let Some(r) = self.reg_of[*sym] {
                 self.b.local_load(self.sym_slot(*sym));
                 if self.target == Target::X86_64 {
@@ -882,6 +951,11 @@ impl<'a> CodeGen<'a> {
                     }
                 }
             }
+        }
+        let const_inits: Vec<(u64, u32)> = self.fp_const_regs.iter().map(|(b, r)| (*b, *r)).collect();
+        for (bits, reg) in const_inits {
+            let label = self.fp_const_label(bits);
+            self.b.emit(format!("movsd {}(%rip), %xmm{}", label, reg));
         }
         self.gen_stmts(&func.body);
         self.b.imm(0);
@@ -1292,7 +1366,7 @@ impl<'a> CodeGen<'a> {
         if matches!(ty, Type::F64 | Type::F32) {
             if matches!(ty, Type::F64) {
                 if let Some(n) = self.freg_of.get(sym).copied().flatten() {
-                    self.b.emit(format!("movsd %xmm{}, {}", 8 + n, dest));
+                    self.b.emit(format!("movapd %xmm{}, {}", 8 + n, dest));
                     return;
                 }
             }
@@ -1337,8 +1411,12 @@ impl<'a> CodeGen<'a> {
         }
         match e {
             Expr::Float(f) => {
-                let label = self.fp_const_label(f.to_bits());
-                self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+                if let Some(reg) = self.fp_const_regs.get(&f.to_bits()) {
+                    self.b.emit(format!("movapd %xmm{}, {}", reg, dest));
+                } else {
+                    let label = self.fp_const_label(f.to_bits());
+                    self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+                }
             }
             Expr::Int(v) => {
                 let label = self.fp_const_label((*v as f64).to_bits());
@@ -1446,7 +1524,7 @@ impl<'a> CodeGen<'a> {
             (s.slot, s.name.clone())
         };
         if let Some(n) = self.freg_of.get(sym).copied().flatten() {
-            self.b.emit(format!("movsd %xmm0, %xmm{}", 8 + n));
+            self.b.emit(format!("movapd %xmm0, %xmm{}", 8 + n));
         } else if let Some(slot) = slot {
             self.b.emit(format!("movsd %xmm0, -{}(%rbp)", slot));
         } else {
@@ -1842,6 +1920,8 @@ impl<'a> CodeGen<'a> {
                 self.b.label(&end);
             }
             Stmt::For { init, cond, step, body } => {
+                let unrolled = self.opt_level >= 2 && self.try_unroll_for(init, cond, step, body);
+                if !unrolled {
                 if let Some(init) = init {
                     self.gen_stmt(init);
                 }
@@ -1878,6 +1958,7 @@ impl<'a> CodeGen<'a> {
                     }
                     self.b.jmp(&step_label);
                     self.b.label(&end);
+                }
                 }
             }
             Stmt::Switch { tag, cases } => {
@@ -3354,6 +3435,185 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// x2 loop unrolling for counted `for` loops with literal bounds:
+    /// `for (iv = a; iv < b; iv++) BODY` (and the other three
+    /// comparisons / directions). An odd trip count peels one iteration
+    /// so the main loop runs in pairs with a single condition test.
+    /// Bodies with break/continue/goto/labels, or writes to the
+    /// induction variable, are rejected.
+    fn try_unroll_for(
+        &mut self,
+        init: &Option<Box<Stmt>>,
+        cond: &Option<Expr>,
+        step: &Option<Expr>,
+        body: &Stmt,
+    ) -> bool {
+        let lit = |e: &Expr| match e {
+            Expr::Int(x) => Some(*x),
+            Expr::Char(x) => Some(*x),
+            _ => None,
+        };
+        let ident = |e: &Expr| match e {
+            Expr::Ident(s) => Some(*s),
+            _ => None,
+        };
+        let (iv, a) = match init {
+            Some(s) => match &**s {
+                Stmt::Decl(vars) if vars.len() == 1 => {
+                    let v = &vars[0];
+                    match &v.init {
+                        Some(e) => match lit(e) {
+                            Some(x) => (v.sym, x),
+                            None => return false,
+                        },
+                        None => return false,
+                    }
+                }
+                Stmt::Expr(Expr::Assign(AssignOp::Set, lhs, rhs)) => {
+                    let iv = match ident(lhs) {
+                        Some(s) => s,
+                        None => return false,
+                    };
+                    match lit(rhs) {
+                        Some(x) => (iv, x),
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            },
+            None => return false,
+        };
+        let cond = match cond {
+            Some(c) => c,
+            None => return false,
+        };
+        let step = match step {
+            Some(s) => s,
+            None => return false,
+        };
+        // (trip count, increasing?)
+        let parsed: Option<(i64, bool)> = (|| {
+            let (op, l, r) = match cond {
+                Expr::BinOp(op, l, r) => (*op, l, r),
+                _ => return None,
+            };
+            if ident(l) == Some(iv) {
+                let b = lit(r)?;
+                match op {
+                    BinOp::Lt => Some((b.wrapping_sub(a), true)),
+                    BinOp::Le => Some((b.wrapping_add(1).wrapping_sub(a), true)),
+                    BinOp::Gt => Some((a.wrapping_sub(b), false)),
+                    BinOp::Ge => Some((a.wrapping_add(1).wrapping_sub(b), false)),
+                    _ => None,
+                }
+            } else if ident(r) == Some(iv) {
+                let b = lit(l)?;
+                match op {
+                    BinOp::Gt => Some((b.wrapping_sub(a), true)),
+                    BinOp::Ge => Some((b.wrapping_add(1).wrapping_sub(a), true)),
+                    BinOp::Lt => Some((a.wrapping_sub(b), false)),
+                    BinOp::Le => Some((a.wrapping_add(1).wrapping_sub(b), false)),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })();
+        let (diff, inc) = match parsed {
+            Some(x) => x,
+            None => return false,
+        };
+        let step_ok = match step {
+            Expr::IncDec { inc: i, pre: false, e } => ident(e) == Some(iv) && *i == inc,
+            Expr::Assign(op2, lhs, rhs) => {
+                ident(lhs) == Some(iv)
+                    && lit(rhs) == Some(1)
+                    && matches!((op2, inc), (AssignOp::Add, true) | (AssignOp::Sub, false))
+            }
+            _ => false,
+        };
+        if !step_ok || stmt_has_break_continue(body) || stmt_has_label(body) || stmt_assigns_sym(body, iv) {
+            return false;
+        }
+        let end = self.new_label("forend");
+        let peel_label = self.new_label("forpeel");
+        let main_label = self.new_label("forbody2");
+        let cond_label = self.new_label("forcond2");
+        if let Some(init) = init {
+            self.gen_stmt(init);
+        }
+        self.eval_cond(&Expr::BinOp(BinOp::Gt, Box::new(Expr::Int(diff)), Box::new(Expr::Int(0))));
+        self.b.jump_if_zero(&end);
+        self.eval_cond(&Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Int(diff)), Box::new(Expr::Int(1))));
+        self.b.jump_if_nonzero(&peel_label);
+        self.b.jmp(&cond_label);
+        self.b.label(&peel_label);
+        self.gen_stmt(body);
+        self.gen_expr_stmt(step);
+        self.b.jmp(&cond_label);
+        self.b.label(&main_label);
+        self.gen_stmt(body);
+        self.gen_expr_stmt(step);
+        self.gen_stmt(body);
+        self.gen_expr_stmt(step);
+        self.b.label(&cond_label);
+        self.eval_cond(cond);
+        self.b.jump_if_nonzero(&main_label);
+        self.b.label(&end);
+        true
+    }
+
+    fn arg_is_trivial(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Sizeof { .. } => true,
+            Expr::Ident(sym) => {
+                let s = &self.parser.syms[*sym];
+                !s.tls && is_int_ty(&s.ty) && !is_wide_type(&s.ty)
+            }
+            Expr::Cast(to, inner) => {
+                is_int_ty(to) && !is_wide_type(to) && self.arg_is_trivial(inner)
+            }
+            Expr::UnaryOp(UnOp::Plus, inner) => self.arg_is_trivial(inner),
+            _ => false,
+        }
+    }
+
+    /// x86-64 direct-register call: all-int args (<= 6), call-free, no
+    /// sret/materialized args. Args are evaluated into %rax and moved to
+    /// their SysV register in an order that accumulator evaluation
+    /// (which clobbers %rcx/%rdx) cannot disturb: rdi/rsi/r8/r9 first,
+    /// then rdx, then rcx (whose argument must be trivial).
+    fn direct_call_ok(
+        &self,
+        direct: &Option<String>,
+        sret: &Option<SymId>,
+        args: &[Expr],
+        targets: &[Type],
+    ) -> bool {
+        if self.target != Target::X86_64
+            || self.opt_level == 0
+            || direct.is_none()
+            || sret.is_some()
+            || args.len() > 6
+        {
+            return false;
+        }
+        for (i, a) in args.iter().enumerate() {
+            let to = &targets[i];
+            let from = self.parser.expr_type(a);
+            if !is_int_ty(to) && !matches!(to, Type::Ptr(_)) {
+                return false;
+            }
+            if is_wide_type(to) || self.is_f80(to) || is_wide_type(&from) || self.is_f80(&from) {
+                return false;
+            }
+            if matches!(a, Expr::StmtExpr { .. }) || expr_has_call(a) {
+                return false;
+            }
+        }
+        args.len() <= 3 || self.arg_is_trivial(&args[3])
+    }
+
     fn gen_call(&mut self, callee: &Expr, args: &[Expr], ret_buf: Option<SymId>) {
         let (ret, varargs, ptypes) = self.call_sig(callee);
         let mut types: Vec<Type> = args
@@ -3422,6 +3682,50 @@ impl<'a> CodeGen<'a> {
         } else {
             None
         };
+        let direct_ok_name: Option<String> = if self.direct_call_ok(&direct, &sret, args, &targets) {
+            direct.clone()
+        } else {
+            None
+        };
+        let fp_spills: Vec<(usize, usize)> = self.fp_syms.clone();
+        let mut did_direct = false;
+        if let Some(name) = &direct_ok_name {
+            did_direct = true;
+            // Pad computed here (not via backend call_pre, whose
+            // reserved-stack entry the direct path would never pop).
+            // All args are register args, so the stack share is zero.
+            let r = (self.sp_off + self.align_base + 16) % 16;
+            if r > 0 {
+                self.b.emit(format!("subq ${}, %rsp", r));
+            }
+            self.sp_off += r;
+            for i in [0usize, 1, 4, 5, 2, 3] {
+                if i >= args.len() {
+                    continue;
+                }
+                let arg = &args[i];
+                let from = self.parser.expr_type(arg);
+                self.eval(arg);
+                let to = &targets[i];
+                let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t);
+                if from != *to && numeric(&from) && numeric(to) {
+                    self.cast_conv(&from, to);
+                }
+                self.b.emit(format!("movq %rax, %{}", ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][i]));
+            }
+            for (i, slot) in &fp_spills {
+                self.b.freg_save(*i, *slot);
+            }
+            if varargs {
+                self.b.emit("movb $0, %al".into());
+            }
+            self.b.emit(format!("call {}", name));
+            if r > 0 {
+                self.b.emit(format!("addq ${}, %rsp", r));
+            }
+            self.sp_off -= r;
+        }
+        if !did_direct {
         if direct.is_none() {
             self.eval(callee);
             self.push();
@@ -3591,7 +3895,6 @@ impl<'a> CodeGen<'a> {
         }
         let n_pushed = lane_types.len();
         // XMM regs are caller-saved; spill/reload allocated `double`s.
-        let fp_spills: Vec<(usize, usize)> = self.fp_syms.clone();
         for (i, slot) in &fp_spills {
             self.b.freg_save(*i, *slot);
         }
@@ -3601,6 +3904,7 @@ impl<'a> CodeGen<'a> {
         } else {
             self.b.call_indirect(&lane_types, varargs);
             self.sp_off -= r + n_pushed * self.b.slot() + self.b.slot();
+        }
         }
         for (i, slot) in &fp_spills {
             self.b.freg_restore(*i, *slot);
@@ -3790,6 +4094,169 @@ fn stmts_have_loop(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_has_loop)
 }
 
+fn stmt_has_break_continue(s: &Stmt) -> bool {
+    match s {
+        Stmt::Break | Stmt::Continue | Stmt::Goto { .. } => true,
+        Stmt::Block(v) => v.iter().any(stmt_has_break_continue),
+        Stmt::If { then, els, .. } => {
+            stmt_has_break_continue(then) || els.as_ref().map_or(false, |e| stmt_has_break_continue(e))
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_break_continue(body),
+        Stmt::For { init, body, .. } => {
+            init.as_ref().map_or(false, |i| stmt_has_break_continue(i)) || stmt_has_break_continue(body)
+        }
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_break_continue(&c.body)),
+        Stmt::Label { body, .. } => stmt_has_break_continue(body),
+        _ => false,
+    }
+}
+
+fn stmt_assigns_sym(s: &Stmt, iv: SymId) -> bool {
+    match s {
+        Stmt::Block(v) => v.iter().any(|x| stmt_assigns_sym(x, iv)),
+        Stmt::Decl(vars) => vars
+            .iter()
+            .any(|v| v.init.as_ref().map_or(false, |e| expr_assigns_sym(e, iv))),
+        Stmt::Expr(e) => expr_assigns_sym(e, iv),
+        Stmt::If { cond, then, els } => {
+            expr_assigns_sym(cond, iv)
+                || stmt_assigns_sym(then, iv)
+                || els.as_ref().map_or(false, |e| stmt_assigns_sym(e, iv))
+        }
+        Stmt::While { cond, body } => expr_assigns_sym(cond, iv) || stmt_assigns_sym(body, iv),
+        Stmt::DoWhile { body, cond } => stmt_assigns_sym(body, iv) || expr_assigns_sym(cond, iv),
+        Stmt::For { init, cond, step, body } => {
+            init.as_ref().map_or(false, |i| stmt_assigns_sym(i, iv))
+                || cond.as_ref().map_or(false, |c| expr_assigns_sym(c, iv))
+                || step.as_ref().map_or(false, |s| expr_assigns_sym(s, iv))
+                || stmt_assigns_sym(body, iv)
+        }
+        Stmt::Switch { tag, cases } => {
+            expr_assigns_sym(tag, iv)
+                || cases
+                    .iter()
+                    .any(|c| c.exprs.iter().any(|e| expr_assigns_sym(e, iv)) || stmt_assigns_sym(&c.body, iv))
+        }
+        Stmt::Return(e) => e.as_ref().map_or(false, |x| expr_assigns_sym(x, iv)),
+        Stmt::Label { body, .. } => stmt_assigns_sym(body, iv),
+        Stmt::Vla { size, .. } => expr_assigns_sym(size, iv),
+        _ => false,
+    }
+}
+
+fn expr_assigns_sym(e: &Expr, iv: SymId) -> bool {
+    match e {
+        Expr::Assign(_, lhs, rhs) => {
+            matches!(&**lhs, Expr::Ident(s) if *s == iv) || expr_assigns_sym(lhs, iv) || expr_assigns_sym(rhs, iv)
+        }
+        Expr::IncDec { e, .. } => {
+            matches!(&**e, Expr::Ident(s) if *s == iv) || expr_assigns_sym(e, iv)
+        }
+        Expr::UnaryOp(UnOp::Addr, inner) => {
+            matches!(&**inner, Expr::Ident(s) if *s == iv) || expr_assigns_sym(inner, iv)
+        }
+        Expr::BinOp(_, a, b) => expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv),
+        Expr::UnaryOp(_, a) => expr_assigns_sym(a, iv),
+        Expr::Cast(_, a) => expr_assigns_sym(a, iv),
+        Expr::Cond(a, b, c) => expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv) || expr_assigns_sym(c, iv),
+        Expr::Call { callee, args, .. } => {
+            expr_assigns_sym(callee, iv) || args.iter().any(|a| expr_assigns_sym(a, iv))
+        }
+        Expr::Index(a, b) => expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_assigns_sym(a, iv),
+        Expr::Comma(v) => v.iter().any(|x| expr_assigns_sym(x, iv)),
+        Expr::InitList(es) => es.iter().any(|en| expr_assigns_sym(&en.value, iv)),
+        Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_assigns_sym(&en.value, iv)),
+        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| expr_assigns_sym(x, iv)),
+        Expr::StmtExpr { stmts, value } => {
+            stmts.iter().any(|s| stmt_assigns_sym(s, iv)) || expr_assigns_sym(value, iv)
+        }
+        Expr::ComplexLit { re, im, .. } => expr_assigns_sym(re, iv) || expr_assigns_sym(im, iv),
+        Expr::ComplexPart { e, .. } => expr_assigns_sym(e, iv),
+        Expr::AtomicOp { ptr, val, expected, .. } => {
+            expr_assigns_sym(ptr, iv)
+                || val.as_ref().map_or(false, |x| expr_assigns_sym(x, iv))
+                || expected.as_ref().map_or(false, |x| expr_assigns_sym(x, iv))
+        }
+        Expr::VaArg(ap, _) => expr_assigns_sym(ap, iv),
+        _ => false,
+    }
+}
+
+fn stmt_has_frameless_blocker_stmts(stmts: &[Stmt], syms: &[crate::ast::Sym]) -> bool {
+    stmts.iter().any(|s| stmt_has_frameless_blocker(s, syms))
+}
+
+fn stmt_has_frameless_blocker(s: &Stmt, syms: &[crate::ast::Sym]) -> bool {
+    match s {
+        Stmt::InlineAsm(_) | Stmt::Vla { .. } => true,
+        Stmt::Block(v) => stmt_has_frameless_blocker_stmts(v, syms),
+        Stmt::Decl(vars) => vars
+            .iter()
+            .any(|v| v.init.as_ref().map_or(false, |e| expr_has_alloca_call(e, syms))),
+        Stmt::Expr(e) => expr_has_alloca_call(e, syms),
+        Stmt::If { cond, then, els } => {
+            expr_has_alloca_call(cond, syms)
+                || stmt_has_frameless_blocker(then, syms)
+                || els.as_ref().map_or(false, |e| stmt_has_frameless_blocker(e, syms))
+        }
+        Stmt::While { cond, body } => expr_has_alloca_call(cond, syms) || stmt_has_frameless_blocker(body, syms),
+        Stmt::DoWhile { body, cond } => stmt_has_frameless_blocker(body, syms) || expr_has_alloca_call(cond, syms),
+        Stmt::For { init, cond, step, body } => {
+            init.as_ref().map_or(false, |i| stmt_has_frameless_blocker(i, syms))
+                || cond.as_ref().map_or(false, |c| expr_has_alloca_call(c, syms))
+                || step.as_ref().map_or(false, |s| expr_has_alloca_call(s, syms))
+                || stmt_has_frameless_blocker(body, syms)
+        }
+        Stmt::Switch { tag, cases } => {
+            expr_has_alloca_call(tag, syms)
+                || cases.iter().any(|c| {
+                    c.exprs.iter().any(|e| expr_has_alloca_call(e, syms))
+                        || stmt_has_frameless_blocker(&c.body, syms)
+                })
+        }
+        Stmt::Return(e) => e.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms)),
+        Stmt::Label { body, .. } => stmt_has_frameless_blocker(body, syms),
+        _ => false,
+    }
+}
+
+fn expr_has_alloca_call(e: &Expr, syms: &[crate::ast::Sym]) -> bool {
+    match e {
+        Expr::Call { callee, args, .. } => {
+            matches!(callee.as_ref(), Expr::Ident(s) if matches!(syms[*s].name.as_str(), "alloca" | "__builtin_alloca" | "__builtin_alloca_with_align"))
+                || expr_has_alloca_call(callee, syms)
+                || args.iter().any(|a| expr_has_alloca_call(a, syms))
+        }
+        Expr::BinOp(_, a, b) => expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms),
+        Expr::UnaryOp(_, a) => expr_has_alloca_call(a, syms),
+        Expr::Cast(_, a) => expr_has_alloca_call(a, syms),
+        Expr::Cond(a, b, c) => {
+            expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms) || expr_has_alloca_call(c, syms)
+        }
+        Expr::Assign(_, a, b) => expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms),
+        Expr::IncDec { e, .. } => expr_has_alloca_call(e, syms),
+        Expr::Index(a, b) => expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has_alloca_call(a, syms),
+        Expr::Comma(v) => v.iter().any(|x| expr_has_alloca_call(x, syms)),
+        Expr::InitList(es) => es.iter().any(|en| expr_has_alloca_call(&en.value, syms)),
+        Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_has_alloca_call(&en.value, syms)),
+        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms)),
+        Expr::StmtExpr { stmts, value } => {
+            stmt_has_frameless_blocker_stmts(stmts, syms) || expr_has_alloca_call(value, syms)
+        }
+        Expr::ComplexLit { re, im, .. } => expr_has_alloca_call(re, syms) || expr_has_alloca_call(im, syms),
+        Expr::ComplexPart { e, .. } => expr_has_alloca_call(e, syms),
+        Expr::AtomicOp { ptr, val, expected, .. } => {
+            expr_has_alloca_call(ptr, syms)
+                || val.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms))
+                || expected.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms))
+        }
+        Expr::VaArg(ap, _) => expr_has_alloca_call(ap, syms),
+        _ => false,
+    }
+}
+
 fn stmt_has_label(s: &Stmt) -> bool {
     match s {
         Stmt::Label { .. } => true,
@@ -3801,6 +4268,126 @@ fn stmt_has_label(s: &Stmt) -> bool {
         }
         Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(&c.body)),
         _ => false,
+    }
+}
+
+fn collect_fp_consts_stmt(s: &Stmt, out: &mut Vec<u64>) {
+    match s {
+        Stmt::Block(v) => v.iter().for_each(|x| collect_fp_consts_stmt(x, out)),
+        Stmt::Decl(vars) => vars.iter().for_each(|v| {
+            if let Some(i) = &v.init {
+                collect_fp_consts_expr(i, out);
+            }
+        }),
+        Stmt::Expr(e) => collect_fp_consts_expr(e, out),
+        Stmt::If { cond, then, els } => {
+            collect_fp_consts_expr(cond, out);
+            collect_fp_consts_stmt(then, out);
+            if let Some(e) = els {
+                collect_fp_consts_stmt(e, out);
+            }
+        }
+        Stmt::While { cond, body } => {
+            collect_fp_consts_expr(cond, out);
+            collect_fp_consts_stmt(body, out);
+        }
+        Stmt::DoWhile { body, cond } => {
+            collect_fp_consts_stmt(body, out);
+            collect_fp_consts_expr(cond, out);
+        }
+        Stmt::For { init, cond, step, body } => {
+            if let Some(i) = init {
+                collect_fp_consts_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_fp_consts_expr(c, out);
+            }
+            if let Some(st) = step {
+                collect_fp_consts_expr(st, out);
+            }
+            collect_fp_consts_stmt(body, out);
+        }
+        Stmt::Switch { tag, cases } => {
+            collect_fp_consts_expr(tag, out);
+            for c in cases {
+                c.exprs.iter().for_each(|e| collect_fp_consts_expr(e, out));
+                collect_fp_consts_stmt(&c.body, out);
+            }
+        }
+        Stmt::Return(e) => {
+            if let Some(x) = e {
+                collect_fp_consts_expr(x, out);
+            }
+        }
+        Stmt::Label { body, .. } => collect_fp_consts_stmt(body, out),
+        Stmt::Vla { size, .. } => collect_fp_consts_expr(size, out),
+        _ => {}
+    }
+}
+
+fn collect_fp_consts_expr(e: &Expr, out: &mut Vec<u64>) {
+    match e {
+        Expr::Float(f) => {
+            let b = f.to_bits();
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+        Expr::BinOp(_, a, b) => {
+            collect_fp_consts_expr(a, out);
+            collect_fp_consts_expr(b, out);
+        }
+        Expr::UnaryOp(_, a) => collect_fp_consts_expr(a, out),
+        Expr::Cast(_, a) => collect_fp_consts_expr(a, out),
+        Expr::Cond(a, b, c) => {
+            collect_fp_consts_expr(a, out);
+            collect_fp_consts_expr(b, out);
+            collect_fp_consts_expr(c, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_fp_consts_expr(callee, out);
+            args.iter().for_each(|a| collect_fp_consts_expr(a, out));
+        }
+        Expr::Assign(_, a, b) => {
+            collect_fp_consts_expr(a, out);
+            collect_fp_consts_expr(b, out);
+        }
+        Expr::IncDec { e, .. } => collect_fp_consts_expr(e, out),
+        Expr::Index(a, b) => {
+            collect_fp_consts_expr(a, out);
+            collect_fp_consts_expr(b, out);
+        }
+        Expr::Field(a, _) | Expr::PtrField(a, _) => collect_fp_consts_expr(a, out),
+        Expr::Comma(v) => v.iter().for_each(|x| collect_fp_consts_expr(x, out)),
+        Expr::InitList(es) => es.iter().for_each(|en| collect_fp_consts_expr(&en.value, out)),
+        Expr::CompoundLit { entries, .. } => {
+            entries.iter().for_each(|en| collect_fp_consts_expr(&en.value, out))
+        }
+        Expr::Sizeof { e, .. } => {
+            if let Some(x) = e {
+                collect_fp_consts_expr(x, out);
+            }
+        }
+        Expr::StmtExpr { stmts, value } => {
+            stmts.iter().for_each(|s| collect_fp_consts_stmt(s, out));
+            collect_fp_consts_expr(value, out);
+        }
+        Expr::ComplexLit { re, im, .. } => {
+            collect_fp_consts_expr(re, out);
+            collect_fp_consts_expr(im, out);
+        }
+        Expr::ComplexPart { e, .. } => collect_fp_consts_expr(e, out),
+        Expr::AtomicOp { ptr, val, expected, .. } => {
+            collect_fp_consts_expr(ptr, out);
+            if let Some(v) = val {
+                collect_fp_consts_expr(v, out);
+            }
+            if let Some(v) = expected {
+                collect_fp_consts_expr(v, out);
+            }
+        }
+        Expr::VaArg(ap, _) => collect_fp_consts_expr(ap, out),
+        _ => {}
     }
 }
 

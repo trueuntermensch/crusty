@@ -1637,6 +1637,18 @@ fn encode_sse(
             let r = two(a, &mut enc, 0x10, 0, &src, &dst);
             Some(r)
         }
+        "movapd" => {
+            let src = match parse(&ops[0]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(&ops[1]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let r = two(a, &mut enc, 0x28, 0x66, &src, &dst);
+            Some(r)
+        }
         "pxor" => {
             let src = match parse(&ops[0]) {
                 Ok(v) => v,

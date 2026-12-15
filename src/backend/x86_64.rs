@@ -89,6 +89,9 @@ pub struct X86_64 {
     va_seq: u32,
     seq: usize,
     reserved_stack: Vec<usize>,
+    reg_param_plan: Vec<(usize, Option<usize>, Option<usize>)>,
+    nconst_regs: usize,
+    no_frame: bool,
 }
 
 const CREGS: [&str; 4] = ["%r12", "%r13", "%r14", "%r15"];
@@ -127,6 +130,9 @@ impl X86_64 {
             va_seq: 0,
             seq: 0,
             reserved_stack: Vec::new(),
+            reg_param_plan: Vec::new(),
+            nconst_regs: 0,
+            no_frame: false,
         }
     }
     fn e(&mut self, s: impl Into<String>) {
@@ -511,10 +517,12 @@ impl Backend for X86_64 {
         if !is_static { self.e(format!(".globl {}", name)); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.e("pushq %rbp");
-        self.e("movq %rsp, %rbp");
-        if frame > 0 {
-            self.e(format!("subq ${}, %rsp", frame));
+        if !self.no_frame {
+            self.e("pushq %rbp");
+            self.e("movq %rsp, %rbp");
+            if frame > 0 {
+                self.e(format!("subq ${}, %rsp", frame));
+            }
         }
         // Keep the frame pointer relative slots below %rbp; saved
         // callee registers go under them, so the epilogue must reset
@@ -524,15 +532,34 @@ impl Backend for X86_64 {
                 self.e(format!("pushq {}", r));
             }
         }
+        // Save callee-saved xmm const registers (loop-invariant FP consts).
+        for i in 0..self.nconst_regs {
+            self.e("subq $16, %rsp");
+            self.e(format!("movups %xmm{}, (%rsp)", 12 + i));
+        }
     }
 
     fn func_end(&mut self, name: &str) {
         self.e(format!(".size {}, .-{}", name, name));
     }
 
+    fn reg_param_plan(&mut self, plan: &[(usize, Option<usize>, Option<usize>)]) {
+        self.reg_param_plan = plan.to_vec();
+    }
+
+    fn set_nconst_regs(&mut self, n: usize) {
+        self.nconst_regs = n;
+    }
+
+    fn set_no_frame(&mut self, on: bool) {
+        self.no_frame = on;
+    }
+
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
         let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
         let p = plan(&args);
+        let plan_map: std::collections::HashMap<usize, (Option<usize>, Option<usize>)> =
+            self.reg_param_plan.iter().map(|(k, c, f)| (*k, (*c, *f))).collect();
         for (k, (slot, ty)) in params.iter().enumerate() {
             if let Some(r) = p.int[k] {
                 self.e(format!("movq %{}, %rax", REGS[r]));
@@ -540,6 +567,22 @@ impl Backend for X86_64 {
                 self.e(format!("movq %xmm{}, %rax", si));
             } else if let Some(st) = p.stack[k] {
                 self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
+            }
+            if let Some((creg, freg)) = plan_map.get(&k) {
+                // Direct move into the allocated callee register; the
+                // stack slot is never written for this parameter.
+                if let Some(r) = creg {
+                    match ty.ty {
+                        Type::I32 => self.e("movslq %eax, %rax"),
+                        Type::I16 => self.e("movswq %ax, %rax"),
+                        Type::I8 => self.e("movsbq %al, %rax"),
+                        _ => {}
+                    }
+                    self.e(format!("movq %rax, {}", CREGS[*r]));
+                } else if let Some(r) = freg {
+                    self.e(format!("movq %rax, {}", FREGS[*r]));
+                }
+                continue;
             }
             if matches!(ty.ty, Type::F32) && ty.group == 0 {
                 // Incoming value is a packed float (SysV: low half of an
@@ -1228,7 +1271,8 @@ impl Backend for X86_64 {
         // stack arguments plus as much padding as needed so that %rsp is
         // 16-byte aligned at the `call` instruction. Saved callee registers
         // pushed in the prologue shift the base by (8*nregs) mod 16.
-        let pad = (sp_off + (8 * self.nregs) % 16 + 16 - (stack % 16)) % 16;
+        let base = (8 * self.nregs) % 16 + if self.no_frame { 8 } else { 0 };
+        let pad = (sp_off + base + 16 - (stack % 16)) % 16;
         let r = stack + pad;
         self.reserved_stack.push(r);
         if r > 0 {
@@ -1375,8 +1419,23 @@ impl Backend for X86_64 {
             self.e("movq %rax, %xmm0");
             self.e("cvtsd2ss %xmm0, %xmm0");
         }
-        if self.nregs > 0 {
-            self.e(format!("leaq -{}(%rbp), %rsp", self.frame + 8 * self.nregs));
+        if self.no_frame {
+            for i in (0..self.nconst_regs).rev() {
+                self.e(format!("movups (%rsp), %xmm{}", 12 + i));
+                self.e("addq $16, %rsp");
+            }
+            for r in CREGS.iter().take(self.nregs).rev() {
+                self.e(format!("popq {}", r));
+            }
+        } else if self.nregs > 0 || self.nconst_regs > 0 {
+            self.e(format!(
+                "leaq -{}(%rbp), %rsp",
+                self.frame + 8 * self.nregs + 16 * self.nconst_regs
+            ));
+            for i in (0..self.nconst_regs).rev() {
+                self.e(format!("movups (%rsp), %xmm{}", 12 + i));
+                self.e("addq $16, %rsp");
+            }
             for r in CREGS.iter().take(self.nregs).rev() {
                 self.e(format!("popq {}", r));
             }
@@ -1386,7 +1445,9 @@ impl Backend for X86_64 {
         } else {
             self.e("movq %rbp, %rsp");
         }
-        self.e("popq %rbp");
+        if !self.no_frame {
+            self.e("popq %rbp");
+        }
         self.e("ret");
     }
 

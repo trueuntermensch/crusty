@@ -175,30 +175,31 @@ binutils 2.47, Rust 1.100.1. `tests/bench_big.c` tiene 300 funciones / 333 líne
 
 | Entrada | crusty | gcc -O0 | gcc -O2 | clang -O0 |
 |---------|-----|---------|---------|-----------|
-| `bench_big.c` (300 funciones) | **15 ms** | 104 ms | 676 ms | 34 ms |
+| `bench_big.c` (300 funciones) | **22 ms** | 104 ms | 676 ms | 34 ms |
 | bucle entero (`quicktest.sh`) | **11 ms** | 20 ms | 22 ms | 30 ms |
 
 ### Runtime (mejor de 3)
 
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
-| `fib(32)` recursivo | 13 ms | 14 ms | 3 ms | 6 ms |
-| bucle entero, 1e8 iteraciones | 38 ms | 161 ms | 39 ms | 57 ms |
+| `fib(32)` recursivo | 10 ms | 14 ms | 3 ms | 6 ms |
+| bucle entero, 1e8 iteraciones | 36 ms | 161 ms | 39 ms | 57 ms |
 | bucle double, 2e7 iteraciones | 20 ms | 40 ms | 10 ms | 20 ms |
 
 `crusty` compila rápido e iguala o supera a `gcc -O0` tanto en código entero
 como en bucles de coma flotante (evaluación FP directa en registros xmm).
 Los niveles `-O0`/`-O1`/`-O2` activan optimizaciones (plegado de constantes
-y simplificaciones algebraicas en el parser; asignación de registros para
-funciones con llamadas y eliminación de la extensión de signo en `-O2`, el
-nivel predeterminado); `gcc -O2` sigue ganando en código con muchas
-llamadas como fib.
+y simplificaciones algebraicas en el parser, inserción de funciones
+pequeñas, desenrollado de bucles ×2, llamadas directas en registros, LICM
+para constantes FP y funciones hoja sin marco en `-O2`, el nivel
+predeterminado); `gcc -O2` sigue ganando en código con muchas llamadas
+como fib.
 
 ### Tamaño
 
 | Build | Tamaño |
 |-------|--------|
-| binario del compilador (release) | ~2.4 MB |
+| binario del compilador (release) | ~2.5 MB |
 | binario de `bench_big.c` | ~89 KB |
 
 ## Pruebas de corrección

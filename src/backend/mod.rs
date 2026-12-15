@@ -76,6 +76,18 @@ pub trait Backend {
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool);
     fn func_end(&mut self, name: &str);
     fn params(&mut self, params: &[(usize, Arg)], varargs: bool);
+    /// Optional fast path (x86-64): lanes listed here are moved straight
+    /// from their incoming register/stack slot into an allocated callee
+    /// register instead of being stored to their stack slot first.
+    /// Entries are (lane index, CREGS index, FREGS index).
+    fn reg_param_plan(&mut self, _plan: &[(usize, Option<usize>, Option<usize>)]) {}
+    /// Optional fast path (x86-64): number of callee-saved xmm const
+    /// registers (xmm12..) holding loop-invariant FP constants; saved
+    /// in the prologue and restored in the epilogue.
+    fn set_nconst_regs(&mut self, _n: usize) {}
+    /// Optional fast path (x86-64): frameless mode — no %rbp setup when
+    /// the function never addresses a stack slot.
+    fn set_no_frame(&mut self, _on: bool) {}
 
     /// Spill incoming argument registers into the 176-byte SysV register save
     /// area at local slot `area` (variadic function prologue).

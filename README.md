@@ -195,29 +195,30 @@ binutils 2.47, Rust 1.100.1. `tests/bench_big.c` has 300 functions / 333 lines.
 
 | Input | crusty | gcc -O0 | gcc -O2 | clang -O0 |
 |-------|-----|---------|---------|-----------|
-| `bench_big.c` (300 functions) | **15 ms** | 104 ms | 676 ms | 34 ms |
+| `bench_big.c` (300 functions) | **22 ms** | 104 ms | 676 ms | 34 ms |
 | integer loop (`quicktest.sh`) | **11 ms** | 20 ms | 22 ms | 30 ms |
 
 ### Runtime (best of 3)
 
 | Benchmark | crusty | gcc -O0 | gcc -O2 | clang -O2 |
 |-----------|-----|---------|---------|-----------|
-| `fib(32)` recursion | 13 ms | 14 ms | 3 ms | 6 ms |
-| integer loop, 1e8 iterations | 38 ms | 161 ms | 39 ms | 57 ms |
+| `fib(32)` recursion | 10 ms | 14 ms | 3 ms | 6 ms |
+| integer loop, 1e8 iterations | 36 ms | 161 ms | 39 ms | 57 ms |
 | double loop, 2e7 iterations | 20 ms | 40 ms | 10 ms | 20 ms |
 
 `crusty` is fast to compile and matches or beats `gcc -O0` on integer and
 floating-point loops alike (direct xmm evaluation for FP arithmetic).
 `-O0`/`-O1`/`-O2` select the optimisation level (constant folding and
-algebraic simplification in the parser; register allocation for call-heavy
-functions and sign-extension elision at `-O2`, the default); `gcc -O2` still
-wins on call-heavy code such as fib.
+algebraic simplification in the parser; small-function inlining, ×2 loop
+unrolling, direct register calling, LICM for FP constants and frameless
+leaf functions at `-O2`, the default); `gcc -O2` still wins on call-heavy
+code such as fib.
 
 ### Size
 
 | Build | Size |
 |-------|------|
-| compiler binary (release) | ~2.4 MB |
+| compiler binary (release) | ~2.5 MB |
 | `bench_big.c` binary | ~89 KB |
 
 ## Correctness tests
