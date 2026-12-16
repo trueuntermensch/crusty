@@ -28,6 +28,8 @@ pub struct Parser {
     last_tls: bool,
     /// `_Alignas(N)` seen by the most recent parse_type_spec call.
     pending_align: Option<usize>,
+    /// `vector_size(N)` seen in the most recent attribute skip.
+    pending_vector: Option<usize>,
     /// `extern` seen by the most recent parse_type_spec call.
     last_extern: bool,
     /// C23 `auto` type deduction seen by the most recent parse_type_spec call.
@@ -215,6 +217,7 @@ impl Parser {
             last_static: false,
             last_tls: false,
             pending_align: None,
+            pending_vector: None,
             last_extern: false,
             last_auto: false,
             last_constexpr: false,
@@ -519,6 +522,12 @@ impl Parser {
                 sym,
                 size: self.fold_expr(size),
                 elem_size,
+            },
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => Stmt::InlineAsmExt {
+                template,
+                outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.fold_expr(*o.expr)); o }).collect(),
+                inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.fold_expr(*o.expr)); o }).collect(),
+                clobbers,
             },
             other => other,
         }
@@ -979,6 +988,12 @@ impl Parser {
                 size: self.remap_expr(size, map),
                 elem_size,
             },
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => Stmt::InlineAsmExt {
+                template,
+                outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.remap_expr(*o.expr, map)); o }).collect(),
+                inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.remap_expr(*o.expr, map)); o }).collect(),
+                clobbers,
+            },
             other => other,
         }
     }
@@ -1049,6 +1064,12 @@ impl Parser {
                 sym,
                 size: self.inline_expr(size, caller, targets, frame_next),
                 elem_size,
+            },
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => Stmt::InlineAsmExt {
+                template,
+                outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next)); o }).collect(),
+                inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next)); o }).collect(),
+                clobbers,
             },
             other => other,
         }
@@ -1187,6 +1208,12 @@ impl Parser {
     fn check_stmt(&self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::Empty | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::InlineAsm(_) => Ok(()),
+            Stmt::InlineAsmExt { outputs, inputs, .. } => {
+                for op in outputs.iter().chain(inputs.iter()) {
+                    self.check_expr(&op.expr)?;
+                }
+                Ok(())
+            }
             Stmt::CaseLabel(Some(e)) => self.check_expr(e),
             Stmt::CaseLabel(None) => Ok(()),
             Stmt::Block(v) => { for s in v { self.check_stmt(s)?; } Ok(()) }
@@ -2068,10 +2095,11 @@ impl Parser {
     /// Skip GNU declaration attributes/asm labels that may sit between the
     /// type specifier and the declarator, e.g.
     /// `struct S { ... } __attribute__((packed)) var;`.
-    /// Parse a basic inline-asm body: `__asm__ [volatile] ("template")`.
-    /// Operand forms (`: out : in : clobber`) are rejected explicitly.
+    /// Parse an inline-asm body: `__asm__ [volatile] ("template"
+    /// [: outputs] [: inputs] [: clobbers])`. Returns
+    /// (template, outputs, inputs, clobbers).
     /// Assumes the current token is `__asm__`/`__asm`/`asm`.
-    fn parse_asm_body(&mut self) -> Result<String, String> {
+    fn parse_asm_body_full(&mut self) -> Result<(String, Vec<AsmOperand>, Vec<AsmOperand>, Vec<String>), String> {
         self.advance(); // __asm__/__asm/asm
         while self.is_kw("volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") {
             self.advance();
@@ -2081,10 +2109,62 @@ impl Parser {
             Some(Tok::Str(s)) => s,
             other => return Err(format!("inline asm: expected string literal template, found {:?}", other)),
         };
-        if self.is_punct(":") {
-            return Err("inline asm with operands is not supported yet".into());
+        let mut outputs: Vec<AsmOperand> = vec![];
+        let mut inputs: Vec<AsmOperand> = vec![];
+        let mut clobbers: Vec<String> = vec![];
+        let mut section = 0usize;
+        while self.is_punct(":") {
+            self.advance();
+            section += 1;
+            if section > 3 {
+                return Err("inline asm: too many ':' sections".into());
+            }
+            if section == 3 {
+                // clobber list: string literals separated by commas
+                loop {
+                    match self.advance() {
+                        Some(Tok::Str(s)) => clobbers.push(s),
+                        _ => break,
+                    }
+                    if self.is_punct(",") { self.advance(); continue; }
+                    break;
+                }
+            } else {
+                let list = if section == 1 { &mut outputs } else { &mut inputs };
+                if self.is_punct(":") || self.is_punct(")") {
+                    continue;
+                }
+                loop {
+                    let name = if self.is_punct("[") {
+                        self.advance();
+                        let n = self.expect_ident()?;
+                        self.expect_punct("]")?;
+                        Some(n)
+                    } else {
+                        None
+                    };
+                    let constraint = match self.advance() {
+                        Some(Tok::Str(s)) => s,
+                        other => return Err(format!("inline asm: expected constraint string, found {:?}", other)),
+                    };
+                    self.expect_punct("(")?;
+                    let e = self.parse_assign()?;
+                    self.expect_punct(")")?;
+                    list.push(AsmOperand { constraint, name, expr: Box::new(e) });
+                    if self.is_punct(",") { self.advance(); continue; }
+                    break;
+                }
+            }
         }
         self.expect_punct(")")?;
+        Ok((template, outputs, inputs, clobbers))
+    }
+
+    fn parse_asm_body(&mut self) -> Result<String, String> {
+        let (template, outputs, inputs, clobbers) = self.parse_asm_body_full()?;
+        if !outputs.is_empty() || !inputs.is_empty() || !clobbers.is_empty() {
+            return Err("inline asm with operands is only allowed inside function bodies".into());
+        }
         Ok(template)
     }
 
@@ -2100,7 +2180,40 @@ impl Parser {
         loop {
             if self.is_kw("__attribute__") || self.is_kw("__attribute") {
                 self.advance();
-                self.skip_parens()?;
+                // Scan the parenthesized group, recording vector_size(N).
+                if self.is_punct("(") {
+                    let mut depth = 0i32;
+                    while !self.at_end() {
+                        if self.is_kw("vector_size") {
+                            self.advance();
+                            if self.is_punct("(") {
+                                self.advance();
+                                if let Some(Tok::Int(v)) = self.cur().cloned() {
+                                    self.pending_vector = Some(v.max(0) as usize);
+                                }
+                                // consume to matching ')' of the inner group
+                                let mut d2 = 1i32;
+                                while !self.at_end() && d2 > 0 {
+                                    if self.is_punct("(") { d2 += 1; }
+                                    if self.is_punct(")") { d2 -= 1; }
+                                    self.advance();
+                                }
+                                continue;
+                            }
+                            continue;
+                        }
+                        if self.is_punct("(") { depth += 1; }
+                        if self.is_punct(")") {
+                            depth -= 1;
+                            self.advance();
+                            if depth == 0 { break; }
+                            continue;
+                        }
+                        self.advance();
+                    }
+                } else {
+                    self.skip_parens()?;
+                }
             } else if self.is_kw("__asm__") || self.is_kw("__asm") || self.is_kw("asm") {
                 self.advance();
                 self.skip_parens()?;
@@ -2111,6 +2224,17 @@ impl Parser {
             }
         }
         Ok(())
+    }
+
+    fn wrap_vector(&mut self, ty: Type) -> Result<Type, String> {
+        if let Some(bytes) = self.pending_vector.take() {
+            let esz = type_size(&ty);
+            if esz == 0 || bytes == 0 || bytes % esz != 0 {
+                return Err(format!("vector_size({}) is not a multiple of the element size", bytes));
+            }
+            return Ok(Type::Vector(Rc::new(ty), bytes / esz));
+        }
+        Ok(ty)
     }
 
     fn parse_declarator(&mut self, base: Type) -> Result<(Option<String>, Type), String> {
@@ -2147,6 +2271,7 @@ impl Parser {
             self.expect_punct(")")?;
             let outer = self.parse_suffixes(ty)?;
             let ty = subst_decl_marker(inner_ty, &marker, outer);
+            let ty = self.wrap_vector(ty)?;
             return Ok((name, ty));
         }
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
@@ -2155,19 +2280,8 @@ impl Parser {
         let ty = self.parse_suffixes(ty)?;
         // GNU attributes / asm labels may follow the declarator:
         // `long long x __attribute__((aligned(8)));`, `int f(void) __asm__("f");`
-        loop {
-            if self.is_kw("__attribute__") || self.is_kw("__attribute") {
-                self.advance();
-                self.skip_parens()?;
-            } else if self.is_kw("__asm__") || self.is_kw("__asm") || self.is_kw("asm") {
-                self.advance();
-                self.skip_parens()?;
-            } else if self.is_kw("__extension__") {
-                self.advance();
-            } else {
-                break;
-            }
-        }
+        self.skip_gnu_attrs()?;
+        let ty = self.wrap_vector(ty)?;
         Ok((name, ty))
     }
 
@@ -3063,9 +3177,12 @@ impl Parser {
         if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
         if self.is_kw("__extension__") { self.advance(); return self.parse_stmt(); }
         if self.at_asm_keyword() {
-            let template = self.parse_asm_body()?;
+            let (template, outputs, inputs, clobbers) = self.parse_asm_body_full()?;
             self.expect_punct(";")?;
-            return Ok(Stmt::InlineAsm(template));
+            if outputs.is_empty() && inputs.is_empty() && clobbers.is_empty() {
+                return Ok(Stmt::InlineAsm(template));
+            }
+            return Ok(Stmt::InlineAsmExt { template, outputs, inputs, clobbers });
         }
         // C11 `_Static_assert` / C23 `static_assert` (verified).
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
@@ -3494,6 +3611,20 @@ impl Parser {
             self.advance();
             self.check_constexpr_target(&l, "assignment")?;
             let r = self.parse_assign()?;
+            // Vector compound assignment: `v += w` -> `v = v + w`.
+            if *op != "=" && matches!(self.expr_type(&l), Type::Vector(..)) {
+                let bop = match *op {
+                    "+=" => BinOp::Add,
+                    "-=" => BinOp::Sub,
+                    "*=" => BinOp::Mul,
+                    "/=" => BinOp::Div,
+                    _ => return Err(format!("operator {} is not defined for vector operands", op)),
+                };
+                let lt = self.expr_type(&l);
+                let rt = self.expr_type(&r);
+                let v = self.vec_desugar_binop(bop, l.clone(), r, &lt, &rt)?;
+                return Ok(Expr::Assign(AssignOp::Set, Box::new(l), Box::new(v)));
+            }
             // Decimal compound assignment: `d += w` -> `d = d + w`.
             if *op != "=" && crate::ast::decimal_width(&self.expr_type(&l)).is_some() {
                 let bop = match *op {
@@ -3775,6 +3906,186 @@ impl Parser {
         Ok(Expr::StmtExpr { stmts, value: Box::new(value) })
     }
 
+    /// Desugar a vector binary operation elementwise over materialized
+    /// operands (scalar operands broadcast). Float comparisons go
+    /// through the SSE compare intrinsics.
+    fn vec_desugar_binop(&mut self, op: BinOp, l: Expr, r: Expr, lt: &Type, rt: &Type) -> Result<Expr, String> {
+        let vec_parts = |t: &Type| -> Option<(Type, usize)> {
+            match t {
+                Type::Vector(e, n) => Some(((**e).clone(), *n)),
+                Type::Atomic(inner) => match inner.as_ref() {
+                    Type::Vector(e, n) => Some(((**e).clone(), *n)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let (le, ln) = vec_parts(lt).unwrap_or((Type::Void, 0));
+        let (re_, rn) = vec_parts(rt).unwrap_or((Type::Void, 0));
+        let lvec = vec_parts(lt);
+        let rvec = vec_parts(rt);
+        // Result element type via a fake scalar binop (usual conversions).
+        let res_elem = if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if lvec.is_none() {
+                return Err("vector shift requires a vector left operand".into());
+            }
+            le.clone()
+        } else {
+            let le2 = if lvec.is_some() { le.clone() } else { lt.clone() };
+            let re2 = if rvec.is_some() { re_.clone() } else { rt.clone() };
+            let fake = Expr::BinOp(
+                BinOp::Add,
+                Box::new(Expr::Cast(le2, Box::new(Expr::Int(0)))),
+                Box::new(Expr::Cast(re2, Box::new(Expr::Int(0)))),
+            );
+            self.expr_type(&fake)
+        };
+        let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        if is_cmp && matches!(res_elem, Type::F32 | Type::F64) {
+            // Route through the SSE compare intrinsics (correct masks).
+            let (nm, vt) = if matches!(res_elem, Type::F32) {
+                let m = match op {
+                    BinOp::Eq => "_mm_cmpeq_ps",
+                    BinOp::Ne => "_mm_cmpneq_ps",
+                    BinOp::Lt => "_mm_cmplt_ps",
+                    BinOp::Le => "_mm_cmple_ps",
+                    BinOp::Gt => "_mm_cmpgt_ps",
+                    _ => "_mm_cmpge_ps",
+                };
+                (m, Type::Vector(Rc::new(Type::F32), 4))
+            } else {
+                let m = match op {
+                    BinOp::Eq => "_mm_cmpeq_pd",
+                    BinOp::Ne => "_mm_cmpneq_pd",
+                    BinOp::Lt => "_mm_cmplt_pd",
+                    BinOp::Le => "_mm_cmple_pd",
+                    BinOp::Gt => "_mm_cmpgt_pd",
+                    _ => "_mm_cmpge_pd",
+                };
+                (m, Type::Vector(Rc::new(Type::F64), 2))
+            };
+            let (tl, sl) = self.vec_materialize(l, lt, &vt);
+            let (tr, sr) = self.vec_materialize(r, rt, &vt);
+            let f = self.vec_libcall(nm, vt.clone(), vec![vt.clone(), vt]);
+            return Ok(Expr::StmtExpr {
+                stmts: vec![sl, sr],
+                value: Box::new(Expr::Call {
+                    callee: Box::new(Expr::Ident(f)),
+                    args: vec![Expr::Ident(tl), Expr::Ident(tr)],
+                    ret_buf: None,
+                }),
+            });
+        }
+        let count = match (&lvec, &rvec) {
+            (Some((_, n)), _) => *n,
+            (_, Some((_, n))) => *n,
+            _ => 0,
+        };
+        if lvec.is_some() && rvec.is_some() && type_size(lt) != type_size(rt) {
+            return Err("vector operands must have the same size".into());
+        }
+        let res_ty = Type::Vector(Rc::new(res_elem.clone()), count);
+        let (tl, sl) = self.vec_materialize(l, lt, &res_ty);
+        let (tr, sr) = self.vec_materialize(r, rt, &res_ty);
+        let mut stmts = vec![sl, sr];
+        let elem_at = |t: SymId, i: usize, is_vec: bool, elem: &Type| -> Expr {
+            if is_vec {
+                Expr::Index(Box::new(Expr::Ident(t)), Box::new(Expr::Int(i as i64)))
+            } else {
+                let _ = elem;
+                Expr::Ident(t)
+            }
+        };
+        let entries: Vec<InitEntry> = (0..count)
+            .map(|i| {
+                let lv = Expr::Cast(res_elem.clone(), Box::new(elem_at(tl, i, vec_parts(lt).is_some(), &res_elem)));
+                let value = if is_cmp {
+                    let rv = Expr::Cast(res_elem.clone(), Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    Expr::Cond(
+                        Box::new(Expr::BinOp(op, Box::new(lv), Box::new(rv))),
+                        Box::new(Expr::Cast(res_elem.clone(), Box::new(Expr::Int(-1)))),
+                        Box::new(Expr::Cast(res_elem.clone(), Box::new(Expr::Int(0)))),
+                    )
+                } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    let rv = Expr::Cast(Type::I32, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    Expr::BinOp(op, Box::new(lv), Box::new(rv))
+                } else {
+                    let rv = Expr::Cast(res_elem.clone(), Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    Expr::BinOp(op, Box::new(lv), Box::new(rv))
+                };
+                InitEntry { designator: vec![], value }
+            })
+            .collect();
+        let tres = self.alloc_local("", res_ty.clone());
+        stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::CompoundLit {
+            sym: tres,
+            entries,
+        }))));
+        Ok(Expr::StmtExpr { stmts, value: Box::new(Expr::Ident(tres)) })
+    }
+
+    /// Materialize a vector/scalar operand into a named temp of type
+    /// `want_ty` (scalars broadcast into every lane).
+    fn vec_materialize(&mut self, e: Expr, ety: &Type, want_ty: &Type) -> (SymId, Stmt) {
+        let is_vec = matches!(want_ty, Type::Vector(..)) && matches!(ety, Type::Vector(..));
+        let t = self.alloc_local("", want_ty.clone());
+        let value = if is_vec || matches!(ety, Type::Vector(..)) {
+            e
+        } else {
+            // Broadcast scalar: compound literal repeating the scalar temp.
+            let st = self.alloc_local("", ety.clone());
+            let stmt0 = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(st)), Box::new(Expr::Cast(ety.clone(), Box::new(e)))));
+            let (elem, count) = match want_ty {
+                Type::Vector(el, n) => ((**el).clone(), *n),
+                _ => unreachable!(),
+            };
+            let entries: Vec<InitEntry> = (0..count)
+                .map(|_| InitEntry { designator: vec![], value: Expr::Cast(elem.clone(), Box::new(Expr::Ident(st))) })
+                .collect();
+            let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(Expr::CompoundLit { sym: t, entries })));
+            // Bundle the scalar temp assignment by prefixing via StmtExpr
+            // is not possible here; instead fold it into a Block stmt.
+            return (t, Stmt::Block(vec![stmt0, stmt]));
+        };
+        let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(value)));
+        (t, stmt)
+    }
+
+    fn vec_libcall(&mut self, name: &str, ret: Type, params: Vec<Type>) -> SymId {
+        if let Some(id) = self.lookup(name) {
+            return id;
+        }
+        self.define(name, Type::Func {
+            ret: Rc::new(ret),
+            params: params.into_iter().map(Rc::new).collect(),
+            varargs: false,
+        }, false)
+    }
+
+    fn vec_desugar_neg(&mut self, e: Expr) -> Result<Expr, String> {
+        let et = self.expr_type(&e);
+        let (tl, sl) = self.vec_materialize(e, &et.clone(), &et);
+        let (elem, count) = match &et {
+            Type::Vector(el, n) => ((**el).clone(), *n),
+            _ => (Type::F64, 0),
+        };
+        let tres = self.alloc_local("", et.clone());
+        let entries: Vec<InitEntry> = (0..count)
+            .map(|i| InitEntry {
+                designator: vec![],
+                value: Expr::UnaryOp(UnOp::Neg, Box::new(Expr::Index(Box::new(Expr::Ident(tl)), Box::new(Expr::Int(i as i64))))),
+            })
+            .collect();
+        let _ = elem;
+        Ok(Expr::StmtExpr {
+            stmts: vec![
+                sl,
+                Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::CompoundLit { sym: tres, entries }))),
+            ],
+            value: Box::new(Expr::Ident(tres)),
+        })
+    }
+
     /// Desugar complex binary arithmetic/equality into scalar ops on
     /// __real__/__imag__ parts over materialized temps (GNU statement
     /// expression form). `lt`/`rt` are the operand types.
@@ -3839,8 +4150,10 @@ impl Parser {
             let rhs = self.parse_binary(prec + 1)?;
             let lt = self.expr_type(&lhs);
             let rt = self.expr_type(&rhs);
-            if crate::ast::decimal_width(&lt).is_some() || crate::ast::decimal_width(&rt).is_some() {
+            if crate::ast::is_decimal_ty(&lt) || crate::ast::is_decimal_ty(&rt) {
                 lhs = self.dec_desugar_binop(op, lhs, rhs, &lt, &rt)?;
+            } else if matches!(lt, Type::Vector(..)) || matches!(rt, Type::Vector(..)) {
+                lhs = self.vec_desugar_binop(op, lhs, rhs, &lt, &rt)?;
             } else if matches!(lt, Type::Complex(_)) || matches!(rt, Type::Complex(_)) {
                 lhs = self.cx_desugar_binop(op, lhs, rhs, &lt, &rt)?;
             } else {
@@ -3938,6 +4251,9 @@ impl Parser {
             let e = self.parse_unary()?;
             if op == UnOp::Neg && matches!(self.expr_type(&e), Type::Complex(_)) {
                 return self.cx_desugar_neg(e);
+            }
+            if op == UnOp::Neg && matches!(self.expr_type(&e), Type::Vector(..)) {
+                return self.vec_desugar_neg(e);
             }
             if op == UnOp::Neg && crate::ast::decimal_width(&self.expr_type(&e)).is_some() {
                 let dt = match crate::ast::decimal_width(&self.expr_type(&e)).unwrap() {
@@ -4160,6 +4476,73 @@ impl Parser {
     /// Handle the handful of `__builtin_*` calls that real code relies on.
     /// Returns `None` for unknown builtins so normal lookup can report them.
     fn parse_builtin(&mut self, name: &str) -> Result<Option<Expr>, String> {
+        // x86 intrinsics: _mm_* and __builtin_ia32_* become synthetic
+        // calls intercepted in codegen.
+        if name.starts_with("_mm") || name.starts_with("__builtin_ia32_") {
+            if name.starts_with("_mm256") || name.starts_with("_mm512") {
+                return Err(format!("AVX intrinsic {} is not supported", name));
+            }
+            let canon: String = if let Some(rest) = name.strip_prefix("__builtin_ia32_") {
+                match rest {
+                    "paddd128" => "add_epi32".to_string(),
+                    "paddq128" => "add_epi64".to_string(),
+                    "psubb128" => "sub_epi8".to_string(),
+                    "psubw128" => "sub_epi16".to_string(),
+                    "psubd128" => "sub_epi32".to_string(),
+                    "psubq128" => "sub_epi64".to_string(),
+                    "pmulld128" => "mullo_epi32".to_string(),
+                    "movaps" => "load_ps".to_string(),
+                    "movups" => "loadu_ps".to_string(),
+                    "movapd" => "load_pd".to_string(),
+                    "movupd" => "loadu_pd".to_string(),
+                    "movdqa" => "load_si128".to_string(),
+                    "movdqu" => "loadu_si128".to_string(),
+                    "movhlps" => "movhl_ps".to_string(),
+                    "movlhps" => "movlh_ps".to_string(),
+                    "punpcklbw128" => "unpacklo_epi8".to_string(),
+                    "punpckhbw128" => "unpackhi_epi8".to_string(),
+                    "punpcklwd128" => "unpacklo_epi16".to_string(),
+                    "punpckhwd128" => "unpackhi_epi16".to_string(),
+                    "punpckldq128" => "unpacklo_epi32".to_string(),
+                    "punpckhdq128" => "unpackhi_epi32".to_string(),
+                    "punpcklqdq128" => "unpacklo_epi64".to_string(),
+                    "punpckhqdq128" => "unpackhi_epi64".to_string(),
+                    "pcmpeqb128" => "cmpeq_epi8".to_string(),
+                    "pcmpeqw128" => "cmpeq_epi16".to_string(),
+                    "pcmpeqd128" => "cmpeq_epi32".to_string(),
+                    "pcmpgtb128" => "cmpgt_epi8".to_string(),
+                    "pcmpgtw128" => "cmpgt_epi16".to_string(),
+                    "pcmpgtd128" => "cmpgt_epi32".to_string(),
+                    "pmovmskb128" => "movemask_epi8".to_string(),
+                    "pshufd" => "shuffle_epi32".to_string(),
+                    other => other.trim_end_matches("128").to_string(),
+                }
+            } else {
+                name.strip_prefix("_mm_").unwrap_or(name).to_string()
+            };
+            let entry = crate::ast::IA32_TABLE.iter().find(|(n, _, _)| *n == canon);
+            let Some((_, ret_code, param_codes)) = entry else {
+                return Err(format!("unsupported intrinsic {}", name));
+            };
+            let ret_ty = crate::ast::ia32_code_ty(ret_code);
+            let param_tys: Vec<Type> = param_codes.iter().map(|c| crate::ast::ia32_code_ty(c)).collect();
+            let sym_name = format!("__crusty_ia32_{}", canon);
+            let id = match self.lookup(&sym_name) {
+                Some(id) => id,
+                None => self.define(&sym_name, Type::Func {
+                    ret: Rc::new(ret_ty),
+                    params: param_tys.into_iter().map(Rc::new).collect(),
+                    varargs: false,
+                }, false),
+            };
+            self.advance();
+            let args = self.parse_call_args()?;
+            return Ok(Some(Expr::Call {
+                callee: Box::new(Expr::Ident(id)),
+                args,
+                ret_buf: None,
+            }));
+        }
         match name {
             "__builtin_expect" | "__builtin_expect_with_probability"
             | "__builtin_assume_aligned" => {
@@ -4714,7 +5097,7 @@ impl Parser {
             }
         }
         if let Some(Tok::Ident(name)) = self.cur().cloned() {
-            if name.starts_with("__builtin_") || name.starts_with("__atomic_") || name.starts_with("__sync_") {
+            if name.starts_with("__builtin_") || name.starts_with("__atomic_") || name.starts_with("__sync_") || name.starts_with("_mm") {
                 if let Some(e) = self.parse_builtin(&name)? {
                     return Ok(e);
                 }
@@ -4984,6 +5367,7 @@ impl Parser {
                 let t = self.expr_type(base);
                 match t {
                     Type::Array(elem, _) => elem.as_ref().clone(),
+                    Type::Vector(elem, _) => elem.as_ref().clone(),
                     Type::Ptr(elem) => elem.as_ref().clone(),
                     other => other,
                 }

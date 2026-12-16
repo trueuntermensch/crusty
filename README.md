@@ -170,10 +170,11 @@ their standard; GNU spellings and the no-flag default are permissive.
 - the built-in linker is freestanding-only (static, no libc/crt files, no
   dynamic linking); hosted programs and anything it cannot handle fall back
   to the external linker with a warning
-- inline asm: top-level and statement `asm` without operands are
-  emitted verbatim (files containing them are assembled by the external
-  driver instead of the built-in assembler, with a warning); `asm` with
-  operands is rejected with an error
+- inline asm: top-level and statement `asm` forms are supported,
+  including operands with constraints (`r`/`l`/`x`/`m`/`i`/etc.),
+  named operands and clobber lists; x86 SSE/SSE2 intrinsics
+  (`<immintrin.h>`, `__builtin_ia32_*`) and `vector_size` types are
+  implemented on x86-64 (AArch64 vector lanes where applicable)
 - `_Decimal128` by-value return is not supported on i386; decimal
   operations lower to libgcc BID helpers, so hosted links need libgcc
   (the default gcc-driver link provides it). Conversions between

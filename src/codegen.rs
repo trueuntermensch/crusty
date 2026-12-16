@@ -744,6 +744,12 @@ impl<'a> CodeGen<'a> {
                     .map(|i| (i * es, (**elem).clone(), DesignatorStep::Index(i), None))
                     .collect()
             }
+            Type::Vector(elem, n) => {
+                let es = type_size(elem);
+                (0..*n)
+                    .map(|i| (i * es, (**elem).clone(), DesignatorStep::Index(i), None))
+                    .collect()
+            }
             Type::Struct { .. } => {
                 let is_union = matches!(ty, Type::Struct { is_union: true, .. });
                 let Some(fields) = self.parser.resolve_struct(ty) else { return vec![] };
@@ -1309,6 +1315,12 @@ impl<'a> CodeGen<'a> {
     /// Slots an argument occupies: a real long double is 16 bytes (two
     /// eightbytes) passed in memory.
     fn arg_lanes(&self, ty: &Type) -> usize {
+        if matches!(ty, Type::Vector(..)) && type_size(ty) == 16 {
+            return match self.target {
+                Target::X86_64 | Target::Aarch64 => 1,
+                _ => 2,
+            };
+        }
         if matches!(ty, Type::Decimal128) {
             // One 128-bit SSE/NEON register on x86_64/AArch64; a pair of
             // FP registers elsewhere (RISC-V fa0/fa1, i386 stack slots).
@@ -1338,6 +1350,7 @@ impl<'a> CodeGen<'a> {
         self.is_f80(ty)
             || matches!(ty, Type::Complex(el) if self.is_f80(el))
             || (self.target == Target::X86 && crate::ast::decimal_width(ty).is_some())
+            || (self.target == Target::X86 && matches!(ty, Type::Vector(..)))
             || (is_big_struct(ty) && type_size(ty) > 16)
     }
 
@@ -1465,6 +1478,122 @@ impl<'a> CodeGen<'a> {
                 self.sp_off += if self.target == Target::Aarch64 { 32 } else { 16 };
             }
             return;
+        }
+        if matches!(to, Type::Vector(..)) || matches!(from, Type::Vector(..)) {
+            if from == to {
+                return;
+            }
+            let vec_elem = |t: &Type| -> Type {
+                match t {
+                    Type::Vector(e, _) => (**e).clone(),
+                    t => t.clone(),
+                }
+            };
+            if matches!(to, Type::Vector(..)) {
+                // Scalar -> vector broadcast.
+                let el = vec_elem(to);
+                match self.target {
+                    Target::X86_64 => {
+                        match &el {
+                            Type::F32 => {
+                                self.b.emit("movq %rax, %xmm0".into());
+                                self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                                self.b.emit("unpcklps %xmm0, %xmm0".into());
+                                self.b.emit("movlhps %xmm0, %xmm0".into());
+                            }
+                            Type::F64 => {
+                                self.b.emit("movq %rax, %xmm0".into());
+                                self.b.emit("unpcklpd %xmm0, %xmm0".into());
+                            }
+                            Type::I32 | Type::U32 => {
+                                self.b.emit("movd %eax, %xmm0".into());
+                                self.b.emit("pshufd $0, %xmm0, %xmm0".into());
+                            }
+                            Type::I64 | Type::U64 => {
+                                self.b.emit("movq %rax, %xmm0".into());
+                                self.b.emit("punpcklqdq %xmm0, %xmm0".into());
+                            }
+                            Type::I16 | Type::U16 => {
+                                self.b.emit("movd %eax, %xmm0".into());
+                                self.b.emit("pshuflw $0, %xmm0, %xmm0".into());
+                                self.b.emit("pshufhw $0, %xmm0, %xmm0".into());
+                            }
+                            Type::I8 | Type::U8 | Type::Bool => {
+                                self.b.emit("movd %eax, %xmm0".into());
+                                self.b.emit("pxor %xmm1, %xmm1".into());
+                                self.b.emit("pshufb %xmm1, %xmm0".into());
+                            }
+                            _ => panic!("vector broadcast from {:?} is not supported", from),
+                        }
+                    }
+                    Target::Aarch64 => {
+                        match &el {
+                            Type::F32 => {
+                                self.b.emit("fmov d0, x0".into());
+                                self.b.emit("fcvt s0, d0".into());
+                                self.b.emit("dup v0.4s, s0".into());
+                            }
+                            Type::F64 => self.b.emit("dup v0.2d, x0".into()),
+                            Type::I32 | Type::U32 => self.b.emit("dup v0.4s, w0".into()),
+                            Type::I64 | Type::U64 => self.b.emit("dup v0.2d, x0".into()),
+                            Type::I16 | Type::U16 => self.b.emit("dup v0.8h, w0".into()),
+                            Type::I8 | Type::U8 | Type::Bool => self.b.emit("dup v0.16b, w0".into()),
+                            _ => panic!("vector broadcast from {:?} is not supported", from),
+                        }
+                    }
+                    _ => panic!("vector broadcast is not supported on this target"),
+                }
+                return;
+            }
+            // Vector -> scalar: extract lane 0.
+            let el = vec_elem(from);
+            match self.target {
+                Target::X86_64 => {
+                    match &el {
+                        Type::F32 => {
+                            self.b.emit("movd %xmm0, %eax".into());
+                            self.b.emit("movq %rax, %xmm0".into());
+                            self.b.emit("cvtss2sd %xmm0, %xmm0".into());
+                            self.b.emit("movq %xmm0, %rax".into());
+                            return self.cast_conv(&Type::F64, to);
+                        }
+                        Type::F64 => {
+                            self.b.emit("movq %xmm0, %rax".into());
+                            return self.cast_conv(&Type::F64, to);
+                        }
+                        Type::I64 | Type::U64 => {
+                            self.b.emit("movq %xmm0, %rax".into());
+                            return self.cast_conv(&Type::I64, to);
+                        }
+                        _ => {
+                            self.b.emit("movd %xmm0, %eax".into());
+                            return self.cast_conv(&Type::I32, to);
+                        }
+                    }
+                }
+                Target::Aarch64 => {
+                    match &el {
+                        Type::F32 => {
+                            self.b.emit("fcvt d0, s0".into());
+                            self.b.emit("fmov x0, d0".into());
+                            return self.cast_conv(&Type::F64, to);
+                        }
+                        Type::F64 => {
+                            self.b.emit("fmov x0, d0".into());
+                            return self.cast_conv(&Type::F64, to);
+                        }
+                        Type::I64 | Type::U64 => {
+                            self.b.emit("fmov x0, v0.d[0]".into());
+                            return self.cast_conv(&Type::I64, to);
+                        }
+                        _ => {
+                            self.b.emit("fmov w0, s0".into());
+                            return self.cast_conv(&Type::I32, to);
+                        }
+                    }
+                }
+                _ => panic!("vector extraction is not supported on this target"),
+            }
         }
         if !self.b.f80_supported() {
             // Without a real x87 F80, long double values travel as double
@@ -1651,6 +1780,7 @@ impl<'a> CodeGen<'a> {
         match ty {
             Type::Decimal32 => Type::F32,
             Type::Decimal64 | Type::Decimal128 => Type::F64,
+            Type::Vector(el, _) => el.as_ref().clone(),
             _ => self.chunk_float_ty(ty, k).unwrap_or(Type::I64),
         }
     }
@@ -1951,6 +2081,31 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let vty = self.parser.syms[sym].ty.clone();
+        if matches!(vty, Type::Vector(..)) && type_size(&vty) == 16 {
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
+                None => self.b.global_addr(&name),
+            }
+            match self.target {
+                Target::X86_64 => self.b.emit("movups (%rax), %xmm0".into()),
+                Target::Aarch64 => self.b.emit("ldr q0, [x0]".into()),
+                Target::Arm => self.b.emit("vldr q0, [r0]".into()),
+                Target::X86 => self.b.emit("movups xmm0, [eax]".into()),
+                Target::RiscV64 => {
+                    self.b.emit("fld fa0, 0(a0)".into());
+                    self.b.emit("fld fa1, 8(a0)".into());
+                }
+            }
+            return;
+        }
         if matches!(vty, Type::Decimal32 | Type::Decimal64) {
             let (slot, name, align) = {
                 let s = &self.parser.syms[sym];
@@ -2086,6 +2241,40 @@ impl<'a> CodeGen<'a> {
 
     fn store_var(&mut self, sym: SymId, from: &Type) {
         let ty = self.parser.syms[sym].ty.clone();
+        if matches!(ty, Type::Vector(..)) && type_size(&ty) == 16 {
+            if *from != ty {
+                self.cast_conv(from, &ty);
+            }
+            // Value is in the vector register(s); compute the address
+            // (acc) without disturbing them, then store.
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => {
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                }
+            }
+            match self.target {
+                Target::X86_64 => {
+                    self.b.emit("movq %rax, %r11".into());
+                    self.b.emit("movups %xmm0, (%r11)".into());
+                }
+                Target::Aarch64 => self.b.emit("str q0, [x0]".into()),
+                Target::Arm => self.b.emit("vstr q0, [r0]".into()),
+                Target::X86 => self.b.emit("movups [eax], xmm0".into()),
+                Target::RiscV64 => {
+                    self.b.emit("fsd fa0, 0(a0)".into());
+                    self.b.emit("fsd fa1, 8(a0)".into());
+                }
+            }
+            return;
+        }
         if matches!(ty, Type::Decimal32 | Type::Decimal64) {
             if *from != ty {
                 self.cast_conv(from, &ty);
@@ -2250,6 +2439,305 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Extended inline asm: allocate registers/memory/immediates for
+    /// operands per their constraints, emit the template with operand
+    /// substitution, store register outputs back to their lvalues.
+    fn gen_inline_asm_ext(&mut self, template: &str, outputs: &[AsmOperand], inputs: &[AsmOperand], clobbers: &[String]) {
+        // Per-target register tables.
+        let (gp_pool_all, xmm_pool_all, scratch_all, acc_reg): (Vec<&str>, Vec<&str>, Vec<&str>, &str) = match self.target {
+            Target::X86_64 => (vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"], vec!["r10"], "rax"),
+            Target::Aarch64 => (vec!["x1", "x2", "x3", "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15"], vec![], vec!["x16", "x17"], "x0"),
+            Target::X86 => (vec!["ecx", "edx", "esi", "edi"], vec![], vec!["esi", "edi"], "eax"),
+            Target::Arm => (vec!["r1", "r2", "r3"], vec![], vec!["r12"], "r0"),
+            Target::RiscV64 => (vec!["a1", "a2", "a3", "a4", "a5", "t0", "t2"], vec![], vec!["t1"], "a0"),
+        };
+        let clobber_set: HashSet<String> = clobbers.iter()
+            .map(|c| c.trim().trim_start_matches('%').to_ascii_lowercase())
+            .collect();
+        let mem_text = |scratch: &str| -> String {
+            match self.target {
+                Target::X86_64 => format!("(%{})", scratch),
+                Target::Aarch64 => format!("[{}]", scratch),
+                Target::X86 => format!("[{}]", scratch),
+                Target::Arm => format!("[{}]", scratch),
+                Target::RiscV64 => format!("({})", scratch),
+            }
+        };
+        #[derive(Clone, PartialEq)]
+        enum Kind { Reg, XmmReg, Mem, Imm }
+        struct Opnd {
+            text: String,
+            reg: Option<String>,
+            kind: Kind,
+            early: bool,
+        }
+        let parse_constr = |s: &str| -> (bool, bool, Vec<char>) {
+            let mut early = false;
+            let mut inout = false;
+            let mut letters = vec![];
+            for ch in s.chars() {
+                match ch {
+                    '&' => early = true,
+                    '+' => inout = true,
+                    '=' | '%' => {}
+                    c => letters.push(c),
+                }
+            }
+            (early, inout, letters)
+        };
+        let n_mem_outputs = outputs.iter().filter(|o| parse_constr(&o.constraint).2.contains(&'m')).count();
+        let n_mem_inputs = inputs.iter().filter(|o| parse_constr(&o.constraint).2.contains(&'m')).count();
+        let n_mem = n_mem_outputs + n_mem_inputs;
+        // Reserve scratch registers for memory operands first.
+        let mut gp_pool: Vec<String> = gp_pool_all.iter().map(|s| s.to_string()).filter(|r| !clobber_set.contains(r)).collect();
+        let mut scratches: Vec<String> = vec![];
+        for i in 0..n_mem {
+            if i < scratch_all.len() {
+                scratches.push(scratch_all[i].to_string());
+            } else if let Some(r) = gp_pool.pop() {
+                scratches.push(r);
+            } else {
+                panic!("inline asm: too many memory operands");
+            }
+        }
+        let mut xmm_pool: Vec<String> = xmm_pool_all.iter().map(|s| s.to_string()).filter(|r| !clobber_set.contains(r)).collect();
+        let mut used_regs: HashSet<String> = HashSet::new();
+        let early_regs: HashSet<String> = HashSet::new();
+        let mut alloc_reg = |pool: &mut Vec<String>, is_input: bool, used: &mut HashSet<String>| -> String {
+            // Inputs must avoid early-clobber output registers.
+            while let Some(r) = pool.first().cloned() {
+                if used.contains(&r) || (is_input && early_regs.contains(&r)) {
+                    pool.remove(0);
+                    continue;
+                }
+                pool.remove(0);
+                used.insert(r.clone());
+                return r;
+            }
+            panic!("inline asm: not enough registers for operands");
+        };
+        // Choose kinds and assign substitutions for one operand.
+        let mut choose = |op: &AsmOperand, is_output: bool, gp_pool: &mut Vec<String>, xmm_pool: &mut Vec<String>, used: &mut HashSet<String>, scratch_idx: &mut usize| -> Opnd {
+            let (early, _inout, letters) = parse_constr(&op.constraint);
+            for ch in &letters {
+                match ch {
+                    'r' | 'l' | 'R' => {
+                        let r = alloc_reg(gp_pool, !is_output, used);
+                        return Opnd { text: format!("%{}", r), reg: Some(r), kind: Kind::Reg, early };
+                    }
+                    'x' | 'y' => {
+                        if xmm_pool.is_empty() {
+                            panic!("inline asm: SSE register constraint unsupported on this target");
+                        }
+                        let r = alloc_reg(xmm_pool, !is_output, used);
+                        return Opnd { text: format!("%{}", r), reg: Some(r), kind: Kind::XmmReg, early };
+                    }
+                    'm' => {
+                        let scr = scratches[*scratch_idx].clone();
+                        *scratch_idx += 1;
+                        return Opnd { text: mem_text(&scr), reg: Some(scr), kind: Kind::Mem, early };
+                    }
+                    'i' | 'n' => {
+                        if is_output { continue; }
+                        match self.parser.const_eval_ice(&op.expr) {
+                            Some(v) => return Opnd { text: v.to_string(), reg: None, kind: Kind::Imm, early },
+                            None => panic!("inline asm: 'i' constraint requires a constant expression"),
+                        }
+                    }
+                    'g' | 'G' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' => {
+                        if !is_output {
+                            if let Some(v) = self.parser.const_eval_ice(&op.expr) {
+                                return Opnd { text: v.to_string(), reg: None, kind: Kind::Imm, early };
+                            }
+                        }
+                        let r = alloc_reg(gp_pool, !is_output, used);
+                        return Opnd { text: format!("%{}", r), reg: Some(r), kind: Kind::Reg, early };
+                    }
+                    'f' => panic!("inline asm: x87 'f' constraint is not supported"),
+                    'w' | 'v' => panic!("inline asm: vector register constraint is not supported on this target"),
+                    _ => continue,
+                }
+            }
+            panic!("inline asm: no usable constraint in \"{}\"", op.constraint)
+        };
+        let mut scratch_idx = 0usize;
+        let mut out_opnds: Vec<Opnd> = vec![];
+        // Early-clobber outputs allocate first so inputs avoid them.
+        let mut early_idx: Vec<usize> = (0..outputs.len()).filter(|&i| parse_constr(&outputs[i].constraint).0).collect();
+        let mut normal_idx: Vec<usize> = (0..outputs.len()).filter(|&i| !parse_constr(&outputs[i].constraint).0).collect();
+        let mut out_slots: Vec<Option<Opnd>> = (0..outputs.len()).map(|_| None).collect();
+        for i in early_idx.drain(..).chain(normal_idx.drain(..)) {
+            let o = choose(&outputs[i], true, &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_idx);
+            out_slots[i] = Some(o);
+        }
+        out_opnds = out_slots.into_iter().map(|o| o.unwrap()).collect();
+        let mut in_opnds: Vec<Opnd> = vec![];
+        for op in inputs {
+            in_opnds.push(choose(op, false, &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_idx));
+        }
+        let _ = early_regs;
+        // Save callee-saved registers named in the clobber list (x86-64).
+        let mut saved_clobbers: Vec<String> = vec![];
+        if self.target == Target::X86_64 {
+            for r in ["rbx", "r12", "r13", "r14", "r15"] {
+                if clobber_set.contains(r) {
+                    self.b.emit(format!("pushq %{}", r));
+                    self.sp_off += 8;
+                    saved_clobbers.push(r.to_string());
+                }
+            }
+        }
+        let mov_to_reg = |this: &Self, reg: &str, xmm: bool| -> String {
+            match this.target {
+                Target::X86_64 => {
+                    if xmm { format!("movq %rax, %{}", reg) } else { format!("movq %rax, %{}", reg) }
+                }
+                Target::Aarch64 => format!("mov {}, x0", reg),
+                Target::X86 => format!("mov {}, eax", reg),
+                Target::Arm => format!("mov {}, r0", reg),
+                Target::RiscV64 => format!("mv {}, a0", reg),
+            }
+        };
+        let mov_from_reg = |this: &Self, reg: &str, xmm: bool| -> String {
+            match this.target {
+                Target::X86_64 => {
+                    if xmm { format!("movq %{}, %rax", reg) } else { format!("movq %{}, %rax", reg) }
+                }
+                Target::Aarch64 => format!("mov x0, {}", reg),
+                Target::X86 => format!("mov eax, {}", reg),
+                Target::Arm => format!("mov r0, {}", reg),
+                Target::RiscV64 => format!("mv a0, {}", reg),
+            }
+        };
+        // Memory operands: compute addresses into scratch registers.
+        let mut load_mem = |this: &mut Self, op: &AsmOperand, o: &Opnd| {
+            if o.kind == Kind::Mem {
+                this.eval_lvalue(&op.expr);
+                let scr = o.reg.as_ref().unwrap();
+                let ins = match this.target {
+                    Target::X86_64 => format!("movq %rax, %{}", scr),
+                    Target::Aarch64 => format!("mov {}, x0", scr),
+                    Target::X86 => format!("mov {}, eax", scr),
+                    Target::Arm => format!("mov {}, r0", scr),
+                    Target::RiscV64 => format!("mv {}, a0", scr),
+                };
+                this.b.emit(ins);
+            }
+        };
+        for (op, o) in outputs.iter().zip(out_opnds.iter()) {
+            load_mem(self, op, o);
+        }
+        for (op, o) in inputs.iter().zip(in_opnds.iter()) {
+            load_mem(self, op, o);
+        }
+        // Register inputs (and read-write outputs): evaluate into regs.
+        let eval_reg_in = |this: &mut Self, op: &AsmOperand, o: &Opnd| {
+            if o.kind == Kind::Reg || o.kind == Kind::XmmReg {
+                let reg = o.reg.clone().unwrap();
+                let is_vec = matches!(this.parser.expr_type(&op.expr), Type::Vector(..));
+                this.eval(&op.expr);
+                if o.kind == Kind::XmmReg && is_vec && this.target == Target::X86_64 {
+                    // eval leaves the vector in xmm0; move to its reg.
+                    if reg != "xmm0" {
+                        this.b.emit(format!("movaps %xmm0, %{}", reg));
+                    }
+                } else {
+                    this.b.emit(mov_to_reg(this, &reg, o.kind == Kind::XmmReg));
+                }
+            }
+        };
+        for (op, o) in outputs.iter().zip(out_opnds.iter()) {
+            let (_early, inout, _) = parse_constr(&op.constraint);
+            if inout {
+                eval_reg_in(self, op, o);
+            }
+        }
+        for (op, o) in inputs.iter().zip(in_opnds.iter()) {
+            eval_reg_in(self, op, o);
+        }
+        // Emit template with substitutions.
+        let all: Vec<&Opnd> = out_opnds.iter().chain(in_opnds.iter()).collect();
+        let find_named = |name: &str| -> Option<String> {
+            for (i, op) in outputs.iter().chain(inputs.iter()).enumerate() {
+                if op.name.as_deref() == Some(name) {
+                    return Some(all[i].text.clone());
+                }
+            }
+            None
+        };
+        let mut rendered = String::new();
+        let bytes: Vec<char> = template.chars().collect();
+        let mut bi = 0usize;
+        while bi < bytes.len() {
+            let ch = bytes[bi];
+            if ch == '%' && bi + 1 < bytes.len() {
+                let nx = bytes[bi + 1];
+                if nx == '%' {
+                    rendered.push('%');
+                    bi += 2;
+                    continue;
+                }
+                if nx == '[' {
+                    let mut name = String::new();
+                    let mut j = bi + 2;
+                    while j < bytes.len() && bytes[j] != ']' {
+                        name.push(bytes[j]);
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        match find_named(&name) {
+                            Some(t) => rendered.push_str(&t),
+                            None => panic!("inline asm: unknown operand name [{}]", name),
+                        }
+                        bi = j + 1;
+                        continue;
+                    }
+                }
+                if nx.is_ascii_digit() {
+                    let idx = nx as usize - '0' as usize;
+                    if idx < all.len() {
+                        rendered.push_str(&all[idx].text);
+                        bi += 2;
+                        continue;
+                    }
+                }
+            }
+            rendered.push(ch);
+            bi += 1;
+        }
+        for line in rendered.lines() {
+            for part in line.split(';') {
+                let part = part.trim();
+                if !part.is_empty() { self.b.emit(part.to_string()); }
+            }
+        }
+        // Store register outputs back.
+        for (op, o) in outputs.iter().zip(out_opnds.iter()) {
+            if o.kind != Kind::Reg && o.kind != Kind::XmmReg {
+                continue;
+            }
+            let reg = o.reg.clone().unwrap();
+            let ety = self.parser.expr_type(&op.expr);
+            if let Expr::Ident(sym) = op.expr.as_ref() {
+                self.b.emit(mov_from_reg(self, &reg, o.kind == Kind::XmmReg));
+                self.store_var(*sym, &ety);
+            } else {
+                self.eval_lvalue(&op.expr);
+                self.push();
+                self.b.emit(mov_from_reg(self, &reg, o.kind == Kind::XmmReg));
+                self.pop_second();
+                self.b.store_ind(&ety);
+            }
+        }
+        if self.target == Target::X86_64 {
+            for r in saved_clobbers.iter().rev() {
+                self.b.emit(format!("popq %{}", r));
+                self.sp_off -= 8;
+            }
+        }
+        let _ = acc_reg;
+    }
+
     fn gen_stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             self.gen_stmt(s);
@@ -2292,6 +2780,9 @@ impl<'a> CodeGen<'a> {
                 for line in s.lines() {
                     if !line.is_empty() { self.b.emit(line.to_string()); }
                 }
+            }
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => {
+                self.gen_inline_asm_ext(template, outputs, inputs, clobbers);
             }
             Stmt::Block(stmts) => self.gen_stmts(stmts),
             Stmt::Expr(e) => self.gen_expr_stmt(e),
@@ -2768,6 +3259,7 @@ impl<'a> CodeGen<'a> {
                 self.pop_second();
                 let elem = match self.parser.expr_type(base) {
                     Type::Array(e, _) => e.as_ref().clone(),
+                    Type::Vector(e, _) => e.as_ref().clone(),
                     Type::Ptr(e) => e.as_ref().clone(),
                     other => other,
                 };
@@ -4302,6 +4794,449 @@ impl<'a> CodeGen<'a> {
         args.len() <= 3 || self.arg_is_trivial(&args[3])
     }
 
+    /// Emit an x86 SSE intrinsic. Argument evaluation leaves vector
+    /// operands in %xmm0; results land in %xmm0 (vector) or %rax
+    /// (scalar) following the usual acc conventions.
+    fn gen_ia32_call(&mut self, canon: &str, args: &[Expr]) {
+        if self.target != Target::X86_64 {
+            panic!("x86 intrinsics are not supported on this target");
+        }
+        let imm = |this: &Self, e: &Expr| -> i64 {
+            this.parser.const_eval_ice(e).unwrap_or(0)
+        };
+        // Load args[b] into %xmm1, then args[a] into %xmm0.
+        let binop2 = |this: &mut Self, a: &Expr, b: &Expr, ins: &str| {
+            this.eval(b);
+            this.b.emit("movaps %xmm0, %xmm1".into());
+            this.eval(a);
+            this.b.emit(format!("{} %xmm1, %xmm0", ins));
+        };
+        let unop1 = |this: &mut Self, a: &Expr, ins: &str| {
+            this.eval(a);
+            this.b.emit(format!("{} %xmm0, %xmm0", ins));
+        };
+        let load_ptr = |this: &mut Self, a: &Expr, ins: &str| {
+            this.eval(a);
+            this.b.emit(format!("{} (%rax), %xmm0", ins));
+        };
+        let store_ptr = |this: &mut Self, p: &Expr, v: &Expr, ins: &str| {
+            this.eval(p);
+            this.push();
+            this.eval(v);
+            this.pop_second();
+            this.b.emit(format!("{} %xmm0, (%rcx)", ins));
+        };
+        match canon {
+            // ---- loads ----
+            "load_ps" => load_ptr(self, &args[0], "movaps"),
+            "loadu_ps" => load_ptr(self, &args[0], "movups"),
+            "load_pd" => load_ptr(self, &args[0], "movapd"),
+            "loadu_pd" => load_ptr(self, &args[0], "movupd"),
+            "load_si128" => load_ptr(self, &args[0], "movdqa"),
+            "loadu_si128" => load_ptr(self, &args[0], "movdqu"),
+            "lddqu_si128" => load_ptr(self, &args[0], "movdqu"),
+            "loadl_epi64" => load_ptr(self, &args[0], "movq"),
+            "loadl_ps" => load_ptr(self, &args[0], "movlps"),
+            "loadl_pd" => load_ptr(self, &args[0], "movlpd"),
+            "loadh_epi64" => {
+                self.eval(&args[1]);
+                self.b.emit("movq (%rax), %xmm1".into());
+                self.eval(&args[0]);
+                self.b.emit("punpcklqdq %xmm1, %xmm0".into());
+            }
+            "loadh_ps" => {
+                self.eval(&args[0]);
+                self.eval(&args[1]);
+                self.b.emit("movhps (%rax), %xmm0".into());
+            }
+            "loadh_pd" => {
+                self.eval(&args[0]);
+                self.eval(&args[1]);
+                self.b.emit("movhpd (%rax), %xmm0".into());
+            }
+            // ---- stores ----
+            "store_ps" => store_ptr(self, &args[0], &args[1], "movaps"),
+            "storeu_ps" => store_ptr(self, &args[0], &args[1], "movups"),
+            "store_pd" => store_ptr(self, &args[0], &args[1], "movapd"),
+            "storeu_pd" => store_ptr(self, &args[0], &args[1], "movupd"),
+            "store_si128" => store_ptr(self, &args[0], &args[1], "movdqa"),
+            "storeu_si128" => store_ptr(self, &args[0], &args[1], "movdqu"),
+            "stream_ps" => store_ptr(self, &args[0], &args[1], "movntps"),
+            "stream_pd" => store_ptr(self, &args[0], &args[1], "movntpd"),
+            "stream_si128" => store_ptr(self, &args[0], &args[1], "movntdq"),
+            "storel_epi64" => store_ptr(self, &args[0], &args[1], "movq"),
+            "storel_ps" => store_ptr(self, &args[0], &args[1], "movlps"),
+            "storel_pd" => store_ptr(self, &args[0], &args[1], "movlpd"),
+            "storeh_epi64" => {
+                self.eval(&args[0]);
+                self.push();
+                self.eval(&args[1]);
+                self.pop_second();
+                self.b.emit("movq %xmm0, 8(%rcx)".into());
+            }
+            "storeh_ps" => store_ptr(self, &args[0], &args[1], "movhps"),
+            "storeh_pd" => store_ptr(self, &args[0], &args[1], "movhpd"),
+            // ---- setzero ----
+            "setzero_ps" => self.b.emit("xorps %xmm0, %xmm0".into()),
+            "setzero_pd" => self.b.emit("xorpd %xmm0, %xmm0".into()),
+            "setzero_si128" => self.b.emit("pxor %xmm0, %xmm0".into()),
+            // ---- moves/casts between vector types (no-op: same reg) ----
+            "castps_si128" | "castsi128_ps" | "castpd_ps" | "castps_pd"
+            | "castsi128_pd" | "castpd_si128" | "mov_ps" | "mov_pd" => {
+                self.eval(&args[0]);
+            }
+            "move_ss" => {
+                binop2(self, &args[0], &args[1], "movss");
+            }
+            "move_sd" => {
+                binop2(self, &args[0], &args[1], "movsd");
+            }
+            "movhl_ps" => binop2(self, &args[0], &args[1], "movhlps"),
+            "movlh_ps" => binop2(self, &args[0], &args[1], "movlhps"),
+            "movelh_ps" => binop2(self, &args[0], &args[1], "punpckldq"),
+            // ---- set / setr / set1 ----
+            "set_ss" => {
+                self.eval(&args[0]);
+                self.b.emit("movq %rax, %xmm0".into());
+                self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+            }
+            "set_sd" => {
+                self.eval(&args[0]);
+                self.b.emit("movq %rax, %xmm0".into());
+            }
+            _ if canon.starts_with("set_") || canon.starts_with("setr_") || canon.starts_with("set1_") => {
+                self.gen_ia32_set(canon, args);
+            }
+            // ---- float scalar/vector arithmetic ----
+            _ if ["add_ps", "sub_ps", "mul_ps", "div_ps", "min_ps", "max_ps",
+                "add_pd", "sub_pd", "mul_pd", "div_pd", "min_pd", "max_pd",
+                "add_ss", "sub_ss", "mul_ss", "div_ss", "min_ss", "max_ss",
+                "add_sd", "sub_sd", "mul_sd", "div_sd", "min_sd", "max_sd"].contains(&canon) => {
+                let ins = canon.replace('_', "");
+                binop2(self, &args[0], &args[1], &ins);
+            }
+            _ if ["sqrt_ps", "rsqrt_ps", "rcp_ps", "sqrt_pd", "sqrt_ss", "rsqrt_ss", "rcp_ss", "sqrt_sd"].contains(&canon) => {
+                let ins = canon.replace('_', "");
+                unop1(self, &args[0], &ins);
+            }
+            _ if canon.starts_with("cmp") && (canon.ends_with("_ps") || canon.ends_with("_pd") || canon.ends_with("_ss") || canon.ends_with("_sd")) => {
+                let (base, immv) = canon.split_at(canon.rfind('_').unwrap());
+                let code = match base {
+                    "cmpeq" => 0, "cmplt" => 1, "cmple" => 2,
+                    "cmpneq" => 4, "cmpgt" => 5, "cmpge" => 6,
+                    _ => 0,
+                };
+                let ins = format!("cmp{} ${},", &canon[canon.rfind('_').unwrap() + 1..], code);
+                let _ = immv;
+                binop2(self, &args[0], &args[1], &ins);
+            }
+            // ---- integer arithmetic/logic/minmax (binop pattern) ----
+            _ if ["add_epi8", "add_epi16", "add_epi32", "add_epi64",
+                "sub_epi8", "sub_epi16", "sub_epi32", "sub_epi64",
+                "mul_epu32", "mulhi_epu16", "mulhi_epi16", "mullo_epi32", "mullo_epi16",
+                "mulhrs_epi16", "madd_epi16", "maddubs_epi16", "avg_epu8", "avg_epu16",
+                "and_si128", "andnot_si128", "or_si128", "xor_si128",
+                "cmpeq_epi8", "cmpeq_epi16", "cmpeq_epi32", "cmpeq_epi64",
+                "cmpgt_epi8", "cmpgt_epi16", "cmpgt_epi32", "cmpgt_epi64",
+                "min_epu8", "max_epu8", "min_epi8", "max_epi8",
+                "min_epu16", "max_epu16", "min_epi16", "max_epi16",
+                "min_epi32", "max_epi32", "sad_epu8",
+                "sign_epi8", "sign_epi16", "sign_epi32",
+                "shuffle_epi8", "hadd_ps", "hadd_pd", "hsub_ps", "hsub_pd",
+                "addsub_ps", "addsub_pd",
+                "unpacklo_ps", "unpackhi_ps", "unpacklo_pd", "unpackhi_pd",
+                "unpacklo_epi8", "unpackhi_epi8", "unpacklo_epi16", "unpackhi_epi16",
+                "unpacklo_epi32", "unpackhi_epi32", "unpacklo_epi64", "unpackhi_epi64",
+                "packus_epi16", "packss_epi16", "packus_epi32", "packssdw"].contains(&canon) => {
+                let ins: &str = match canon {
+                    "add_epi8" => "paddb", "add_epi16" => "paddw", "add_epi32" => "paddd", "add_epi64" => "paddq",
+                    "sub_epi8" => "psubb", "sub_epi16" => "psubw", "sub_epi32" => "psubd", "sub_epi64" => "psubq",
+                    "mul_epu32" => "pmuludq", "mulhi_epu16" => "pmulhuw", "mulhi_epi16" => "pmulhw",
+                    "mullo_epi32" => "pmulld", "mullo_epi16" => "pmullw", "mulhrs_epi16" => "pmulhrsw",
+                    "madd_epi16" => "pmaddwd", "maddubs_epi16" => "pmaddubsw",
+                    "avg_epu8" => "pavgb", "avg_epu16" => "pavgw",
+                    "and_si128" => "pand", "andnot_si128" => "pandn", "or_si128" => "por", "xor_si128" => "pxor",
+                    "cmpeq_epi8" => "pcmpeqb", "cmpeq_epi16" => "pcmpeqw", "cmpeq_epi32" => "pcmpeqd", "cmpeq_epi64" => "pcmpeqq",
+                    "cmpgt_epi8" => "pcmpgtb", "cmpgt_epi16" => "pcmpgtw", "cmpgt_epi32" => "pcmpgtd", "cmpgt_epi64" => "pcmpgtq",
+                    "min_epu8" => "pminub", "max_epu8" => "pmaxub", "min_epi8" => "pminsb", "max_epi8" => "pmaxsb",
+                    "min_epu16" => "pminuw", "max_epu16" => "pmaxuw", "min_epi16" => "pminsw", "max_epi16" => "pmaxsw",
+                    "min_epi32" => "pminsd", "max_epi32" => "pmaxsd", "sad_epu8" => "psadbw",
+                    "sign_epi8" => "psignb", "sign_epi16" => "psignw", "sign_epi32" => "psignd",
+                    "shuffle_epi8" => "pshufb",
+                    "hadd_ps" => "haddps", "hadd_pd" => "haddpd", "hsub_ps" => "hsubps", "hsub_pd" => "hsubpd",
+                    "addsub_ps" => "addsubps", "addsub_pd" => "addsubpd",
+                    "unpacklo_ps" => "unpcklps", "unpackhi_ps" => "unpckhps",
+                    "unpacklo_pd" => "unpcklpd", "unpackhi_pd" => "unpckhpd",
+                    "unpacklo_epi8" => "punpcklbw", "unpackhi_epi8" => "punpckhbw",
+                    "unpacklo_epi16" => "punpcklwd", "unpackhi_epi16" => "punpckhwd",
+                    "unpacklo_epi32" => "punpckldq", "unpackhi_epi32" => "punpckhdq",
+                    "unpacklo_epi64" => "punpcklqdq", "unpackhi_epi64" => "punpckhqdq",
+                    "packus_epi16" => "packuswb", "packss_epi16" => "packsswb",
+                    "packus_epi32" => "packusdw", "packssdw" => "packssdw",
+                    _ => unreachable!(),
+                };
+                binop2(self, &args[0], &args[1], ins);
+            }
+            _ if ["abs_epi8", "abs_epi16", "abs_epi32"].contains(&canon) => {
+                let ins = match canon {
+                    "abs_epi8" => "pabsb", "abs_epi16" => "pabsw", _ => "pabsd",
+                };
+                unop1(self, &args[0], ins);
+            }
+            // ---- shifts ----
+            _ if canon.starts_with("sll") || canon.starts_with("srl") || canon.starts_with("sra") || canon.starts_with("slli") || canon.starts_with("srli") || canon.starts_with("srai") => {
+                let is_imm = canon.contains("lli") || canon.contains("rli") || canon.contains("rai");
+                let ins = match canon {
+                    "slli_epi8" => "psllw", "sll_epi8" => "psllw",
+                    "slli_epi16" => "psllw", "sll_epi16" => "psllw",
+                    "slli_epi32" => "pslld", "sll_epi32" => "pslld",
+                    "slli_epi64" => "psllq", "sll_epi64" => "psllq",
+                    "srli_epi8" => "psrlw", "srl_epi8" => "psrlw",
+                    "srli_epi16" => "psrlw", "srl_epi16" => "psrlw",
+                    "srli_epi32" => "psrld", "srl_epi32" => "psrld",
+                    "srli_epi64" => "psrlq", "srl_epi64" => "psrlq",
+                    "srai_epi16" => "psraw", "sra_epi16" => "psraw",
+                    "srai_epi32" => "psrad", "sra_epi32" => "psrad",
+                    "slli_si128" => "pslldq", "srli_si128" => "psrldq",
+                    _ => unreachable!(),
+                };
+                if is_imm {
+                    self.eval(&args[0]);
+                    let iv = imm(self, &args[1]);
+                    self.b.emit(format!("{} ${}, %xmm0", ins, iv));
+                } else {
+                    binop2(self, &args[0], &args[1], ins);
+                }
+            }
+            // ---- shuffles/blends with immediate ----
+            _ if ["shuffle_ps", "shuffle_pd", "shuffle_epi32", "shufflehi_epi16", "shufflelo_epi16",
+                "blend_ps", "blend_pd", "alignr_epi8"].contains(&canon) => {
+                let (ins, unary) = match canon {
+                    "shuffle_ps" => ("shufps", false),
+                    "shuffle_pd" => ("shufpd", false),
+                    "shuffle_epi32" => ("pshufd", true),
+                    "shufflehi_epi16" => ("pshufhw", true),
+                    "shufflelo_epi16" => ("pshuflw", true),
+                    "blend_ps" => ("blendps", false),
+                    "blend_pd" => ("blendpd", false),
+                    _ => ("palignr", false),
+                };
+                let iv = imm(self, &args[args.len() - 1]);
+                if unary {
+                    self.eval(&args[0]);
+                    self.b.emit(format!("{} ${}, %xmm0, %xmm0", ins, iv));
+                } else {
+                    binop2(self, &args[0], &args[1], &format!("{} ${},", ins, iv));
+                }
+            }
+            _ if canon.starts_with("round_") => {
+                let ins = canon.replace('_', "");
+                let iv = imm(self, &args[args.len() - 1]);
+                if args.len() == 3 {
+                    binop2(self, &args[0], &args[1], &format!("{} ${},", ins, iv));
+                } else {
+                    self.eval(&args[0]);
+                    self.b.emit(format!("{} ${}, %xmm0, %xmm0", ins, iv));
+                }
+            }
+            // ---- conversions ----
+            "cvtps_pd" => unop1(self, &args[0], "cvtps2pd"),
+            "cvtpd_ps" => unop1(self, &args[0], "cvtpd2ps"),
+            "cvttps_epi32" => unop1(self, &args[0], "cvttps2dq"),
+            "cvtps_epi32" => unop1(self, &args[0], "cvtps2dq"),
+            "cvttpd_epi32" => unop1(self, &args[0], "cvttpd2dq"),
+            "cvtpd_epi32" => unop1(self, &args[0], "cvtpd2dq"),
+            "cvtepi32_ps" => unop1(self, &args[0], "cvtdq2ps"),
+            "cvtepi32_pd" => unop1(self, &args[0], "cvtdq2pd"),
+            "cvtepi8_epi16" => unop1(self, &args[0], "pmovsxbw"),
+            "cvtepi8_epi32" => unop1(self, &args[0], "pmovsxdq"),
+            "cvtepi16_epi32" => unop1(self, &args[0], "pmovsxwd"),
+            "cvtepi32_epi64" => unop1(self, &args[0], "pmovsxdq"),
+            "cvtepu8_epi16" => unop1(self, &args[0], "pmovzxbw"),
+            "cvtepu8_epi32" => unop1(self, &args[0], "pmovzxdq"),
+            "cvtepu16_epi32" => unop1(self, &args[0], "pmovzxwd"),
+            "cvtepu32_epi64" => unop1(self, &args[0], "pmovzxdq"),
+            "cvtlo_pd" => binop2(self, &args[0], &args[1], "unpcklpd"),
+            "cvthigh_pd" => binop2(self, &args[0], &args[1], "shufpd $1,"),
+            "cvtlo_ps" => binop2(self, &args[0], &args[1], "unpcklps"),
+            "cvthigh_ps" => binop2(self, &args[0], &args[1], "shufps $238,"),
+            "cvtsi32_ss" | "cvtsi32_sd" => {
+                let opcode = if canon == "cvtsi32_ss" { "cvtsi2ss" } else { "cvtsi2sd" };
+                self.eval(&args[1]);
+                self.b.emit("movd %eax, %xmm1".into());
+                self.b.emit(format!("{} %xmm1, %xmm1", opcode));
+                self.eval(&args[0]);
+                let merge = if canon == "cvtsi32_ss" { "movss %xmm1, %xmm0" } else { "movsd %xmm1, %xmm0" };
+                self.b.emit(merge.into());
+            }
+            "cvtss_si32" => { self.eval(&args[0]); self.b.emit("cvtss2si %xmm0, %rax".into()); }
+            "cvttss_si32" => { self.eval(&args[0]); self.b.emit("cvttss2si %xmm0, %rax".into()); }
+            "cvtsd_si32" => { self.eval(&args[0]); self.b.emit("cvtsd2si %xmm0, %rax".into()); }
+            "cvttsd_si32" => { self.eval(&args[0]); self.b.emit("cvttsd2si %xmm0, %rax".into()); }
+            "cvtsd_ss" => {
+                self.eval(&args[1]);
+                self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                self.b.emit("movaps %xmm0, %xmm1".into());
+                self.eval(&args[0]);
+                self.b.emit("movss %xmm1, %xmm0".into());
+            }
+            "cvtss_sd" => {
+                self.eval(&args[1]);
+                self.b.emit("cvtss2sd %xmm0, %xmm0".into());
+                self.b.emit("movaps %xmm0, %xmm1".into());
+                self.eval(&args[0]);
+                self.b.emit("movsd %xmm1, %xmm0".into());
+            }
+            "cvtss_f32" => {
+                self.eval(&args[0]);
+                self.b.emit("movd %xmm0, %eax".into());
+                self.b.emit("movq %rax, %xmm0".into());
+                self.b.emit("cvtss2sd %xmm0, %xmm0".into());
+                self.b.emit("movq %xmm0, %rax".into());
+            }
+            "cvtsd_f64" => {
+                self.eval(&args[0]);
+                self.b.emit("movq %xmm0, %rax".into());
+            }
+            "cvtsi64_si128" => { self.eval(&args[0]); self.b.emit("movq %rax, %xmm0".into()); }
+            "cvtsi32_si128" => { self.eval(&args[0]); self.b.emit("movd %eax, %xmm0".into()); }
+            "cvtsi128_si64" => { self.eval(&args[0]); self.b.emit("movq %xmm0, %rax".into()); }
+            "cvtsi128_si32" => { self.eval(&args[0]); self.b.emit("movd %xmm0, %eax".into()); }
+            "movemask_ps" => { self.eval(&args[0]); self.b.emit("movmskps %xmm0, %rax".into()); }
+            "movemask_pd" => { self.eval(&args[0]); self.b.emit("movmskpd %xmm0, %rax".into()); }
+            "movemask_epi8" => { self.eval(&args[0]); self.b.emit("pmovmskb %xmm0, %rax".into()); }
+            "extract_ps" | "extract_epi32" => {
+                self.eval(&args[0]);
+                let iv = imm(self, &args[1]);
+                self.b.emit(format!("pextrd ${}, %xmm0, %eax", iv));
+            }
+            "insert_epi32" => {
+                self.eval(&args[0]);
+                self.b.emit("movaps %xmm0, %xmm1".into());
+                self.eval(&args[1]);
+                let iv = imm(self, &args[2]);
+                self.b.emit(format!("pinsrd ${}, %eax, %xmm1", iv));
+                self.b.emit("movaps %xmm1, %xmm0".into());
+            }
+            "bswap_si128" => {
+                self.eval(&args[0]);
+                let mask: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+                let label = self.f80_const_label(mask);
+                self.b.emit(format!("movdqa {}(%rip), %xmm1", label));
+                self.b.emit("pshufb %xmm1, %xmm0".into());
+            }
+            "popcnt_u32" => { self.eval(&args[0]); self.b.emit("popcnt %eax, %eax".into()); }
+            "popcnt_u64" => { self.eval(&args[0]); self.b.emit("popcnt %rax, %rax".into()); }
+            "lzcnt_u16" => { self.eval(&args[0]); self.b.emit("lzcntw %ax, %ax".into()); }
+            "lzcnt_u32" => { self.eval(&args[0]); self.b.emit("lzcntl %eax, %eax".into()); }
+            "lzcnt_u64" => { self.eval(&args[0]); self.b.emit("lzcntq %rax, %rax".into()); }
+            "tzcnt_u16" => { self.eval(&args[0]); self.b.emit("tzcntw %ax, %ax".into()); }
+            "tzcnt_u32" => { self.eval(&args[0]); self.b.emit("tzcntl %eax, %eax".into()); }
+            "tzcnt_u64" => { self.eval(&args[0]); self.b.emit("tzcntq %rax, %rax".into()); }
+            "pause" => self.b.emit("pause".into()),
+            "sfence" => self.b.emit("sfence".into()),
+            "mfence" => self.b.emit("mfence".into()),
+            "lfence" => self.b.emit("lfence".into()),
+            "empty" => self.b.emit("emms".into()),
+            "prefetch" => {
+                self.eval(&args[0]);
+                let hint = imm(self, &args[1]);
+                let ins = match hint {
+                    0 => "prefetchnta",
+                    1 => "prefetcht2",
+                    2 => "prefetcht1",
+                    _ => "prefetcht0",
+                };
+                self.b.emit(format!("{} (%rax)", ins));
+            }
+            "malloc" => {
+                self.eval(&args[1]);
+                self.push();
+                self.eval(&args[0]);
+                self.b.emit("movq %rax, %rdi".into());
+                self.pop_second();
+                self.b.emit("movq %rcx, %rsi".into());
+                self.b.emit("call aligned_alloc".into());
+            }
+            "free" => {
+                self.eval(&args[0]);
+                self.b.emit("movq %rax, %rdi".into());
+                self.b.emit("call free".into());
+                self.b.imm(0);
+            }
+            _ => panic!("unsupported intrinsic {}", canon),
+        }
+    }
+
+    fn gen_ia32_set(&mut self, canon: &str, args: &[Expr]) {
+        // set1_*: broadcast one scalar.
+        if let Some(rest) = canon.strip_prefix("set1_") {
+            let _ = rest;
+            match canon {
+                "set1_ps" => {
+                    self.eval(&args[0]);
+                    self.b.emit("movq %rax, %xmm0".into());
+                    self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                    self.b.emit("unpcklps %xmm0, %xmm0".into());
+                    self.b.emit("movlhps %xmm0, %xmm0".into());
+                }
+                "set1_pd" => {
+                    self.eval(&args[0]);
+                    self.b.emit("movq %rax, %xmm0".into());
+                    self.b.emit("unpcklpd %xmm0, %xmm0".into());
+                }
+                "set1_epi64x" => {
+                    self.eval(&args[0]);
+                    self.b.emit("movq %rax, %xmm0".into());
+                    self.b.emit("punpcklqdq %xmm0, %xmm0".into());
+                }
+                "set1_epi32" => {
+                    self.eval(&args[0]);
+                    self.b.emit("movd %eax, %xmm0".into());
+                    self.b.emit("pshufd $0, %xmm0, %xmm0".into());
+                }
+                "set1_epi16" => {
+                    self.eval(&args[0]);
+                    self.b.emit("movd %eax, %xmm0".into());
+                    self.b.emit("pshuflw $0, %xmm0, %xmm0".into());
+                    self.b.emit("pshufhw $0, %xmm0, %xmm0".into());
+                }
+                _ => {
+                    self.eval(&args[0]);
+                    self.b.emit("movd %eax, %xmm0".into());
+                    self.b.emit("pxor %xmm1, %xmm1".into());
+                    self.b.emit("pshufb %xmm1, %xmm0".into());
+                }
+            }
+            return;
+        }
+        // set_* / setr_*: build in a 16-byte temp, then load.
+        let reversed = canon.starts_with("setr_");
+        let elem_ty: Type = match canon {
+            "set_ps" | "setr_ps" => Type::F32,
+            "set_pd" | "setr_pd" => Type::F64,
+            "set_epi64x" | "setr_epi64x" => Type::I64,
+            "set_epi32" | "setr_epi32" => Type::I32,
+            "set_epi16" | "setr_epi16" => Type::I16,
+            _ => Type::I8,
+        };
+        let esz = type_size(&elem_ty);
+        let mark = self.cx_new_temp(&Type::I64);
+        let n = args.len();
+        for (idx, a) in args.iter().enumerate() {
+            let lane = if reversed { idx } else { n - 1 - idx };
+            self.eval(a);
+            let aty = self.parser.expr_type(a);
+            if aty != elem_ty {
+                self.cast_conv(&aty, &elem_ty);
+            }
+            self.cx_store_part(mark, lane * esz, &elem_ty);
+        }
+        self.cx_temp_addr(mark);
+        self.b.emit("movups (%rax), %xmm0".into());
+        self.drop_slots(2);
+    }
+
     fn gen_call(&mut self, callee: &Expr, args: &[Expr], ret_buf: Option<SymId>) {
         // Synthetic trap callees (__builtin_trap/__builtin_unreachable):
         // emit a trapping instruction; execution never returns here.
@@ -4310,6 +5245,11 @@ impl<'a> CodeGen<'a> {
             if nm == "__crusty_trap" || nm == "__crusty_unreachable" {
                 self.b.trap();
                 self.b.imm(0);
+                return;
+            }
+            if let Some(canon) = nm.strip_prefix("__crusty_ia32_") {
+                let canon = canon.to_string();
+                self.gen_ia32_call(&canon, args);
                 return;
             }
         }
@@ -4457,6 +5397,29 @@ impl<'a> CodeGen<'a> {
                     self.cast_conv(&from, &targets[i]);
                 }
                 self.b.f80_arg_push();
+                continue;
+            }
+            if matches!(targets[i], Type::Vector(..)) && type_size(&targets[i]) == 16 && self.target == Target::X86_64 {
+                if let Expr::StmtExpr { stmts, value } = arg {
+                    self.gen_materialized_stmts(stmts);
+                    self.eval(value);
+                } else {
+                    self.eval(arg);
+                }
+                self.b.emit("subq $16, %rsp".into());
+                self.b.emit("movups %xmm0, (%rsp)".into());
+                self.sp_off += 16;
+                continue;
+            }
+            if matches!(targets[i], Type::Vector(..)) && type_size(&targets[i]) == 16 && self.target == Target::Aarch64 {
+                if let Expr::StmtExpr { stmts, value } = arg {
+                    self.gen_materialized_stmts(stmts);
+                    self.eval(value);
+                } else {
+                    self.eval(arg);
+                }
+                self.b.emit("str q0, [sp, #-16]!".into());
+                self.sp_off += 16;
                 continue;
             }
             if matches!(targets[i], Type::Decimal128) && self.target == Target::Aarch64 {
@@ -4651,7 +5614,7 @@ impl<'a> CodeGen<'a> {
         // Bytes actually pushed for the lanes (_Decimal128 is one
         // 16-byte lane on x86_64/AArch64, two 8-byte lanes elsewhere).
         let n_pushed: usize = lane_types.iter().map(|a| {
-            if matches!(a.ty, Type::Decimal128) && self.arg_lanes(&Type::Decimal128) == 1 { 16 } else { self.b.slot() }
+            if (matches!(a.ty, Type::Decimal128) || matches!(a.ty, Type::Vector(..))) && self.arg_lanes(&a.ty) == 1 { 16 } else { self.b.slot() }
         }).sum();
         // XMM regs are caller-saved; spill/reload allocated `double`s.
         for (i, slot) in &fp_spills {
@@ -4784,7 +5747,7 @@ impl<'a> CodeGen<'a> {
     /// pointers are dereferenced to the stored pointer value.
     fn eval_index_base(&mut self, base: &Expr) {
         match self.parser.expr_type(base) {
-            Type::Array(..) => self.eval_lvalue(base),
+            Type::Array(..) | Type::Vector(..) => self.eval_lvalue(base),
             _ => self.eval(base),
         }
     }
@@ -4816,6 +5779,7 @@ impl<'a> CodeGen<'a> {
                 self.pop_second();
                 let elem = match self.parser.expr_type(base) {
                     Type::Array(e, _) => e.as_ref().clone(),
+                    Type::Vector(e, _) => e.as_ref().clone(),
                     Type::Ptr(e) => e.as_ref().clone(),
                     other => other,
                 };
@@ -4979,7 +5943,7 @@ fn stmt_has_frameless_blocker_stmts(stmts: &[Stmt], syms: &[crate::ast::Sym]) ->
 
 fn stmt_has_frameless_blocker(s: &Stmt, syms: &[crate::ast::Sym]) -> bool {
     match s {
-        Stmt::InlineAsm(_) | Stmt::Vla { .. } => true,
+        Stmt::InlineAsm(_) | Stmt::InlineAsmExt { .. } | Stmt::Vla { .. } => true,
         Stmt::Block(v) => stmt_has_frameless_blocker_stmts(v, syms),
         Stmt::Decl(vars) => vars
             .iter()
@@ -5279,6 +6243,14 @@ fn collect_decls(s: &Stmt, out: &mut Vec<SymId>) {
 
 fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
     match s {
+        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+            for op in outputs.iter() {
+                addr_taken_expr(&op.expr, out);
+            }
+            for op in inputs.iter() {
+                addr_taken_expr(&op.expr, out);
+            }
+        }
         Stmt::Vla { size, .. } => addr_taken_expr(size, out),
         Stmt::Expr(e) => addr_taken_expr(e, out),
         Stmt::Decl(vars) => {

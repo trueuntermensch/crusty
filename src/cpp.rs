@@ -89,6 +89,7 @@ impl StdMode {
 pub struct Cpp {
     macros: HashMap<String, Macro>,
     include_dirs: Vec<PathBuf>,
+    target: crate::backend::Target,
     /// Standard dialect for gating (#embed, feature macros).
     std_mode: StdMode,
     /// Canonical paths of files already seen via `#pragma once`.
@@ -1095,7 +1096,7 @@ impl Cpp {
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);
-        Cpp { macros, include_dirs, std_mode, once_files: std::collections::HashSet::new(), forced_includes: Vec::new(), deps: Vec::new(), depth: 0, counter: 0 }
+        Cpp { macros, include_dirs, target, std_mode, once_files: std::collections::HashSet::new(), forced_includes: Vec::new(), deps: Vec::new(), depth: 0, counter: 0 }
     }
 
     /// Define an object-like macro (used for command-line `-D`).
@@ -1327,7 +1328,32 @@ impl Cpp {
         candidates
     }
 
+    /// Built-in declarations for the x86 intrinsics headers: the real
+    /// GCC headers use features (target attributes, __builtin_ia32_*
+    /// everywhere) that this parser intentionally does not need.
+    fn ia32_header_text() -> String {
+        let mut s = String::new();
+        s.push_str("typedef float __m128 __attribute__((vector_size(16)));\n");
+        s.push_str("typedef double __m128d __attribute__((vector_size(16)));\n");
+        s.push_str("typedef long long __m128i __attribute__((vector_size(16)));\n");
+        for (name, ret, params) in crate::ast::IA32_TABLE {
+            let ps: Vec<String> = params.iter().map(|c| crate::ast::ia32_code_spelling(c).to_string()).collect();
+            s.push_str(&format!("extern {} _mm_{}({});\n", crate::ast::ia32_code_spelling(ret), name, ps.join(", ")));
+        }
+        s
+    }
+
     fn read_include(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
+        if self.target == crate::backend::Target::X86_64 {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if matches!(base,
+                "immintrin.h" | "emmintrin.h" | "xmmintrin.h" | "x86intrin.h"
+                | "smmintrin.h" | "tmmintrin.h" | "pmmintrin.h" | "nmmintrin.h"
+                | "wmmintrin.h" | "amxintrin.h" | "ia32intrin.h")
+            {
+                return Ok((Self::ia32_header_text(), PathBuf::from(base), true));
+            }
+        }
         for (c, sys) in self.include_candidates(name, this_file, quoted) {
             if let Ok(text) = std::fs::read_to_string(&c) { return Ok((text, c, sys)); }
         }
@@ -1335,6 +1361,16 @@ impl Cpp {
     }
 
     fn read_include_next(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
+        if self.target == crate::backend::Target::X86_64 {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if matches!(base,
+                "immintrin.h" | "emmintrin.h" | "xmmintrin.h" | "x86intrin.h"
+                | "smmintrin.h" | "tmmintrin.h" | "pmmintrin.h" | "nmmintrin.h"
+                | "wmmintrin.h" | "amxintrin.h" | "ia32intrin.h")
+            {
+                return Ok((Self::ia32_header_text(), PathBuf::from(base), true));
+            }
+        }
         let candidates = self.include_candidates(name, this_file, quoted);
         let cur = this_file.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let mut start = 0usize;

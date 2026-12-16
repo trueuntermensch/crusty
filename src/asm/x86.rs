@@ -1672,6 +1672,80 @@ fn encode_sse(
             };
             Some(two(a, &mut enc, 0xef, 0x66, &src, &dst))
         }
+        // SSE/SSE2 reg-reg ops (0F escape, optional legacy prefix).
+        "paddb" | "paddw" | "paddd" | "paddq" | "psubb" | "psubw" | "psubd" | "psubq"
+        | "pmullw" | "pmuludq" | "pmulhuw" | "pmulhw" | "pmaddwd" | "pavgb" | "pavgw"
+        | "pand" | "pandn" | "por" | "pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpgtb"
+        | "pcmpgtw" | "pcmpgtd" | "psadbw" | "packuswb" | "packsswb" | "packssdw" | "pminub" | "pmaxub"
+        | "pminsw" | "pmaxsw" | "punpcklbw" | "punpckhbw" | "punpcklwd" | "punpckhwd"
+        | "punpckldq" | "punpckhdq" | "punpcklqdq" | "punpckhqdq"
+        | "addps" | "subps" | "mulps" | "divps" | "minps" | "maxps"
+        | "addpd" | "subpd" | "mulpd" | "divpd" | "minpd" | "maxpd"
+        | "sqrtps" | "sqrtpd" | "rsqrtps" | "rcpps" | "sqrtss" | "rsqrtss" | "rcpss"
+        | "unpcklps" | "unpckhps" | "unpcklpd" | "unpckhpd"
+        | "movhlps" | "movlhps" | "haddps" | "hsubps" | "haddpd" | "hsubpd"
+        | "addsubps" | "addsubpd"
+        | "psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq"
+        | "psraw" | "psrad"
+        | "cvtps2pd" | "cvtpd2ps" | "cvttps2dq" | "cvtps2dq" | "cvtdq2ps"
+        | "cvtdq2pd" | "cvtpd2dq" | "cvttpd2dq" | "cvtss2sd" | "cvtsd2ss" => {
+            let src = match parse(&ops[0]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(&ops[1]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let (opc, prefix): (u8, u8) = match mn {
+                "paddb" => (0xfc, 0x66), "paddw" => (0xfd, 0x66),
+                "paddd" => (0xfe, 0x66), "paddq" => (0xd4, 0x66),
+                "psubb" => (0xf8, 0x66), "psubw" => (0xf9, 0x66),
+                "psubd" => (0xfa, 0x66), "psubq" => (0xfb, 0x66),
+                "pmullw" => (0xd5, 0x66), "pmuludq" => (0xf4, 0x66),
+                "pmulhuw" => (0xe4, 0x66), "pmulhw" => (0xe5, 0x66),
+                "pmaddwd" => (0xf5, 0x66), "pavgb" => (0xe0, 0x66), "pavgw" => (0xe3, 0x66),
+                "pand" => (0xdb, 0x66), "pandn" => (0xdf, 0x66), "por" => (0xeb, 0x66),
+                "pcmpeqb" => (0x74, 0x66), "pcmpeqw" => (0x75, 0x66), "pcmpeqd" => (0x76, 0x66),
+                "pcmpgtb" => (0x64, 0x66), "pcmpgtw" => (0x65, 0x66), "pcmpgtd" => (0x66, 0x66),
+                "psadbw" => (0xf6, 0x66), "packuswb" => (0x67, 0x66), "packsswb" => (0x63, 0x66), "packssdw" => (0x6b, 0x66),
+                "pminub" => (0xda, 0x66), "pmaxub" => (0xde, 0x66),
+                "pminsw" => (0xea, 0x66), "pmaxsw" => (0xee, 0x66),
+                "punpcklbw" => (0x60, 0x66), "punpckhbw" => (0x68, 0x66),
+                "punpcklwd" => (0x61, 0x66), "punpckhwd" => (0x69, 0x66),
+                "punpckldq" => (0x62, 0x66), "punpckhdq" => (0x6a, 0x66),
+                "punpcklqdq" => (0x6c, 0x66), "punpckhqdq" => (0x6d, 0x66),
+                "addps" => (0x58, 0), "subps" => (0x5c, 0), "mulps" => (0x59, 0),
+                "divps" => (0x5e, 0), "minps" => (0x5d, 0), "maxps" => (0x5f, 0),
+                "addpd" => (0x58, 0x66), "subpd" => (0x5c, 0x66), "mulpd" => (0x59, 0x66),
+                "divpd" => (0x5e, 0x66), "minpd" => (0x5d, 0x66), "maxpd" => (0x5f, 0x66),
+                "sqrtps" => (0x51, 0), "sqrtpd" => (0x51, 0x66),
+                "rsqrtps" => (0x52, 0), "rcpps" => (0x53, 0),
+                "sqrtss" => (0x51, 0xf3), "rsqrtss" => (0x52, 0xf3), "rcpss" => (0x53, 0xf3),
+                "unpcklps" => (0x14, 0), "unpckhps" => (0x15, 0),
+                "unpcklpd" => (0x14, 0x66), "unpckhpd" => (0x15, 0x66),
+                "movhlps" => (0x12, 0), "movlhps" => (0x16, 0),
+                "haddps" => (0x7c, 0xf2), "hsubps" => (0x7d, 0xf2),
+                "haddpd" => (0x7c, 0x66), "hsubpd" => (0x7d, 0x66),
+                "addsubps" => (0xd0, 0xf2), "addsubpd" => (0xd0, 0x66),
+                "psllw" => (0xf1, 0x66), "pslld" => (0xf2, 0x66),
+                "psllq" => (0xf3, 0x66),
+                "psrlw" => (0xd1, 0x66), "psrld" => (0xd2, 0x66),
+                "psrlq" => (0xd3, 0x66),
+                "psraw" => (0xe1, 0x66), "psrad" => (0xe2, 0x66),
+                "cvtps2pd" => (0x5a, 0), "cvtpd2ps" => (0x5a, 0x66),
+                "cvttps2dq" => (0x5b, 0xf3), "cvtps2dq" => (0x5b, 0x66),
+                "cvtdq2ps" => (0x5b, 0), "cvtdq2pd" => (0xe6, 0xf3),
+                "cvtpd2dq" => (0xe6, 0xf2), "cvttpd2dq" => (0xe6, 0x66),
+                "cvtss2sd" => (0x5a, 0xf3), "cvtsd2ss" => (0x5a, 0xf2),
+                _ => unreachable!(),
+            };
+            Some(two(a, &mut enc, opc, prefix, &src, &dst))
+        }
+        "pause" => {
+            a.emit(&[0xf3, 0x90]);
+            Some(Ok(()))
+        }
         "addsd" | "subsd" | "mulsd" | "divsd" | "addss" | "subss" | "mulss" | "divss" => {
             let src = match parse(&ops[0]) {
                 Ok(v) => v,

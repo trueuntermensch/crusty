@@ -33,12 +33,12 @@ fn plan(args: &[Arg]) -> Plan {
             let mut j = i;
             let (mut ni, mut nd) = (0usize, 0usize);
             while j < n && args[j].group == g {
-                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32 | Type::Decimal128) { nd += 1; } else { ni += 1; }
+                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32 | Type::Decimal128 | Type::Vector(..)) { nd += 1; } else { ni += 1; }
                 j += 1;
             }
             if ic + ni <= 8 && dc + nd <= 8 {
                 for k in i..j {
-                    if is_sse(&args[k].ty) || matches!(args[k].ty, Type::F32 | Type::Decimal128) {
+                    if is_sse(&args[k].ty) || matches!(args[k].ty, Type::F32 | Type::Decimal128 | Type::Vector(..)) {
                         p.dbl[k] = Some(dc);
                         dc += 1;
                     } else {
@@ -55,7 +55,7 @@ fn plan(args: &[Arg]) -> Plan {
             i = j;
             continue;
         }
-        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32 | Type::Decimal128) {
+        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32 | Type::Decimal128 | Type::Vector(..)) {
             if dc < 8 {
                 p.dbl[i] = Some(dc);
                 dc += 1;
@@ -191,7 +191,7 @@ impl Backend for Aarch64 {
         let p = plan(&args);
         for (k, (slot, ty)) in params.iter().enumerate() {
             let off = 16 + slot;
-            if matches!(ty.ty, Type::Decimal128) {
+            if matches!(ty.ty, Type::Decimal128) || matches!(ty.ty, Type::Vector(..)) {
                 if let Some(d) = p.dbl[k] {
                     self.off_reg("x9", off);
                     self.e(format!("str q{}, [x9]", d));
@@ -719,7 +719,7 @@ impl Backend for Aarch64 {
         for i in 0..n {
             let src = 16 * (n - 1 - i);
             if let Some(k) = p.dbl[i] {
-                if matches!(args[i].ty, Type::Decimal128) {
+                if matches!(args[i].ty, Type::Decimal128) || matches!(args[i].ty, Type::Vector(..)) {
                     self.e(format!("ldr q{}, [sp, #{}]", k, src));
                 } else {
                     self.e(format!("ldr d{}, [sp, #{}]", k, src));
@@ -745,7 +745,7 @@ impl Backend for Aarch64 {
         for i in 0..n {
             let src = 16 * (n - 1 - i);
             if let Some(k) = p.dbl[i] {
-                if matches!(args[i].ty, Type::Decimal128) {
+                if matches!(args[i].ty, Type::Decimal128) || matches!(args[i].ty, Type::Vector(..)) {
                     self.e(format!("ldr q{}, [sp, #{}]", k, src));
                 } else {
                     self.e(format!("ldr d{}, [sp, #{}]", k, src));
@@ -767,6 +767,10 @@ impl Backend for Aarch64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::Vector(..)) {
+            // Result already in q0.
+            return;
+        }
         if matches!(ret, Type::Decimal128) {
             self.e("sub sp, sp, #32");
             self.e("str q0, [sp]");
@@ -847,6 +851,8 @@ impl Backend for Aarch64 {
         } else if matches!(ret, Type::I128 | Type::U128) {
             self.e("ldr x1, [x0, #8]");
             self.e("ldr x0, [x0]");
+        } else if matches!(ret, Type::Vector(..)) {
+            // Value already in q0.
         } else if matches!(ret, Type::Decimal128) {
             self.e("ldr q0, [x0]");
         } else if matches!(ret, Type::Decimal64) {
