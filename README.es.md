@@ -2,9 +2,8 @@
 
 # crusty — un compilador de C pequeño en Rust
 
-`crusty` es un compilador de un subconjunto de C99 escrito en Rust (~24k líneas
-con cinco backends), con soporte parcial de C11/C17/C23 y un preprocesador
-token-stream completo. Emite
+`crusty` es un compilador de C compacto escrito en Rust (~24k líneas
+con cinco backends) y un preprocesador token-stream completo. Emite
 ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386** y **RISC-V64**; ensambla
 su propia salida con un ensamblador integrado (escribe objetos ELF directamente),
 enlaza los programas freestanding con un enlazador integrado y delega el enlazado
