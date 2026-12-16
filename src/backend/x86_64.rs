@@ -190,21 +190,8 @@ impl X86_64 {
                     }
                 }
 
-                // imulq $2^n, %rax[, %rax] -> shlq $n, %rax
-                if let Some(rest) = l.strip_prefix("imulq $") {
-                    if let Some((c, d)) = rest.split_once(", ") {
-                        if d == "%rax" || d == "%rax, %rax" {
-                            if let Ok(n) = c.parse::<u32>() {
-                                if n > 0 && n.is_power_of_two() {
-                                    out.push(format!("shlq ${}, %rax", n.trailing_zeros()));
-                                    i += 1;
-                                    changed = true;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
+                // NOTE: imulq $2^n -> shlq is NOT done: flags differ
+                // (imul CF/OF on overflow vs shl CF=last bit out).
 
                 // movq %xmmN, %rcx; movq %rcx, %xmm0 -> movq %xmmN, %xmm0
                 if i + 1 < src.len() && src[i + 1] == "movq %rcx, %xmm0" {
@@ -237,6 +224,7 @@ impl X86_64 {
                             // `movq %xmm0, reg`, so the pair is only
                             // equivalent on the fallthrough path.
                             if src[j].contains("%xmm0") || src[j].contains(reg)
+                                || reg_partials(reg).iter().any(|pr| src[j].contains(pr))
                                 || src[j].starts_with("call") || src[j].ends_with(':')
                             {
                                 ok = false;
@@ -261,7 +249,7 @@ impl X86_64 {
                         if let Some(b) = src[i + 1].strip_prefix("movq ").and_then(|s| s.strip_suffix(", %rax")) {
                             let a_mem = a.contains('(');
                             let b_mem = b.contains('(');
-                            if !a.starts_with('$') && !(a_mem && b_mem) {
+                            if !a.starts_with('$') && !(a_mem && b_mem) && !b.contains("%rcx") {
                                 out.push(format!("cmpq {}, {}", b, a));
                                 i += 3;
                                 changed = true;
@@ -322,18 +310,12 @@ impl X86_64 {
                     }
                 }
 
-                // movq $0, %rax -> xorl %eax, %eax
-                if l == "movq $0, %rax" {
-                    out.push("xorl %eax, %eax".into());
-                    i += 1;
-                    changed = true;
-                    continue;
-                }
+                // NOTE: movq $0,%rax -> xorl is NOT done: xorl sets flags.
 
                 // pushq %rax; movq 0(%rsp), %reg; addq $8, %rsp
                 if l == "pushq %rax" && i + 2 < src.len() {
                     if let Some(reg) = src[i + 1].strip_prefix("movq 0(%rsp), ") {
-                        if src[i + 2] == "addq $8, %rsp" && !matches!(reg, "%rax" | "%rsp") {
+                        if src[i + 2] == "addq $8, %rsp" && reg.starts_with('%') && !matches!(reg, "%rax" | "%rsp") {
                             out.push(format!("movq %rax, {}", reg));
                             i += 3;
                             changed = true;
@@ -364,7 +346,8 @@ impl X86_64 {
                         while j < src.len() && j < i + 12 && src[j] != "popq %rcx" {
                             let s = &src[j];
                             if s.contains(&format!("%{}", dst))
-                                || s.contains("%rsp")
+                                || reads_reg(s, "%rax") || reads_reg(s, "%eax")
+                                || s.contains("%rsp") || s.contains("%esp")
                                 || s.starts_with("call")
                                 || s.starts_with('j')
                                 || s.ends_with(':')
@@ -401,15 +384,15 @@ impl X86_64 {
 
                 // mov SRC, %rax; pushq %rax; <pure rax seq>; popq %rcx
                 // -> mov SRC, %rcx; <pure rax seq>
-                if let Some((op, a)) = split_mov(l) {
+                if let Some((op, a)) = split_mov(l).filter(|(_, a)| !a.contains("%rax")) {
                     if i + 1 < src.len() && src[i + 1] == "pushq %rax" {
                         let mut j = i + 2;
                         let mut ok = true;
                         while j < src.len() && j < i + 8 && src[j] != "popq %rcx" {
                             let s = &src[j];
-                            if s.contains("%rcx")
+                            if s.contains("%rcx") || s.contains("%ecx") || s.contains("%cx")
                                 || s.contains("%cl")
-                                || s.contains("%rsp")
+                                || s.contains("%rsp") || s.contains("%esp")
                                 || s.starts_with("call")
                                 || s.starts_with("push")
                                 || s.starts_with("pop")
@@ -442,7 +425,7 @@ impl X86_64 {
                 // store X; load X back into the same register
                 if i + 1 < src.len() && l.starts_with("movq ") {
                     if let Some((reg, dst)) = l[5..].split_once(", ") {
-                        if (dst.contains('(') || dst.contains("%rip"))
+                        if (dst.contains("%rsp") || dst.contains("%rbp"))
                             && src[i + 1] == format!("movq {}, {}", dst, reg)
                         {
                             out.push(l.clone());
@@ -461,6 +444,42 @@ impl X86_64 {
                 break;
             }
         }
+    }
+}
+
+// Sub-register names aliasing the same physical register (for peephole
+// guards: a write to %eax/%ax/%al/%ah clobbers %rax).
+fn reg_partials(reg: &str) -> Vec<&'static str> {
+    match reg {
+        "%rax" => vec!["%eax", "%ax", "%al", "%ah"],
+        "%rbx" => vec!["%ebx", "%bx", "%bl", "%bh"],
+        "%rcx" => vec!["%ecx", "%cx", "%cl", "%ch"],
+        "%rdx" => vec!["%edx", "%dx", "%dl", "%dh"],
+        "%rsi" => vec!["%esi", "%si", "%sil"],
+        "%rdi" => vec!["%edi", "%di", "%dil"],
+        "%rbp" => vec!["%ebp", "%bp", "%bpl"],
+        "%rsp" => vec!["%esp", "%sp", "%spl"],
+        "%r8" => vec!["%r8d", "%r8w", "%r8b"],
+        "%r9" => vec!["%r9d", "%r9w", "%r9b"],
+        "%r10" => vec!["%r10d", "%r10w", "%r10b"],
+        "%r11" => vec!["%r11d", "%r11w", "%r11b"],
+        "%r12" => vec!["%r12d", "%r12w", "%r12b"],
+        "%r13" => vec!["%r13d", "%r13w", "%r13b"],
+        "%r14" => vec!["%r14d", "%r14w", "%r14b"],
+        "%r15" => vec!["%r15d", "%r15w", "%r15b"],
+        _ => Vec::new(),
+    }
+}
+
+// True if `s` (one asm line) reads register `reg` as a source operand.
+// Conservative: any occurrence counts except a sole trailing destination
+// (the final ", <reg>" in two-operand AT&T form) and partial-register
+// spellings handled by the caller explicitly.
+fn reads_reg(s: &str, reg: &str) -> bool {
+    if let Some(rest) = s.rsplit_once(", ").map(|(a, b)| (a, b)).filter(|(_, d)| *d == reg) {
+        rest.0.contains(reg)
+    } else {
+        s.contains(reg)
     }
 }
 

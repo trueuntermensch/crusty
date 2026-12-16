@@ -42,6 +42,10 @@ pub struct CodeGen<'a> {
     /// `gen_program_opt` (unsupported construct); drivers must report it
     /// instead of emitting `finish()` output.
     pub error: Option<String>,
+    /// Symbols whose address is taken somewhere in the current function
+    /// (loop unrolling must not apply: the unrolled copy reads the
+    /// register instead of the stack slot an aliasing pointer writes).
+    addr_taken: HashSet<SymId>,
 }
 
 thread_local! {
@@ -131,6 +135,7 @@ impl<'a> CodeGen<'a> {
             fp_const_regs: std::collections::HashMap::new(),
             fp_const_map: std::collections::HashMap::new(),
             error: None,
+            addr_taken: HashSet::new(),
         }
     }
 
@@ -1032,6 +1037,10 @@ impl<'a> CodeGen<'a> {
         self.reg_of = vec![None; self.parser.syms.len()];
         self.freg_of = vec![None; self.parser.syms.len()];
         self.fp_syms = Vec::new();
+        self.addr_taken = HashSet::new();
+        for st in &func.body {
+            addr_taken_stmt(st, &mut self.addr_taken);
+        }
         let mut nregs = 0;
         // Functions with loops get registers; at -O2 call-containing
         // functions do too (callee-saved copies beat slot traffic across
@@ -4680,19 +4689,19 @@ impl<'a> CodeGen<'a> {
             if ident(l) == Some(iv) {
                 let b = lit(r)?;
                 match op {
-                    BinOp::Lt => Some((b.wrapping_sub(a), true)),
-                    BinOp::Le => Some((b.wrapping_add(1).wrapping_sub(a), true)),
-                    BinOp::Gt => Some((a.wrapping_sub(b), false)),
-                    BinOp::Ge => Some((a.wrapping_add(1).wrapping_sub(b), false)),
+                    BinOp::Lt => b.checked_sub(a).map(|d| (d, true)),
+                    BinOp::Le => b.checked_add(1).and_then(|b1| b1.checked_sub(a)).map(|d| (d, true)),
+                    BinOp::Gt => a.checked_sub(b).map(|d| (d, false)),
+                    BinOp::Ge => a.checked_add(1).and_then(|a1| a1.checked_sub(b)).map(|d| (d, false)),
                     _ => None,
                 }
             } else if ident(r) == Some(iv) {
                 let b = lit(l)?;
                 match op {
-                    BinOp::Gt => Some((b.wrapping_sub(a), true)),
-                    BinOp::Ge => Some((b.wrapping_add(1).wrapping_sub(a), true)),
-                    BinOp::Lt => Some((a.wrapping_sub(b), false)),
-                    BinOp::Le => Some((a.wrapping_add(1).wrapping_sub(b), false)),
+                    BinOp::Gt => b.checked_sub(a).map(|d| (d, true)),
+                    BinOp::Ge => b.checked_add(1).and_then(|b1| b1.checked_sub(a)).map(|d| (d, true)),
+                    BinOp::Lt => a.checked_sub(b).map(|d| (d, false)),
+                    BinOp::Le => a.checked_add(1).and_then(|a1| a1.checked_sub(b)).map(|d| (d, false)),
                     _ => None,
                 }
             } else {
@@ -4712,7 +4721,7 @@ impl<'a> CodeGen<'a> {
             }
             _ => false,
         };
-        if !step_ok || stmt_has_break_continue(body) || stmt_has_label(body) || stmt_assigns_sym(body, iv) {
+        if !step_ok || stmt_has_break_continue(body) || stmt_has_label(body) || stmt_assigns_sym(body, iv) || self.addr_taken.contains(&iv) {
             return false;
         }
         let end = self.new_label("forend");
