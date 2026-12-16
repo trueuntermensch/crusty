@@ -2101,7 +2101,9 @@ impl Parser {
     /// Assumes the current token is `__asm__`/`__asm`/`asm`.
     fn parse_asm_body_full(&mut self) -> Result<(String, Vec<AsmOperand>, Vec<AsmOperand>, Vec<String>), String> {
         self.advance(); // __asm__/__asm/asm
+        let mut is_goto = false;
         while self.is_kw("volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") {
+            if self.is_kw("goto") { is_goto = true; }
             self.advance();
         }
         self.expect_punct("(")?;
@@ -2109,6 +2111,9 @@ impl Parser {
             Some(Tok::Str(s)) => s,
             other => return Err(format!("inline asm: expected string literal template, found {:?}", other)),
         };
+        if is_goto {
+            return Err("inline asm: asm goto is not supported".into());
+        }
         let mut outputs: Vec<AsmOperand> = vec![];
         let mut inputs: Vec<AsmOperand> = vec![];
         let mut clobbers: Vec<String> = vec![];
@@ -2117,6 +2122,9 @@ impl Parser {
             self.advance();
             section += 1;
             if section > 3 {
+                if is_goto {
+                    return Err("inline asm: asm goto is not supported".into());
+                }
                 return Err("inline asm: too many ':' sections".into());
             }
             if section == 3 {
@@ -2157,6 +2165,9 @@ impl Parser {
             }
         }
         self.expect_punct(")")?;
+        if is_goto {
+            return Err("inline asm: asm goto is not supported".into());
+        }
         Ok((template, outputs, inputs, clobbers))
     }
 

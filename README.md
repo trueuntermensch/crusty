@@ -170,9 +170,12 @@ their standard; GNU spellings and the no-flag default are permissive.
 - the built-in linker is freestanding-only (static, no libc/crt files, no
   dynamic linking); hosted programs and anything it cannot handle fall back
   to the external linker with a warning
-- inline asm: top-level and statement `asm` forms are supported,
-  including operands with constraints (`r`/`l`/`x`/`m`/`i`/etc.),
-  named operands and clobber lists; x86 SSE/SSE2 intrinsics
+- inline asm: top-level and statement `asm` forms, plus GNU extended asm
+  with outputs/inputs/clobbers: constraints `r`/`l`/`q`/`x`/`y`/`m`/`i`/`n`/`g`
+  and x86 fixed registers `a`/`b`/`c`/`d`/`S`/`D`, matching constraints
+  (`"0"`), named operands, modifiers (`%b %h %w %k %q %c %n %z`), `%=`,
+  memory operands/outputs and callee-saved clobber preservation; `asm goto`
+  is rejected with an error; x86 SSE/SSE2 intrinsics
   (`<immintrin.h>`, `__builtin_ia32_*`) and `vector_size` types are
   implemented on x86-64 (AArch64 vector lanes where applicable)
 - `_Decimal128` by-value return is not supported on i386; decimal

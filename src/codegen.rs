@@ -84,6 +84,444 @@ pub fn catch_panics<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     }
 }
 
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AsmKind {
+    Reg,
+    XmmReg,
+    Mem,
+    Imm,
+}
+
+#[derive(Clone)]
+struct AsmConstr {
+    early: bool,
+    inout: bool,
+    letters: Vec<char>,
+    matching: Option<usize>,
+}
+
+#[derive(Clone)]
+struct AsmOpnd {
+    kind: AsmKind,
+    reg: Option<String>,
+    text: String,
+    imm: Option<i128>,
+    ty: Type,
+    ty_size: usize,
+    early: bool,
+    inout: bool,
+    matching: Option<usize>,
+}
+
+fn parse_asm_constr(s: &str) -> AsmConstr {
+    let mut early = false;
+    let mut inout = false;
+    let mut letters = Vec::new();
+    let mut digits = String::new();
+    for ch in s.chars() {
+        match ch {
+            '&' => early = true,
+            '+' => inout = true,
+            '=' | '%' | '~' | ' ' | '\t' => {}
+            c if c.is_ascii_digit() => digits.push(c),
+            c => letters.push(c),
+        }
+    }
+    let matching = if digits.is_empty() { None } else { digits.parse::<usize>().ok() };
+    AsmConstr { early, inout, letters, matching }
+}
+
+fn asm_canonical_reg(target: Target, r: &str) -> String {
+    let s = r.trim().trim_start_matches('%').to_ascii_lowercase();
+    match target {
+        Target::X86_64 => match s.as_str() {
+            "eax" | "ax" | "al" | "ah" => "rax".into(),
+            "ebx" | "bx" | "bl" | "bh" => "rbx".into(),
+            "ecx" | "cx" | "cl" | "ch" => "rcx".into(),
+            "edx" | "dx" | "dl" | "dh" => "rdx".into(),
+            "esi" | "si" | "sil" => "rsi".into(),
+            "edi" | "di" | "dil" => "rdi".into(),
+            "ebp" | "bp" | "bpl" => "rbp".into(),
+            "esp" | "sp" | "spl" => "rsp".into(),
+            _ => {
+                if s.starts_with('r') && s.len() >= 3 && s.as_bytes()[1].is_ascii_digit() {
+                    let bytes = s.as_bytes();
+                    let mut end = 1;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() { end += 1; }
+                    if end < bytes.len() && matches!(bytes[end], b'd' | b'w' | b'b') {
+                        return s[..end].to_string();
+                    }
+                }
+                s
+            }
+        },
+        Target::X86 => match s.as_str() {
+            "al" | "ah" | "ax" => "eax".into(),
+            "bl" | "bh" | "bx" => "ebx".into(),
+            "cl" | "ch" | "cx" => "ecx".into(),
+            "dl" | "dh" | "dx" => "edx".into(),
+            "si" | "sil" => "esi".into(),
+            "di" | "dil" => "edi".into(),
+            _ => s,
+        },
+        _ => s,
+    }
+}
+
+fn asm_x64_reg_name(root: &str, bits: u8, high: bool) -> String {
+    let root = asm_canonical_reg(Target::X86_64, root);
+    let names: (&str, &str, &str, &str) = match root.as_str() {
+        "rax" => ("rax", "eax", "ax", "al"),
+        "rbx" => ("rbx", "ebx", "bx", "bl"),
+        "rcx" => ("rcx", "ecx", "cx", "cl"),
+        "rdx" => ("rdx", "edx", "dx", "dl"),
+        "rsi" => ("rsi", "esi", "si", "sil"),
+        "rdi" => ("rdi", "edi", "di", "dil"),
+        "rbp" => ("rbp", "ebp", "bp", "bpl"),
+        "rsp" => ("rsp", "esp", "sp", "spl"),
+        "r8" => ("r8", "r8d", "r8w", "r8b"),
+        "r9" => ("r9", "r9d", "r9w", "r9b"),
+        "r10" => ("r10", "r10d", "r10w", "r10b"),
+        "r11" => ("r11", "r11d", "r11w", "r11b"),
+        "r12" => ("r12", "r12d", "r12w", "r12b"),
+        "r13" => ("r13", "r13d", "r13w", "r13b"),
+        "r14" => ("r14", "r14d", "r14w", "r14b"),
+        "r15" => ("r15", "r15d", "r15w", "r15b"),
+        other => panic!("inline asm: unknown x86-64 register {}", other),
+    };
+    if high {
+        return match root.as_str() {
+            "rax" => "ah",
+            "rbx" => "bh",
+            "rcx" => "ch",
+            "rdx" => "dh",
+            _ => panic!("inline asm: register %{} has no high-byte part", root),
+        }.to_string();
+    }
+    match bits {
+        64 => names.0,
+        32 => names.1,
+        16 => names.2,
+        _ => names.3,
+    }.to_string()
+}
+
+fn asm_gp_name(target: Target, root: &str, ty_size: usize, modc: Option<char>) -> String {
+    let default_bits = match ty_size {
+        1 => 8u8,
+        2 => 16,
+        4 => 32,
+        _ => 64,
+    };
+    match target {
+        Target::X86_64 => {
+            if modc == Some('h') {
+                return format!("%{}", asm_x64_reg_name(root, 8, true));
+            }
+            let bits = match modc {
+                Some('b') => 8,
+                Some('w') => 16,
+                Some('k') => 32,
+                Some('q') => 64,
+                _ => default_bits,
+            };
+            format!("%{}", asm_x64_reg_name(root, bits, false))
+        }
+        Target::X86 => {
+            let root = asm_canonical_reg(Target::X86, root);
+            let bits = match modc {
+                Some('b') => 8,
+                Some('w') => 16,
+                _ => default_bits.min(32),
+            };
+            let (r32, r16, r8lo, r8hi) = match root.as_str() {
+                "eax" => ("eax", "ax", "al", "ah"),
+                "ebx" => ("ebx", "bx", "bl", "bh"),
+                "ecx" => ("ecx", "cx", "cl", "ch"),
+                "edx" => ("edx", "dx", "dl", "dh"),
+                "esi" => ("esi", "si", "sil", "sil"),
+                "edi" => ("edi", "di", "dil", "dil"),
+                other => panic!("inline asm: unknown x86 register {}", other),
+            };
+            let nm = if modc == Some('h') {
+                r8hi
+            } else {
+                match bits { 8 => r8lo, 16 => r16, _ => r32 }
+            };
+            format!("%{}", nm)
+        }
+        Target::Aarch64 => {
+            let root = root.trim_start_matches('%');
+            let base = root.trim_start_matches('x').trim_start_matches('w');
+            let is32 = match modc {
+                Some('w') => true,
+                Some('x') | Some('q') => false,
+                _ => default_bits <= 32,
+            };
+            format!("%{}{}", if is32 { 'w' } else { 'x' }, base)
+        }
+        Target::Arm => format!("%{}", root.trim_start_matches('%')),
+        Target::RiscV64 => format!("%{}", root.trim_start_matches('%')),
+    }
+}
+
+fn asm_mem_text(target: Target, scratch: &str) -> String {
+    match target {
+        Target::X86_64 => format!("(%{})", scratch),
+        Target::Aarch64 => format!("[{}]", scratch),
+        Target::X86 => format!("[{}]", scratch),
+        Target::Arm => format!("[{}]", scratch),
+        Target::RiscV64 => format!("({})", scratch),
+    }
+}
+
+fn asm_imm_text(target: Target, v: i128) -> String {
+    match target {
+        Target::X86_64 | Target::X86 => format!("${}", v),
+        Target::Aarch64 | Target::Arm => format!("#{}", v),
+        Target::RiscV64 => v.to_string(),
+    }
+}
+
+fn asm_pool_take(pool: &mut Vec<String>, used: &mut HashSet<String>) -> String {
+    while !pool.is_empty() {
+        let r = pool.remove(0);
+        if used.contains(&r) {
+            continue;
+        }
+        used.insert(r.clone());
+        return r;
+    }
+    panic!("inline asm: not enough registers for operands")
+}
+
+fn asm_choose_opnd(
+    target: Target,
+    parser: &Parser,
+    op: &AsmOperand,
+    is_output: bool,
+    c: &AsmConstr,
+    gp_pool: &mut Vec<String>,
+    xmm_pool: &mut Vec<String>,
+    used: &mut HashSet<String>,
+    scratch_pool: &mut Vec<String>,
+) -> AsmOpnd {
+    let ty = parser.expr_type(&op.expr);
+    let ty_size = crate::ast::type_size(&ty);
+    let imm_val = if is_output { None } else { parser.const_eval_ice(&op.expr).map(|v| v as i128) };
+    if c.matching.is_some() {
+        panic!("inline asm: matching constraint cannot be used for this operand");
+    }
+    for &ch in &c.letters {
+        match ch {
+            'r' | 'l' | 'R' | 'X' | 'q' => {
+                let r = asm_pool_take(gp_pool, used);
+                let text = asm_gp_name(target, &r, ty_size, None);
+                return AsmOpnd {
+                    kind: AsmKind::Reg,
+                    reg: Some(r),
+                    text,
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
+            }
+            'a' | 'b' | 'c' | 'd' | 'S' | 'D' if matches!(target, Target::X86_64 | Target::X86) => {
+                let root = match (target, ch) {
+                    (Target::X86_64, 'a') => "rax",
+                    (Target::X86_64, 'b') => "rbx",
+                    (Target::X86_64, 'c') => "rcx",
+                    (Target::X86_64, 'd') => "rdx",
+                    (Target::X86_64, 'S') => "rsi",
+                    (Target::X86_64, 'D') => "rdi",
+                    (Target::X86, 'a') => "eax",
+                    (Target::X86, 'b') => "ebx",
+                    (Target::X86, 'c') => "ecx",
+                    (Target::X86, 'd') => "edx",
+                    (Target::X86, 'S') => "esi",
+                    (Target::X86, 'D') => "edi",
+                    _ => unreachable!(),
+                }.to_string();
+                if used.contains(&root) {
+                    panic!("inline asm: register constraint \"{}\" conflicts with another operand", ch);
+                }
+                gp_pool.retain(|r| asm_canonical_reg(target, r) != root);
+                used.insert(root.clone());
+                let text = asm_gp_name(target, &root, ty_size, None);
+                return AsmOpnd {
+                    kind: AsmKind::Reg,
+                    reg: Some(root),
+                    text,
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
+            }
+            'x' | 'y' | 'Y' => {
+                if xmm_pool.is_empty() {
+                    panic!("inline asm: SSE register constraint unsupported on this target");
+                }
+                let r = asm_pool_take(xmm_pool, used);
+                return AsmOpnd {
+                    kind: AsmKind::XmmReg,
+                    reg: Some(r.clone()),
+                    text: format!("%{}", r),
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
+            }
+            'm' => {
+                let scr = if !scratch_pool.is_empty() {
+                    scratch_pool.remove(0)
+                } else {
+                    let r = gp_pool.pop()
+                        .unwrap_or_else(|| panic!("inline asm: too many memory operands"));
+                    r
+                };
+                used.insert(asm_canonical_reg(target, &scr));
+                let text = asm_mem_text(target, &scr);
+                return AsmOpnd {
+                    kind: AsmKind::Mem,
+                    reg: Some(scr),
+                    text,
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
+            }
+            'i' | 'n' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' => {
+                if is_output { continue; }
+                match imm_val {
+                    Some(v) => {
+                        let text = asm_imm_text(target, v);
+                        return AsmOpnd {
+                            kind: AsmKind::Imm,
+                            reg: None,
+                            text,
+                            imm: Some(v),
+                            ty,
+                            ty_size,
+                            early: c.early,
+                            inout: c.inout,
+                            matching: None,
+                        };
+                    }
+                    None => panic!("inline asm: constraint \"{}\" requires a constant expression", op.constraint),
+                }
+            }
+            'g' | 'G' => {
+                if !is_output {
+                    if let Some(v) = imm_val {
+                        let text = asm_imm_text(target, v);
+                        return AsmOpnd {
+                            kind: AsmKind::Imm,
+                            reg: None,
+                            text,
+                            imm: Some(v),
+                            ty,
+                            ty_size,
+                            early: c.early,
+                            inout: c.inout,
+                            matching: None,
+                        };
+                    }
+                }
+                let r = asm_pool_take(gp_pool, used);
+                let text = asm_gp_name(target, &r, ty_size, None);
+                return AsmOpnd {
+                    kind: AsmKind::Reg,
+                    reg: Some(r),
+                    text,
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
+            }
+            'f' => panic!("inline asm: x87 'f' constraint is not supported"),
+            'w' | 'v' => panic!("inline asm: vector register constraint is not supported on this target"),
+            'A' if matches!(target, Target::X86_64 | Target::X86) => {
+                panic!("inline asm: 'A' (register pair) constraint is not supported")
+            }
+            _ => continue,
+        }
+    }
+    panic!("inline asm: no usable constraint in \"{}\"", op.constraint)
+}
+
+fn asm_render_operand(target: Target, o: &AsmOpnd, modc: Option<char>) -> String {
+    match modc {
+        Some('c') => match o.imm {
+            Some(v) => v.to_string(),
+            None => panic!("inline asm: '%c' modifier requires an immediate operand"),
+        },
+        Some('n') => match o.imm {
+            Some(v) => (-v).to_string(),
+            None => panic!("inline asm: '%n' modifier requires an immediate operand"),
+        },
+        Some('z') => {
+            let suffix = match o.ty_size { 1 => 'b', 2 => 'w', 4 => 'l', _ => 'q' };
+            suffix.to_string()
+        }
+        Some('a') if o.kind == AsmKind::Mem => o.text.clone(),
+        Some(m @ ('b' | 'h' | 'w' | 'k' | 'q')) if o.kind == AsmKind::Reg => {
+            asm_gp_name(target, o.reg.as_deref().unwrap(), o.ty_size, Some(m))
+        }
+        Some('w') | Some('x') if target == Target::Aarch64 && o.kind == AsmKind::Reg => {
+            asm_gp_name(target, o.reg.as_deref().unwrap(), o.ty_size, modc)
+        }
+        _ => o.text.clone(),
+    }
+}
+
+fn asm_move_reg_to_acc(target: Target, reg: &str) -> String {
+    match target {
+        Target::X86_64 => format!("movq %{}, %rax", reg),
+        Target::X86 => format!("mov eax, {}", reg),
+        Target::Aarch64 => format!("mov x0, {}", reg),
+        Target::Arm => format!("mov r0, {}", reg),
+        Target::RiscV64 => format!("mv a0, {}", reg),
+    }
+}
+
+fn asm_move_acc_to_reg(target: Target, reg: &str) -> Option<String> {
+    match target {
+        Target::X86_64 => {
+            if reg == "rax" { None } else { Some(format!("movq %rax, %{}", reg)) }
+        }
+        Target::X86 => {
+            if reg == "eax" { None } else { Some(format!("mov {}, eax", reg)) }
+        }
+        Target::Aarch64 => {
+            if reg == "x0" { None } else { Some(format!("mov {}, x0", reg)) }
+        }
+        Target::Arm => {
+            if reg == "r0" { None } else { Some(format!("mov {}, r0", reg)) }
+        }
+        Target::RiscV64 => {
+            if reg == "a0" { None } else { Some(format!("mv {}, a0", reg)) }
+        }
+    }
+}
+
+static ASM_UID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 fn fp_arith_ins(op: BinOp) -> Option<&'static str> {
     match op {
         BinOp::Add => Some("addsd"),
@@ -2493,303 +2931,435 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Evaluate an inline-asm operand into a fresh stack temp; returns
+    /// the temp's mark (sp_off right after the temp was pushed).
+    fn gen_asm_temp(&mut self, kind: AsmKind, e: &Expr, ty: &Type) -> usize {
+        match kind {
+            AsmKind::Imm => unreachable!(),
+            AsmKind::Mem => {
+                self.eval_lvalue(e);
+                self.push();
+                self.sp_off
+            }
+            AsmKind::Reg => {
+                self.eval(e);
+                self.push();
+                self.sp_off
+            }
+            AsmKind::XmmReg => {
+                if matches!(ty, Type::Vector(..)) {
+                    if self.target != Target::X86_64 {
+                        panic!("inline asm: vector register constraint is not supported on this target");
+                    }
+                    self.eval(e);
+                    self.b.emit("subq $16, %rsp".into());
+                    self.sp_off += 16;
+                    self.b.emit("movups %xmm0, (%rsp)".into());
+                    self.sp_off
+                } else {
+                    self.eval(e);
+                    self.push();
+                    self.sp_off
+                }
+            }
+        }
+    }
+
+    /// Store the value in acc to an inline-asm output lvalue.
+    fn gen_asm_store_output(&mut self, op: &AsmOperand, ety: &Type) {
+        if let Expr::Ident(sym) = op.expr.as_ref() {
+            self.store_var(*sym, ety);
+        } else {
+            self.push();
+            self.eval_lvalue(&op.expr);
+            self.pop_second();
+            self.b.store_ind(ety);
+        }
+    }
+
     /// Extended inline asm: allocate registers/memory/immediates for
     /// operands per their constraints, emit the template with operand
     /// substitution, store register outputs back to their lvalues.
     fn gen_inline_asm_ext(&mut self, template: &str, outputs: &[AsmOperand], inputs: &[AsmOperand], clobbers: &[String]) {
-        // Per-target register tables.
-        let (gp_pool_all, xmm_pool_all, scratch_all, acc_reg): (Vec<&str>, Vec<&str>, Vec<&str>, &str) = match self.target {
-            Target::X86_64 => (vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11"], vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"], vec!["r10"], "rax"),
-            Target::Aarch64 => (vec!["x1", "x2", "x3", "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15"], vec![], vec!["x16", "x17"], "x0"),
-            Target::X86 => (vec!["ecx", "edx", "esi", "edi"], vec![], vec!["esi", "edi"], "eax"),
-            Target::Arm => (vec!["r1", "r2", "r3"], vec![], vec!["r12"], "r0"),
-            Target::RiscV64 => (vec!["a1", "a2", "a3", "a4", "a5", "t0", "t2"], vec![], vec!["t1"], "a0"),
+        let sp_before = self.sp_off;
+        let (gp_pool_all, xmm_pool_all, scratch_all): (Vec<&str>, Vec<&str>, Vec<&str>) = match self.target {
+            Target::X86_64 => (
+                vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11"],
+                vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"],
+                vec!["r10"],
+            ),
+            Target::Aarch64 => (
+                vec!["x1", "x2", "x3", "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15"],
+                vec![],
+                vec!["x16", "x17"],
+            ),
+            Target::X86 => (vec!["ecx", "edx", "esi", "edi"], vec![], vec!["esi", "edi"]),
+            Target::Arm => (vec!["r1", "r2", "r3"], vec![], vec!["r12"]),
+            Target::RiscV64 => (vec!["a1", "a2", "a3", "a4", "a5", "t0", "t2"], vec![], vec!["t1"]),
         };
         let clobber_set: HashSet<String> = clobbers.iter()
-            .map(|c| c.trim().trim_start_matches('%').to_ascii_lowercase())
+            .map(|c| asm_canonical_reg(self.target, c))
             .collect();
-        let mem_text = |scratch: &str| -> String {
-            match self.target {
-                Target::X86_64 => format!("(%{})", scratch),
-                Target::Aarch64 => format!("[{}]", scratch),
-                Target::X86 => format!("[{}]", scratch),
-                Target::Arm => format!("[{}]", scratch),
-                Target::RiscV64 => format!("({})", scratch),
-            }
-        };
-        #[derive(Clone, PartialEq)]
-        enum Kind { Reg, XmmReg, Mem, Imm }
-        struct Opnd {
-            text: String,
-            reg: Option<String>,
-            kind: Kind,
-            early: bool,
-        }
-        let parse_constr = |s: &str| -> (bool, bool, Vec<char>) {
-            let mut early = false;
-            let mut inout = false;
-            let mut letters = vec![];
-            for ch in s.chars() {
-                match ch {
-                    '&' => early = true,
-                    '+' => inout = true,
-                    '=' | '%' => {}
-                    c => letters.push(c),
-                }
-            }
-            (early, inout, letters)
-        };
-        let n_mem_outputs = outputs.iter().filter(|o| parse_constr(&o.constraint).2.contains(&'m')).count();
-        let n_mem_inputs = inputs.iter().filter(|o| parse_constr(&o.constraint).2.contains(&'m')).count();
-        let n_mem = n_mem_outputs + n_mem_inputs;
-        // Reserve scratch registers for memory operands first.
-        let mut gp_pool: Vec<String> = gp_pool_all.iter().map(|s| s.to_string()).filter(|r| !clobber_set.contains(r)).collect();
-        let mut scratches: Vec<String> = vec![];
-        for i in 0..n_mem {
-            if i < scratch_all.len() {
-                scratches.push(scratch_all[i].to_string());
-            } else if let Some(r) = gp_pool.pop() {
-                scratches.push(r);
-            } else {
-                panic!("inline asm: too many memory operands");
-            }
-        }
-        let mut xmm_pool: Vec<String> = xmm_pool_all.iter().map(|s| s.to_string()).filter(|r| !clobber_set.contains(r)).collect();
+        let mut gp_pool: Vec<String> = gp_pool_all.iter()
+            .map(|s| s.to_string())
+            .filter(|r| !clobber_set.contains(&asm_canonical_reg(self.target, r)))
+            .collect();
+        let mut xmm_pool: Vec<String> = xmm_pool_all.iter()
+            .map(|s| s.to_string())
+            .filter(|r| !clobber_set.contains(&asm_canonical_reg(self.target, r)))
+            .collect();
+        let mut scratch_pool: Vec<String> = scratch_all.iter().map(|s| s.to_string()).collect();
         let mut used_regs: HashSet<String> = HashSet::new();
-        let early_regs: HashSet<String> = HashSet::new();
-        let mut alloc_reg = |pool: &mut Vec<String>, is_input: bool, used: &mut HashSet<String>| -> String {
-            // Inputs must avoid early-clobber output registers.
-            while let Some(r) = pool.first().cloned() {
-                if used.contains(&r) || (is_input && early_regs.contains(&r)) {
-                    pool.remove(0);
-                    continue;
-                }
-                pool.remove(0);
-                used.insert(r.clone());
-                return r;
-            }
-            panic!("inline asm: not enough registers for operands");
-        };
-        // Choose kinds and assign substitutions for one operand.
-        let mut choose = |op: &AsmOperand, is_output: bool, gp_pool: &mut Vec<String>, xmm_pool: &mut Vec<String>, used: &mut HashSet<String>, scratch_idx: &mut usize| -> Opnd {
-            let (early, _inout, letters) = parse_constr(&op.constraint);
-            for ch in &letters {
-                match ch {
-                    'r' | 'l' | 'R' => {
-                        let r = alloc_reg(gp_pool, !is_output, used);
-                        return Opnd { text: format!("%{}", r), reg: Some(r), kind: Kind::Reg, early };
-                    }
-                    'x' | 'y' => {
-                        if xmm_pool.is_empty() {
-                            panic!("inline asm: SSE register constraint unsupported on this target");
-                        }
-                        let r = alloc_reg(xmm_pool, !is_output, used);
-                        return Opnd { text: format!("%{}", r), reg: Some(r), kind: Kind::XmmReg, early };
-                    }
-                    'm' => {
-                        let scr = scratches[*scratch_idx].clone();
-                        *scratch_idx += 1;
-                        return Opnd { text: mem_text(&scr), reg: Some(scr), kind: Kind::Mem, early };
-                    }
-                    'i' | 'n' => {
-                        if is_output { continue; }
-                        match self.parser.const_eval_ice(&op.expr) {
-                            Some(v) => return Opnd { text: v.to_string(), reg: None, kind: Kind::Imm, early },
-                            None => panic!("inline asm: 'i' constraint requires a constant expression"),
-                        }
-                    }
-                    'g' | 'G' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' => {
-                        if !is_output {
-                            if let Some(v) = self.parser.const_eval_ice(&op.expr) {
-                                return Opnd { text: v.to_string(), reg: None, kind: Kind::Imm, early };
-                            }
-                        }
-                        let r = alloc_reg(gp_pool, !is_output, used);
-                        return Opnd { text: format!("%{}", r), reg: Some(r), kind: Kind::Reg, early };
-                    }
-                    'f' => panic!("inline asm: x87 'f' constraint is not supported"),
-                    'w' | 'v' => panic!("inline asm: vector register constraint is not supported on this target"),
-                    _ => continue,
-                }
-            }
-            panic!("inline asm: no usable constraint in \"{}\"", op.constraint)
-        };
-        let mut scratch_idx = 0usize;
-        let mut out_opnds: Vec<Opnd> = vec![];
-        // Early-clobber outputs allocate first so inputs avoid them.
-        let mut early_idx: Vec<usize> = (0..outputs.len()).filter(|&i| parse_constr(&outputs[i].constraint).0).collect();
-        let mut normal_idx: Vec<usize> = (0..outputs.len()).filter(|&i| !parse_constr(&outputs[i].constraint).0).collect();
-        let mut out_slots: Vec<Option<Opnd>> = (0..outputs.len()).map(|_| None).collect();
-        for i in early_idx.drain(..).chain(normal_idx.drain(..)) {
-            let o = choose(&outputs[i], true, &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_idx);
+        let out_constrs: Vec<AsmConstr> = outputs.iter().map(|o| parse_asm_constr(&o.constraint)).collect();
+        let in_constrs: Vec<AsmConstr> = inputs.iter().map(|o| parse_asm_constr(&o.constraint)).collect();
+
+        // Allocate outputs first (early-clobber ones first), then inputs.
+        let mut out_slots: Vec<Option<AsmOpnd>> = vec![None; outputs.len()];
+        let mut order: Vec<usize> = (0..outputs.len()).filter(|&i| out_constrs[i].early).collect();
+        order.extend((0..outputs.len()).filter(|&i| !out_constrs[i].early));
+        for i in order {
+            let o = asm_choose_opnd(
+                self.target, self.parser, &outputs[i], true, &out_constrs[i],
+                &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_pool,
+            );
             out_slots[i] = Some(o);
         }
-        out_opnds = out_slots.into_iter().map(|o| o.unwrap()).collect();
-        let mut in_opnds: Vec<Opnd> = vec![];
-        for op in inputs {
-            in_opnds.push(choose(op, false, &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_idx));
+        let out_opnds: Vec<AsmOpnd> = out_slots.into_iter().map(|o| o.unwrap()).collect();
+        let mut in_opnds: Vec<AsmOpnd> = Vec::new();
+        for (j, op) in inputs.iter().enumerate() {
+            let c = &in_constrs[j];
+            if let Some(mi) = c.matching {
+                let target_opnd = if mi < out_opnds.len() {
+                    out_opnds.get(mi)
+                } else {
+                    in_opnds.get(mi - out_opnds.len())
+                };
+                let t = match target_opnd {
+                    Some(t) => t,
+                    None => panic!("inline asm: matching constraint \"{}\" refers to unavailable operand {}", op.constraint, mi),
+                };
+                let mut o = t.clone();
+                o.ty = self.parser.expr_type(&op.expr);
+                o.ty_size = crate::ast::type_size(&o.ty);
+                o.early = c.early;
+                o.inout = c.inout;
+                o.matching = Some(mi);
+                in_opnds.push(o);
+            } else {
+                let o = asm_choose_opnd(
+                    self.target, self.parser, op, false, c,
+                    &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_pool,
+                );
+                in_opnds.push(o);
+            }
         }
-        let _ = early_regs;
-        // Save callee-saved registers named in the clobber list (x86-64).
-        let mut saved_clobbers: Vec<String> = vec![];
+
+        // Evaluate all input values and memory addresses before loading any
+        // operand register, so expression evaluation (calls, division, ...)
+        // cannot clobber already-loaded operands.
+        let mut out_temps: Vec<Option<usize>> = vec![None; outputs.len()];
+        let mut in_temps: Vec<Option<usize>> = vec![None; inputs.len()];
+        for (i, (op, o)) in outputs.iter().zip(out_opnds.iter()).enumerate() {
+            if o.inout || o.kind == AsmKind::Mem {
+                out_temps[i] = Some(self.gen_asm_temp(o.kind, &op.expr, &o.ty));
+            }
+        }
+        for (j, (op, o)) in inputs.iter().zip(in_opnds.iter()).enumerate() {
+            if o.kind == AsmKind::Imm {
+                continue;
+            }
+            if o.kind == AsmKind::Mem && o.matching.is_some() {
+                continue;
+            }
+            in_temps[j] = Some(self.gen_asm_temp(o.kind, &op.expr, &o.ty));
+        }
+
+        // Save ABI callee-saved registers that the asm may clobber or use
+        // through fixed-register constraints. Saved values stay in stack
+        // slots and are restored by address before storing outputs.
+        enum SaveAct { Gp(String, usize), Xmm(String, usize) }
+        let mut saves: Vec<SaveAct> = Vec::new();
         if self.target == Target::X86_64 {
             for r in ["rbx", "r12", "r13", "r14", "r15"] {
-                if clobber_set.contains(r) {
+                if clobber_set.contains(r) || used_regs.contains(r) {
                     self.b.emit(format!("pushq %{}", r));
                     self.sp_off += 8;
-                    saved_clobbers.push(r.to_string());
+                    saves.push(SaveAct::Gp(r.to_string(), self.sp_off));
+                }
+            }
+            for n in 8..=11 {
+                let reg = format!("xmm{}", n);
+                if clobber_set.contains(&reg) {
+                    self.b.emit("subq $16, %rsp".into());
+                    self.sp_off += 16;
+                    self.b.emit(format!("movups %{}, (%rsp)", reg));
+                    saves.push(SaveAct::Xmm(reg, self.sp_off));
                 }
             }
         }
-        let mov_to_reg = |this: &Self, reg: &str, xmm: bool| -> String {
-            match this.target {
-                Target::X86_64 => {
-                    if xmm { format!("movq %rax, %{}", reg) } else { format!("movq %rax, %{}", reg) }
-                }
-                Target::Aarch64 => format!("mov {}, x0", reg),
-                Target::X86 => format!("mov {}, eax", reg),
-                Target::Arm => format!("mov {}, r0", reg),
-                Target::RiscV64 => format!("mv {}, a0", reg),
-            }
-        };
-        let mov_from_reg = |this: &Self, reg: &str, xmm: bool| -> String {
-            match this.target {
-                Target::X86_64 => {
-                    if xmm { format!("movq %{}, %rax", reg) } else { format!("movq %{}, %rax", reg) }
-                }
-                Target::Aarch64 => format!("mov x0, {}", reg),
-                Target::X86 => format!("mov eax, {}", reg),
-                Target::Arm => format!("mov r0, {}", reg),
-                Target::RiscV64 => format!("mv a0, {}", reg),
-            }
-        };
-        // Memory operands: compute addresses into scratch registers.
-        let mut load_mem = |this: &mut Self, op: &AsmOperand, o: &Opnd| {
-            if o.kind == Kind::Mem {
-                this.eval_lvalue(&op.expr);
-                let scr = o.reg.as_ref().unwrap();
-                let ins = match this.target {
-                    Target::X86_64 => format!("movq %rax, %{}", scr),
-                    Target::Aarch64 => format!("mov {}, x0", scr),
-                    Target::X86 => format!("mov {}, eax", scr),
-                    Target::Arm => format!("mov {}, r0", scr),
-                    Target::RiscV64 => format!("mv {}, a0", scr),
-                };
-                this.b.emit(ins);
-            }
-        };
-        for (op, o) in outputs.iter().zip(out_opnds.iter()) {
-            load_mem(self, op, o);
+
+        enum LoadAct {
+            Gp(String, usize),
+            Xmm(String, usize, Type),
+            Vec(String, usize),
+            Mem(String, usize),
         }
-        for (op, o) in inputs.iter().zip(in_opnds.iter()) {
-            load_mem(self, op, o);
-        }
-        // Register inputs (and read-write outputs): evaluate into regs.
-        let eval_reg_in = |this: &mut Self, op: &AsmOperand, o: &Opnd| {
-            if o.kind == Kind::Reg || o.kind == Kind::XmmReg {
-                let reg = o.reg.clone().unwrap();
-                let is_vec = matches!(this.parser.expr_type(&op.expr), Type::Vector(..));
-                this.eval(&op.expr);
-                if o.kind == Kind::XmmReg && is_vec && this.target == Target::X86_64 {
-                    // eval leaves the vector in xmm0; move to its reg.
-                    if reg != "xmm0" {
-                        this.b.emit(format!("movaps %xmm0, %{}", reg));
+        let mut loads: Vec<LoadAct> = Vec::new();
+        for (i, o) in out_opnds.iter().enumerate() {
+            if o.kind == AsmKind::Mem {
+                let mark = out_temps[i].expect("memory output address");
+                loads.push(LoadAct::Mem(o.reg.clone().unwrap(), mark));
+            } else if o.inout {
+                let mark = out_temps[i].expect("inout temp");
+                match o.kind {
+                    AsmKind::Reg => loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark)),
+                    AsmKind::XmmReg if matches!(o.ty, Type::Vector(..)) => {
+                        loads.push(LoadAct::Vec(o.reg.clone().unwrap(), mark));
                     }
-                } else {
-                    this.b.emit(mov_to_reg(this, &reg, o.kind == Kind::XmmReg));
+                    AsmKind::XmmReg => loads.push(LoadAct::Xmm(o.reg.clone().unwrap(), mark, o.ty.clone())),
+                    _ => {}
                 }
             }
-        };
-        for (op, o) in outputs.iter().zip(out_opnds.iter()) {
-            let (_early, inout, _) = parse_constr(&op.constraint);
-            if inout {
-                eval_reg_in(self, op, o);
-            }
         }
-        for (op, o) in inputs.iter().zip(in_opnds.iter()) {
-            eval_reg_in(self, op, o);
-        }
-        // Emit template with substitutions.
-        let all: Vec<&Opnd> = out_opnds.iter().chain(in_opnds.iter()).collect();
-        let find_named = |name: &str| -> Option<String> {
-            for (i, op) in outputs.iter().chain(inputs.iter()).enumerate() {
-                if op.name.as_deref() == Some(name) {
-                    return Some(all[i].text.clone());
+        for (j, o) in in_opnds.iter().enumerate() {
+            match o.kind {
+                AsmKind::Mem => {
+                    if o.matching.is_none() {
+                        let mark = in_temps[j].expect("memory input address");
+                        loads.push(LoadAct::Mem(o.reg.clone().unwrap(), mark));
+                    }
                 }
+                AsmKind::Reg => {
+                    let mark = in_temps[j].expect("register input temp");
+                    loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark));
+                }
+                AsmKind::XmmReg if matches!(o.ty, Type::Vector(..)) => {
+                    let mark = in_temps[j].expect("vector input temp");
+                    loads.push(LoadAct::Vec(o.reg.clone().unwrap(), mark));
+                }
+                AsmKind::XmmReg => {
+                    let mark = in_temps[j].expect("xmm input temp");
+                    loads.push(LoadAct::Xmm(o.reg.clone().unwrap(), mark, o.ty.clone()));
+                }
+                AsmKind::Imm => {}
             }
-            None
-        };
-        let mut rendered = String::new();
-        let bytes: Vec<char> = template.chars().collect();
-        let mut bi = 0usize;
-        while bi < bytes.len() {
-            let ch = bytes[bi];
-            if ch == '%' && bi + 1 < bytes.len() {
-                let nx = bytes[bi + 1];
-                if nx == '%' {
-                    rendered.push('%');
-                    bi += 2;
+        }
+        // Loading through the accumulator clobbers it, so fixed-rax
+        // operands (x86-64 "a") must be loaded last.
+        let mut late_loads: Vec<LoadAct> = Vec::new();
+        let mut early_loads: Vec<LoadAct> = Vec::new();
+        for act in loads {
+            if let LoadAct::Gp(ref dest, _) = act {
+                if self.target == Target::X86_64 && dest == "rax" {
+                    late_loads.push(act);
                     continue;
                 }
-                if nx == '[' {
-                    let mut name = String::new();
-                    let mut j = bi + 2;
-                    while j < bytes.len() && bytes[j] != ']' {
-                        name.push(bytes[j]);
-                        j += 1;
-                    }
-                    if j < bytes.len() {
-                        match find_named(&name) {
-                            Some(t) => rendered.push_str(&t),
-                            None => panic!("inline asm: unknown operand name [{}]", name),
-                        }
-                        bi = j + 1;
-                        continue;
+            }
+            early_loads.push(act);
+        }
+        for act in early_loads.into_iter().chain(late_loads.into_iter()) {
+            match act {
+                LoadAct::Gp(dest, mark) => {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    if let Some(ins) = asm_move_acc_to_reg(self.target, &dest) {
+                        self.b.emit(ins);
                     }
                 }
-                if nx.is_ascii_digit() {
-                    let idx = nx as usize - '0' as usize;
-                    if idx < all.len() {
-                        rendered.push_str(&all[idx].text);
-                        bi += 2;
-                        continue;
+                LoadAct::Xmm(dest, mark, ty) => {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    self.b.emit(format!("movq %rax, %{}", dest));
+                    if matches!(ty, Type::F32) {
+                        self.b.emit(format!("cvtsd2ss %{}, %{}", dest, dest));
+                    }
+                }
+                LoadAct::Vec(dest, mark) => {
+                    self.cx_temp_addr(mark);
+                    self.b.emit(format!("movups (%rax), %{}", dest));
+                }
+                LoadAct::Mem(scratch, mark) => {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    if let Some(ins) = asm_move_acc_to_reg(self.target, &scratch) {
+                        self.b.emit(ins);
                     }
                 }
             }
-            rendered.push(ch);
+        }
+
+        // Emit template with operand substitutions.
+        let all: Vec<&AsmOpnd> = out_opnds.iter().chain(in_opnds.iter()).collect();
+        let find_index = |name: &str| -> Option<usize> {
+            outputs.iter().chain(inputs.iter()).position(|op| op.name.as_deref() == Some(name))
+        };
+        let uid = ASM_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut rendered = String::new();
+        let chars: Vec<char> = template.chars().collect();
+        let mut bi = 0usize;
+        while bi < chars.len() {
+            let ch = chars[bi];
+            if ch != '%' || bi + 1 >= chars.len() {
+                rendered.push(ch);
+                bi += 1;
+                continue;
+            }
+            let nx = chars[bi + 1];
+            if nx == '%' {
+                rendered.push('%');
+                bi += 2;
+                continue;
+            }
+            if nx == '=' {
+                rendered.push_str(&uid.to_string());
+                bi += 2;
+                continue;
+            }
+            let mut pos = bi + 1;
+            let mut modc: Option<char> = None;
+            if chars[pos].is_ascii_alphabetic()
+                && pos + 1 < chars.len()
+                && (chars[pos + 1].is_ascii_digit() || chars[pos + 1] == '[')
+            {
+                modc = Some(chars[pos]);
+                pos += 1;
+            }
+            if pos < chars.len() && chars[pos] == '[' {
+                let mut name = String::new();
+                let mut j = pos + 1;
+                while j < chars.len() && chars[j] != ']' {
+                    name.push(chars[j]);
+                    j += 1;
+                }
+                if j < chars.len() {
+                    match find_index(&name) {
+                        Some(idx) => rendered.push_str(&asm_render_operand(self.target, all[idx], modc)),
+                        None => panic!("inline asm: unknown operand name [{}]", name),
+                    }
+                    bi = j + 1;
+                    continue;
+                }
+            } else if pos < chars.len() && chars[pos].is_ascii_digit() {
+                let mut j = pos;
+                let mut num = 0usize;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    num = num * 10 + (chars[j] as usize - '0' as usize);
+                    j += 1;
+                }
+                if num < all.len() {
+                    rendered.push_str(&asm_render_operand(self.target, all[num], modc));
+                    bi = j;
+                    continue;
+                }
+                panic!("inline asm: operand number {} out of range", num);
+            }
+            // Not a valid operand reference: keep the '%' literal.
+            rendered.push('%');
             bi += 1;
         }
+        // Align the stack as at a normal call; templates may call helpers.
+        self.align_stack_for_call();
         for line in rendered.lines() {
             for part in line.split(';') {
                 let part = part.trim();
                 if !part.is_empty() { self.b.emit(part.to_string()); }
             }
         }
-        // Store register outputs back.
-        for (op, o) in outputs.iter().zip(out_opnds.iter()) {
-            if o.kind != Kind::Reg && o.kind != Kind::XmmReg {
-                continue;
-            }
-            let reg = o.reg.clone().unwrap();
-            let ety = self.parser.expr_type(&op.expr);
-            if let Expr::Ident(sym) = op.expr.as_ref() {
-                self.b.emit(mov_from_reg(self, &reg, o.kind == Kind::XmmReg));
-                self.store_var(*sym, &ety);
+
+        // Save all register output values to stack temps before any store
+        // back (stores may clobber operand registers / rax / xmm0).
+        let mut out_save: Vec<Option<usize>> = vec![None; outputs.len()];
+        let mut out_save_vec: Vec<bool> = vec![false; outputs.len()];
+        for (i, o) in out_opnds.iter().enumerate() {
+            if o.kind != AsmKind::Reg { continue; }
+            let root = o.reg.as_ref().unwrap();
+            if self.target == Target::X86_64 {
+                self.b.emit(format!("pushq %{}", root));
+                self.sp_off += 8;
+                out_save[i] = Some(self.sp_off);
             } else {
-                self.eval_lvalue(&op.expr);
+                let ins = asm_move_reg_to_acc(self.target, root);
+                self.b.emit(ins);
                 self.push();
-                self.b.emit(mov_from_reg(self, &reg, o.kind == Kind::XmmReg));
-                self.pop_second();
-                self.b.store_ind(&ety);
+                out_save[i] = Some(self.sp_off);
             }
         }
-        if self.target == Target::X86_64 {
-            for r in saved_clobbers.iter().rev() {
-                self.b.emit(format!("popq %{}", r));
-                self.sp_off -= 8;
+        for (i, o) in out_opnds.iter().enumerate() {
+            if o.kind != AsmKind::XmmReg { continue; }
+            let reg = o.reg.as_ref().unwrap();
+            if matches!(o.ty, Type::Vector(..)) {
+                if self.target != Target::X86_64 {
+                    panic!("inline asm: vector register constraint is not supported on this target");
+                }
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit(format!("movups %{}, (%rsp)", reg));
+                out_save[i] = Some(self.sp_off);
+                out_save_vec[i] = true;
+            } else if self.target == Target::X86_64 {
+                self.b.emit(format!("movq %{}, %rax", reg));
+                self.b.emit("pushq %rax".into());
+                self.sp_off += 8;
+                out_save[i] = Some(self.sp_off);
+            } else {
+                let ins = asm_move_reg_to_acc(self.target, reg);
+                self.b.emit(ins);
+                self.push();
+                out_save[i] = Some(self.sp_off);
             }
         }
-        let _ = acc_reg;
+
+        // Restore saved callee-saved registers before storing outputs (a
+        // register-allocated variable written by an output must win over
+        // its saved pre-asm value).
+        for save in saves.iter().rev() {
+            match save {
+                SaveAct::Gp(reg, mark) => {
+                    self.cx_load_part(*mark, 0, &Type::I64);
+                    if self.target == Target::X86_64 && reg != "rax" {
+                        self.b.emit(format!("movq %rax, %{}", reg));
+                    }
+                }
+                SaveAct::Xmm(reg, mark) => {
+                    self.cx_temp_addr(*mark);
+                    self.b.emit(format!("movups (%rax), %{}", reg));
+                }
+            }
+        }
+
+        // Store register outputs back through their saved temps.
+        for (i, (op, o)) in outputs.iter().zip(out_opnds.iter()).enumerate() {
+            let ety = self.parser.expr_type(&op.expr);
+            if o.kind == AsmKind::Reg {
+                let mark = out_save[i].expect("register output temp");
+                self.cx_load_part(mark, 0, &Type::I64);
+                self.gen_asm_store_output(op, &ety);
+            } else if o.kind == AsmKind::XmmReg {
+                let mark = out_save[i].expect("xmm output temp");
+                if out_save_vec[i] {
+                    self.cx_temp_addr(mark);
+                    self.b.emit("movups (%rax), %xmm0".into());
+                    if let Expr::Ident(sym) = op.expr.as_ref() {
+                        self.store_var(*sym, &ety);
+                    } else {
+                        panic!("inline asm: vector output must be a simple variable");
+                    }
+                } else {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    if matches!(ety, Type::F32) {
+                        self.b.emit("movd %eax, %xmm0".into());
+                        self.b.emit("cvtss2sd %xmm0, %xmm0".into());
+                        self.b.emit("movq %xmm0, %rax".into());
+                    }
+                    self.gen_asm_store_output(op, &ety);
+                }
+            }
+        }
+
+        // Drop all temps, saved values and alignment padding pushed above
+        // the entry stack height.
+        let leaked = self.sp_off.saturating_sub(sp_before);
+        if leaked > 0 {
+            self.drop_slots(leaked / self.b.slot());
+        }
+        self.sp_off = sp_before;
     }
 
     fn gen_stmts(&mut self, stmts: &[Stmt]) {
@@ -6397,9 +6967,15 @@ fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
         Stmt::InlineAsmExt { outputs, inputs, .. } => {
             for op in outputs.iter() {
                 addr_taken_expr(&op.expr, out);
+                if op.constraint.contains('m') {
+                    mark_mem_idents(&op.expr, out);
+                }
             }
             for op in inputs.iter() {
                 addr_taken_expr(&op.expr, out);
+                if op.constraint.contains('m') {
+                    mark_mem_idents(&op.expr, out);
+                }
             }
         }
         Stmt::Vla { size, .. } => addr_taken_expr(size, out),
@@ -6458,6 +7034,37 @@ fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
                 addr_taken_stmt(s, out);
             }
         }
+        _ => {}
+    }
+}
+
+fn mark_mem_idents(e: &Expr, out: &mut HashSet<SymId>) {
+    match e {
+        Expr::Ident(sym) => { out.insert(*sym); }
+        Expr::Index(a, b) | Expr::BinOp(_, a, b) => {
+            mark_mem_idents(a, out);
+            mark_mem_idents(b, out);
+        }
+        Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => {
+            mark_mem_idents(a, out);
+        }
+        Expr::Comma(v) => {
+            for x in v { mark_mem_idents(x, out); }
+        }
+        Expr::Call { callee, args, .. } => {
+            mark_mem_idents(callee, out);
+            for a in args { mark_mem_idents(a, out); }
+        }
+        Expr::Cond(a, b, c) => {
+            mark_mem_idents(a, out);
+            mark_mem_idents(b, out);
+            mark_mem_idents(c, out);
+        }
+        Expr::Assign(_, a, b) => {
+            mark_mem_idents(a, out);
+            mark_mem_idents(b, out);
+        }
+        Expr::IncDec { e, .. } => mark_mem_idents(e, out),
         _ => {}
     }
 }

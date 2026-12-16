@@ -161,9 +161,12 @@ endianness, y `__linux__`/`__unix__`/`__ELF__` más el macro de arquitectura.
 - el enlazador integrado es solo para freestanding (estático, sin libc/crt ni
   enlazado dinámico); los programas hosted y los casos no soportados pasan al
   enlazador externo con un aviso
-- asm inline: el `asm` sin operandos se emite literalmente (los archivos que lo
-  contienen se ensamblan con el driver externo en lugar del ensamblador
-  integrado, con un aviso); el `asm` con operandos se rechaza con error
+- asm inline: `asm` sin operandos y GNU extended asm con
+  outputs/inputs/clobbers: constraints `r`/`l`/`q`/`x`/`y`/`m`/`i`/`n`/`g`,
+  registros fijos x86 `a`/`b`/`c`/`d`/`S`/`D`, constraints de matching
+  (`"0"`), operandos con nombre, modificadores (`%b %h %w %k %q %c %n %z`),
+  `%=`, operandos/salidas de memoria y preservación de callee-saved con
+  clobbers; `asm goto` se rechaza con error
 
 ## Benchmarks
 
