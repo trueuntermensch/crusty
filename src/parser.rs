@@ -549,7 +549,7 @@ impl Parser {
         let ty = self.expr_type(e);
         // Integer constant folding (type-guarded so sizeof semantics hold).
         if is_int_ty(&ty) {
-            if let Some(v) = self.const_eval(e) {
+            if let Some(v) = self.const_eval_ice(e) {
                 let repl = Expr::Int(v);
                 if self.expr_type(&repl) == ty {
                     return Some(repl);
@@ -666,7 +666,7 @@ impl Parser {
                 let a = self.fold_expr(*a);
                 let joined = Expr::UnaryOp(op, Box::new(a));
                 if matches!(op, UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot) {
-                    if let Some(v) = self.const_eval(&joined) {
+                    if let Some(v) = self.const_eval_ice(&joined) {
                         let repl = Expr::Int(v);
                         if self.expr_type(&repl) == self.expr_type(&joined) {
                             return repl;
@@ -694,8 +694,8 @@ impl Parser {
                 let c = self.fold_expr(*c);
                 let a = self.fold_expr(*a);
                 let b = self.fold_expr(*b);
-                if let Some(v) = self.const_eval(&c) {
-                    return if v != 0 { a } else { b };
+                if let Some(t) = self.const_truthy(&c) {
+                    return if t { a } else { b };
                 }
                 Expr::Cond(Box::new(c), Box::new(a), Box::new(b))
             }
@@ -1361,7 +1361,7 @@ impl Parser {
             if is_constexpr {
                 self.check_constexpr_init(&ty, &init)?;
                 self.constexpr_syms.insert(sym);
-                if let Some(v) = self.const_eval(&init) { self.syms[sym].const_value = Some(v); }
+                if let Some(v) = self.const_eval_ice(&init) { self.syms[sym].const_value = Some(v); }
             }
             self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: is_tls_decl });
             self.expect_punct(";")?;
@@ -1503,7 +1503,7 @@ impl Parser {
                 if is_constexpr {
                     self.check_constexpr_init(&ty, &init)?;
                     self.constexpr_syms.insert(sym);
-                    if let Some(v) = self.const_eval(&init) { self.syms[sym].const_value = Some(v); }
+                    if let Some(v) = self.const_eval_ice(&init) { self.syms[sym].const_value = Some(v); }
                 }
                 self.syms[sym].ty = ty;
                 self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: is_tls_decl });
@@ -1643,7 +1643,7 @@ impl Parser {
                     self.expect_punct("(")?;
                     let e = self.parse_assign()?;
                     self.expect_punct(")")?;
-                    let n = self.const_eval(&e).map(|v| v.max(1) as usize).unwrap_or(32);
+                    let n = self.const_eval_ice(&e).map(|v| v.max(1) as usize).unwrap_or(32);
                     if n > 128 {
                         return Err(format!("_BitInt({}) is not supported (maximum 128 bits)", n));
                     }
@@ -1835,7 +1835,7 @@ impl Parser {
                     } else {
                         self.pos = save;
                         let e = self.parse_assign()?;
-                        self.const_eval(&e).map(|v| v.max(0) as usize).unwrap_or(0)
+                        self.const_eval_ice(&e).map(|v| v.max(0) as usize).unwrap_or(0)
                     };
                     self.expect_punct(")")?;
                     if a.is_power_of_two() && a > 0 { self.pending_align = Some(a); }
@@ -1914,7 +1914,7 @@ impl Parser {
             } else {
                 self.pos = save;
                 let e = self.parse_assign()?;
-                self.const_eval(&e).map(|v| v.max(0) as usize).unwrap_or(0)
+                self.const_eval_ice(&e).map(|v| v.max(0) as usize).unwrap_or(0)
             };
             self.expect_punct(")")?;
             if a.is_power_of_two() && a > 0 {
@@ -1951,7 +1951,7 @@ impl Parser {
                     if self.is_punct(":") {
                         self.advance();
                         let w = self.parse_cond()?;
-                        bit_width = self.const_eval(&w).map(|v| v.max(0) as usize);
+                        bit_width = self.const_eval_ice(&w).map(|v| v.max(0) as usize);
                     }
                     if let Some(n) = fname {
                         fl.push(StructField { name: n, ty: fty, align: falign, bit_width, bit_offset: 0 });
@@ -2031,7 +2031,7 @@ impl Parser {
                     self.advance();
                     // constant expression, no comma operator
                     let e = self.parse_assign()?;
-                    if let Some(v) = self.const_eval(&e) { val = v; }
+                    if let Some(v) = self.const_eval_ice(&e) { val = v; }
                 }
                 let id2 = self.define(&id, repr.clone(), false);
                 self.syms[id2].const_value = Some(val);
@@ -2175,7 +2175,7 @@ impl Parser {
                 self.advance();
             } else if !self.is_punct("]") {
                 let e = self.parse_expr()?;
-                size = match self.const_eval(&e) {
+                size = match self.const_eval_ice(&e) {
                     Some(v) if v >= 0 => Some(v as usize),
                     _ => { self.pending_vla = Some(e); None }
                 };
@@ -2323,7 +2323,331 @@ impl Parser {
     }
 
     fn const_is_signed_ty(ty: &Type) -> bool {
-        matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) || matches!(ty, Type::BitInt(_, true))
+        matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128) || matches!(ty, Type::BitInt(_, true))
+    }
+
+    /// Integer types whose values do not fit the i64 of `const_eval`:
+    /// `__int128`/`unsigned __int128` and `_BitInt(N)` with N > 64.
+    fn is_wide_const_ty(ty: &Type) -> bool {
+        matches!(ty, Type::I128 | Type::U128)
+            || matches!(ty, Type::BitInt(bits, _) if *bits > 64)
+            || matches!(ty, Type::Atomic(e) if Self::is_wide_const_ty(e))
+    }
+
+    /// `canon_const` at 128-bit width (wide types keep all their bits).
+    fn canon_const128(v: i128, ty: &Type) -> i128 {
+        let (bits, signed): (u32, bool) = match ty {
+            Type::I8 => (8, true),
+            Type::U8 => (8, false),
+            Type::I16 => (16, true),
+            Type::U16 => (16, false),
+            Type::I32 => (32, true),
+            Type::U32 => (32, false),
+            Type::I64 => (64, true),
+            Type::U64 => (64, false),
+            Type::I128 => (128, true),
+            Type::U128 => (128, false),
+            Type::Bool => return (v != 0) as i128,
+            Type::BitInt(b, s) => (*b as u32, *s),
+            _ => return v,
+        };
+        if bits >= 128 {
+            return v;
+        }
+        if bits == 0 {
+            return 0;
+        }
+        let u = (v as u128) & ((1u128 << bits) - 1);
+        if signed && (u >> (bits - 1)) & 1 == 1 {
+            (u as i128) | (-1i128 << bits)
+        } else {
+            u as i128
+        }
+    }
+
+    /// Usual-conversion common type when at least one operand is wide:
+    /// the wider type wins, unsigned wins ties. (Only used on the wide
+    /// path; narrow operands follow `common_const_ty` in `const_eval`.)
+    fn wide_common_ty(a: &Type, b: &Type) -> Type {
+        let a = Self::promoted_const_ty(a);
+        let b = Self::promoted_const_ty(b);
+        let bits = |t: &Type| -> u32 {
+            match t {
+                Type::I128 | Type::U128 => 128,
+                Type::BitInt(n, _) => *n as u32,
+                Type::I64 | Type::U64 => 64,
+                _ => 32,
+            }
+        };
+        let (ba, bb) = (bits(&a), bits(&b));
+        if ba > bb {
+            a
+        } else if bb > ba {
+            b
+        } else if !Self::const_is_signed_ty(&a) {
+            a
+        } else if !Self::const_is_signed_ty(&b) {
+            b
+        } else {
+            a
+        }
+    }
+
+    pub fn const_truthy(&self, e: &Expr) -> Option<bool> {
+        if Self::is_wide_const_ty(&self.expr_type(e)) {
+            if let Some(v) = self.const_eval_i128(e) {
+                return Some(v != 0);
+            }
+        }
+        if let Some(v) = self.const_eval(e) {
+            return Some(v != 0);
+        }
+        self.const_eval_f64(e).map(|f| f != 0.0)
+    }
+
+    /// i128 constant evaluation for wide-integer (`__int128`, `_BitInt>64`)
+    /// expressions, whose values i64 `const_eval` can only hold truncated.
+    /// Narrow subtrees delegate to `const_eval`.
+    pub fn const_eval_i128(&self, e: &Expr) -> Option<i128> {
+        match e {
+            Expr::Int(v) | Expr::Char(v) => Some(*v as i128),
+            Expr::UInt(v) => Some(*v as i128),
+            Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value).map(|v| v as i128),
+            Expr::Cast(to, inner) => {
+                if matches!(to, Type::F32 | Type::F64 | Type::F80 | Type::Ptr(_) | Type::Struct { .. } | Type::Array(..) | Type::Func { .. }) {
+                    return None;
+                }
+                let v = match self.const_eval_i128(inner) {
+                    Some(v) => v,
+                    None => {
+                        let f = self.const_eval_f64(inner)?;
+                        if !f.is_finite() {
+                            return None;
+                        }
+                        f as i128
+                    }
+                };
+                Some(Self::canon_const128(v, to))
+            }
+            Expr::Sizeof { ty, e } => {
+                if let Some(t) = ty { Some(type_size(&self.resolve_ty(t)) as i128) }
+                else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i128) }
+                else if let Some(inner) = e { Some(type_size(&self.resolve_ty(&self.expr_type(inner))) as i128) }
+                else { None }
+            }
+            Expr::UnaryOp(op, a) => {
+                if !Self::is_wide_const_ty(&self.expr_type(a)) {
+                    return self.const_eval(e).map(|v| v as i128);
+                }
+                let v = self.const_eval_i128(a)?;
+                let pt = Self::promoted_const_ty(&self.expr_type(a));
+                match op {
+                    UnOp::Neg => Some(Self::canon_const128(v.wrapping_neg(), &pt)),
+                    UnOp::Plus => Some(Self::canon_const128(v, &pt)),
+                    UnOp::Not => Some((v == 0) as i128),
+                    UnOp::BitNot => Some(Self::canon_const128(!v, &pt)),
+                    UnOp::Deref | UnOp::Addr => None,
+                }
+            }
+            Expr::BinOp(op, a, b) => {
+                let la = self.expr_type(a);
+                let lb = self.expr_type(b);
+                if !Self::is_wide_const_ty(&la) && !Self::is_wide_const_ty(&lb) {
+                    return self.const_eval(e).map(|v| v as i128);
+                }
+                match op {
+                    BinOp::LogAnd => {
+                        return Some((self.const_truthy(a)? && self.const_truthy(b)?) as i128);
+                    }
+                    BinOp::LogOr => {
+                        return Some((self.const_truthy(a)? || self.const_truthy(b)?) as i128);
+                    }
+                    _ => {}
+                }
+                let x = self.const_eval_i128(a)?;
+                let y = self.const_eval_i128(b)?;
+                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    let lc = Self::promoted_const_ty(&la);
+                    let cx = Self::canon_const128(x, &lc);
+                    let cnt = y as u32;
+                    let r: i128 = if matches!(op, BinOp::Shl) {
+                        (cx as u128).wrapping_shl(cnt) as i128
+                    } else if Self::const_is_signed_ty(&lc) {
+                        cx.wrapping_shr(cnt)
+                    } else {
+                        ((cx as u128).wrapping_shr(cnt)) as i128
+                    };
+                    return Some(Self::canon_const128(r, &lc));
+                }
+                let c = Self::wide_common_ty(&la, &lb);
+                let cx = Self::canon_const128(x, &c);
+                let cy = Self::canon_const128(y, &c);
+                let unsigned = !Self::const_is_signed_ty(&c);
+                let res: i128 = match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let r = if unsigned {
+                            let (ux, uy) = (cx as u128, cy as u128);
+                            match op {
+                                BinOp::Eq => ux == uy,
+                                BinOp::Ne => ux != uy,
+                                BinOp::Lt => ux < uy,
+                                BinOp::Le => ux <= uy,
+                                BinOp::Gt => ux > uy,
+                                _ => ux >= uy,
+                            }
+                        } else {
+                            match op {
+                                BinOp::Eq => cx == cy,
+                                BinOp::Ne => cx != cy,
+                                BinOp::Lt => cx < cy,
+                                BinOp::Le => cx <= cy,
+                                BinOp::Gt => cx > cy,
+                                _ => cx >= cy,
+                            }
+                        };
+                        return Some(r as i128);
+                    }
+                    BinOp::Add => cx.wrapping_add(cy),
+                    BinOp::Sub => cx.wrapping_sub(cy),
+                    BinOp::Mul => cx.wrapping_mul(cy),
+                    BinOp::Div => {
+                        if unsigned {
+                            if (cy as u128) == 0 { return None; }
+                            ((cx as u128) / (cy as u128)) as i128
+                        } else {
+                            if cy == 0 { return None; }
+                            cx.wrapping_div(cy)
+                        }
+                    }
+                    BinOp::Mod => {
+                        if unsigned {
+                            if (cy as u128) == 0 { return None; }
+                            ((cx as u128) % (cy as u128)) as i128
+                        } else {
+                            if cy == 0 { return None; }
+                            cx.wrapping_rem(cy)
+                        }
+                    }
+                    BinOp::BitAnd => (cx as u128 & cy as u128) as i128,
+                    BinOp::BitOr => (cx as u128 | cy as u128) as i128,
+                    BinOp::BitXor => (cx as u128 ^ cy as u128) as i128,
+                    BinOp::LogAnd | BinOp::LogOr | BinOp::Shl | BinOp::Shr => unreachable!(),
+                };
+                Some(Self::canon_const128(res, &c))
+            }
+            Expr::Cond(c, a, b) => {
+                if self.const_truthy(c)? { self.const_eval_i128(a) } else { self.const_eval_i128(b) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Floating constant evaluation (double domain), for ICE contexts
+    /// reached through a cast to an integer type, e.g. `(int)3.7` or
+    /// `(int)(1.5 + 1.5)` as an array bound. Integer-typed operations
+    /// delegate to `const_eval` so integer division stays integer.
+    pub fn const_eval_f64(&self, e: &Expr) -> Option<f64> {
+        match e {
+            Expr::Float(f) => Some(*f),
+            Expr::Int(v) | Expr::Char(v) => Some(*v as f64),
+            Expr::UInt(v) => Some(*v as f64),
+            Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value).map(|v| v as f64),
+            Expr::Cast(to, inner) => match to {
+                Type::F32 => self.const_eval_f64(inner).map(|f| (f as f32) as f64),
+                Type::F64 | Type::F80 => self.const_eval_f64(inner),
+                t if is_int_ty(t) => {
+                    let f = self.const_eval_f64(inner)?;
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    if Self::is_wide_const_ty(t) {
+                        Some(Self::canon_const128(f as i128, t) as f64)
+                    } else {
+                        Some(Self::canon_const(f as i64, t) as f64)
+                    }
+                }
+                _ => None,
+            },
+            Expr::Sizeof { .. } => self.const_eval(e).map(|v| v as f64),
+            Expr::UnaryOp(op, a) => match op {
+                UnOp::Neg => Some(-self.const_eval_f64(a)?),
+                UnOp::Plus => self.const_eval_f64(a),
+                UnOp::Not => self.const_truthy(a).map(|b| if b { 0.0 } else { 1.0 }),
+                UnOp::BitNot | UnOp::Deref | UnOp::Addr => None,
+            },
+            Expr::BinOp(op, a, b) => {
+                match op {
+                    BinOp::LogAnd => {
+                        return Some(if self.const_truthy(a)? && self.const_truthy(b)? { 1.0 } else { 0.0 });
+                    }
+                    BinOp::LogOr => {
+                        return Some(if self.const_truthy(a)? || self.const_truthy(b)? { 1.0 } else { 0.0 });
+                    }
+                    _ => {}
+                }
+                // Integer semantics first (exact division/modulus);
+                // float evaluation only when no integer value exists and
+                // a float is involved somewhere in the operands (a cast
+                // to int of a float subexpression is int-typed outside).
+                if let Some(v) = self.const_eval(e) {
+                    return Some(v as f64);
+                }
+                let (la, lb) = (self.expr_type(a), self.expr_type(b));
+                fn has_float(e: &Expr) -> bool {
+                    match e {
+                        Expr::Float(_) => true,
+                        Expr::Cast(_, inner) => has_float(inner),
+                        Expr::UnaryOp(_, a) => has_float(a),
+                        Expr::BinOp(_, a, b) => has_float(a) || has_float(b),
+                        Expr::Cond(c, a, b) => has_float(c) || has_float(a) || has_float(b),
+                        _ => false,
+                    }
+                }
+                if !is_double_ty(&la) && !is_double_ty(&lb) && !has_float(a) && !has_float(b) {
+                    return None;
+                }
+                let x = self.const_eval_f64(a)?;
+                let y = self.const_eval_f64(b)?;
+                match op {
+                    BinOp::Add => Some(x + y),
+                    BinOp::Sub => Some(x - y),
+                    BinOp::Mul => Some(x * y),
+                    BinOp::Div => Some(x / y),
+                    BinOp::Eq => Some((x == y) as i64 as f64),
+                    BinOp::Ne => Some((x != y) as i64 as f64),
+                    BinOp::Lt => Some((x < y) as i64 as f64),
+                    BinOp::Le => Some((x <= y) as i64 as f64),
+                    BinOp::Gt => Some((x > y) as i64 as f64),
+                    BinOp::Ge => Some((x >= y) as i64 as f64),
+                    _ => None,
+                }
+            }
+            Expr::Cond(c, a, b) => {
+                if self.const_truthy(c)? { self.const_eval_f64(a) } else { self.const_eval_f64(b) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Integer-constant-expression evaluation for contexts that require
+    /// an ICE (array bounds, enumerators, `_Alignas`, bit-field widths,
+    /// `_Static_assert`, cases, designators): like `const_eval`, but a
+    /// floating constant expression of *integer type* (i.e. reached
+    /// through a cast, as C requires) converts by truncation. A bare
+    /// floating expression is not an ICE and yields None, so truthiness
+    /// contexts keep using plain `const_eval`.
+    pub fn const_eval_ice(&self, e: &Expr) -> Option<i64> {
+        if let Some(v) = self.const_eval(e) {
+            return Some(v);
+        }
+        if !is_int_ty(&self.expr_type(e)) {
+            return None;
+        }
+        let f = self.const_eval_f64(e)?;
+        if !f.is_finite() {
+            return None;
+        }
+        Some(f as i64)
     }
 
     pub fn const_eval(&self, e: &Expr) -> Option<i64> {
@@ -2332,6 +2656,9 @@ impl Parser {
             Expr::UInt(v) => Some(*v as i64),
             Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value),
             Expr::Cast(to, inner) => {
+                if Self::is_wide_const_ty(to) {
+                    return self.const_eval_i128(e).map(|v| v as i64);
+                }
                 let v = self.const_eval(inner)?;
                 match to {
                     Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32
@@ -2348,6 +2675,9 @@ impl Parser {
                 else { None }
             }
             Expr::UnaryOp(op, a) => {
+                if Self::is_wide_const_ty(&self.expr_type(a)) {
+                    return self.const_eval_i128(e).map(|v| v as i64);
+                }
                 let v = self.const_eval(a)?;
                 let pt = Self::promoted_const_ty(&self.expr_type(a));
                 match op {
@@ -2368,6 +2698,12 @@ impl Parser {
                         return Some(if self.const_eval(a)? != 0 || self.const_eval(b)? != 0 { 1 } else { 0 });
                     }
                     _ => {}
+                }
+                // Wide operands (__int128, _BitInt>64): values do not fit
+                // i64, so evaluate in i128 and keep the low 64 bits (exact
+                // for comparisons and for casts to narrower types).
+                if Self::is_wide_const_ty(&self.expr_type(a)) || Self::is_wide_const_ty(&self.expr_type(b)) {
+                    return self.const_eval_i128(e).map(|v| v as i64);
                 }
                 let x = self.const_eval(a)?;
                 let y = self.const_eval(b)?;
@@ -2493,7 +2829,7 @@ impl Parser {
                 Some(v)
             }
             Expr::Cond(c, a, b) => {
-                if self.const_eval(c)? != 0 { self.const_eval(a) } else { self.const_eval(b) }
+                if self.const_truthy(c)? { self.const_eval(a) } else { self.const_eval(b) }
             }
             _ => None,
         }
@@ -2632,7 +2968,7 @@ impl Parser {
         while !self.is_punct(")") && !self.at_end() { self.advance(); }
         self.expect_punct(")")?;
         self.expect_punct(";")?;
-        match self.const_eval(&cond) {
+        match self.const_eval_ice(&cond) {
             Some(v) if v != 0 => Ok(()),
             Some(_) => Err("_Static_assert failed".into()),
             None => Err("_Static_assert expression is not an integer constant".into()),
@@ -2808,7 +3144,7 @@ impl Parser {
                     self.advance();
                     let e = self.parse_cond()?;
                     self.expect_punct("]")?;
-                    let idx = self.const_eval(&e)
+                    let idx = self.const_eval_ice(&e)
                         .ok_or_else(|| "array designator must be constant".to_string())?;
                     designator.push(DesignatorStep::Index(idx.max(0) as usize));
                 } else {
@@ -2914,7 +3250,7 @@ impl Parser {
                     return Err("'constexpr' requires an initialized declaration".into());
                 };
                 self.check_constexpr_init(&ty, init_ref)?;
-                self.const_eval(init_ref)
+                self.const_eval_ice(init_ref)
             } else {
                 None
             };
@@ -3673,7 +4009,7 @@ impl Parser {
                     } else if self.is_punct("[") {
                         self.advance();
                         let idx = self.parse_assign()?;
-                        let n = self.const_eval(&idx).unwrap_or(0) as usize;
+                        let n = self.const_eval_ice(&idx).unwrap_or(0) as usize;
                         let elem = match &ty {
                             Type::Array(e, _) | Type::Ptr(e) => e.as_ref().clone(),
                             _ => ty.clone(),

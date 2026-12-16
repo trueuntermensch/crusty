@@ -78,6 +78,9 @@ for src in tests/neg_*.c; do
     name=$(basename "$src" .c)
     if "$CRUSTY" "$src" -o "$OUT/$name" >"$OUT/$name.log" 2>&1; then
         negfail=$((negfail+1)); printf '  %s %s (accepted, should fail)\n' "$(red FAIL)" "$name"
+    elif grep -q "panicked" "$OUT/$name.log"; then
+        # Unsupported constructs must be clean errors, never panics.
+        negfail=$((negfail+1)); printf '  %s %s (panicked, should be a clean error)\n' "$(red FAIL)" "$name"
     else
         negok=$((negok+1)); printf '  %s %s: %s\n' "$(green PASS)" "$name" "$(head -1 "$OUT/$name.log")"
     fi

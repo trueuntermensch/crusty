@@ -419,9 +419,16 @@ fn run_driver() {
             Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
         };
         parser.opt_level = opt_level;
-        if let Err(e) = parser.parse_program() {
-            eprintln!("crusty: parse error: {}", e);
-            exit(1);
+        match codegen::catch_panics(|| parser.parse_program()) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("crusty: parse error: {}", e);
+                exit(1);
+            }
+            Err(msg) => {
+                eprintln!("crusty: parse error: {}: {}", input, msg);
+                exit(1);
+            }
         }
         if parse_only {
             eprintln!("crusty: parse ok ({} functions, {} globals)", parser.funcs.len(), parser.globals.len());
@@ -429,6 +436,10 @@ fn run_driver() {
         }
 
         let cg = codegen::CodeGen::gen_program_opt(&parser, target, shared || pic, opt_level);
+        if let Some(e) = &cg.error {
+            eprintln!("crusty: error: {}: {}", input, e);
+            exit(1);
+        }
         let asm_text = cg.finish();
 
         let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
@@ -479,14 +490,17 @@ fn run_driver() {
             && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
         let mut assembled = false;
         if use_internal {
-            match crusty::asm::assemble(target, &asm_text) {
-                Ok(bytes) => {
+            match codegen::catch_panics(|| crusty::asm::assemble(target, &asm_text)) {
+                Ok(Ok(bytes)) => {
                     if fs::write(&obj_path, &bytes).is_ok() {
                         assembled = true;
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     eprintln!("crusty: internal assembler: {}, using external assembler", e);
+                }
+                Err(msg) => {
+                    eprintln!("crusty: internal assembler: {}, using external assembler", msg);
                 }
             }
         }

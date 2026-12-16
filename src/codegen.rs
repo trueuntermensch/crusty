@@ -34,6 +34,46 @@ pub struct CodeGen<'a> {
     /// Loop-invariant FP constants held in callee-saved xmm regs (x86-64).
     fp_const_regs: std::collections::HashMap<u64, u32>,
     fp_const_map: std::collections::HashMap<u64, String>,
+    /// Set when generation aborted via a panic converted to an error by
+    /// `gen_program_opt` (unsupported construct); drivers must report it
+    /// instead of emitting `finish()` output.
+    pub error: Option<String>,
+}
+
+thread_local! {
+    static SUPPRESS_PANIC_MSG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+
+/// Run `f`, converting a panic into `Err(message)`. The default panic
+/// message is suppressed while `f` runs (the returned error replaces it),
+/// so unsupported constructs surface as a clean compiler error instead of
+/// a crash. Used around codegen (and by the driver around parsing and
+/// the internal assembler).
+pub fn catch_panics<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !SUPPRESS_PANIC_MSG.with(|c| c.get()) {
+                prev(info);
+            }
+        }));
+    });
+    let was = SUPPRESS_PANIC_MSG.with(|c| c.replace(true));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    SUPPRESS_PANIC_MSG.with(|c| c.set(was));
+    match r {
+        Ok(v) => Ok(v),
+        Err(p) => Err(
+            if let Some(s) = p.downcast_ref::<String>() {
+                s.clone()
+            } else if let Some(s) = p.downcast_ref::<&'static str>() {
+                (*s).to_string()
+            } else {
+                "internal compiler error".to_string()
+            },
+        ),
+    }
 }
 
 fn fp_arith_ins(op: BinOp) -> Option<&'static str> {
@@ -84,6 +124,7 @@ impl<'a> CodeGen<'a> {
             fp_consts: Vec::new(),
             fp_const_regs: std::collections::HashMap::new(),
             fp_const_map: std::collections::HashMap::new(),
+            error: None,
         }
     }
 
@@ -121,6 +162,21 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_program_opt(parser: &Parser, target: Target, pic: bool, opt_level: u8) -> CodeGen<'_> {
+        // Unsupported constructs are reported via `error`, not a panic:
+        // generation code predates error propagation (`-> ()`), so a
+        // panic here is caught and converted.
+        match catch_panics(|| Self::gen_program_opt_inner(parser, target, pic, opt_level)) {
+            Ok(cg) => cg,
+            Err(msg) => {
+                let mut cg = CodeGen::with_pic(parser, target, pic);
+                cg.opt_level = opt_level;
+                cg.error = Some(msg);
+                cg
+            }
+        }
+    }
+
+    fn gen_program_opt_inner(parser: &Parser, target: Target, pic: bool, opt_level: u8) -> CodeGen<'_> {
         let mut cg = CodeGen::with_pic(parser, target, pic);
         cg.opt_level = opt_level;
         for line in &parser.top_asm {
@@ -1894,7 +1950,7 @@ impl<'a> CodeGen<'a> {
             Stmt::If { cond, then, els } => {
                 // Constant conditions (e.g. `if (HAVE_THREADS && ...)`) are
                 // folded so the dead branch emits no symbol references.
-                if let Some(v) = self.parser.const_eval(cond) {
+                if let Some(v) = self.parser.const_truthy(cond).map(|t| t as i64) {
                     // Never drop a branch containing labelled statements:
                     // `if (0) { fail: ... }` is a common "goto target" idiom.
                     if stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)) {
