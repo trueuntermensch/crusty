@@ -75,7 +75,7 @@ pub enum Expr {
     UInt(u64),
     Float(f64),
     Char(i64),
-    Str(String),
+    Str(Vec<u8>),
     Ident(SymId),
     Call { callee: Box<Expr>, args: Vec<Expr>, ret_buf: Option<SymId> },
     BinOp(BinOp, Box<Expr>, Box<Expr>),

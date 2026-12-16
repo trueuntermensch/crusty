@@ -13,7 +13,7 @@ pub struct CodeGen<'a> {
     pub cont_stack: Vec<(String, usize)>,
     pub sw_depth: usize,
     pub data_lines: Vec<String>,
-    pub rodata: Vec<(String, String)>,
+    pub rodata: Vec<(String, Vec<u8>)>,
     pub str_n: usize,
     sp_off: usize,
     cur_ret: Type,
@@ -600,7 +600,7 @@ impl<'a> CodeGen<'a> {
             out.push('\n');
         }
         for (label, s) in &self.rodata {
-            out.push_str(&format!("{}:\n.string {}\n", label, quote_c(s)));
+            out.push_str(&format!("{}:\n.string {}\n", label, quote_c_bytes(s)));
         }
         out.push_str(".section .data\n");
         for line in &self.data_lines {
@@ -732,9 +732,8 @@ impl<'a> CodeGen<'a> {
             return;
         }
         // `char s[] = "..."` / `char s[N] = "..."`: emit the bytes directly.
-        if let (Type::Array(elem, Some(n)), Expr::Str(s)) = (ty, init) {
+        if let (Type::Array(elem, Some(n)), Expr::Str(bytes)) = (ty, init) {
             if matches!(**elem, Type::I8 | Type::U8 | Type::Bool) {
-                let bytes = s.as_bytes();
                 let mut vals: Vec<String> = Vec::new();
                 for i in 0..*n {
                     let b = if i < bytes.len() { bytes[i] } else { 0 };
@@ -1221,8 +1220,7 @@ impl<'a> CodeGen<'a> {
             if matches!(**elem, Type::I8 | Type::U8 | Type::Bool) {
                 if let Some(ent) = entries.get(*idx) {
                     if ent.designator.is_empty() {
-                        if let Expr::Str(st) = &ent.value {
-                            let bytes = st.as_bytes();
+                        if let Expr::Str(bytes) = &ent.value {
                             for i in 0..*n {
                                 let b = if i < bytes.len() { bytes[i] } else { 0 };
                                 out.push((base_off + i, (**elem).clone(), Expr::Char(b as i64), None));
@@ -1418,9 +1416,9 @@ impl<'a> CodeGen<'a> {
         self.zero_local(slot, size);
         let entries: Vec<InitEntry> = match init {
             Expr::InitList(v) => v.clone(),
-            Expr::Str(s) => {
+            Expr::Str(bytes) => {
                 // `char s[N] = "..."` initializes byte by byte.
-                s.as_bytes()
+                bytes
                     .iter()
                     .enumerate()
                     .map(|(i, b)| InitEntry {
@@ -1459,10 +1457,10 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    fn gen_str(&mut self, s: &str) -> String {
+    fn gen_str(&mut self, s: &[u8]) -> String {
         self.str_n += 1;
         let label = format!(".Lstr{}", self.str_n);
-        self.rodata.push((label.clone(), s.to_string()));
+        self.rodata.push((label.clone(), s.to_vec()));
         label
     }
 
@@ -7160,22 +7158,17 @@ fn assign_binop(op: AssignOp) -> Option<BinOp> {
     })
 }
 
-fn quote_c(s: &str) -> String {
+fn quote_c_bytes(bytes: &[u8]) -> String {
     let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if (' '..='~').contains(&c) => out.push(c),
-            c => {
-                let mut buf = [0u8; 4];
-                for b in c.encode_utf8(&mut buf).as_bytes() {
-                    out.push_str(&format!("\\{:03o}", b));
-                }
-            }
+    for &b in bytes {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'\r' => out.push_str("\\r"),
+            0x20..=0x7e => out.push(b as char),
+            _ => out.push_str(&format!("\\{:03o}", b)),
         }
     }
     out.push('"');

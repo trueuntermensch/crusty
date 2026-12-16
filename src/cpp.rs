@@ -236,6 +236,12 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
             let mut prev = 0u8;
             while i < n {
                 let ch = b[i];
+                // C23 digit separator `'`: keep inside pp-number if followed by alnum.
+                if ch == b'\'' && i + 1 < n && b[i + 1].is_ascii_alphanumeric() {
+                    prev = b[i + 1];
+                    i += 2;
+                    continue;
+                }
                 // `+`/`-` belong to a pp-number only after an exponent marker.
                 if is_num(ch) || ((ch == b'+' || ch == b'-') && matches!(prev, b'e' | b'E' | b'p' | b'P')) {
                     prev = ch;
@@ -313,7 +319,7 @@ fn clean(toks: Vec<Tok>) -> Vec<Tok> {
 }
 
 // ---------- hide-set expansion ----------
-fn expand(pp: &Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
+fn expand(pp: &mut Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
     let mut out: Vec<Tok> = vec![];
     let mut i = 0;
     let n = toks.len();
@@ -322,7 +328,14 @@ fn expand(pp: &Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
         if let Tok::Ident(name) = &t {
             // not hidden and is a macro?
             if !hidden.iter().any(|h| h == name) && !is_active_hidden(pp, &out, name) {
-                if let Some(m) = pp.macros.get(name) {
+                if name == "__COUNTER__" && !pp.macros.contains_key("__COUNTER__") {
+                    let c = pp.counter;
+                    pp.counter += 1;
+                    out.push(Tok::Num(c.to_string()));
+                    i += 1;
+                    continue;
+                }
+                if let Some(m) = pp.macros.get(name).cloned() {
                     if m.func {
                         // find '(' allowing nothing between
                         let j = i + 1;
@@ -333,7 +346,7 @@ fn expand(pp: &Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
                                 h2.push(name.clone());
                                 // prescan args (before substitution); hide-set NOT including this macro
                                 let pargs: Vec<Vec<Tok>> = args.iter().map(|a| expand(pp, a, hidden)).collect();
-                                let repl = substitute(pp, m, &args, &pargs, &h2);
+                                let repl = substitute(pp, &m, &args, &pargs, &h2);
                                 let mut repl = expand(pp, &repl, &h2);
                                 let mut next_i = end;
                                 // The expansion may end with a function-like
@@ -344,22 +357,20 @@ fn expand(pp: &Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
                                 loop {
                                     let mut merged = false;
                                     if let Some(Tok::Ident(last)) = repl.last() {
-                                        if pp.macros.get(last).map(|m| m.func).unwrap_or(false)
-                                            && next_i < n
-                                            && toks[next_i] == Tok::Punct("(".into())
-                                        {
-                                            if let Some((args2, end2)) = collect_args(toks, next_i) {
-                                                let m2 = pp.macros.get(last).unwrap().clone();
-                                                let mut h3 = h2.clone();
-                                                h3.push(last.clone());
-                                                let pargs2: Vec<Vec<Tok>> =
-                                                    args2.iter().map(|a| expand(pp, a, &h2)).collect();
-                                                let sub = substitute(pp, &m2, &args2, &pargs2, &h3);
-                                                let mut combined = repl[..repl.len() - 1].to_vec();
-                                                combined.extend(expand(pp, &sub, &h3));
-                                                repl = combined;
-                                                next_i = end2;
-                                                merged = true;
+                                        if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
+                                            if next_i < n && toks[next_i] == Tok::Punct("(".into()) {
+                                                if let Some((args2, end2)) = collect_args(toks, next_i) {
+                                                    let mut h3 = h2.clone();
+                                                    h3.push(last.clone());
+                                                    let pargs2: Vec<Vec<Tok>> =
+                                                        args2.iter().map(|a| expand(pp, a, &h2)).collect();
+                                                    let sub = substitute(pp, &m2, &args2, &pargs2, &h3);
+                                                    let mut combined = repl[..repl.len() - 1].to_vec();
+                                                    combined.extend(expand(pp, &sub, &h3));
+                                                    repl = combined;
+                                                    next_i = end2;
+                                                    merged = true;
+                                                }
                                             }
                                         }
                                     }
@@ -377,7 +388,7 @@ fn expand(pp: &Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
                     } else {
                         let mut h2 = hidden.to_vec();
                         h2.push(name.clone());
-                        let mut repl = substitute(pp, m, &[], &[], &h2);
+                        let mut repl = substitute(pp, &m, &[], &[], &h2);
                         let mut next_i = i + 1;
                         loop {
                             let r = expand(pp, &repl, &h2);
@@ -387,22 +398,20 @@ fn expand(pp: &Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
                             // Rescan the two parts together.
                             let mut merged = false;
                             if let Some(Tok::Ident(last)) = r.last() {
-                                if pp.macros.get(last).map(|m| m.func).unwrap_or(false)
-                                    && next_i < n
-                                    && toks[next_i] == Tok::Punct("(".into())
-                                {
-                                    if let Some((args, end)) = collect_args(toks, next_i) {
-                                        let m2 = pp.macros.get(last).unwrap().clone();
-                                        let mut h3 = h2.clone();
-                                        h3.push(last.clone());
-                                        let pargs: Vec<Vec<Tok>> =
-                                            args.iter().map(|a| expand(pp, a, &h2)).collect();
-                                        let sub = substitute(pp, &m2, &args, &pargs, &h3);
-                                        let mut combined = r[..r.len() - 1].to_vec();
-                                        combined.extend(expand(pp, &sub, &h3));
-                                        repl = combined;
-                                        next_i = end;
-                                        merged = true;
+                                if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
+                                    if next_i < n && toks[next_i] == Tok::Punct("(".into()) {
+                                        if let Some((args, end)) = collect_args(toks, next_i) {
+                                            let mut h3 = h2.clone();
+                                            h3.push(last.clone());
+                                            let pargs: Vec<Vec<Tok>> =
+                                                args.iter().map(|a| expand(pp, a, &h2)).collect();
+                                            let sub = substitute(pp, &m2, &args, &pargs, &h3);
+                                            let mut combined = r[..r.len() - 1].to_vec();
+                                            combined.extend(expand(pp, &sub, &h3));
+                                            repl = combined;
+                                            next_i = end;
+                                            merged = true;
+                                        }
                                     }
                                 }
                             }
@@ -452,7 +461,7 @@ fn collect_args(toks: &[Tok], open: usize) -> Option<(Vec<Vec<Tok>>, usize)> {
 }
 
 // substitute params, `#`, `##`, __VA_ARGS__/__VA_OPT__
-fn substitute(pp: &Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<Tok>], hidden: &[String]) -> Vec<Tok> {
+fn substitute(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<Tok>], hidden: &[String]) -> Vec<Tok> {
     let mut map: HashMap<String, Vec<Tok>> = HashMap::new();
     let mut rawmap: HashMap<String, Vec<Tok>> = HashMap::new();
     for (k, name) in m.params.iter().enumerate() {
@@ -486,7 +495,11 @@ fn substitute(pp: &Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<Tok>], hi
             Tok::Ident(name) if map.contains_key(name) => {
                 out.extend(map.get(name).cloned().unwrap_or_default());
             }
-            Tok::Ident(name) if name == "__COUNTER__" => { out.push(Tok::Num(pp.counter.to_string())); }
+            Tok::Ident(name) if name == "__COUNTER__" => {
+                let c = pp.counter;
+                pp.counter += 1;
+                out.push(Tok::Num(c.to_string()));
+            }
             other => out.push(other.clone()),
         }
         i += 1;
@@ -509,7 +522,11 @@ fn toks_to_string(toks: &[Tok]) -> String {
     let mut first = true;
     for t in toks {
         match t {
-            Tok::NL | Tok::EOF => {}
+            Tok::EOF => {}
+            Tok::NL => {
+                if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
+                first = true;
+            }
             _ => {
                 let txt = t.text();
                 if !txt.is_empty() {
@@ -614,59 +631,137 @@ fn process_va_opt(pp: &Cpp, body: &[Tok], va_empty: bool) -> Vec<Tok> {
 }
 
 // ---------- conditionals: evaluate integer constant expr ----------
-fn eval_if(pp: &Cpp, toks: &[Tok], this_file: Option<&Path>) -> bool {
-    // expand `defined X` / `defined(X)`, `__has_*`, then macros, then evaluate
-    let s = toks_to_string(toks);
-    let s = expand_defined(pp, &s);
-    let s = expand_has(pp, &s, this_file);
-    // expand macros in remaining text
-    let ts = clean(tokenize(&s));
-    let expanded = expand(pp, &ts, &[]);
-    let expr = toks_to_string(&expanded);
-    eval_const(&expr).map(|v| v != 0).unwrap_or(false)
+#[derive(Clone, Copy, Debug)]
+struct PpVal {
+    v: u64,
+    u: bool,
 }
 
-fn expand_defined(pp: &Cpp, s: &str) -> String {
-    let mut out = s.to_string();
-    // `defined(X)`
-    let mut guard = 0;
-    loop {
-        guard += 1; if guard > 100 { break; }
-        if let Some(start) = out.find("defined") {
-            let rest = out[start + 7..].trim_start();
-            let (name, after_len) = if rest.starts_with('(') {
-                let close = rest.find(')').unwrap_or(rest.len());
-                let inner = rest[1..close].trim();
-                (inner.to_string(), close + 1)
-            } else {
-                let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
-                (rest[..end].to_string(), end)
-            };
-            let val = if pp.macros.contains_key(name.trim()) { "1" } else { "0" };
-            let before = &out[..start];
-            // compute after index in `out`
-            let prefix_len = out.len() - rest.len() + after_len;
-            let after = &out[prefix_len.min(out.len())..];
-            out = format!("{}{}{}", before, val, after);
-        } else { break; }
+fn eval_if(pp: &mut Cpp, toks: &[Tok], this_file: Option<&Path>) -> bool {
+    eval_pp_expr(pp, toks, this_file)
+        .map(|val| val.v != 0)
+        .unwrap_or(false)
+}
+
+fn eval_pp_expr(pp: &mut Cpp, toks: &[Tok], this_file: Option<&Path>) -> Result<PpVal, String> {
+    let cleaned = clean(toks.to_vec());
+    let t1 = expand_defined_toks(pp, &cleaned);
+    let t2 = expand_has_toks(pp, &t1, this_file);
+    let t3 = expand(pp, &t2, &[]);
+    let t4 = expand_defined_toks(pp, &t3);
+    let t5 = expand_has_toks(pp, &t4, this_file);
+    eval_pp_tokens(&t5, pp.std_mode.allows(5))
+}
+
+fn expand_defined_toks(pp: &Cpp, toks: &[Tok]) -> Vec<Tok> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].is_ident("defined") {
+            let is_lp = matches!(toks.get(i + 1), Some(Tok::Punct(p)) if p == "(")
+                || matches!(toks.get(i + 1), Some(Tok::FuncParen));
+            if is_lp {
+                if let Some(Tok::Ident(name)) = toks.get(i + 2) {
+                    if matches!(toks.get(i + 3), Some(Tok::Punct(p)) if p == ")") {
+                        out.push(Tok::Num(if pp.macros.contains_key(name) { "1" } else { "0" }.into()));
+                        i += 4;
+                        continue;
+                    }
+                }
+            } else if let Some(Tok::Ident(name)) = toks.get(i + 1) {
+                out.push(Tok::Num(if pp.macros.contains_key(name) { "1" } else { "0" }.into()));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
     }
     out
 }
 
-fn expand_has(pp: &Cpp, s: &str, this_file: Option<&Path>) -> String {
-    let mut out = s.to_string();
-    out = replace_call(&out, "__has_c_attribute", |inner| attr_value(inner).to_string());
-    out = replace_call(&out, "__has_attribute", |inner| attr_value(inner).to_string());
-    out = replace_call(&out, "__has_builtin", |inner| if is_known_builtin(inner.trim()) { "1".to_string() } else { "0".to_string() });
-    out = replace_call(&out, "__has_extension", |_| if pp.std_mode.is_gnu() { "1".to_string() } else { "0".to_string() });
-    out = replace_call(&out, "__has_include", |inner| {
-        if file_probe(pp, inner, this_file) { "1".to_string() } else { "0".to_string() }
-    });
-    out = replace_call(&out, "__has_embed", |inner| {
-        if file_probe(pp, inner, this_file) { "1".to_string() } else { "0".to_string() }
-    });
-    out = replace_call(&out, "__has_feature", |_| "0".to_string());
-    out = replace_call(&out, "__has_warning", |_| "1".to_string());
+fn collect_paren_toks(toks: &[Tok], open: usize) -> Option<(Vec<Tok>, usize)> {
+    let is_lp = matches!(toks.get(open), Some(Tok::Punct(p)) if p == "(")
+        || matches!(toks.get(open), Some(Tok::FuncParen));
+    if !is_lp {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut inner = Vec::new();
+    let mut i = open;
+    while i < toks.len() {
+        match &toks[i] {
+            Tok::EOF => return None,
+            Tok::Punct(p) if p == "(" => {
+                depth += 1;
+                if depth > 1 { inner.push(toks[i].clone()); }
+            }
+            Tok::FuncParen => {
+                depth += 1;
+                if depth > 1 { inner.push(Tok::Punct("(".into())); }
+            }
+            Tok::Punct(p) if p == ")" => {
+                depth -= 1;
+                if depth == 0 { return Some((inner, i + 1)); }
+                inner.push(toks[i].clone());
+            }
+            other => inner.push(other.clone()),
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_has_toks(pp: &mut Cpp, toks: &[Tok], this_file: Option<&Path>) -> Vec<Tok> {
+    let mut out = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if let Tok::Ident(op) = &toks[i] {
+            let is_has = matches!(
+                op.as_str(),
+                "__has_c_attribute"
+                    | "__has_attribute"
+                    | "__has_builtin"
+                    | "__has_extension"
+                    | "__has_include"
+                    | "__has_embed"
+                    | "__has_feature"
+                    | "__has_warning"
+            );
+            if is_has {
+                if let Some((inner, next_i)) = collect_paren_toks(toks, i + 1) {
+                    let val: String = match op.as_str() {
+                        "__has_c_attribute" | "__has_attribute" => {
+                            let s = toks_to_string(&inner);
+                            attr_value(&s).to_string()
+                        }
+                        "__has_builtin" => {
+                            let s = toks_to_string(&inner);
+                            if is_known_builtin(s.trim()) { "1".into() } else { "0".into() }
+                        }
+                        "__has_extension" => {
+                            if pp.std_mode.is_gnu() { "1".into() } else { "0".into() }
+                        }
+                        "__has_include" | "__has_embed" => {
+                            let is_lit = matches!(inner.first(), Some(Tok::Str(_)))
+                                || matches!(inner.first(), Some(Tok::Punct(p)) if p == "<");
+                            let probed = if is_lit { inner } else { expand(pp, &clean(inner), &[]) };
+                            let s = toks_to_string(&probed);
+                            if file_probe(pp, &s, this_file) { "1".into() } else { "0".into() }
+                        }
+                        "__has_feature" => "0".into(),
+                        "__has_warning" => "1".into(),
+                        _ => "0".into(),
+                    };
+                    out.push(Tok::Num(val));
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
     out
 }
 
@@ -686,7 +781,7 @@ fn file_probe(pp: &Cpp, inner: &str, this_file: Option<&Path>) -> bool {
 pub(crate) fn attr_value(inner: &str) -> i64 {
     let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
     let last = compact.rsplit("::").next().unwrap_or(&compact);
-    let name = last.split('(').next().unwrap_or(last).trim_matches('"');
+    let name = last.split('(').next().unwrap_or(last).trim_matches('"').trim_matches('_');
     const STD23: &[&str] = &[
         "noreturn", "deprecated", "fallthrough", "maybe_unused",
         "unsequenced", "reproducible",
@@ -703,7 +798,7 @@ pub(crate) fn attr_value(inner: &str) -> i64 {
 pub(crate) fn attr_known(inner: &str) -> bool {
     let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
     let last = compact.rsplit("::").next().unwrap_or(&compact);
-    let name = last.split('(').next().unwrap_or(last).trim_matches('"');
+    let name = last.split('(').next().unwrap_or(last).trim_matches('"').trim_matches('_');
     const KNOWN: &[&str] = &[
         // Standard C23 attributes.
         "noreturn", "fallthrough", "unused", "deprecated", "maybe_unused",
@@ -730,6 +825,12 @@ pub(crate) fn is_known_builtin(name: &str) -> bool {
         "__builtin_va_start", "__builtin_c23_va_start", "__builtin_va_arg",
         "__builtin_va_end", "__builtin_va_copy", "__builtin_va_list",
         "__builtin_choose_expr", "__builtin_tgmath",
+        "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64",
+        "__builtin_clz", "__builtin_clzl", "__builtin_clzll",
+        "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
+        "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll",
+        "__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow",
+        "__builtin_uadd_overflow", "__builtin_usub_overflow", "__builtin_umul_overflow",
         "__atomic_load", "__atomic_load_n", "__atomic_store", "__atomic_store_n",
         "__atomic_exchange", "__atomic_exchange_n", "__atomic_fetch_add",
         "__atomic_fetch_add_n", "__atomic_fetch_sub", "__atomic_fetch_sub_n",
@@ -742,119 +843,322 @@ pub(crate) fn is_known_builtin(name: &str) -> bool {
     KNOWN.contains(&name)
 }
 
-fn replace_call(s: &str, name: &str, f: impl Fn(&str) -> String) -> String {
-    let mut out = s.to_string();
-    let mut guard = 0;
-    loop {
-        guard += 1; if guard > 100 { break; }
-        let Some(start) = out.find(name) else { break };
-        let rest = &out[start + name.len()..];
-        let rest_trim = rest.trim_start();
-        if !rest_trim.starts_with('(') { break; }
-        let lead = rest.len() - rest_trim.len();
-        let close = match rest_trim.find(')') { Some(c) => c, None => break };
-        let inner = &rest_trim[1..close];
-        let prefix_len = start + name.len() + lead;
-        let after = &out[(prefix_len + close + 1).min(out.len())..];
-        out = format!("{}{}{}", &out[..start], f(inner), after);
-    }
-    out
-}
-
-fn eval_const(expr: &str) -> Option<i64> {
-    let ts = clean(tokenize(expr));
-    let mut ts: Vec<Tok> = ts.into_iter().filter(|t| !matches!(t, Tok::EOF)).collect();
-    // char literals -> numeric, `L'x'` etc. minimal
-    for t in ts.iter_mut() {
-        if let Tok::Chr(raw) = t {
-            let v = char_value(raw);
-            *t = Tok::Num(v.to_string());
+fn eval_pp_tokens(raw_ts: &[Tok], allow_c23_bool: bool) -> Result<PpVal, String> {
+    let mut ts: Vec<Tok> = Vec::with_capacity(raw_ts.len());
+    for t in raw_ts {
+        match t {
+            Tok::EOF | Tok::NL => {}
+            Tok::Chr(raw) => ts.push(Tok::Num(char_value_u64(raw).to_string())),
+            Tok::Ident(s) if allow_c23_bool && s == "true" => ts.push(Tok::Num("1".into())),
+            Tok::Ident(_) => ts.push(Tok::Num("0".into())),
+            Tok::FuncParen => ts.push(Tok::Punct("(".into())),
+            other => ts.push(other.clone()),
         }
     }
+    if ts.is_empty() {
+        return Ok(PpVal { v: 0, u: false });
+    }
     let mut pos = 0;
-    let v = cexpr(&ts, &mut pos)?;
-    Some(v)
+    let v = pp_cond(&ts, &mut pos, true)?;
+    if pos != ts.len() {
+        return Err("trailing tokens in #if expression".into());
+    }
+    Ok(v)
 }
 
-fn char_value(raw: &str) -> i64 {
-    let inner = raw.trim_start_matches('L').trim_start_matches('u').trim_start_matches('U').trim_matches('\'');
+fn char_value_u64(raw: &str) -> u64 {
+    let inner = raw
+        .trim_start_matches("u8")
+        .trim_start_matches('L')
+        .trim_start_matches('u')
+        .trim_start_matches('U')
+        .trim_matches('\'');
     let b = inner.as_bytes();
     if b.is_empty() { return 0; }
     if b[0] == b'\\' && b.len() >= 2 {
         return match b[1] {
-            b'n' => 10, b't' => 9, b'r' => 13, b'0' => 0, b'\\' => 92, b'\'' => 39, b'"' => 34,
-            b'x' => i64::from_str_radix(&inner[2..], 16).unwrap_or(0),
+            b'n' => 10, b't' => 9, b'r' => 13, b'a' => 7, b'b' => 8, b'f' => 12, b'v' => 11,
+            b'\\' => 92, b'\'' => 39, b'"' => 34, b'?' => 63,
+            b'x' => {
+                let mut v = 0u64;
+                for &x in &b[2..] {
+                    if let Some(d) = (x as char).to_digit(16) {
+                        v = (v << 4) | d as u64;
+                    } else {
+                        break;
+                    }
+                }
+                v
+            }
             b'u' | b'U' => {
                 let mut idx = 0;
                 match decode_ucn(b, &mut idx) {
                     Some(ch) => {
                         let mut buf = [0u8; 4];
-                        ch.encode_utf8(&mut buf).as_bytes().iter().fold(0i64, |a, &x| (a << 8) | x as i64)
+                        ch.encode_utf8(&mut buf).as_bytes().iter().fold(0u64, |a, &x| (a << 8) | x as u64)
                     }
                     None => 0,
                 }
             }
-            d if d.is_ascii_digit() => i64::from_str_radix(&inner[1..], 8).unwrap_or(0),
-            _ => b[1] as i64,
+            d if (b'0'..=b'7').contains(&d) => {
+                let mut v = 0u64;
+                for &x in b[1..].iter().take(3) {
+                    if (b'0'..=b'7').contains(&x) {
+                        v = (v << 3) | (x - b'0') as u64;
+                    } else {
+                        break;
+                    }
+                }
+                v
+            }
+            _ => b[1] as u64,
         };
     }
-    // Narrow literal: pack up to 4 execution-charset bytes big-endian.
-    b.iter().take(4).fold(0i64, |a, &x| (a << 8) | x as i64)
-}
-
-fn parse_num(t: &str) -> i64 {
-    let s = t.trim_end_matches(['u', 'U', 'l', 'L'].as_ref());
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).unwrap_or(0) as i64
-    } else if s.starts_with('0') && s.len() > 1 && s[1..].chars().all(|c| ('0'..='7').contains(&c)) {
-        u64::from_str_radix(&s[1..], 8).unwrap_or(0) as i64
-    } else {
-        s.parse::<i64>().unwrap_or(0)
+    if b.len() == 1 {
+        return (b[0] as i8) as i64 as u64;
     }
+    b.iter().take(4).fold(0u64, |a, &x| (a << 8) | x as u64)
 }
 
-// recursive descent on token stream for C preprocessor constant expressions
-fn cexpr(ts: &[Tok], pos: &mut usize) -> Option<i64> { cond_expr(ts, pos) }
+fn parse_pp_num(t: &str) -> PpVal {
+    let clean_s: String = t.chars().filter(|&c| c != '\'').collect();
+    let has_u = clean_s.bytes().rev().take_while(|c| matches!(c, b'u' | b'U' | b'l' | b'L')).any(|c| matches!(c, b'u' | b'U'));
+    let s = clean_s.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
+    let (v, _radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (u64::from_str_radix(hex, 16).unwrap_or(0), 16u32)
+    } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        (u64::from_str_radix(bin, 2).unwrap_or(0), 2u32)
+    } else if s.starts_with('0') && s.len() > 1 && s[1..].bytes().all(|c| (b'0'..=b'7').contains(&c)) {
+        (u64::from_str_radix(&s[1..], 8).unwrap_or(0), 8u32)
+    } else {
+        (s.parse::<u64>().unwrap_or(0), 10u32)
+    };
+    let u = has_u || v > i64::MAX as u64;
+    PpVal { v, u }
+}
+
+// recursive descent on token stream for C preprocessor constant expressions (intmax_t / uintmax_t)
 fn peek_p(ts: &[Tok], pos: usize, p: &str) -> bool { ts.get(pos) == Some(&Tok::Punct(p.into())) }
 
-fn cond_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> {
-    let c = or_expr(ts, pos)?;
+fn pp_cond(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let c = pp_or(ts, pos, eval)?;
     if peek_p(ts, *pos, "?") {
         *pos += 1;
-        let a = cond_expr(ts, pos)?;
-        if peek_p(ts, *pos, ":") { *pos += 1; } else { return None; }
-        let b = cond_expr(ts, pos)?;
-        return Some(if c != 0 { a } else { b });
+        let a = pp_cond(ts, pos, eval && c.v != 0)?;
+        if peek_p(ts, *pos, ":") { *pos += 1; } else { return Err("expected ':' in #if".into()); }
+        let b = pp_cond(ts, pos, eval && c.v == 0)?;
+        let cu = a.u || b.u;
+        return Ok(PpVal { v: if c.v != 0 { a.v } else { b.v }, u: cu });
     }
-    Some(c)
+    Ok(c)
 }
-fn or_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = and_expr(ts, pos)?; while peek_p(ts, *pos, "||") { *pos += 1; let r = and_expr(ts, pos)?; v = ((v != 0) || (r != 0)) as i64; } Some(v) }
-fn and_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = bor_expr(ts, pos)?; while peek_p(ts, *pos, "&&") { *pos += 1; let r = bor_expr(ts, pos)?; v = ((v != 0) && (r != 0)) as i64; } Some(v) }
-fn bor_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = bxor_expr(ts, pos)?; while peek_p(ts, *pos, "|") { *pos += 1; let r = bxor_expr(ts, pos)?; v |= r; } Some(v) }
-fn bxor_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = band_expr(ts, pos)?; while peek_p(ts, *pos, "^") { *pos += 1; let r = band_expr(ts, pos)?; v ^= r; } Some(v) }
-fn band_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = eq_expr(ts, pos)?; while peek_p(ts, *pos, "&") { *pos += 1; let r = eq_expr(ts, pos)?; v &= r; } Some(v) }
-fn eq_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = rel_expr(ts, pos)?; loop { if peek_p(ts, *pos, "==") { *pos += 1; let r = rel_expr(ts, pos)?; v = (v == r) as i64; } else if peek_p(ts, *pos, "!=") { *pos += 1; let r = rel_expr(ts, pos)?; v = (v != r) as i64; } else { break; } } Some(v) }
-fn rel_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = shift_expr(ts, pos)?; loop { if peek_p(ts, *pos, "<") { *pos += 1; let r = shift_expr(ts, pos)?; v = (v < r) as i64; } else if peek_p(ts, *pos, "<=") { *pos += 1; let r = shift_expr(ts, pos)?; v = (v <= r) as i64; } else if peek_p(ts, *pos, ">") { *pos += 1; let r = shift_expr(ts, pos)?; v = (v > r) as i64; } else if peek_p(ts, *pos, ">=") { *pos += 1; let r = shift_expr(ts, pos)?; v = (v >= r) as i64; } else { break; } } Some(v) }
-fn shift_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = add_expr(ts, pos)?; loop { if peek_p(ts, *pos, "<<") { *pos += 1; let r = add_expr(ts, pos)?; v <<= r; } else if peek_p(ts, *pos, ">>") { *pos += 1; let r = add_expr(ts, pos)?; v >>= r; } else { break; } } Some(v) }
-fn add_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = mul_expr(ts, pos)?; loop { if peek_p(ts, *pos, "+") { *pos += 1; let r = mul_expr(ts, pos)?; v += r; } else if peek_p(ts, *pos, "-") { *pos += 1; let r = mul_expr(ts, pos)?; v -= r; } else { break; } } Some(v) }
-fn mul_expr(ts: &[Tok], pos: &mut usize) -> Option<i64> { let mut v = unary(ts, pos)?; loop { if peek_p(ts, *pos, "*") { *pos += 1; let r = unary(ts, pos)?; v *= r; } else if peek_p(ts, *pos, "/") { *pos += 1; let r = unary(ts, pos)?; if r == 0 { return None; } v /= r; } else if peek_p(ts, *pos, "%") { *pos += 1; let r = unary(ts, pos)?; if r == 0 { return None; } v %= r; } else { break; } } Some(v) }
-fn unary(ts: &[Tok], pos: &mut usize) -> Option<i64> {
-    if peek_p(ts, *pos, "!") { *pos += 1; let v = unary(ts, pos)?; return Some((v == 0) as i64); }
-    if peek_p(ts, *pos, "~") { *pos += 1; let v = unary(ts, pos)?; return Some(!v); }
-    if peek_p(ts, *pos, "-") { *pos += 1; let v = unary(ts, pos)?; return Some(-v); }
-    if peek_p(ts, *pos, "+") { *pos += 1; return unary(ts, pos); }
-    if peek_p(ts, *pos, "(") { *pos += 1; let v = cond_expr(ts, pos)?; if peek_p(ts, *pos, ")") { *pos += 1; } return Some(v); }
+
+fn pp_or(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_and(ts, pos, eval)?;
+    while peek_p(ts, *pos, "||") {
+        *pos += 1;
+        let r = pp_and(ts, pos, eval && cur.v == 0)?;
+        cur = PpVal { v: ((cur.v != 0) || (r.v != 0)) as u64, u: false };
+    }
+    Ok(cur)
+}
+
+fn pp_and(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_bor(ts, pos, eval)?;
+    while peek_p(ts, *pos, "&&") {
+        *pos += 1;
+        let r = pp_bor(ts, pos, eval && cur.v != 0)?;
+        cur = PpVal { v: ((cur.v != 0) && (r.v != 0)) as u64, u: false };
+    }
+    Ok(cur)
+}
+
+fn pp_bor(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_bxor(ts, pos, eval)?;
+    while peek_p(ts, *pos, "|") {
+        *pos += 1;
+        let r = pp_bxor(ts, pos, eval)?;
+        cur = PpVal { v: cur.v | r.v, u: cur.u || r.u };
+    }
+    Ok(cur)
+}
+
+fn pp_bxor(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_band(ts, pos, eval)?;
+    while peek_p(ts, *pos, "^") {
+        *pos += 1;
+        let r = pp_band(ts, pos, eval)?;
+        cur = PpVal { v: cur.v ^ r.v, u: cur.u || r.u };
+    }
+    Ok(cur)
+}
+
+fn pp_band(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_eq(ts, pos, eval)?;
+    while peek_p(ts, *pos, "&") {
+        *pos += 1;
+        let r = pp_eq(ts, pos, eval)?;
+        cur = PpVal { v: cur.v & r.v, u: cur.u || r.u };
+    }
+    Ok(cur)
+}
+
+fn pp_eq(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_rel(ts, pos, eval)?;
+    loop {
+        if peek_p(ts, *pos, "==") {
+            *pos += 1;
+            let r = pp_rel(ts, pos, eval)?;
+            cur = PpVal { v: (cur.v == r.v) as u64, u: false };
+        } else if peek_p(ts, *pos, "!=") {
+            *pos += 1;
+            let r = pp_rel(ts, pos, eval)?;
+            cur = PpVal { v: (cur.v != r.v) as u64, u: false };
+        } else {
+            break;
+        }
+    }
+    Ok(cur)
+}
+
+fn pp_rel(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_shift(ts, pos, eval)?;
+    loop {
+        let op = if peek_p(ts, *pos, "<") { 0 }
+            else if peek_p(ts, *pos, "<=") { 1 }
+            else if peek_p(ts, *pos, ">") { 2 }
+            else if peek_p(ts, *pos, ">=") { 3 }
+            else { break; };
+        *pos += 1;
+        let r = pp_shift(ts, pos, eval)?;
+        let cu = cur.u || r.u;
+        let b = if cu {
+            match op { 0 => cur.v < r.v, 1 => cur.v <= r.v, 2 => cur.v > r.v, _ => cur.v >= r.v }
+        } else {
+            let (a, b) = (cur.v as i64, r.v as i64);
+            match op { 0 => a < b, 1 => a <= b, 2 => a > b, _ => a >= b }
+        };
+        cur = PpVal { v: b as u64, u: false };
+    }
+    Ok(cur)
+}
+
+fn pp_shift(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_add(ts, pos, eval)?;
+    loop {
+        let is_shl = if peek_p(ts, *pos, "<<") { true } else if peek_p(ts, *pos, ">>") { false } else { break };
+        *pos += 1;
+        let r = pp_add(ts, pos, eval)?;
+        let neg_shift = !r.u && (r.v as i64) < 0;
+        let v = if neg_shift || r.v >= 64 {
+            if !is_shl && !cur.u && (cur.v as i64) < 0 && !neg_shift { u64::MAX } else { 0 }
+        } else if is_shl {
+            cur.v << r.v
+        } else if cur.u {
+            cur.v >> r.v
+        } else {
+            ((cur.v as i64) >> r.v) as u64
+        };
+        cur = PpVal { v, u: cur.u };
+    }
+    Ok(cur)
+}
+
+fn pp_add(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_mul(ts, pos, eval)?;
+    loop {
+        if peek_p(ts, *pos, "+") {
+            *pos += 1;
+            let r = pp_mul(ts, pos, eval)?;
+            cur = PpVal { v: cur.v.wrapping_add(r.v), u: cur.u || r.u };
+        } else if peek_p(ts, *pos, "-") {
+            *pos += 1;
+            let r = pp_mul(ts, pos, eval)?;
+            cur = PpVal { v: cur.v.wrapping_sub(r.v), u: cur.u || r.u };
+        } else {
+            break;
+        }
+    }
+    Ok(cur)
+}
+
+fn pp_mul(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    let mut cur = pp_unary(ts, pos, eval)?;
+    loop {
+        if peek_p(ts, *pos, "*") {
+            *pos += 1;
+            let r = pp_unary(ts, pos, eval)?;
+            cur = PpVal { v: cur.v.wrapping_mul(r.v), u: cur.u || r.u };
+        } else if peek_p(ts, *pos, "/") || peek_p(ts, *pos, "%") {
+            let is_div = peek_p(ts, *pos, "/");
+            *pos += 1;
+            let r = pp_unary(ts, pos, eval)?;
+            let cu = cur.u || r.u;
+            if !eval {
+                cur = PpVal { v: 0, u: cu };
+                continue;
+            }
+            if r.v == 0 {
+                return Err("division by zero in #if".into());
+            }
+            let v = if cu {
+                if is_div { cur.v / r.v } else { cur.v % r.v }
+            } else {
+                let (a, b) = (cur.v as i64, r.v as i64);
+                if a == i64::MIN && b == -1 {
+                    if is_div { i64::MIN as u64 } else { 0 }
+                } else if is_div {
+                    (a / b) as u64
+                } else {
+                    (a % b) as u64
+                }
+            };
+            cur = PpVal { v, u: cu };
+        } else {
+            break;
+        }
+    }
+    Ok(cur)
+}
+
+fn pp_unary(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
+    if peek_p(ts, *pos, "!") {
+        *pos += 1;
+        let x = pp_unary(ts, pos, eval)?;
+        return Ok(PpVal { v: (x.v == 0) as u64, u: false });
+    }
+    if peek_p(ts, *pos, "~") {
+        *pos += 1;
+        let x = pp_unary(ts, pos, eval)?;
+        return Ok(PpVal { v: !x.v, u: x.u });
+    }
+    if peek_p(ts, *pos, "-") {
+        *pos += 1;
+        let x = pp_unary(ts, pos, eval)?;
+        return Ok(PpVal { v: x.v.wrapping_neg(), u: x.u });
+    }
+    if peek_p(ts, *pos, "+") {
+        *pos += 1;
+        return pp_unary(ts, pos, eval);
+    }
+    if peek_p(ts, *pos, "(") {
+        *pos += 1;
+        let v = pp_cond(ts, pos, eval)?;
+        if peek_p(ts, *pos, ")") { *pos += 1; } else { return Err("expected ')' in #if".into()); }
+        return Ok(v);
+    }
     match ts.get(*pos) {
-        Some(Tok::Num(s)) => { *pos += 1; Some(parse_num(s)) }
-        Some(Tok::Chr(s)) => { *pos += 1; Some(char_value(s)) }
-        // `defined` already handled; unknown idents -> 0
-        Some(Tok::Ident(_)) => { *pos += 1; Some(0) }
-        _ => None,
+        Some(Tok::Num(s)) => { *pos += 1; Ok(parse_pp_num(s)) }
+        _ => Err("expected constant expression in #if".into()),
     }
 }
 
-// ---------- directives / processing ----------
-struct Cond { parent_active: bool, taken: bool, active: bool }
+struct Cond {
+    parent_active: bool,
+    taken: bool,
+    active: bool,
+    seen_else: bool,
+}
 
 // Target width/architecture are passed explicitly to `Cpp::with_target`
 // (no process-global state).
@@ -968,23 +1272,40 @@ impl Cpp {
         put("__DBL_HAS_INFINITY__", "1");
         put("__DBL_HAS_QUIET_NAN__", "1");
         put("__DBL_IS_IEC_60559__", "2");
-        put("__LDBL_MANT_DIG__", "53");
-        put("__LDBL_DIG__", "15");
-        put("__LDBL_MIN_EXP__", "(-1021)");
-        put("__LDBL_MIN_10_EXP__", "(-307)");
-        put("__LDBL_MAX_EXP__", "1024");
-        put("__LDBL_MAX_10_EXP__", "308");
-        put("__LDBL_DECIMAL_DIG__", "17");
-        put("__DECIMAL_DIG__", "17");
-        put("__LDBL_MAX__", "1.79769313486231570814527423731704357e+308L");
-        put("__LDBL_NORM_MAX__", "1.79769313486231570814527423731704357e+308L");
-        put("__LDBL_MIN__", "2.22507385850720138309023271733240406e-308L");
-        put("__LDBL_EPSILON__", "2.22044604925031308084726333618164062e-16L");
-        put("__LDBL_DENORM_MIN__", "4.94065645841246544176568792868221372e-324L");
+        if target == crate::backend::Target::X86_64 {
+            put("__LDBL_MANT_DIG__", "64");
+            put("__LDBL_DIG__", "18");
+            put("__LDBL_MIN_EXP__", "(-16381)");
+            put("__LDBL_MIN_10_EXP__", "(-4931)");
+            put("__LDBL_MAX_EXP__", "16384");
+            put("__LDBL_MAX_10_EXP__", "4932");
+            put("__LDBL_DECIMAL_DIG__", "21");
+            put("__DECIMAL_DIG__", "21");
+            put("__LDBL_MAX__", "1.18973149535723176502126385303097021e+4932L");
+            put("__LDBL_NORM_MAX__", "1.18973149535723176502126385303097021e+4932L");
+            put("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L");
+            put("__LDBL_EPSILON__", "1.08420217248550443400745280086994171e-19L");
+            put("__LDBL_DENORM_MIN__", "3.64519953188247460252840593361941982e-4951L");
+            put("__LDBL_IS_IEC_60559__", "1");
+        } else {
+            put("__LDBL_MANT_DIG__", "53");
+            put("__LDBL_DIG__", "15");
+            put("__LDBL_MIN_EXP__", "(-1021)");
+            put("__LDBL_MIN_10_EXP__", "(-307)");
+            put("__LDBL_MAX_EXP__", "1024");
+            put("__LDBL_MAX_10_EXP__", "308");
+            put("__LDBL_DECIMAL_DIG__", "17");
+            put("__DECIMAL_DIG__", "17");
+            put("__LDBL_MAX__", "1.79769313486231570814527423731704357e+308L");
+            put("__LDBL_NORM_MAX__", "1.79769313486231570814527423731704357e+308L");
+            put("__LDBL_MIN__", "2.22507385850720138309023271733240406e-308L");
+            put("__LDBL_EPSILON__", "2.22044604925031308084726333618164062e-16L");
+            put("__LDBL_DENORM_MIN__", "4.94065645841246544176568792868221372e-324L");
+            put("__LDBL_IS_IEC_60559__", "2");
+        }
         put("__LDBL_HAS_DENORM__", "1");
         put("__LDBL_HAS_INFINITY__", "1");
         put("__LDBL_HAS_QUIET_NAN__", "1");
-        put("__LDBL_IS_IEC_60559__", "2");
         let lp64 = long_size == 8;
         if lp64 {
             put("__SIZE_TYPE__", "long unsigned int");
@@ -1123,6 +1444,10 @@ impl Cpp {
     }
 
     pub fn run(&mut self, src: &str, this_file: Option<&Path>) -> Result<String, String> {
+        crate::codegen::catch_panics(|| self.run_inner(src, this_file))?
+    }
+
+    fn run_inner(&mut self, src: &str, this_file: Option<&Path>) -> Result<String, String> {
         if !self.forced_includes.is_empty() {
             // Take the list so recursive runs (via #include processing)
             // do not re-apply the forced includes.
@@ -1133,7 +1458,7 @@ impl Cpp {
                 combined.push_str(&format!("#include \"{}\"\n", name));
             }
             combined.push_str(src);
-            return self.run(&combined, this_file);
+            return self.run_inner(&combined, this_file);
         }
         let toks = tokenize(src);
         let out = self.process(toks, this_file)?;
@@ -1144,48 +1469,111 @@ impl Cpp {
         // split into lines (NL separated); directives start with '#'
         let mut lines: Vec<Vec<Tok>> = vec![vec![]];
         for t in toks {
-            if t == Tok::NL { lines.push(vec![]); } else { lines.last_mut().unwrap().push(t); }
+            if t == Tok::NL {
+                lines.push(vec![]);
+            } else if let Some(last) = lines.last_mut() {
+                last.push(t);
+            }
         }
         let mut conds: Vec<Cond> = vec![];
         let mut out: Vec<Tok> = vec![];
         let mut pending: Vec<Tok> = vec![];
-        let mut i = 0;
+        let mut pending_nls: usize = 0;
+        let mut logical_offset: isize = 0;
+        let mut cur_file = this_file.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let mut last_line: usize = 1;
+        let mut last_file = cur_file.clone();
         let active = |conds: &Vec<Cond>| conds.iter().all(|c| c.active);
 
+        let mut i = 0;
         while i < lines.len() {
-            let line = lines[i].clone();
+            let cur_line = (i as isize + 1 + logical_offset).max(1) as usize;
+            let line = &lines[i];
             let is_directive = line.first() == Some(&Tok::Punct("#".into()))
                 || line.first() == Some(&Tok::Punct("%:".into()));
             if is_directive {
                 if !pending.is_empty() {
                     let p = clean(std::mem::take(&mut pending));
                     let mut ex = expand(self, &p, &[]);
-                    substitute_builtin(&mut ex, i + 1, this_file);
+                    substitute_builtin(&mut ex, last_line, &last_file);
                     out.extend(ex);
+                    for _ in 0..pending_nls { out.push(Tok::NL); }
+                    pending_nls = 0;
                 }
                 let rest = &line[1..];
                 let dir = match rest.first() { Some(Tok::Ident(d)) => d.clone(), _ => String::new() };
                 let arg = rest.get(1..).unwrap_or(&[]);
                 let act = active(&conds);
                 match dir.as_str() {
-                    "ifdef" => { let name = ident_of(arg); let cond = name.map(|n| self.macros.contains_key(&n)).unwrap_or(false); conds.push(Cond { parent_active: act, taken: cond, active: act && cond }); }
-                    "ifndef" => { let name = ident_of(arg); let cond = !name.map(|n| self.macros.contains_key(&n)).unwrap_or(true); conds.push(Cond { parent_active: act, taken: cond, active: act && cond }); }
-                    "if" => { let cond = act && eval_if(self, arg, this_file); conds.push(Cond { parent_active: act, taken: cond, active: cond }); }
-                    "elif" => { if let Some(c) = conds.last_mut() { let cond = c.parent_active && !c.taken && eval_if(self, arg, this_file); c.active = cond; c.taken = c.taken || cond; } }
-                    "elifdef" => { if let Some(c) = conds.last_mut() { let cond = c.parent_active && !c.taken && ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(false); c.active = cond; c.taken = c.taken || cond; } }
-                    "elifndef" => { if let Some(c) = conds.last_mut() { let cond = c.parent_active && !c.taken && !ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(true); c.active = cond; c.taken = c.taken || cond; } }
-                    "else" => { if let Some(c) = conds.last_mut() { c.active = c.parent_active && !c.taken; c.taken = true; } }
-                    "endif" => { conds.pop(); }
+                    "ifdef" => {
+                        let name = ident_of(arg);
+                        let cond = act && name.map(|n| self.macros.contains_key(&n)).unwrap_or(false);
+                        conds.push(Cond { parent_active: act, taken: cond, active: cond, seen_else: false });
+                    }
+                    "ifndef" => {
+                        let name = ident_of(arg);
+                        let cond = act && !name.map(|n| self.macros.contains_key(&n)).unwrap_or(true);
+                        conds.push(Cond { parent_active: act, taken: cond, active: cond, seen_else: false });
+                    }
+                    "if" => {
+                        let cond = act && eval_if(self, arg, this_file);
+                        conds.push(Cond { parent_active: act, taken: cond, active: cond, seen_else: false });
+                    }
+                    "elif" => {
+                        let c = conds.last_mut().ok_or_else(|| "#elif without #if".to_string())?;
+                        if c.seen_else { return Err("#elif after #else".into()); }
+                        let cond = c.parent_active && !c.taken && eval_if(self, arg, this_file);
+                        c.active = cond;
+                        c.taken = c.taken || cond;
+                    }
+                    "elifdef" => {
+                        let c = conds.last_mut().ok_or_else(|| "#elifdef without #if".to_string())?;
+                        if c.seen_else { return Err("#elifdef after #else".into()); }
+                        let cond = c.parent_active && !c.taken && ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(false);
+                        c.active = cond;
+                        c.taken = c.taken || cond;
+                    }
+                    "elifndef" => {
+                        let c = conds.last_mut().ok_or_else(|| "#elifndef without #if".to_string())?;
+                        if c.seen_else { return Err("#elifndef after #else".into()); }
+                        let cond = c.parent_active && !c.taken && !ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(true);
+                        c.active = cond;
+                        c.taken = c.taken || cond;
+                    }
+                    "else" => {
+                        let c = conds.last_mut().ok_or_else(|| "#else without #if".to_string())?;
+                        if c.seen_else { return Err("duplicate #else".into()); }
+                        c.active = c.parent_active && !c.taken;
+                        c.taken = true;
+                        c.seen_else = true;
+                    }
+                    "endif" => {
+                        if conds.pop().is_none() {
+                            return Err("#endif without #if".into());
+                        }
+                    }
                     "define" if act => self.do_define(arg)?,
                     "undef" if act => { if let Some(Tok::Ident(name)) = arg.first() { self.macros.remove(name); } }
-                    "include" if act => { let inc = self.do_include(arg, this_file)?; out.extend(inc); out.push(Tok::Punct(";".into())); out.push(Tok::Punct(";".into())); }
-                    "include_next" if act => { let inc = self.do_include_next(arg, this_file)?; out.extend(inc); out.push(Tok::Punct(";".into())); out.push(Tok::Punct(";".into())); }
+                    "include" if act => { let inc = self.do_include(arg, this_file)?; out.extend(inc); }
+                    "include_next" if act => { let inc = self.do_include_next(arg, this_file)?; out.extend(inc); }
                     "embed" if act => { let toks = self.read_embed(arg, this_file)?; out.extend(toks); }
                     "error" if act => return Err(format!("#error {}", toks_to_string(arg))),
                     "warning" if act => { eprintln!("#warning {}", toks_to_string(arg)); }
-                    "line" => {}
+                    "line" if act => {
+                        let mut expanded = expand(self, &clean(arg.to_vec()), &[]);
+                        substitute_builtin(&mut expanded, cur_line, &cur_file);
+                        if let Some(Tok::Num(nstr)) = expanded.first() {
+                            if let Ok(n) = nstr.parse::<isize>() {
+                                logical_offset = n - (i as isize + 2);
+                            }
+                        }
+                        if let Some(Tok::Str(fstr)) = expanded.get(1) {
+                            let s = fstr.trim_matches('"');
+                            cur_file = s.replace("\\\\", "\\").replace("\\\"", "\"");
+                        }
+                    }
                     "pragma" => {
-                        if matches!(arg.first(), Some(Tok::Ident(s)) if s == "once") {
+                        if act && matches!(arg.first(), Some(Tok::Ident(s)) if s == "once") {
                             if let Some(f) = this_file {
                                 let canon = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
                                 self.once_files.insert(canon);
@@ -1200,17 +1588,33 @@ impl Cpp {
             }
             if active(&conds) {
                 let mut t = line.clone();
-                substitute_builtin(&mut t, i + 1, this_file);
+                substitute_builtin(&mut t, cur_line, &cur_file);
                 pending.extend(t);
+                pending_nls += 1;
+                last_line = cur_line;
+                last_file = cur_file.clone();
+                if paren_balance(&pending) == 0 && !ends_with_macro(self, &pending) {
+                    let p = clean(std::mem::take(&mut pending));
+                    let mut ex = expand(self, &p, &[]);
+                    substitute_builtin(&mut ex, last_line, &last_file);
+                    out.extend(ex);
+                    for _ in 0..pending_nls { out.push(Tok::NL); }
+                    pending_nls = 0;
+                }
+            } else {
+                out.push(Tok::NL);
             }
             i += 1;
         }
         if !pending.is_empty() {
-            let mut p = clean(std::mem::take(&mut pending));
+            let p = clean(std::mem::take(&mut pending));
             let mut ex = expand(self, &p, &[]);
-            substitute_builtin(&mut ex, i + 1, this_file);
-            p.clear();
+            substitute_builtin(&mut ex, last_line, &last_file);
             out.extend(ex);
+            for _ in 0..pending_nls { out.push(Tok::NL); }
+        }
+        if !conds.is_empty() {
+            return Err("unterminated #if conditional directive".into());
         }
         // _Pragma operator: remove `_Pragma ( "..." )`
         Ok(strip_pragma_op(out))
@@ -1386,61 +1790,73 @@ impl Cpp {
         Err(format!("#include_next: cannot open {}", name))
     }
 
-    /// `#embed "file" [prefix(toks)] [suffix(toks)] [limit(N)]`
+    /// `#embed "file"|<file> [prefix(toks)] [suffix(toks)] [if_empty(toks)] [limit(N)]`
     /// (C23). Returns the full replacement token stream.
-    fn read_embed(&self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
+    fn read_embed(&mut self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
         if !self.std_mode.allows(5) {
             return Err("#embed requires C23 or later".into());
         }
-        let name = match arg { [Tok::Str(s), ..] => s.trim_matches('"').to_string(), _ => return Ok(vec![]) };
+        let (name, quoted, mut j) = match arg {
+            [Tok::Str(s), ..] => (s.trim_matches('"').to_string(), true, 1usize),
+            [Tok::Punct(p), ..] if p == "<" => {
+                let mut s = String::new();
+                let mut end_idx = arg.len();
+                for (idx, t) in arg.iter().enumerate().skip(1) {
+                    if *t == Tok::Punct(">".into()) {
+                        end_idx = idx;
+                        break;
+                    }
+                    s.push_str(&t.text());
+                }
+                if end_idx >= arg.len() || s.is_empty() {
+                    return Err("#embed: malformed <...> header name".into());
+                }
+                (s, false, end_idx + 1)
+            }
+            _ => {
+                let expanded = expand(self, &clean(arg.to_vec()), &[]);
+                if matches!(expanded.first(), Some(Tok::Str(_)) | Some(Tok::Punct(_))) && expanded != arg {
+                    return self.read_embed(&expanded, this_file);
+                }
+                return Err("#embed: expected resource name".into());
+            }
+        };
         let mut limit: Option<usize> = None;
         let mut prefix: Vec<Tok> = vec![];
         let mut suffix: Vec<Tok> = vec![];
-        let mut j = 1usize;
+        let mut if_empty: Vec<Tok> = vec![];
         while j < arg.len() {
             let pname = match &arg[j] { Tok::Ident(s) => s.clone(), _ => { j += 1; continue; } };
-            if !matches!(pname.as_str(), "prefix" | "suffix" | "limit") {
+            if !matches!(pname.as_str(), "prefix" | "suffix" | "limit" | "if_empty") {
                 return Err(format!("#embed: unknown parameter {}", pname));
             }
-            let is_paren = matches!(arg.get(j + 1), Some(Tok::Punct(p)) if p == "(") || matches!(arg.get(j + 1), Some(Tok::FuncParen));
-            if !is_paren { return Err(format!("#embed: parameter {} requires (...)", pname)); }
-            let mut depth = 0usize;
-            let mut close = arg.len();
-            for k in (j + 1)..arg.len() {
-                match &arg[k] {
-                    Tok::Punct(p) if p == "(" => depth += 1,
-                    Tok::FuncParen => depth += 1,
-                    Tok::Punct(p) if p == ")" => { depth -= 1; if depth == 0 { close = k; break; } }
-                    _ => {}
-                }
-            }
-            if close == arg.len() { return Err(format!("#embed: unterminated {}(...)", pname)); }
-            let inner = &arg[j + 2..close];
+            let Some((inner, next_j)) = collect_paren_toks(arg, j + 1) else {
+                return Err(format!("#embed: malformed {}(...)", pname));
+            };
             match pname.as_str() {
-                "prefix" => { prefix = clean(tokenize(&toks_to_string(inner))).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect(); }
-                "suffix" => { suffix = clean(tokenize(&toks_to_string(inner))).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect(); }
+                "prefix" => prefix = clean(inner),
+                "suffix" => suffix = clean(inner),
+                "if_empty" => if_empty = clean(inner),
                 "limit" => {
-                    let txt = toks_to_string(inner);
-                    let v = parse_num(txt.trim());
-                    if v < 0 { return Err("#embed: limit must be non-negative".into()); }
-                    limit = Some(v as usize);
+                    let v = eval_pp_expr(self, &inner, this_file)?;
+                    if !v.u && (v.v as i64) < 0 {
+                        return Err("#embed: limit must be non-negative".into());
+                    }
+                    limit = Some(usize::try_from(v.v).map_err(|_| "#embed: limit too large".to_string())?);
                 }
                 _ => unreachable!(),
             }
-            j = close + 1;
+            j = next_j;
         }
-        let mut candidates = vec![];
-        if let Some(dir) = this_file.and_then(|f| f.parent()) { candidates.push(dir.join(&name)); }
-        candidates.push(PathBuf::from(&name));
-        for d in &self.include_dirs { candidates.push(d.join(&name)); }
-        for c in candidates {
+        for (c, _) in self.include_candidates(&name, this_file, quoted) {
             if let Ok(mut b) = std::fs::read(&c) {
                 if let Some(n) = limit { b.truncate(n); }
+                if b.is_empty() {
+                    return Ok(if_empty);
+                }
                 let list = b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
                 let mut out = prefix;
-                if !list.is_empty() {
-                    out.extend(clean(tokenize(&list)).into_iter().filter(|t| !matches!(t, Tok::EOF)));
-                }
+                out.extend(clean(tokenize(&list)).into_iter().filter(|t| !matches!(t, Tok::EOF)));
                 out.extend(suffix);
                 return Ok(out);
             }
@@ -1449,15 +1865,39 @@ impl Cpp {
     }
 }
 
-/// Replace `__LINE__` / `__FILE__` in a token stream. Line numbers are
-/// approximate inside macro bodies (the invocation line is used).
-fn substitute_builtin(toks: &mut [Tok], line: usize, file: Option<&Path>) {
+fn paren_balance(toks: &[Tok]) -> i32 {
+    let mut d = 0i32;
+    for t in toks {
+        match t {
+            Tok::Punct(p) if p == "(" => d += 1,
+            Tok::FuncParen => d += 1,
+            Tok::Punct(p) if p == ")" => d = (d - 1).max(0),
+            _ => {}
+        }
+    }
+    d
+}
+
+fn ends_with_macro(pp: &Cpp, toks: &[Tok]) -> bool {
+    for t in toks.iter().rev() {
+        match t {
+            Tok::Punct(p) if p == " " => continue,
+            Tok::Ident(name) => return pp.macros.contains_key(name),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Replace `__LINE__` / `__FILE__` in a token stream.
+fn substitute_builtin(toks: &mut [Tok], line: usize, file: &str) {
     for t in toks.iter_mut() {
         if let Tok::Ident(n) = t {
             if n == "__LINE__" {
                 *t = Tok::Num(line.to_string());
             } else if n == "__FILE__" {
-                *t = Tok::Str(format!("\"{}\"", file.map(|f| f.to_string_lossy().to_string()).unwrap_or_default()));
+                let esc = file.replace('\\', "\\\\").replace('"', "\\\"");
+                *t = Tok::Str(format!("\"{}\"", esc));
             }
         }
     }
@@ -1512,5 +1952,26 @@ mod tests {
         let mut pp = Cpp::with_target(vec![], crate::backend::Target::X86_64);
         let out = pp.run("#ifdef __x86_64__\nx64\n#endif\n", None).unwrap();
         assert!(out.contains("x64"), "{}", out);
+    }
+
+    #[test]
+    fn audit_cpp_fixes() {
+        let mut pp = Cpp::new(vec![]);
+        let out = pp.run(
+            "#if 0xffffffffffffffffULL > 0 && 0b101 == 5 && 1'000 == 1000 && __has_attribute(__aligned__(16))\nok_if\n#endif\n\
+             #if (-9223372036854775807LL - 1) / -1 && (1 << 64) == 0 && !(0 && (1/0))\nok_ovf\n#endif\n\
+             #define my_defined 1\n#if my_defined && !defined(my_missing)\nok_def\n#endif\n\
+             int c0 = __COUNTER__; int c1 = __COUNTER__;\n\
+             #line 77 \"virt.c\"\nint ln = __LINE__; const char *fn = __FILE__;\n",
+            None,
+        ).unwrap();
+        assert!(out.contains("ok_if"), "{}", out);
+        assert!(out.contains("ok_ovf"), "{}", out);
+        assert!(out.contains("ok_def"), "{}", out);
+        assert!(out.contains("0") && out.contains("1"), "{}", out);
+        assert!(out.contains("77") && out.contains("\"virt.c\""), "{}", out);
+
+        let mut pp2 = Cpp::new(vec![]);
+        assert!(pp2.run("#if 1\nint x;\n", None).is_err());
     }
 }

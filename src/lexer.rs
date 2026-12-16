@@ -4,10 +4,17 @@ pub enum Tok {
     Ident(String),
     Int(i64),
     UInt(u64),
-    /// `l`/`ll`-suffixed literals (typed long / long long by the parser).
+    /// `l`-suffixed signed literal (`long`, 32-bit on ILP32 / 64-bit on LP64).
     Long(i64),
-    /// `ul`/`ull`-suffixed literals.
+    /// `ul`-suffixed unsigned literal (`unsigned long`).
     ULong(u64),
+    /// `ll`-suffixed signed literal (`long long`, 64-bit).
+    LLong(i64),
+    /// `ull`-suffixed unsigned literal (`unsigned long long`, 64-bit).
+    ULLong(u64),
+    /// Non-decimal `l`-suffixed literal in `(i32::MAX as u64 + 1)..=(u32::MAX as u64)`:
+    /// `unsigned long` (`U32`) on ILP32, `long` (`I64`) on LP64.
+    HexLong(u64),
     /// Suffix kind: 0 = double, 1 = float (`f`), 2 = long double (`l`).
     Float(f64, u8),
     /// Imaginary literal (`2.0i`, GNU/C11 Annex G spelling).
@@ -24,7 +31,7 @@ pub enum Tok {
     F80([u8; 16]),
     /// Long double imaginary literal (`2.0Li`), x87 tbyte bytes.
     ImagF80([u8; 16]),
-    Str(String),
+    Str(Vec<u8>),
     Char(i64),
     Punct(String),
 }
@@ -41,14 +48,85 @@ fn big_round_top64(num: &Big, exp2: i32) -> (i32, u64, bool, bool) {
     }
 }
 
-/// Decimal literal (digits × 10^exp10) → x87 bytes, correctly rounded.
-fn decimal_to_f80(digits: &[u8], exp10: i32) -> [u8; 16] {
+fn round_ieee_parts(
+    bin_exp: i32,
+    mant64: u64,
+    guard: bool,
+    sticky: bool,
+    prec: u32,
+    emin: i32,
+    emax: i32,
+    bias: i32,
+) -> (u64, u64) {
+    if mant64 == 0 {
+        return (0, 0);
+    }
+    if bin_exp > emax {
+        return ((emax + bias + 1) as u64, 0);
+    }
+    let drop = 64 - prec;
+    if bin_exp >= emin {
+        let mut sig = mant64 >> drop;
+        let g = ((mant64 >> (drop - 1)) & 1) != 0;
+        let rem_mask = (1u64 << (drop - 1)) - 1;
+        let s = (mant64 & rem_mask) != 0 || guard || sticky;
+        let mut exp = bin_exp;
+        if g && (s || (sig & 1) != 0) {
+            sig += 1;
+            if sig == (1u64 << prec) {
+                sig >>= 1;
+                exp += 1;
+                if exp > emax {
+                    return ((emax + bias + 1) as u64, 0);
+                }
+            }
+        }
+        ((exp + bias) as u64, sig & ((1u64 << (prec - 1)) - 1))
+    } else {
+        let sub_shift = (emin - bin_exp) as u32;
+        let total_shift = drop + sub_shift;
+        if total_shift > 64 {
+            return (0, 0);
+        }
+        let (mut sig, g, s) = if total_shift == 64 {
+            (0u64, (mant64 >> 63) != 0, (mant64 & ((1u64 << 63) - 1)) != 0 || guard || sticky)
+        } else {
+            let g = ((mant64 >> (total_shift - 1)) & 1) != 0;
+            let rem_mask = (1u64 << (total_shift - 1)) - 1;
+            let s = (mant64 & rem_mask) != 0 || guard || sticky;
+            (mant64 >> total_shift, g, s)
+        };
+        if g && (s || (sig & 1) != 0) {
+            sig += 1;
+        }
+        if sig >= (1u64 << (prec - 1)) {
+            (1, 0)
+        } else {
+            (0, sig)
+        }
+    }
+}
+
+fn round_ieee_f64(bin_exp: i32, mant64: u64, guard: bool, sticky: bool) -> f64 {
+    let (exp, frac) = round_ieee_parts(bin_exp, mant64, guard, sticky, 53, -1022, 1023, 1023);
+    f64::from_bits((exp << 52) | frac)
+}
+
+fn round_ieee_f32(bin_exp: i32, mant64: u64, guard: bool, sticky: bool) -> f32 {
+    let (exp, frac) = round_ieee_parts(bin_exp, mant64, guard, sticky, 24, -126, 127, 127);
+    f32::from_bits(((exp as u32) << 23) | (frac as u32))
+}
+
+fn decimal_to_top64(digits: &[u8], exp10: i32) -> (i32, u64, bool, bool) {
     let mut n = Big(vec![]);
     for &d in digits {
         n.mul_small(10);
         n.add_small(d as u32);
     }
-    let (bin_exp, mant, guard, sticky) = if exp10 >= 0 {
+    if n.is_zero() {
+        return (0, 0, false, false);
+    }
+    if exp10 >= 0 {
         n.mul_pow10(exp10 as u32);
         big_round_top64(&n, 0)
     } else {
@@ -71,8 +149,38 @@ fn decimal_to_f80(digits: &[u8], exp10: i32) -> [u8; 16] {
         let (be, m, g, s) = big_round_top64(&q, -(t as i32));
         let sticky2 = s || !rem.is_zero();
         (be, m, g, sticky2)
-    };
+    }
+}
+
+/// Decimal literal (digits × 10^exp10) → x87 bytes, correctly rounded.
+fn decimal_to_f80(digits: &[u8], exp10: i32) -> [u8; 16] {
+    let first_nz = digits.iter().position(|&d| d != 0);
+    let Some(pos) = first_nz else { return [0u8; 16]; };
+    let sig_digits = &digits[pos..];
+    let mag10 = exp10.saturating_add(sig_digits.len() as i32);
+    if mag10 > 4940 {
+        return crate::ast::encode_f80(false, 16384, 0, false, false);
+    }
+    if mag10 < -4960 {
+        return [0u8; 16];
+    }
+    let (bin_exp, mant, guard, sticky) = decimal_to_top64(sig_digits, exp10);
     crate::ast::encode_f80(false, bin_exp, mant, guard, sticky)
+}
+
+fn decimal_to_f32(digits: &[u8], exp10: i32) -> f32 {
+    let first_nz = digits.iter().position(|&d| d != 0);
+    let Some(pos) = first_nz else { return 0.0f32; };
+    let sig_digits = &digits[pos..];
+    let mag10 = exp10.saturating_add(sig_digits.len() as i32);
+    if mag10 > 45 {
+        return f32::INFINITY;
+    }
+    if mag10 < -50 {
+        return 0.0f32;
+    }
+    let (bin_exp, mant, guard, sticky) = decimal_to_top64(sig_digits, exp10);
+    round_ieee_f32(bin_exp, mant, guard, sticky)
 }
 
 /// Split a decimal literal into (digit values, decimal exponent)
@@ -122,15 +230,29 @@ fn hex_decimal_bits(digits: &[u8], e2: i32, width: u8) -> u128 {
     crate::ast::encode_bid_digits(false, &digits10, e10, width)
 }
 
-/// Hex literal mantissa (digits × 2^exp2) → x87 bytes, correctly rounded.
-fn hex_to_f80(digits: &[u8], exp2: i32) -> [u8; 16] {
+fn hex_to_top64(digits: &[u8], exp2: i32) -> (i32, u64, bool, bool) {
     let mut n = Big(vec![]);
     for &d in digits {
         n.mul_small(16);
         n.add_small(d as u32);
     }
-    let (bin_exp, mant, guard, sticky) = big_round_top64(&n, exp2);
+    big_round_top64(&n, exp2)
+}
+
+/// Hex literal mantissa (digits × 2^exp2) → x87 bytes, correctly rounded.
+fn hex_to_f80(digits: &[u8], exp2: i32) -> [u8; 16] {
+    let (bin_exp, mant, guard, sticky) = hex_to_top64(digits, exp2);
     crate::ast::encode_f80(false, bin_exp, mant, guard, sticky)
+}
+
+fn hex_to_f64(digits: &[u8], exp2: i32) -> f64 {
+    let (bin_exp, mant, guard, sticky) = hex_to_top64(digits, exp2);
+    round_ieee_f64(bin_exp, mant, guard, sticky)
+}
+
+fn hex_to_f32(digits: &[u8], exp2: i32) -> f32 {
+    let (bin_exp, mant, guard, sticky) = hex_to_top64(digits, exp2);
+    round_ieee_f32(bin_exp, mant, guard, sticky)
 }
 
 use crate::ast::Big;
@@ -177,65 +299,139 @@ fn spans_for(src: &str, starts: &[usize]) -> Vec<Span> {
 fn is_ident_start(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' }
 fn is_ident_char(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 
-fn radix_int(digits: &str, radix: u32, text: &str) -> Result<Tok, String> {
-    match i64::from_str_radix(digits, radix) {
-        // Hex/octal literals that fit unsigned int but not int are
-        // unsigned int (C11 6.4.4.1), e.g. 0x80000000.
-        Ok(v) if radix != 10 && v > i32::MAX as i64 && v <= u32::MAX as i64 => {
-            Ok(Tok::UInt(v as u64))
-        }
-        Ok(v) => Ok(Tok::Int(v)),
-        // Values above i64::MAX but within u64 (e.g. 0x8000000000000000)
-        // keep their unsigned type instead of collapsing to zero.
-        Err(_) => match u64::from_str_radix(digits, radix) {
-            Ok(v) => Ok(Tok::UInt(v)),
-            Err(_) => Err(format!("invalid integer literal: {}", text)),
-        },
-    }
-}
-
 fn parse_int(text: &str) -> Result<Tok, String> {
-    // Suffix class drives the literal's C type: u -> unsigned int,
-    // l/ll -> long/long long, ul/ull -> unsigned long/long long
-    // (e.g. `2u` is unsigned int, `1ul` is unsigned long).
-    let (mut has_u, mut has_l) = (false, false);
-    for c in text.bytes().rev() {
-        match c {
-            b'u' | b'U' => has_u = true,
-            b'l' | b'L' => has_l = true,
-            _ => break,
-        }
+    let clean: String = text.chars().filter(|&c| c != '\'').collect();
+    let b = clean.as_bytes();
+    let mut end = b.len();
+    while end > 0 && matches!(b[end - 1], b'u' | b'U' | b'l' | b'L') {
+        end -= 1;
     }
-    parse_int_inner(text).map(|tok| match tok {
-        Tok::Int(v) if has_u && has_l => Tok::ULong(v as u64),
-        Tok::Int(v) if has_u => Tok::UInt(v as u64),
-        Tok::Int(v) if has_l => Tok::Long(v),
-        t => t,
+    let suf = &clean[end..];
+    let (has_u, l_count) = match suf {
+        "" => (false, 0u8),
+        "u" | "U" => (true, 0),
+        "l" | "L" => (false, 1),
+        "ll" | "LL" => (false, 2),
+        "ul" | "uL" | "Ul" | "UL" | "lu" | "lU" | "Lu" | "LU" => (true, 1),
+        "ull" | "uLL" | "Ull" | "ULL" | "llu" | "LLu" | "llU" | "LLU" => (true, 2),
+        _ => return Err(format!("invalid integer suffix '{}': {}", suf, text)),
+    };
+    let num_str = &clean[..end];
+    let (digits, radix) = if let Some(h) = num_str.strip_prefix("0x").or_else(|| num_str.strip_prefix("0X")) {
+        (h, 16u32)
+    } else if let Some(bin) = num_str.strip_prefix("0b").or_else(|| num_str.strip_prefix("0B")) {
+        (bin, 2u32)
+    } else if num_str.len() > 1 && num_str.starts_with('0') {
+        (&num_str[1..], 8u32)
+    } else {
+        (num_str, 10u32)
+    };
+    if digits.is_empty() {
+        return Err(format!("invalid integer literal: {}", text));
+    }
+    let v = u64::from_str_radix(digits, radix)
+        .map_err(|_| format!("invalid integer literal: {}", text))?;
+    let decimal = radix == 10;
+    Ok(match (has_u, l_count) {
+        (true, 2..) => Tok::ULLong(v),
+        (false, 2) => {
+            if v <= i64::MAX as u64 { Tok::LLong(v as i64) }
+            else { Tok::ULLong(v) }
+        }
+        (true, 1) => Tok::ULong(v),
+        (false, 1) => {
+            if v <= i32::MAX as u64 { Tok::Long(v as i64) }
+            else if v <= u32::MAX as u64 {
+                if decimal { Tok::Long(v as i64) } else { Tok::HexLong(v) }
+            } else if v <= i64::MAX as u64 {
+                Tok::Long(v as i64)
+            } else {
+                Tok::ULLong(v)
+            }
+        }
+        (true, 0) => {
+            if v <= u32::MAX as u64 { Tok::UInt(v) } else { Tok::ULLong(v) }
+        }
+        (false, _) => {
+            if v <= i32::MAX as u64 { Tok::Int(v as i64) }
+            else if v <= u32::MAX as u64 {
+                if decimal { Tok::Int(v as i64) } else { Tok::UInt(v) }
+            } else if v <= i64::MAX as u64 {
+                Tok::Int(v as i64)
+            } else {
+                Tok::UInt(v)
+            }
+        }
     })
 }
 
-fn parse_int_inner(text: &str) -> Result<Tok, String> {
-    let t = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
-    if t.starts_with("0x") || t.starts_with("0X") {
-        return radix_int(&t[2..], 16, text);
+fn unescape_bytes(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 1;
+            let e = b[i];
+            i += 1;
+            match e {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'\'' => out.push(b'\''),
+                b'?' => out.push(b'?'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0c),
+                b'v' => out.push(0x0b),
+                b'x' => {
+                    let mut v: u32 = 0;
+                    while i < b.len() && b[i].is_ascii_hexdigit() {
+                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
+                        i += 1;
+                    }
+                    out.push(v as u8);
+                }
+                b'u' | b'U' => {
+                    let ndig = if e == b'u' { 4 } else { 8 };
+                    let mut v: u32 = 0;
+                    let mut ok = true;
+                    for _ in 0..ndig {
+                        if i < b.len() && b[i].is_ascii_hexdigit() {
+                            v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
+                            i += 1;
+                        } else { ok = false; break; }
+                    }
+                    if ok {
+                        if let Some(c) = char::from_u32(v) {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                }
+                _ if (b'0'..=b'7').contains(&e) => {
+                    i -= 1;
+                    let mut v: u32 = 0;
+                    let mut cnt = 0;
+                    while i < b.len() && (b'0'..=b'7').contains(&b[i]) && cnt < 3 {
+                        v = v * 8 + (b[i] - b'0') as u32;
+                        i += 1;
+                        cnt += 1;
+                    }
+                    out.push(v as u8);
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
     }
-    if t.starts_with("0b") || t.starts_with("0B") {
-        return radix_int(&t[2..], 2, text);
-    }
-    if t.len() > 1 && t.starts_with('0') && t.chars().all(|c| c.is_ascii_digit()) {
-        return radix_int(t, 8, text);
-    }
-    match t.parse::<i64>() {
-        Ok(v) => Ok(Tok::Int(v)),
-        Err(_) => match t.parse::<u64>() {
-            Ok(v) => Ok(Tok::UInt(v)),
-            Err(_) => Err(format!("invalid integer literal: {}", text)),
-        },
-    }
+    out
 }
 
-fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
+fn unescape_wide(b: &[u8]) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < b.len() {
@@ -250,6 +446,7 @@ fn unescape(s: &str) -> String {
                 b'\\' => out.push('\\'),
                 b'"' => out.push('"'),
                 b'\'' => out.push('\''),
+                b'?' => out.push('?'),
                 b'a' => out.push('\x07'),
                 b'b' => out.push('\x08'),
                 b'f' => out.push('\x0c'),
@@ -257,19 +454,18 @@ fn unescape(s: &str) -> String {
                 b'x' => {
                     let mut v: u32 = 0;
                     while i < b.len() && b[i].is_ascii_hexdigit() {
-                        v = v * 16 + (b[i] as char).to_digit(16).unwrap();
+                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
                         i += 1;
                     }
                     if let Some(c) = char::from_u32(v) { out.push(c); }
                 }
-                // Universal character names: \uXXXX / \UXXXXXXXX (UTF-8 out).
                 b'u' | b'U' => {
                     let ndig = if e == b'u' { 4 } else { 8 };
                     let mut v: u32 = 0;
                     let mut ok = true;
                     for _ in 0..ndig {
                         if i < b.len() && b[i].is_ascii_hexdigit() {
-                            v = v * 16 + (b[i] as char).to_digit(16).unwrap();
+                            v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
                             i += 1;
                         } else { ok = false; break; }
                     }
@@ -277,11 +473,11 @@ fn unescape(s: &str) -> String {
                         if let Some(c) = char::from_u32(v) { out.push(c); }
                     }
                 }
-                _ if b'0' <= e && e <= b'7' => {
+                _ if (b'0'..=b'7').contains(&e) => {
                     i -= 1;
                     let mut v: u32 = 0;
                     let mut cnt = 0;
-                    while i < b.len() && b[i] >= b'0' && b[i] <= b'7' && cnt < 3 {
+                    while i < b.len() && (b'0'..=b'7').contains(&b[i]) && cnt < 3 {
                         v = v * 8 + (b[i] - b'0') as u32;
                         i += 1;
                         cnt += 1;
@@ -290,9 +486,18 @@ fn unescape(s: &str) -> String {
                 }
                 other => out.push(other as char),
             }
-        } else {
+        } else if b[i] < 0x80 {
             out.push(b[i] as char);
             i += 1;
+        } else {
+            let s = std::str::from_utf8(&b[i..]).ok();
+            if let Some(ch) = s.and_then(|st| st.chars().next()) {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                out.push(b[i] as char);
+                i += 1;
+            }
         }
     }
     out
@@ -357,28 +562,32 @@ impl Lexer {
                     i += plen;
                     let quote = b[i];
                     i += 1;
-                    let mut s = String::new();
+                    let mut raw: Vec<u8> = Vec::new();
                     loop {
                         if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated literal (line {}, column {})", l, c2)); }
                         if b[i] == quote { i += 1; break; }
                         if b[i] == b'\\' && i + 1 < n {
-                            s.push(b[i] as char);
-                            s.push(b[i + 1] as char);
+                            raw.push(b[i]);
+                            raw.push(b[i + 1]);
                             i += 2;
                             continue;
                         }
-                        s.push(b[i] as char);
+                        raw.push(b[i]);
                         i += 1;
                     }
                     starts.push(start);
-                    let text = unescape(&s);
                     if quote == b'"' {
                         if kind == 4 {
-                            out.push(Tok::Str(text));
+                            out.push(Tok::Str(unescape_bytes(&raw)));
                         } else {
-                            out.push(Tok::WStr(text, kind));
+                            out.push(Tok::WStr(unescape_wide(&raw), kind));
                         }
+                    } else if kind == 4 {
+                        let bytes = unescape_bytes(&raw);
+                        let v = bytes.first().copied().unwrap_or(0) as i64;
+                        out.push(Tok::WChar(v, kind));
                     } else {
+                        let text = unescape_wide(&raw);
                         let v = text.chars().next().map(|ch| ch as i64).unwrap_or(0);
                         out.push(Tok::WChar(v, kind));
                     }
@@ -388,46 +597,48 @@ impl Lexer {
             if c == b'"' {
                 let start = i;
                 i += 1;
-                let mut s = String::new();
+                let mut raw: Vec<u8> = Vec::new();
                 loop {
                     if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated string literal (line {}, column {})", l, c2)); }
                     if b[i] == b'"' { i += 1; break; }
                     if b[i] == b'\\' && i + 1 < n {
-                        s.push(b[i] as char);
-                        s.push(b[i + 1] as char);
+                        raw.push(b[i]);
+                        raw.push(b[i + 1]);
                         i += 2;
                         continue;
                     }
-                    s.push(b[i] as char);
+                    raw.push(b[i]);
                     i += 1;
                 }
                 starts.push(start);
-                out.push(Tok::Str(unescape(&s)));
+                out.push(Tok::Str(unescape_bytes(&raw)));
                 continue;
             }
             if c == b'\'' {
                 let start = i;
                 i += 1;
-                let mut s = String::new();
+                let mut raw: Vec<u8> = Vec::new();
                 loop {
                     if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated char literal (line {}, column {})", l, c2)); }
                     if b[i] == b'\'' { i += 1; break; }
                     if b[i] == b'\\' && i + 1 < n {
-                        s.push(b[i] as char);
-                        s.push(b[i + 1] as char);
+                        raw.push(b[i]);
+                        raw.push(b[i + 1]);
                         i += 2;
                         continue;
                     }
-                    s.push(b[i] as char);
+                    raw.push(b[i]);
                     i += 1;
                 }
                 starts.push(start);
-                // Narrow char literal value: UTF-8 bytes packed big-endian
-                // (gcc/clang semantics for multi-char and UCN literals,
-                // e.g. '\u00e9' == 0xC3A9; single ASCII char unchanged).
-                let text = unescape(&s);
-                let mut v: i64 = 0;
-                for &bb in text.as_bytes().iter().take(4) { v = (v << 8) | bb as i64; }
+                let bytes = unescape_bytes(&raw);
+                let v = if bytes.len() == 1 {
+                    (bytes[0] as i8) as i64
+                } else {
+                    let mut v: i64 = 0;
+                    for &bb in bytes.iter().take(4) { v = (v << 8) | bb as i64; }
+                    v
+                };
                 out.push(Tok::Char(v));
                 continue;
             }
@@ -473,13 +684,17 @@ impl Lexer {
                     if matches!(b[i + 1], b'b' | b'B') {
                         // C23 binary literal: 0b1010[uuLL]
                         i += 2;
-                        while i < n && matches!(b[i], b'0' | b'1') { i += 1; }
+                        while i < n && (matches!(b[i], b'0' | b'1') || (b[i] == b'\'' && i + 1 < n && matches!(b[i + 1], b'0' | b'1'))) {
+                            if b[i] == b'\'' { i += 2; } else { i += 1; }
+                        }
                         while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
                         hex_int = true;
                     } else {
                     i += 2;
                     let int_start = i;
-                    while i < n && b[i].is_ascii_hexdigit() { i += 1; }
+                    while i < n && (b[i].is_ascii_hexdigit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_hexdigit())) {
+                        if b[i] == b'\'' { i += 2; } else { i += 1; }
+                    }
                     let int_end = i;
                     let mut frac_start = i;
                     let mut frac_end = i;
@@ -488,7 +703,9 @@ impl Lexer {
                         has_dot = true;
                         i += 1;
                         frac_start = i;
-                        while i < n && b[i].is_ascii_hexdigit() { i += 1; }
+                        while i < n && (b[i].is_ascii_hexdigit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_hexdigit())) {
+                            if b[i] == b'\'' { i += 2; } else { i += 1; }
+                        }
                         frac_end = i;
                     }
                     let mut has_p = false;
@@ -500,7 +717,8 @@ impl Lexer {
                         if i < n && (b[i] == b'+' || b[i] == b'-') { eneg = b[i] == b'-'; i += 1; }
                         let es = i;
                         let mut ev: i64 = 0;
-                        while i < n && b[i].is_ascii_digit() {
+                        while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
+                            if b[i] == b'\'' { i += 1; continue; }
                             ev = ev.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
                             i += 1;
                         }
@@ -511,17 +729,16 @@ impl Lexer {
                         exp = if eneg { -ev } else { ev };
                     }
                     if has_dot || has_p {
+                        let int_digs: Vec<u8> = b[int_start..int_end].iter().copied().filter(|&x| x != b'\'').collect();
+                        let frac_digs: Vec<u8> = b[frac_start..frac_end].iter().copied().filter(|&x| x != b'\'').collect();
                         // Hexadecimal floating constant: exponent required.
-                        if (frac_end - frac_start) + (int_end - int_start) == 0 || (has_dot && !has_p) {
+                        if int_digs.len() + frac_digs.len() == 0 || (has_dot && !has_p) {
                             let (l, c2) = line_col(src, start);
                             return Err(format!("invalid floating literal: {} (line {}, column {})", &src[start..i], l, c2));
                         }
                         let mut hsuf: u8 = 0;
-                        // Decimal suffix (df/dd/dl) after the exponent.
                         let hdec: u8 = 0;
                         if i + 1 < n && (b[i] == b'd' || b[i] == b'D') && matches!(b[i + 1], b'f' | b'F' | b'd' | b'D' | b'l' | b'L') {
-                            // GCC: decimal suffixes are not allowed on
-                            // hexadecimal floating constants.
                             let (l, c2) = line_col(src, start);
                             return Err(format!("invalid suffix '{}' with hexadecimal floating constant (line {}, column {})", &src[i..i + 2], l, c2));
                         } else {
@@ -537,48 +754,24 @@ impl Lexer {
                             i += 1;
                             if i < n && (b[i] == b'f' || b[i] == b'F') { hsuf = 1; i += 1; }
                         }
-                        // Accumulate the top 128 mantissa bits; bits beyond
-                        // go to guard/sticky for round-to-nearest-even
-                        // (adj counts dropped bits for the exponent).
-                        let mut mant: u128 = 0;
-                        let mut adj: i64 = 0;
-                        let mut guard = false;
-                        let mut sticky = false;
-                        for &bb in b[int_start..int_end].iter().chain(b[frac_start..frac_end].iter()) {
-                            let d = (bb as char).to_digit(16).unwrap() as u32;
-                            for k in (0..4).rev() {
-                                let bit = (d >> k) & 1 == 1;
-                                if mant < (1u128 << 127) {
-                                    mant = (mant << 1) | (bit as u128);
-                                } else if !guard {
-                                    guard = bit;
-                                    adj += 1;
-                                } else {
-                                    sticky |= bit;
-                                    adj += 1;
-                                }
-                            }
-                        }
-                        if guard && (sticky || mant & 1 == 1) {
-                            mant = mant.wrapping_add(1);
-                            if mant == 0 { mant = 1u128 << 127; adj += 1; }
-                        }
-                        let e2 = exp - 4 * ((frac_end - frac_start) as i64) + adj;
-                        let v = mant as f64 * 2f64.powi(e2.clamp(-100000, 100000) as i32);
+                        let digits: Vec<u8> = int_digs.iter().chain(frac_digs.iter())
+                            .map(|&bb| (bb as char).to_digit(16).unwrap() as u8)
+                            .collect();
+                        let e2 = exp.saturating_sub(4 * (frac_digs.len() as i64)).clamp(-1_000_000, 1_000_000) as i32;
                         starts.push(start);
                         if hdec > 0 {
-                            let digits: Vec<u8> = b[int_start..int_end].iter().chain(b[frac_start..frac_end].iter())
-                                .map(|&bb| (bb as char).to_digit(16).unwrap() as u8).collect();
-                            let e2 = (exp - 4 * ((frac_end - frac_start) as i64)) as i32;
                             out.push(Tok::Decimal(hex_decimal_bits(&digits, e2, hdec), hdec));
                         } else if hsuf == 2 {
-                            let digits: Vec<u8> = b[int_start..int_end].iter().chain(b[frac_start..frac_end].iter())
-                                .map(|&bb| (bb as char).to_digit(16).unwrap() as u8).collect();
-                            let e2f = (exp - 4 * ((frac_end - frac_start) as i64)) as i32;
-                            let bytes = hex_to_f80(&digits, e2f);
+                            let bytes = hex_to_f80(&digits, e2);
                             out.push(if himag { Tok::ImagF80(bytes) } else { Tok::F80(bytes) });
                         } else {
-                            out.push(if himag { Tok::Imag(v, hsuf) } else { Tok::Float(v, fsuf) });
+                            let kind = if himag { hsuf } else { fsuf };
+                            let v = if kind == 1 {
+                                hex_to_f32(&digits, e2) as f64
+                            } else {
+                                hex_to_f64(&digits, e2)
+                            };
+                            out.push(if himag { Tok::Imag(v, kind) } else { Tok::Float(v, kind) });
                         }
                         continue;
                     }
@@ -586,15 +779,21 @@ impl Lexer {
                     while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
                     }
                 } else {
-                    while i < n && b[i].is_ascii_digit() { i += 1; }
+                    while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
+                        if b[i] == b'\'' { i += 2; } else { i += 1; }
+                    }
                     if i < n && b[i] == b'.' {
                         i += 1;
-                        while i < n && b[i].is_ascii_digit() { i += 1; }
+                        while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
+                            if b[i] == b'\'' { i += 2; } else { i += 1; }
+                        }
                     }
                     if i < n && (b[i] == b'e' || b[i] == b'E') {
                         i += 1;
                         if i < n && (b[i] == b'+' || b[i] == b'-') { i += 1; }
-                        while i < n && b[i].is_ascii_digit() { i += 1; }
+                        while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
+                            if b[i] == b'\'' { i += 2; } else { i += 1; }
+                        }
                     }
                     if i + 1 < n && (b[i] == b'd' || b[i] == b'D') && matches!(b[i + 1], b'f' | b'F' | b'd' | b'D' | b'l' | b'L') {
                         dec_width = dec_width_of(b[i + 1]);
@@ -618,33 +817,40 @@ impl Lexer {
                         let (digits, e10) = decimal_parts(text);
                         out.push(Tok::Decimal(crate::ast::encode_bid_digits(false, &digits, e10, dec_width), dec_width));
                     } else if has_dot || has_exp || imag {
+                        let clean_num: String = text.chars().filter(|&c| c != '\'').collect();
                         if imag {
-                        let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F' | 'i' | 'I' | 'j' | 'J')).parse()
-                            .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
-                        let tb = text.as_bytes();
+                        let tb = clean_num.as_bytes();
                         let mpos = tb.iter().position(|&c| matches!(c, b'i' | b'I' | b'j' | b'J')).unwrap_or(0);
                         let kind: u8 = if mpos > 0 && matches!(tb[mpos - 1], b'f' | b'F') { 1 }
                             else if mpos > 0 && matches!(tb[mpos - 1], b'l' | b'L') { 2 }
                             else if mpos + 1 < tb.len() && matches!(tb[mpos + 1], b'f' | b'F') { 1 }
                             else { 0 };
                         if kind == 2 {
-                            let (digits, e10) = decimal_parts(text);
+                            let (digits, e10) = decimal_parts(&clean_num);
                             out.push(Tok::ImagF80(decimal_to_f80(&digits, e10)));
+                        } else if kind == 1 {
+                            let (digits, e10) = decimal_parts(&clean_num);
+                            out.push(Tok::Imag(decimal_to_f32(&digits, e10) as f64, 1));
                         } else {
+                            let v: f64 = clean_num.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F' | 'i' | 'I' | 'j' | 'J')).parse()
+                                .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
                             out.push(Tok::Imag(v, kind));
                         }
                         } else {
-                        let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse()
-                            .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
-                        let kind: u8 = match text.chars().last() {
+                        let kind: u8 = match clean_num.chars().last() {
                             Some('f' | 'F') => 1,
                             Some('l' | 'L') => 2,
                             _ => 0,
                         };
                         if kind == 2 {
-                            let (digits, e10) = decimal_parts(text);
+                            let (digits, e10) = decimal_parts(&clean_num);
                             out.push(Tok::F80(decimal_to_f80(&digits, e10)));
+                        } else if kind == 1 {
+                            let (digits, e10) = decimal_parts(&clean_num);
+                            out.push(Tok::Float(decimal_to_f32(&digits, e10) as f64, 1));
                         } else {
+                            let v: f64 = clean_num.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse()
+                                .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
                             out.push(Tok::Float(v, kind));
                         }
                         }
@@ -700,12 +906,12 @@ impl Lexer {
         for (t, st) in out.into_iter().zip(starts) {
             if let Tok::Str(b) = &t {
                 if let Some(Tok::Str(prev)) = merged.last_mut() {
-                    prev.push_str(b);
+                    prev.extend_from_slice(b);
                     continue;
                 }
                 // Plain literal after a wide one: its chars join as units.
                 if let Some(Tok::WStr(prev, _)) = merged.last_mut() {
-                    prev.push_str(b);
+                    prev.push_str(&String::from_utf8_lossy(b));
                     continue;
                 }
             }
@@ -718,8 +924,8 @@ impl Lexer {
                 }
                 // Wide literal after a plain one: whole becomes wide.
                 if let Some(Tok::Str(prev)) = merged.last_mut() {
-                    let prev_s = std::mem::take(prev);
-                    *merged.last_mut().unwrap() = Tok::WStr(format!("{}{}", prev_s, b), *kind);
+                    let prev_b = std::mem::take(prev);
+                    *merged.last_mut().unwrap() = Tok::WStr(format!("{}{}", String::from_utf8_lossy(&prev_b), b), *kind);
                     continue;
                 }
             }
@@ -756,5 +962,15 @@ mod tests {
     fn hex_literal_above_i64_stays_unsigned() {
         let toks = Lexer::lex("0x8000000000000000").unwrap();
         assert_eq!(toks, vec![Tok::UInt(0x8000_0000_0000_0000)]);
+    }
+
+    #[test]
+    fn audit_lexer_fixes() {
+        assert_eq!(Lexer::lex("\"\\xff\"").unwrap(), vec![Tok::Str(vec![0xff])]);
+        assert_eq!(Lexer::lex("\"é\"").unwrap(), vec![Tok::Str(vec![0xc3, 0xa9])]);
+        assert_eq!(Lexer::lex("0x80000000UL").unwrap(), vec![Tok::ULong(0x8000_0000)]);
+        assert_eq!(Lexer::lex("1L 1LL").unwrap(), vec![Tok::Long(1), Tok::LLong(1)]);
+        let toks = Lexer::lex("0x1.00000000000000000000000000000001p-950").unwrap();
+        assert!(matches!(toks[0], Tok::Float(v, 0) if v > 1.0e-286 && v < 1.1e-286));
     }
 }

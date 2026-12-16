@@ -2109,7 +2109,7 @@ impl Parser {
         }
         self.expect_punct("(")?;
         let template = match self.advance() {
-            Some(Tok::Str(s)) => s,
+            Some(Tok::Str(s)) => String::from_utf8_lossy(&s).into_owned(),
             other => return Err(format!("inline asm: expected string literal template, found {:?}", other)),
         };
         if is_goto {
@@ -2132,7 +2132,7 @@ impl Parser {
                 // clobber list: string literals separated by commas
                 loop {
                     match self.advance() {
-                        Some(Tok::Str(s)) => clobbers.push(s),
+                        Some(Tok::Str(s)) => clobbers.push(String::from_utf8_lossy(&s).into_owned()),
                         _ => break,
                     }
                     if self.is_punct(",") { self.advance(); continue; }
@@ -2153,7 +2153,7 @@ impl Parser {
                         None
                     };
                     let constraint = match self.advance() {
-                        Some(Tok::Str(s)) => s,
+                        Some(Tok::Str(s)) => String::from_utf8_lossy(&s).into_owned(),
                         other => return Err(format!("inline asm: expected constraint string, found {:?}", other)),
                     };
                     self.expect_punct("(")?;
@@ -5169,9 +5169,33 @@ impl Parser {
             Some(Tok::UInt(v)) => { self.advance(); Ok(Expr::UInt(v)) }
             Some(Tok::Long(v)) => {
                 self.advance();
-                Ok(Expr::Cast(Type::I64, Box::new(Expr::Int(v))))
+                if self.long_size == 8 || v > i32::MAX as i64 || v < i32::MIN as i64 {
+                    Ok(Expr::Cast(Type::I64, Box::new(Expr::Int(v))))
+                } else {
+                    Ok(Expr::Cast(Type::I32, Box::new(Expr::Int(v))))
+                }
             }
             Some(Tok::ULong(v)) => {
+                self.advance();
+                if self.long_size == 8 || v > u32::MAX as u64 {
+                    Ok(Expr::Cast(Type::U64, Box::new(Expr::UInt(v))))
+                } else {
+                    Ok(Expr::Cast(Type::U32, Box::new(Expr::UInt(v))))
+                }
+            }
+            Some(Tok::HexLong(v)) => {
+                self.advance();
+                if self.long_size == 8 {
+                    Ok(Expr::Cast(Type::I64, Box::new(Expr::Int(v as i64))))
+                } else {
+                    Ok(Expr::Cast(Type::U32, Box::new(Expr::UInt(v))))
+                }
+            }
+            Some(Tok::LLong(v)) => {
+                self.advance();
+                Ok(Expr::Cast(Type::I64, Box::new(Expr::Int(v))))
+            }
+            Some(Tok::ULLong(v)) => {
                 self.advance();
                 Ok(Expr::Cast(Type::U64, Box::new(Expr::UInt(v))))
             }
@@ -5227,7 +5251,7 @@ impl Parser {
             Some(Tok::Ident(name)) => {
                 if self.in_func && (name == "__func__" || name == "__FUNCTION__" || name == "__PRETTY_FUNCTION__") {
                     self.advance();
-                    return Ok(Expr::Str(self.cur_func.clone()));
+                    return Ok(Expr::Str(self.cur_func.as_bytes().to_vec()));
                 }
                 let id = match self.lookup(&name) {
                     Some(id) => id,
@@ -5262,7 +5286,6 @@ impl Parser {
         match e {
             Expr::Int(v) => {
                 if *v >= i32::MIN as i64 && *v <= i32::MAX as i64 { Type::I32 }
-                else if self.long_size == 4 && *v >= 0 && *v <= u32::MAX as i64 { Type::U32 }
                 else { Type::I64 }
             }
             Expr::UInt(v) => {
@@ -5584,7 +5607,7 @@ fn subst_decl_marker(ty: Type, marker: &str, repl: Type) -> Type {
 fn complete_array(ty: Type, init: &Expr) -> Type {
     let Type::Array(elem, None) = ty else { return ty };
     let n = match init {
-        Expr::Str(s) => s.as_bytes().len() + 1,
+        Expr::Str(s) => s.len() + 1,
         Expr::WStr(s, kind) => crate::ast::wstr_units(s, *kind).len() + 1,
         Expr::InitList(entries) => {
             let mut n = 0usize;
