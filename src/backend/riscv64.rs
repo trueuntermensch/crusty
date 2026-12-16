@@ -209,6 +209,8 @@ impl Backend for RiscV64 {
         }
     }
 
+    fn trap(&mut self) { self.e("ebreak"); }
+
     fn imm(&mut self, v: i64) {
         self.e(format!("li a0, {}", v));
     }
@@ -777,6 +779,21 @@ impl Backend for RiscV64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::Decimal128) {
+            self.e("addi sp, sp, -16");
+            self.e("fsd fa0, 0(sp)");
+            self.e("fsd fa1, 8(sp)");
+            self.e("mv a0, sp");
+            return;
+        }
+        if matches!(ret, Type::Decimal64) {
+            self.e("fmv.x.d a0, fa0");
+            return;
+        }
+        if matches!(ret, Type::Decimal32) {
+            self.e("fmv.x.w a0, fa0");
+            return;
+        }
         if matches!(ret, Type::Struct { .. }) {
             return;
         }
@@ -846,8 +863,13 @@ impl Backend for RiscV64 {
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }
-        } else if matches!(ret, Type::F64) {
+        } else if matches!(ret, Type::Decimal128) {
+            self.e("fld fa0, 0(a0)");
+            self.e("fld fa1, 8(a0)");
+        } else if matches!(ret, Type::F64 | Type::Decimal64) {
             self.e("fmv.d.x fa0, a0");
+        } else if matches!(ret, Type::Decimal32) {
+            self.e("fmv.w.x fa0, a0");
         } else if matches!(ret, Type::F32) {
             self.e("fmv.d.x fa0, a0");
             self.e("fcvt.s.d fa0, fa0");

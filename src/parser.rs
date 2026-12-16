@@ -685,7 +685,9 @@ impl Parser {
                     (Type::F64, Expr::Int(v)) => return Expr::Float(*v as f64),
                     (Type::F64, Expr::UInt(v)) => return Expr::Float(*v as f64),
                     (Type::F64, Expr::Char(v)) => return Expr::Float(*v as f64),
-                    (Type::F32, Expr::Float(f)) => return Expr::Float((*f as f32) as f64),
+                    // (float)123.0 stays a Cast so expr_type remains F32
+                    // (sizeof/usual conversions depend on it); rounding
+                    // happens in cast_conv at codegen.
                     _ => {}
                 }
                 Expr::Cast(to, Box::new(inner))
@@ -1226,7 +1228,8 @@ impl Parser {
     fn check_expr(&self, e: &Expr) -> Result<(), String> {
         match e {
             Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) | Expr::Char(_)
-            | Expr::Str(_) | Expr::Ident(_) | Expr::VaEnd(_) => Ok(()),
+            | Expr::DecimalLit { .. }
+            | Expr::F80Lit(_) | Expr::Str(_) | Expr::WStr(..) | Expr::Ident(_) | Expr::VaEnd(_) => Ok(()),
             Expr::Call { callee, args, .. } => {
                 self.check_expr(callee)?;
                 for a in args { self.check_expr(a)?; }
@@ -1636,6 +1639,15 @@ impl Parser {
                 "char" => { ty = Some(Type::I8); saw = true; self.advance(); }
                 "short" => { ty = Some(Type::I16); saw = true; self.advance(); }
                 "int" => { if ty.is_none() { ty = Some(Type::I32); } saw = true; self.advance(); }
+                "_Decimal32" | "__Decimal32" => {
+                    ty = Some(Type::Decimal32); saw = true; self.advance();
+                }
+                "_Decimal64" | "__Decimal64" => {
+                    ty = Some(Type::Decimal64); saw = true; self.advance();
+                }
+                "_Decimal128" | "__Decimal128" => {
+                    ty = Some(Type::Decimal128); saw = true; self.advance();
+                }
                 // `_BitInt(N)`: map to the smallest storage that holds N bits.
                 "_BitInt" => {
                     self.require_std(5, "_BitInt")?;
@@ -1807,6 +1819,7 @@ impl Parser {
                 }
                 "_Thread_local" | "thread_local" | "__thread" => {
                     if s == "_Thread_local" { self.require_std(3, "_Thread_local")?; }
+                    if s == "thread_local" { self.require_std(5, "thread_local")?; }
                     self.last_tls = true;
                     saw_storage = true;
                     self.advance();
@@ -1931,6 +1944,12 @@ impl Parser {
             self.expect_punct("{")?;
             let mut fl = vec![];
             while !self.is_punct("}") && !self.at_end() {
+                // C11 `_Static_assert` is a member declaration too.
+                if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
+                    if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
+                    self.parse_static_assert()?;
+                    continue;
+                }
                 // C++ access specifiers inside class/struct.
                 if self.is_kw("public") || self.is_kw("private") || self.is_kw("protected") {
                     self.advance();
@@ -2549,6 +2568,7 @@ impl Parser {
     pub fn const_eval_f64(&self, e: &Expr) -> Option<f64> {
         match e {
             Expr::Float(f) => Some(*f),
+            Expr::F80Lit(b) => Some(crate::ast::f80_to_f64(b)),
             Expr::Int(v) | Expr::Char(v) => Some(*v as f64),
             Expr::UInt(v) => Some(*v as f64),
             Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value).map(|v| v as f64),
@@ -2985,10 +3005,59 @@ impl Parser {
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         // GNU attributes may prefix a statement (notably the null
-        // statement `__attribute__((fallthrough));`).
-        while self.is_kw("__attribute__") || self.is_kw("__attribute") {
-            self.advance();
-            self.skip_parens()?;
+        // statement `__attribute__((fallthrough));`), as may C23
+        // attribute specifiers (`[[fallthrough]];` before a case label).
+        let mut saw_fallthrough = false;
+        loop {
+            if self.is_kw("__attribute__") || self.is_kw("__attribute") {
+                self.advance();
+                // scan the parenthesized group, noting `fallthrough`
+                let mut depth = 0i32;
+                while !self.at_end() {
+                    if self.is_punct("(") { depth += 1; }
+                    if self.is_punct(")") {
+                        depth -= 1;
+                        self.advance();
+                        if depth == 0 { break; }
+                        continue;
+                    }
+                    if matches!(self.cur(), Some(Tok::Ident(s)) if s == "fallthrough") {
+                        saw_fallthrough = true;
+                    }
+                    self.advance();
+                }
+                continue;
+            }
+            if self.is_punct("[") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[") {
+                let mut depth = 0i32;
+                while !self.at_end() {
+                    if self.is_punct("[") { depth += 1; }
+                    if self.is_punct("]") {
+                        depth -= 1;
+                        self.advance();
+                        if depth == 0 { break; }
+                        continue;
+                    }
+                    if matches!(self.cur(), Some(Tok::Ident(s)) if s == "fallthrough") {
+                        saw_fallthrough = true;
+                    }
+                    self.advance();
+                }
+                continue;
+            }
+            break;
+        }
+        if saw_fallthrough {
+            // GCC: a fallthrough attribute must be on a null statement
+            // immediately before a case/default label.
+            let ok = if self.is_punct(";") {
+                matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(s)) if s == "case" || s == "default")
+            } else {
+                self.is_kw("case") || self.is_kw("default")
+            };
+            if !ok {
+                return Err("fallthrough statement out of place".into());
+            }
         }
         if self.is_punct("{") { return self.parse_block(); }
         if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
@@ -3191,6 +3260,10 @@ impl Parser {
         let base = self.parse_type_spec()?;
         let is_static = self.last_static;
         let is_tls = self.last_tls;
+        if is_tls && !is_static && !self.last_extern {
+            // C11: a block-scope _Thread_local object needs static/extern.
+            return Err("function-scope variable implicitly auto and declared '_Thread_local'".into());
+        }
         let is_constexpr = self.last_constexpr;
         let is_auto = self.last_auto;
         let align = self.pending_align;
@@ -3421,6 +3494,20 @@ impl Parser {
             self.advance();
             self.check_constexpr_target(&l, "assignment")?;
             let r = self.parse_assign()?;
+            // Decimal compound assignment: `d += w` -> `d = d + w`.
+            if *op != "=" && crate::ast::decimal_width(&self.expr_type(&l)).is_some() {
+                let bop = match *op {
+                    "+=" => BinOp::Add,
+                    "-=" => BinOp::Sub,
+                    "*=" => BinOp::Mul,
+                    "/=" => BinOp::Div,
+                    _ => return Err(format!("operator {} is not defined for decimal operands", op)),
+                };
+                let lt = self.expr_type(&l);
+                let rt = self.expr_type(&r);
+                let v = self.dec_desugar_binop(bop, l.clone(), r, &lt, &rt)?;
+                return Ok(Expr::Assign(AssignOp::Set, Box::new(l), Box::new(v)));
+            }
             // Complex compound assignment: rewrite `z += w` as
             // `z = z + w` through the complex binop desugaring.
             if *op != "=" && matches!(self.expr_type(&l), Type::Complex(_)) {
@@ -3626,6 +3713,68 @@ impl Parser {
         }, false)
     }
 
+    /// Declare (or reuse) a libgcc BID helper function symbol.
+    fn dec_libcall(&mut self, name: &str, ret: Type, params: Vec<Type>) -> SymId {
+        if let Some(id) = self.lookup(name) {
+            return id;
+        }
+        self.define(name, Type::Func {
+            ret: Rc::new(ret),
+            params: params.into_iter().map(Rc::new).collect(),
+            varargs: false,
+        }, false)
+    }
+
+    /// Desugar decimal arithmetic/comparison into a libgcc BID call
+    /// over materialized operands converted to the result width.
+    fn dec_desugar_binop(&mut self, op: BinOp, l: Expr, r: Expr, lt: &Type, rt: &Type) -> Result<Expr, String> {
+        let width = crate::ast::decimal_width(lt).unwrap_or(0)
+            .max(crate::ast::decimal_width(rt).unwrap_or(0));
+        let (res_ty, code) = match width {
+            128 => (Type::Decimal128, "td"),
+            64 => (Type::Decimal64, "dd"),
+            _ => (Type::Decimal32, "sd"),
+        };
+        let (tl, sl) = self.cx_materialize_ty(l, res_ty.clone());
+        let (tr, sr) = self.cx_materialize_ty(r, res_ty.clone());
+        let mut stmts = vec![sl, sr];
+        let call = |p: &mut Self, name: String, ret: Type| Expr::Call {
+            callee: Box::new(Expr::Ident(p.dec_libcall(&name, ret, vec![res_ty.clone(), res_ty.clone()]))),
+            args: vec![Expr::Ident(tl), Expr::Ident(tr)],
+            ret_buf: None,
+        };
+        let value = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                let opn = match op {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    BinOp::Mul => "mul",
+                    _ => "div",
+                };
+                let tres = self.alloc_local("", res_ty.clone());
+                let c = call(self, format!("__bid_{}{}3", opn, code), res_ty.clone());
+                stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(c))));
+                Expr::Ident(tres)
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                // libgcc BID compare helpers return -1/0/1 (three-way),
+                // not a boolean: map through a comparison with 0.
+                let opn = match op {
+                    BinOp::Eq => "eq",
+                    BinOp::Ne => "ne",
+                    BinOp::Lt => "lt",
+                    BinOp::Le => "le",
+                    BinOp::Gt => "gt",
+                    _ => "ge",
+                };
+                let c = call(self, format!("__bid_{}{}2", opn, code), Type::I32);
+                Expr::BinOp(op, Box::new(c), Box::new(Expr::Int(0)))
+            }
+            _ => return Err(format!("invalid operands to binary {:?} (decimal float)", op)),
+        };
+        Ok(Expr::StmtExpr { stmts, value: Box::new(value) })
+    }
+
     /// Desugar complex binary arithmetic/equality into scalar ops on
     /// __real__/__imag__ parts over materialized temps (GNU statement
     /// expression form). `lt`/`rt` are the operand types.
@@ -3690,7 +3839,9 @@ impl Parser {
             let rhs = self.parse_binary(prec + 1)?;
             let lt = self.expr_type(&lhs);
             let rt = self.expr_type(&rhs);
-            if matches!(lt, Type::Complex(_)) || matches!(rt, Type::Complex(_)) {
+            if crate::ast::decimal_width(&lt).is_some() || crate::ast::decimal_width(&rt).is_some() {
+                lhs = self.dec_desugar_binop(op, lhs, rhs, &lt, &rt)?;
+            } else if matches!(lt, Type::Complex(_)) || matches!(rt, Type::Complex(_)) {
                 lhs = self.cx_desugar_binop(op, lhs, rhs, &lt, &rt)?;
             } else {
                 lhs = Expr::BinOp(op, Box::new(lhs), Box::new(rhs));
@@ -3788,6 +3939,16 @@ impl Parser {
             if op == UnOp::Neg && matches!(self.expr_type(&e), Type::Complex(_)) {
                 return self.cx_desugar_neg(e);
             }
+            if op == UnOp::Neg && crate::ast::decimal_width(&self.expr_type(&e)).is_some() {
+                let dt = match crate::ast::decimal_width(&self.expr_type(&e)).unwrap() {
+                    128 => Type::Decimal128,
+                    64 => Type::Decimal64,
+                    _ => Type::Decimal32,
+                };
+                let zero = Expr::Cast(dt.clone(), Box::new(Expr::Int(0)));
+                let et = self.expr_type(&e);
+                return self.dec_desugar_binop(BinOp::Sub, zero, e, &dt, &et);
+            }
             return Ok(Expr::UnaryOp(op, Box::new(e)));
         }
         if self.is_kw("sizeof") {
@@ -3813,12 +3974,31 @@ impl Parser {
             self.expect_punct("(")?;
             let save = self.pos;
             let align = if let Ok(ty) = self.parse_type_name() {
-                if self.is_punct(")") { type_align(&ty) } else { self.pos = save; 0 }
+                if self.is_punct(")") {
+                    // C11: _Alignof applied to an incomplete type is a
+                    // constraint violation.
+                    let incomplete = matches!(ty,
+                        Type::Struct { fields: None, .. }
+                        | Type::Array(_, None)
+                        | Type::Func { .. }
+                        | Type::Void);
+                    if incomplete {
+                        return Err("_Alignof applied to an incomplete type".into());
+                    }
+                    type_align(&ty)
+                } else { self.pos = save; 0 }
             } else { self.pos = save; 0 };
             let align = if align == 0 {
                 // fall back to expression form
                 let e = self.parse_unary()?;
-                type_align(&self.expr_type(&e))
+                let mut al = type_align(&self.expr_type(&e));
+                // _Alignof(x) reflects an _Alignas on x's declaration.
+                if let Expr::Ident(sym) = &e {
+                    if let Some(a) = self.syms[*sym].align {
+                        al = al.max(a);
+                    }
+                }
+                al
             } else { align };
             self.expect_punct(")")?;
             return Ok(Expr::Int(align as i64));
@@ -3843,7 +4023,7 @@ impl Parser {
                     let ty = self.parse_type_name()?;
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
-                    if chosen.is_none() && match_ty(&ty) == match_ty(&ctrl_ty) { chosen = Some(e); }
+                    if chosen.is_none() && match_assoc_ty(&ty) == match_ty(&ctrl_ty) { chosen = Some(e); }
                 }
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
@@ -3995,13 +4175,31 @@ impl Parser {
             }
             "__builtin_constant_p" => {
                 self.advance();
-                self.skip_parens()?;
-                Ok(Some(Expr::Int(0)))
+                self.expect_punct("(")?;
+                let e = self.parse_assign()?;
+                self.expect_punct(")")?;
+                let v = if self.const_eval_ice(&e).is_some() || self.const_eval_f64(&e).is_some() { 1 } else { 0 };
+                Ok(Some(Expr::Int(v)))
             }
             "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap" => {
                 self.advance();
                 self.skip_parens()?;
-                Ok(Some(Expr::Int(0)))
+                // Synthetic callee intercepted in codegen (emits a trap
+                // instruction; never returns).
+                let sname = if name == "__builtin_trap" { "__crusty_trap" } else { "__crusty_unreachable" };
+                let id = match self.lookup(sname) {
+                    Some(id) => id,
+                    None => self.define(sname, Type::Func {
+                        ret: Rc::new(Type::Void),
+                        params: vec![],
+                        varargs: false,
+                    }, false),
+                };
+                Ok(Some(Expr::Call {
+                    callee: Box::new(Expr::Ident(id)),
+                    args: vec![],
+                    ret_buf: None,
+                }))
             }
             "__builtin_types_compatible_p" => {
                 self.advance();
@@ -4181,6 +4379,17 @@ impl Parser {
                     _ => Ok(None),
                 }
             }
+            "__atomic_is_lock_free" | "__atomic_always_lock_free" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let a0 = match it.next() { Some(x) => x, None => return Ok(None) };
+                let elem = match self.expr_type(&a0) {
+                    Type::Ptr(el) => el.as_ref().clone(),
+                    t => t,
+                };
+                let elem = if let Type::Atomic(inner) = &elem { (**inner).clone() } else { elem };
+                Ok(Some(Expr::Int((type_size(&elem) <= 8) as i64)))
+            }
             "__atomic_load_n" | "__atomic_load" | "__atomic_store_n" | "__atomic_store"
             | "__atomic_exchange_n" | "__atomic_exchange"
             | "__atomic_fetch_add" | "__atomic_fetch_add_n"
@@ -4188,6 +4397,7 @@ impl Parser {
             | "__atomic_fetch_and" | "__atomic_fetch_and_n"
             | "__atomic_fetch_or" | "__atomic_fetch_or_n"
             | "__atomic_fetch_xor" | "__atomic_fetch_xor_n"
+            | "__atomic_test_and_set" | "__atomic_clear"
             | "__atomic_compare_exchange_n" | "__atomic_compare_exchange" => {
                 self.advance();
                 let mut it = self.parse_call_args()?.into_iter();
@@ -4208,6 +4418,8 @@ impl Parser {
                     }
                     "__atomic_store_n" => aop(AtomicKind::Store, a0, Some(a1)),
                     "__atomic_store" => aop(AtomicKind::Store, a0, Some(deref(a1))),
+                    "__atomic_test_and_set" => aop(AtomicKind::Exchange, a0, Some(Expr::Int(1))),
+                    "__atomic_clear" => aop(AtomicKind::Store, a0, Some(Expr::Int(0))),
                     "__atomic_exchange_n" => aop(AtomicKind::Exchange, a0, Some(a1)),
                     "__atomic_exchange" => {
                         let a2 = match a2 { Some(x) => x, None => return Ok(None) };
@@ -4239,10 +4451,29 @@ impl Parser {
                             "__atomic_fetch_or" | "__atomic_fetch_or_n" => AtomicKind::FetchOr,
                             _ => AtomicKind::FetchXor,
                         };
+                        // GCC rejects fetch-ops on floating-point types.
+                        let elem = match self.expr_type(&a0) {
+                            Type::Ptr(el) => el.as_ref().clone(),
+                            t => t,
+                        };
+                        let elem = if let Type::Atomic(inner) = &elem { (**inner).clone() } else { elem };
+                        if matches!(elem, Type::F32 | Type::F64 | Type::F80 | Type::Complex(_)) {
+                            return Err(format!("{} is not supported for floating-point types", name));
+                        }
                         aop(kind, a0, Some(a1))
                     }
                 };
                 Ok(Some(out))
+            }
+            "__atomic_thread_fence" | "__atomic_signal_fence" => {
+                self.advance();
+                self.skip_parens()?;
+                Ok(Some(Expr::AtomicOp {
+                    kind: AtomicKind::Fence,
+                    ptr: Box::new(Expr::Int(0)),
+                    val: None,
+                    expected: None,
+                }))
             }
             "__sync_synchronize" => {
                 self.advance();
@@ -4448,6 +4679,40 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
+        // `__has_*` feature-test macros are also accepted in expressions
+        // by GCC (extension); mirror the preprocessor's answers.
+        if let Some(Tok::Ident(name)) = self.cur().cloned() {
+            if matches!(name.as_str(),
+                "__has_c_attribute" | "__has_attribute" | "__has_builtin"
+                | "__has_feature" | "__has_extension" | "__has_warning")
+            {
+                self.advance();
+                self.expect_punct("(")?;
+                let mut inner = String::new();
+                let mut depth = 0i32;
+                while !self.at_end() {
+                    if self.is_punct("(") { depth += 1; }
+                    if self.is_punct(")") {
+                        if depth == 0 { break; }
+                        depth -= 1;
+                    }
+                    match self.advance() {
+                        Some(Tok::Ident(s)) | Some(Tok::Punct(s)) => inner.push_str(&s),
+                        Some(Tok::Int(v)) => inner.push_str(&v.to_string()),
+                        _ => {}
+                    }
+                }
+                self.expect_punct(")")?;
+                let v = match name.as_str() {
+                    "__has_c_attribute" | "__has_attribute" => return Ok(Expr::Int(crate::cpp::attr_value(&inner))),
+                    "__has_builtin" => crate::cpp::is_known_builtin(inner.trim()),
+                    "__has_feature" => false,
+                    "__has_extension" => self.std_mode.is_gnu(),
+                    _ => true, // __has_warning
+                };
+                return Ok(Expr::Int(v as i64));
+            }
+        }
         if let Some(Tok::Ident(name)) = self.cur().cloned() {
             if name.starts_with("__builtin_") || name.starts_with("__atomic_") || name.starts_with("__sync_") {
                 if let Some(e) = self.parse_builtin(&name)? {
@@ -4457,7 +4722,12 @@ impl Parser {
         }
         if self.is_kw("true") { self.advance(); return Ok(Expr::Int(1)); }
         if self.is_kw("false") { self.advance(); return Ok(Expr::Int(0)); }
-        if self.is_kw("nullptr") { self.require_std(5, "nullptr")?; self.advance(); return Ok(Expr::Int(0)); }
+        if self.is_kw("nullptr") {
+            self.require_std(5, "nullptr")?;
+            self.advance();
+            // C23: nullptr has type void* (sizeof(nullptr) == sizeof(void*)).
+            return Ok(Expr::Cast(Type::Ptr(Rc::new(Type::Void)), Box::new(Expr::Int(0))));
+        }
         let t = self.cur().cloned();
         match t {
             Some(Tok::Int(v)) => { self.advance(); Ok(Expr::Int(v)) }
@@ -4470,7 +4740,44 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Cast(Type::U64, Box::new(Expr::UInt(v))))
             }
-            Some(Tok::Float(v)) => { self.advance(); Ok(Expr::Float(v)) }
+            Some(Tok::Float(v, kind)) => {
+                self.advance();
+                Ok(match kind {
+                    1 => Expr::Cast(Type::F32, Box::new(Expr::Float(v))),
+                    2 => Expr::Cast(Type::F80, Box::new(Expr::Float(v))),
+                    _ => Expr::Float(v),
+                })
+            }
+            Some(Tok::Decimal(bits, width)) => {
+                self.advance();
+                Ok(Expr::DecimalLit { bits, width })
+            }
+            Some(Tok::WChar(v, kind)) => {
+                self.advance();
+                if kind == 4 {
+                    // u8'x' is a C23 addition.
+                    self.require_std(5, "u8 character literal")?;
+                    Ok(Expr::Cast(Type::U8, Box::new(Expr::Char(v))))
+                } else {
+                    Ok(Expr::Cast(crate::ast::wide_elem(kind), Box::new(Expr::Char(v))))
+                }
+            }
+            Some(Tok::WStr(s, kind)) => {
+                self.advance();
+                Ok(Expr::WStr(s, kind))
+            }
+            Some(Tok::F80(bytes)) => {
+                self.advance();
+                Ok(Expr::F80Lit(bytes))
+            }
+            Some(Tok::ImagF80(bytes)) => {
+                self.advance();
+                Ok(Expr::ComplexLit {
+                    ty: Type::Complex(Rc::new(Type::F80)),
+                    re: Box::new(Expr::F80Lit([0u8; 16])),
+                    im: Box::new(Expr::F80Lit(bytes)),
+                })
+            }
             Some(Tok::Imag(v, kind)) => {
                 self.advance();
                 let elem = match kind { 1 => Type::F32, 2 => Type::F80, _ => Type::F64 };
@@ -4527,6 +4834,16 @@ impl Parser {
                 if *v <= u32::MAX as u64 { Type::U32 } else { Type::U64 }
             }
             Expr::Float(_) => Type::F64,
+            Expr::F80Lit(_) => Type::F80,
+            Expr::DecimalLit { width, .. } => match width {
+                32 => Type::Decimal32,
+                128 => Type::Decimal128,
+                _ => Type::Decimal64,
+            },
+            Expr::WStr(s, kind) => Type::Array(
+                std::rc::Rc::new(crate::ast::wide_elem(*kind)),
+                Some(crate::ast::wstr_units(s, *kind).len() + 1),
+            ),
             Expr::Char(_) => Type::I32,
             Expr::Str(_) => Type::Array(Rc::new(Type::I8), Some(0)),
             Expr::Ident(sym) => self.syms[*sym].ty.clone(),
@@ -4557,6 +4874,13 @@ impl Parser {
                 // Comparisons/logical operators yield `int`, never the operand type.
                 if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
                     Type::I32
+                } else if crate::ast::decimal_width(&a).is_some() || crate::ast::decimal_width(&b).is_some() {
+                    // Decimal wins over binary float and integer types.
+                    match crate::ast::decimal_width(&a).unwrap_or(0).max(crate::ast::decimal_width(&b).unwrap_or(0)) {
+                        128 => Type::Decimal128,
+                        64 => Type::Decimal64,
+                        _ => Type::Decimal32,
+                    }
                 } else if matches!(a, Type::F80) || matches!(b, Type::F80) { Type::F80 }
                 else if matches!(a, Type::F64) || matches!(b, Type::F64) { Type::F64 }
                 else if matches!(a, Type::F32) || matches!(b, Type::F32) { Type::F32 }
@@ -4632,6 +4956,13 @@ impl Parser {
                     Type::F32 => 1,
                     _ => 0,
                 };
+                if crate::ast::decimal_width(&x).is_some() || crate::ast::decimal_width(&y).is_some() {
+                    return match crate::ast::decimal_width(&x).unwrap_or(0).max(crate::ast::decimal_width(&y).unwrap_or(0)) {
+                        128 => Type::Decimal128,
+                        64 => Type::Decimal64,
+                        _ => Type::Decimal32,
+                    };
+                }
                 let is_cx = |t: &Type| matches!(t, Type::Complex(_));
                 if is_cx(&x) || is_cx(&y) {
                     let ex = cx_elem(&x).unwrap_or(Type::F64);
@@ -4643,6 +4974,7 @@ impl Parser {
                 else if crate::codegen::is_wide_type(&y) { y }
                 else if matches!(x, Type::F80) || matches!(y, Type::F80) { Type::F80 }
                 else if matches!(x, Type::F64) || matches!(y, Type::F64) { Type::F64 }
+                else if matches!(x, Type::F32) || matches!(y, Type::F32) { Type::F32 }
                 else if matches!(x, Type::Ptr(_)) { x }
                 else if matches!(y, Type::Ptr(_)) { y }
                 else { x }
@@ -4748,6 +5080,23 @@ impl Parser {
 // `_Generic` matching: drop qualifiers, decay arrays/functions to pointers.
 fn match_ty(ty: &Type) -> Type {
     match ty {
+        // C11: the controlling expression's type has atomic removed.
+        Type::Atomic(e) => match_ty(e),
+        Type::Array(e, _) => Type::Ptr(e.clone()),
+        Type::Func { ret, params, varargs } => Type::Ptr(Rc::new(Type::Func {
+            ret: ret.clone(),
+            params: params.clone(),
+            varargs: *varargs,
+        })),
+        t => t.clone(),
+    }
+}
+
+/// `_Generic` association matching: decay only (atomic is *not* removed
+/// from association types — gcc does not match `_Atomic(int)` against a
+/// plain `int` controlling expression).
+fn match_assoc_ty(ty: &Type) -> Type {
+    match ty {
         Type::Array(e, _) => Type::Ptr(e.clone()),
         Type::Func { ret, params, varargs } => Type::Ptr(Rc::new(Type::Func {
             ret: ret.clone(),
@@ -4800,6 +5149,7 @@ fn complete_array(ty: Type, init: &Expr) -> Type {
     let Type::Array(elem, None) = ty else { return ty };
     let n = match init {
         Expr::Str(s) => s.as_bytes().len() + 1,
+        Expr::WStr(s, kind) => crate::ast::wstr_units(s, *kind).len() + 1,
         Expr::InitList(entries) => {
             let mut n = 0usize;
             for (i, ent) in entries.iter().enumerate() {

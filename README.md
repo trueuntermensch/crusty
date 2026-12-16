@@ -3,7 +3,7 @@
 # crusty — a small C compiler in Rust
 
 `crusty` is a compact C99-subset compiler written in Rust (~24k lines including
-five backends), with partial C11/C17/C23 support and a full token-stream
+five backends), with C11/C17/C23 support and a full token-stream
 preprocessor. It emits GNU
 assembly for **x86-64**, **AArch64**, **ARM32**, **i386** and **RISC-V64**, assembles
 its own output with a built-in assembler (ELF objects written directly), links
@@ -101,10 +101,20 @@ generated code close to `gcc -O0`.
   `.d` file, `-MF`/`-MT` are honored
 
 C11/C23 additions: `_Bool`/`bool` (with 0/1 normalization), `_Static_assert`
-(verified), `_Noreturn`, `_Thread_local`, `_Alignof`, `_Alignas`, `_Generic`,
-`_Atomic`, `auto` (C23 deduction), `constexpr` (constant-initialized,
-read-only), `typeof`, `nullptr`, `true`/`false`,
-`static_assert`, `[[...]]`, `__attribute__`. C17 needs nothing extra.
+(verified, including inside struct/union member lists), `_Noreturn`,
+`_Thread_local`/`thread_local` (C23)/`__thread`, `_Alignof`/`alignof`
+(rejects incomplete types), `_Alignas`/`alignas`, `_Generic` (atomic
+stripped from the controlling expression), `_Atomic` (scalar operations,
+`atomic_flag` test-and-set/clear, thread/signal fences, lock-free queries),
+`auto` (C23 deduction), `constexpr` (constant-initialized, read-only),
+`typeof`/`typeof_unqual`, `nullptr` (`void*`-typed), `true`/`false`,
+`static_assert`, `[[...]]` (including validated `[[fallthrough]]`
+placement), `__attribute__`, `_Decimal32/64/128` (BID arithmetic via
+libgcc helpers, `df`/`dd`/`dl` literals correctly rounded at compile
+time), `char16_t`/`char32_t` types and `u`/`U`/`u8`/`L` character and
+string literals, floating literals with `f`/`l` suffixes typed `float`/
+`long double` (80-bit literals correctly rounded, hex floats too).
+C17 needs nothing extra.
 
 ### Preprocessor
 
@@ -120,7 +130,7 @@ macros with hide-set ("blue paint") recursion, argument prescan, and
 `#if`/`#elif` full integer constant expressions with `defined`;
 `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`, `#else`, `#endif`;
 `#error`, `#warning`, `#line`, `#pragma` (incl. `#pragma once`)/`_Pragma`;
-`#embed` with `prefix`/`suffix`/`limit`/`if` parameters (`__has_embed`);
+`#embed` with `prefix`/`suffix`/`limit` parameters (`__has_embed`);
 `__has_include`, `__has_attribute`, `__has_c_attribute`, `__has_builtin`,
 `__has_extension`, `__has_feature`, `__has_warning`; `__COUNTER__`.
 
@@ -165,7 +175,10 @@ their standard; GNU spellings and the no-flag default are permissive.
   emitted verbatim (files containing them are assembled by the external
   driver instead of the built-in assembler, with a warning); `asm` with
   operands is rejected with an error
-- `_Complex long double` is not supported
+- `_Decimal128` by-value return is not supported on i386; decimal
+  operations lower to libgcc BID helpers, so hosted links need libgcc
+  (the default gcc-driver link provides it). Conversions between
+  `long double` and decimal types go through `double`
 - `_Alignas(N)` applied to locals, globals, struct fields, and struct
   types (`struct _Alignas(N) S { ... }` placement, accepted as an
   extension; `_Alignas(N) struct S { ... } v` aligns v, matching gcc);

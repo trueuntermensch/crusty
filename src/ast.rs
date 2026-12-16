@@ -12,6 +12,8 @@ pub enum Type {
     /// 128-bit integers (`__int128` / `_BitInt(65..=128)` storage).
     I128, U128,
     F32, F64, F80,
+    /// IEEE 754 decimal floating types (BID encoding, libgcc arithmetic).
+    Decimal32, Decimal64, Decimal128,
     /// `_Complex` / `__complex__` over a floating element type.
     Complex(TRef),
     /// C11 `_Atomic(T)`: accesses are atomic RMW/load/store operations.
@@ -107,6 +109,449 @@ pub enum Expr {
     /// `__atomic_*` builtin operation. `expected` is only for Cas
     /// (pointer to the expected value, updated on failure).
     AtomicOp { kind: AtomicKind, ptr: Box<Expr>, val: Option<Box<Expr>>, expected: Option<Box<Expr>> },
+    /// An 80-bit long double literal, as little-endian tbyte bytes
+    /// (mantissa 8 bytes, then sign/exponent word; upper bytes zero).
+    F80Lit([u8; 16]),
+    /// Wide string literal (`L"..."`, `u"..."`, `U"..."`); kind 1/2/3.
+    WStr(String, u8),
+    /// Decimal float literal: BID bits (low `width` bits), width 32/64/128.
+    DecimalLit { bits: u128, width: u8 },
+}
+
+/// Element type of a wide literal kind: 1=`L` (wchar_t, 4 bytes on Linux
+/// targets), 2=`u` (char16_t), 3=`U` (char32_t), 4=`u8` (unsigned char).
+pub fn wide_elem(kind: u8) -> Type {
+    match kind {
+        2 => Type::U16,
+        3 => Type::U32,
+        4 => Type::U8,
+        _ => Type::I32,
+    }
+}
+
+/// Code units of a wide string literal (without terminator): UTF-16
+/// surrogate pairs for kind 2, codepoints otherwise.
+pub fn wstr_units(s: &str, kind: u8) -> Vec<u32> {
+    if kind == 2 {
+        s.encode_utf16().map(|u| u as u32).collect()
+    } else {
+        s.chars().map(|c| c as u32).collect()
+    }
+}
+
+/// Minimal bignum (little-endian u64 limbs) for correctly-rounded
+/// long double literal conversion.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Big(pub Vec<u64>);
+
+impl Big {
+    pub(crate) fn trim(&mut self) {
+        while self.0.last() == Some(&0) { self.0.pop(); }
+    }
+    pub(crate) fn is_zero(&self) -> bool { self.0.iter().all(|&x| x == 0) }
+    pub(crate) fn mul_small(&mut self, m: u32) {
+        let mut carry: u64 = 0;
+        for l in self.0.iter_mut() {
+            let cur = (*l as u128) * (m as u128) + carry as u128;
+            *l = cur as u64;
+            carry = (cur >> 64) as u64;
+        }
+        if carry > 0 { self.0.push(carry); }
+    }
+    pub(crate) fn add_small(&mut self, a: u32) {
+        let mut carry = a as u64;
+        let mut i = 0;
+        while carry > 0 {
+            if i == self.0.len() { self.0.push(0); }
+            let (v, c) = self.0[i].overflowing_add(carry);
+            self.0[i] = v;
+            carry = c as u64;
+            i += 1;
+        }
+    }
+    pub(crate) fn bitlen(&self) -> u32 {
+        for (i, &l) in self.0.iter().enumerate().rev() {
+            if l != 0 { return (i as u32) * 64 + (64 - l.leading_zeros()); }
+        }
+        0
+    }
+    pub(crate) fn bit(&self, i: u32) -> bool {
+        let limb = (i / 64) as usize;
+        limb < self.0.len() && (self.0[limb] >> (i % 64)) & 1 == 1
+    }
+    pub(crate) fn set_bit(&mut self, i: u32) {
+        let limb = (i / 64) as usize;
+        while self.0.len() <= limb { self.0.push(0); }
+        self.0[limb] |= 1u64 << (i % 64);
+    }
+    pub(crate) fn any_below(&self, n: u32) -> bool {
+        let full = (n / 64) as usize;
+        for &l in self.0.iter().take(full) { if l != 0 { return true; } }
+        let rem = n % 64;
+        if rem > 0 && full < self.0.len() && self.0[full] & ((1u64 << rem) - 1) != 0 { return true; }
+        false
+    }
+    pub(crate) fn low64(&self) -> u64 { self.0.first().copied().unwrap_or(0) }
+    pub(crate) fn top64(&self) -> u64 {
+        let l = self.bitlen();
+        let hi = (l - 64) as usize;
+        let limb = hi / 64;
+        let sh = hi % 64;
+        let mut v = self.0.get(limb).copied().unwrap_or(0) >> sh;
+        if sh > 0 {
+            v |= self.0.get(limb + 1).copied().unwrap_or(0) << (64 - sh);
+        }
+        v
+    }
+    pub(crate) fn shl(&self, bits: u32) -> Big {
+        if self.is_zero() { return Big(vec![]); }
+        let limbs = (bits / 64) as usize;
+        let s = bits % 64;
+        let mut out = vec![0u64; limbs];
+        let mut carry = 0u64;
+        for &l in &self.0 {
+            out.push((l << s) | carry);
+            carry = if s > 0 { l >> (64 - s) } else { 0 };
+        }
+        if carry > 0 { out.push(carry); }
+        let mut b = Big(out);
+        b.trim();
+        b
+    }
+    pub(crate) fn cmp_big(&self, o: &Big) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        let (la, lb) = (self.bitlen(), o.bitlen());
+        if la != lb { return la.cmp(&lb); }
+        for i in (0..self.0.len().max(o.0.len())).rev() {
+            let (x, y) = (self.0.get(i).copied().unwrap_or(0), o.0.get(i).copied().unwrap_or(0));
+            if x != y { return x.cmp(&y); }
+        }
+        Equal
+    }
+    pub(crate) fn sub_assign(&mut self, o: &Big) {
+        let mut borrow = 0u64;
+        for i in 0..self.0.len() {
+            let y = o.0.get(i).copied().unwrap_or(0);
+            let (v, b1) = self.0[i].overflowing_sub(y);
+            let (v, b2) = v.overflowing_sub(borrow);
+            self.0[i] = v;
+            borrow = (b1 || b2) as u64;
+        }
+        self.trim();
+    }
+    pub(crate) fn pow10(e: u32) -> Big {
+        let mut b = Big(vec![1]);
+        let mut e = e;
+        while e >= 9 { b.mul_small(1_000_000_000); e -= 9; }
+        if e > 0 { b.mul_small(10u32.pow(e)); }
+        b
+    }
+    pub(crate) fn mul_pow10(&mut self, e: u32) {
+        let mut e = e;
+        while e >= 9 { self.mul_small(1_000_000_000); e -= 9; }
+        if e > 0 { self.mul_small(10u32.pow(e)); }
+    }
+}
+
+impl Big {
+    /// Divide in place by a small u32, returning the remainder.
+    pub(crate) fn divmod_small(&mut self, d: u32) -> u32 {
+        let mut rem: u64 = 0;
+        for l in self.0.iter_mut().rev() {
+            let cur = (rem << 32) | (*l >> 32);
+            let q1 = cur / d as u64;
+            let r1 = cur % d as u64;
+            let cur2 = (r1 << 32) | (*l & 0xffff_ffff);
+            let q2 = cur2 / d as u64;
+            let r2 = cur2 % d as u64;
+            *l = (q1 << 32) | q2;
+            rem = r2;
+        }
+        self.trim();
+        rem as u32
+    }
+    pub(crate) fn mul_pow5(&mut self, mut e: u32) {
+        while e >= 9 {
+            self.mul_small(1_953_125);
+            e -= 9;
+        }
+        if e > 0 {
+            self.mul_small(5u32.pow(e));
+        }
+    }
+}
+
+/// Decimal digits of a non-negative Big (most significant first).
+pub fn big_to_decimal_digits(n: &Big) -> Vec<u8> {
+    if n.is_zero() {
+        return vec![0];
+    }
+    let mut work = n.clone();
+    let mut chunks: Vec<u32> = vec![];
+    while !work.is_zero() {
+        chunks.push(work.divmod_small(1_000_000_000) as u32);
+    }
+    let mut out: Vec<u8> = vec![];
+    for (i, &ch) in chunks.iter().enumerate().rev() {
+        let s = if i == chunks.len() - 1 || chunks.len() == 1 {
+            ch.to_string()
+        } else {
+            format!("{:09}", ch)
+        };
+        out.extend(s.bytes().map(|b| b - b'0'));
+    }
+    out
+}
+
+struct BidParams {
+    prec: usize,
+    emin: i32,
+    emax: i32,
+    bias: i32,
+    trail_bits: u32,
+    comb_bits: u32,
+    thresh_pow: u32,
+}
+
+fn bid_params(width: u8) -> BidParams {
+    match width {
+        32 => BidParams { prec: 7, emin: -95, emax: 96, bias: 101, trail_bits: 20, comb_bits: 11, thresh_pow: 23 },
+        128 => BidParams { prec: 34, emin: -6143, emax: 6144, bias: 6176, trail_bits: 110, comb_bits: 17, thresh_pow: 113 },
+        _ => BidParams { prec: 16, emin: -383, emax: 384, bias: 398, trail_bits: 50, comb_bits: 13, thresh_pow: 53 },
+    }
+}
+
+/// Round a decimal digit vector dropping `drop` rightmost digits
+/// (round-half-even on the dropped tail). Returns new digits.
+fn round_drop_digits(digits: &[u8], drop: usize) -> Vec<u8> {
+    if drop == 0 {
+        return digits.to_vec();
+    }
+    if drop >= digits.len() {
+        return vec![0];
+    }
+    let keep = digits.len() - drop;
+    let mut kept: Vec<u8> = digits[..keep].to_vec();
+    let first = digits[keep];
+    let rest_any = digits[keep + 1..].iter().any(|&d| d != 0);
+    let up = first > 5 || (first == 5 && (rest_any || kept[keep - 1] % 2 == 1));
+    if up {
+        let mut i = keep;
+        loop {
+            if i == 0 {
+                kept.insert(0, 1);
+                break;
+            }
+            i -= 1;
+            if kept[i] == 9 {
+                kept[i] = 0;
+            } else {
+                kept[i] += 1;
+                break;
+            }
+        }
+    }
+    kept
+}
+
+fn digits_to_u128(digits: &[u8]) -> u128 {
+    let mut v: u128 = 0;
+    for &d in digits {
+        v = v * 10 + d as u128;
+    }
+    v
+}
+
+/// Encode a decimal value (`digits × 10^exp10`, correctly rounded to
+/// the width's precision) as BID bits in the low `width` bits.
+pub fn encode_bid_digits(sign: bool, digits_in: &[u8], exp10_in: i32, width: u8) -> u128 {
+    let p = bid_params(width);
+    let total_bits: u32 = width as u32;
+    let make_inf = |sign: bool| -> u128 {
+        let comb: u128 = 0xF << (p.comb_bits - 4);
+        ((sign as u128) << (total_bits - 1)) | (comb << p.trail_bits)
+    };
+    // Strip leading zeros.
+    let first_nz = digits_in.iter().position(|&d| d != 0);
+    let Some(start) = first_nz else {
+        // Zero: form A with exp = 0.
+        let biased = p.bias as u128;
+        return ((sign as u128) << (total_bits - 1)) | (biased << 3 << p.trail_bits);
+    };
+    let mut digits: Vec<u8> = digits_in[start..].to_vec();
+    let mut exp10 = exp10_in;
+    // Strip trailing zeros.
+    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        digits.pop();
+        exp10 += 1;
+    }
+    // Round to prec significant digits.
+    if digits.len() > p.prec {
+        let drop = digits.len() - p.prec;
+        digits = round_drop_digits(&digits, drop);
+        exp10 += drop as i32;
+        while digits.len() > 1 && *digits.last().unwrap() == 0 {
+            digits.pop();
+            exp10 += 1;
+        }
+    }
+    // Too large: append zeros while possible, else overflow to infinity.
+    while exp10 > p.emax && digits.len() < p.prec {
+        digits.push(0);
+        exp10 -= 1;
+    }
+    if exp10 > p.emax {
+        return make_inf(sign);
+    }
+    // Too small: drop digits (with rounding) down to emin.
+    if exp10 < p.emin {
+        let drop = (p.emin - exp10) as usize;
+        digits = round_drop_digits(&digits, drop);
+        exp10 = p.emin;
+        while digits.len() > 1 && *digits.last().unwrap() == 0 {
+            digits.pop();
+            exp10 += 1;
+        }
+        if digits.iter().all(|&d| d == 0) {
+            let biased = p.bias as u128;
+            return ((sign as u128) << (total_bits - 1)) | (biased << 3 << p.trail_bits);
+        }
+        if exp10 > p.emax {
+            return make_inf(sign);
+        }
+    }
+    // Avoid the form-A combination pattern '11' at the top (biased too
+    // large): append zeros (shrinking the exponent) while the
+    // coefficient stays below the form-B threshold.
+    let biased_limit: i32 = 3 << (p.comb_bits - 5);
+    let thresh: u128 = 1u128 << p.thresh_pow;
+    loop {
+        let biased = exp10 + p.bias;
+        let coeff = digits_to_u128(&digits);
+        if biased < biased_limit || coeff >= thresh || digits.len() >= p.prec {
+            break;
+        }
+        digits.push(0);
+        exp10 -= 1;
+    }
+    let coeff = digits_to_u128(&digits);
+    let biased = (exp10 + p.bias) as u128;
+    let trail_mask: u128 = if p.trail_bits >= 128 { u128::MAX } else { (1u128 << p.trail_bits) - 1 };
+    let (comb, trail) = if coeff < thresh {
+        ((biased << 3) | (coeff >> p.trail_bits), coeff & trail_mask)
+    } else {
+        let top: u128 = 3 << (p.comb_bits - 2);
+        (top | (biased << 1) | ((coeff >> p.trail_bits) & 1), coeff - thresh)
+    };
+    ((sign as u128) << (total_bits - 1)) | (comb << p.trail_bits) | trail
+}
+
+/// Exact decimal digits of a finite f64 value: (sign, digits, exp10)
+/// with value = digits × 10^exp10.
+pub fn decimal_digits_of_f64(v: f64) -> (bool, Vec<u8>, i32) {
+    let bits = v.to_bits();
+    let sign = bits >> 63 != 0;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0x7ff {
+        // inf/nan: caller handles via extreme exponent digits.
+        return (sign, vec![1], if frac == 0 { 100000 } else { 100000 });
+    }
+    let (mant, e2) = if exp == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1u64 << 52), exp - 1075)
+    };
+    if mant == 0 {
+        return (sign, vec![0], 0);
+    }
+    let mut n = Big(vec![mant]);
+    if e2 >= 0 {
+        n = n.shl(e2 as u32);
+        (sign, big_to_decimal_digits(&n), 0)
+    } else {
+        n.mul_pow5((-e2) as u32);
+        (sign, big_to_decimal_digits(&n), e2)
+    }
+}
+
+/// Encode an f64 value as BID bits of the given decimal width.
+pub fn encode_bid_from_f64(v: f64, width: u8) -> u128 {
+    if v.is_nan() {
+        // Canonical quiet NaN pattern (matches libgcc BID NaN class).
+        let p = bid_params(width);
+        let comb: u128 = 0xF << (p.comb_bits - 4);
+        return ((v.is_sign_negative() as u128) << (width as u32 - 1)) | (comb << p.trail_bits) | (1u128 << (p.trail_bits - 1));
+    }
+    if v.is_infinite() {
+        let p = bid_params(width);
+        let comb: u128 = 0xF << (p.comb_bits - 4);
+        return ((v.is_sign_negative() as u128) << (width as u32 - 1)) | (comb << p.trail_bits);
+    }
+    let (sign, digits, e10) = decimal_digits_of_f64(v);
+    encode_bid_digits(sign, &digits, e10, width)
+}
+
+/// Encode an x87 80-bit float from a normalized `(bin_exp, mantissa)`
+/// pair plus guard/sticky bits (round-to-nearest-even), handling
+/// subnormals and overflow to infinity.
+pub fn encode_f80(sign: bool, bin_exp_in: i32, mant_in: u64, guard_in: bool, sticky_in: bool) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let sign_bit: u16 = if sign { 0x8000 } else { 0 };
+    if mant_in == 0 && !guard_in && !sticky_in {
+        out[8..10].copy_from_slice(&sign_bit.to_le_bytes());
+        return out;
+    }
+    let (mut bin_exp, mut mant, mut guard, mut sticky) = (bin_exp_in, mant_in, guard_in, sticky_in);
+    let mut subnormal = false;
+    if bin_exp < -16382 {
+        subnormal = true;
+        let s = (-16382 - bin_exp) as u32;
+        let wide: u128 = ((mant as u128) << 2) | ((guard as u128) << 1) | (sticky as u128);
+        let new_sticky = s + 1 >= 128 || (wide & ((1u128 << (s + 1)) - 1)) != 0;
+        let new_guard = s + 1 < 128 && ((wide >> (s + 1)) & 1) != 0;
+        mant = if s + 2 >= 128 { 0 } else { (wide >> (s + 2)) as u64 };
+        guard = new_guard;
+        sticky = new_sticky;
+        bin_exp = -16382;
+    }
+    if guard && (sticky || mant & 1 == 1) {
+        mant = mant.wrapping_add(1);
+        if mant == 0 {
+            mant = 1u64 << 63;
+            bin_exp += 1;
+        }
+    }
+    let (exp_field, mant_field): (u16, u64) = if mant == 0 {
+        (0, 0)
+    } else if subnormal && bin_exp == -16382 && mant != (1u64 << 63) {
+        (0, mant)
+    } else if bin_exp > 16383 {
+        (0x7fff, 1u64 << 63)
+    } else {
+        ((bin_exp + 16383) as u16, mant)
+    };
+    out[0..8].copy_from_slice(&mant_field.to_le_bytes());
+    out[8..10].copy_from_slice(&(exp_field | sign_bit).to_le_bytes());
+    out
+}
+
+/// Decode x87 80-bit bytes (as produced by `encode_f80`) to f64,
+/// correctly rounded.
+pub fn f80_to_f64(b: &[u8; 16]) -> f64 {
+    let mant = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let se = u16::from_le_bytes(b[8..10].try_into().unwrap());
+    let sign = se & 0x8000 != 0;
+    let exp = (se & 0x7fff) as i32;
+    let v = if exp == 0x7fff {
+        if mant == (1u64 << 63) { f64::INFINITY } else { f64::NAN }
+    } else if exp == 0 {
+        // Subnormal or zero: value = mant * 2^(-16382-63).
+        mant as f64 * 2f64.powi(-16445)
+    } else {
+        mant as f64 * 2f64.powi(exp - 16383 - 63)
+    };
+    if sign { -v } else { v }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +670,9 @@ pub fn type_size(ty: &Type) -> usize {
         Type::F32 => 4,
         Type::F64 => 8,
         Type::F80 => 16,
+        Type::Decimal32 => 4,
+        Type::Decimal64 => 8,
+        Type::Decimal128 => 16,
         Type::Complex(e) => 2 * type_size(e),
         Type::Atomic(e) => type_size(e),
         Type::Ptr(_) => 8,
@@ -261,6 +709,9 @@ pub fn type_align(ty: &Type) -> usize {
             _ => 8,
         },
         Type::F80 => 16,
+        Type::Decimal32 => 4,
+        Type::Decimal64 => 8,
+        Type::Decimal128 => 16,
         Type::Complex(e) => type_align(e),
         Type::Atomic(e) => type_align(e),
         Type::Array(e, _) => type_align(e),
@@ -499,6 +950,21 @@ pub fn struct_return_mem(ty: &Type) -> bool {
         }
     }
     false
+}
+
+/// Decimal width (32/64/128) of a type, stripping `_Atomic`.
+pub fn decimal_width(ty: &Type) -> Option<u8> {
+    match ty {
+        Type::Decimal32 => Some(32),
+        Type::Decimal64 => Some(64),
+        Type::Decimal128 => Some(128),
+        Type::Atomic(e) => decimal_width(e),
+        _ => None,
+    }
+}
+
+pub fn is_decimal_ty(ty: &Type) -> bool {
+    decimal_width(ty).is_some()
 }
 
 pub fn is_double_ty(ty: &Type) -> bool {

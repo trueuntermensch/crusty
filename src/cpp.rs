@@ -186,6 +186,34 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
         if c == b'\r' { i += 1; continue; }
         // whitespace
         if c == b' ' || c == b'\t' || c == 0x0b || c == 0x0c { i += 1; adjacent = false; continue; }
+        // prefixed string / char (L"...", u"...", U"...", u8"...", and
+        // the char forms): one raw token including the prefix, so the
+        // serialized output re-lexes as a single prefixed literal.
+        {
+            let plen = if c == b'u' && i + 2 < n && b[i + 1] == b'8' && (b[i + 2] == b'"' || b[i + 2] == b'\'') {
+                Some(2)
+            } else if (c == b'u' || c == b'U' || c == b'L') && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'\'') {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(plen) = plen {
+                let start = i;
+                i += plen;
+                let quote = b[i];
+                i += 1;
+                while i < n {
+                    if b[i] == b'\\' { i += 2; continue; }
+                    if b[i] == quote { i += 1; break; }
+                    if b[i] == b'\n' { break; }
+                    i += 1;
+                }
+                let raw = String::from_utf8_lossy(&b[start..i.min(n)]).to_string();
+                out.push(if quote == b'"' { Tok::Str(raw) } else { Tok::Chr(raw) });
+                adjacent = true;
+                continue;
+            }
+        }
         // string / char
         if c == b'"' || c == b'\'' {
             let quote = c;
@@ -626,8 +654,8 @@ fn expand_defined(pp: &Cpp, s: &str) -> String {
 
 fn expand_has(pp: &Cpp, s: &str, this_file: Option<&Path>) -> String {
     let mut out = s.to_string();
-    out = replace_call(&out, "__has_c_attribute", |inner| if attr_known(inner) { "1".to_string() } else { "0".to_string() });
-    out = replace_call(&out, "__has_attribute", |inner| if attr_known(inner) { "1".to_string() } else { "0".to_string() });
+    out = replace_call(&out, "__has_c_attribute", |inner| attr_value(inner).to_string());
+    out = replace_call(&out, "__has_attribute", |inner| attr_value(inner).to_string());
     out = replace_call(&out, "__has_builtin", |inner| if is_known_builtin(inner.trim()) { "1".to_string() } else { "0".to_string() });
     out = replace_call(&out, "__has_extension", |_| if pp.std_mode.is_gnu() { "1".to_string() } else { "0".to_string() });
     out = replace_call(&out, "__has_include", |inner| {
@@ -651,7 +679,27 @@ fn file_probe(pp: &Cpp, inner: &str, this_file: Option<&Path>) -> bool {
     pp.include_candidates(header, this_file, quoted).iter().any(|(p, _)| p.is_file())
 }
 
-fn attr_known(inner: &str) -> bool {
+/// `__has_c_attribute` value: standard C23 attributes report the
+/// C23 date (202311) in GCC at every -std level; other known
+/// attributes report 1; unknown names report 0.
+pub(crate) fn attr_value(inner: &str) -> i64 {
+    let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+    let last = compact.rsplit("::").next().unwrap_or(&compact);
+    let name = last.split('(').next().unwrap_or(last).trim_matches('"');
+    const STD23: &[&str] = &[
+        "noreturn", "deprecated", "fallthrough", "maybe_unused",
+        "unsequenced", "reproducible",
+    ];
+    if STD23.contains(&name) {
+        202311
+    } else if attr_known(inner) {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn attr_known(inner: &str) -> bool {
     let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
     let last = compact.rsplit("::").next().unwrap_or(&compact);
     let name = last.split('(').next().unwrap_or(last).trim_matches('"');
@@ -668,7 +716,7 @@ fn attr_known(inner: &str) -> bool {
     KNOWN.contains(&name)
 }
 
-fn is_known_builtin(name: &str) -> bool {
+pub(crate) fn is_known_builtin(name: &str) -> bool {
     const KNOWN: &[&str] = &[
         "__builtin_expect", "__builtin_expect_with_probability",
         "__builtin_assume_aligned", "__builtin_constant_p",
@@ -687,6 +735,8 @@ fn is_known_builtin(name: &str) -> bool {
         "__atomic_fetch_and", "__atomic_fetch_and_n", "__atomic_fetch_or",
         "__atomic_fetch_or_n", "__atomic_fetch_xor", "__atomic_fetch_xor_n",
         "__atomic_compare_exchange", "__atomic_compare_exchange_n",
+        "__atomic_test_and_set", "__atomic_clear",
+        "__atomic_is_lock_free", "__atomic_always_lock_free",
     ];
     KNOWN.contains(&name)
 }
@@ -1300,7 +1350,7 @@ impl Cpp {
         Err(format!("#include_next: cannot open {}", name))
     }
 
-    /// `#embed "file" [prefix(toks)] [suffix(toks)] [limit(N)] [if(expr)]`
+    /// `#embed "file" [prefix(toks)] [suffix(toks)] [limit(N)]`
     /// (C23). Returns the full replacement token stream.
     fn read_embed(&self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
         if !self.std_mode.allows(5) {
@@ -1313,7 +1363,7 @@ impl Cpp {
         let mut j = 1usize;
         while j < arg.len() {
             let pname = match &arg[j] { Tok::Ident(s) => s.clone(), _ => { j += 1; continue; } };
-            if !matches!(pname.as_str(), "prefix" | "suffix" | "limit" | "if") {
+            if !matches!(pname.as_str(), "prefix" | "suffix" | "limit") {
                 return Err(format!("#embed: unknown parameter {}", pname));
             }
             let is_paren = matches!(arg.get(j + 1), Some(Tok::Punct(p)) if p == "(") || matches!(arg.get(j + 1), Some(Tok::FuncParen));
@@ -1338,9 +1388,6 @@ impl Cpp {
                     let v = parse_num(txt.trim());
                     if v < 0 { return Err("#embed: limit must be non-negative".into()); }
                     limit = Some(v as usize);
-                }
-                "if" => {
-                    if !eval_if(self, inner, this_file) { return Ok(vec![]); }
                 }
                 _ => unreachable!(),
             }

@@ -916,6 +916,8 @@ impl Backend for Arm {
         }
     }
 
+    fn trap(&mut self) { self.e("udf #0"); }
+
     fn imm(&mut self, v: i64) {
         self.load_imm64(v as u64);
     }
@@ -1569,6 +1571,21 @@ impl Backend for Arm {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::Decimal128) {
+            self.e("sub sp, sp, #32");
+            self.e("vstr q0, [sp]");
+            self.e("vstr q1, [sp, #16]");
+            self.e("mov r0, sp");
+            return;
+        }
+        if matches!(ret, Type::Decimal64) {
+            self.e("vmov r0, r1, d0");
+            return;
+        }
+        if matches!(ret, Type::Decimal32) {
+            self.e("vmov r0, s0");
+            return;
+        }
         if matches!(ret, Type::I128 | Type::U128) {
             self.e("strd r2, r3, [sp, #-8]!");
             self.e("strd r0, r1, [sp, #-8]!");
@@ -1649,9 +1666,12 @@ impl Backend for Arm {
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }
-        } else if matches!(ret, Type::F64) {
+        } else if matches!(ret, Type::Decimal128) {
+            self.e("vldr q0, [r0]");
+            self.e("vldr q1, [r0, #16]");
+        } else if matches!(ret, Type::F64 | Type::Decimal64) {
             self.e("vmov d0, r0, r1");
-        } else if matches!(ret, Type::F32) {
+        } else if matches!(ret, Type::F32 | Type::Decimal32) {
             self.e("vmov s0, r0");
         }
         self.e("mov sp, r11");

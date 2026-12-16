@@ -102,6 +102,9 @@ pub trait Backend {
     /// value in `acc` (bit pattern for floating point).
     fn va_arg_fetch(&mut self, _ty: &Type) {}
 
+    /// Emit a permanent trap instruction (`__builtin_trap`).
+    fn trap(&mut self) { self.emit("ud2".into()); }
+
     fn imm(&mut self, v: i64);
     fn imm_bits(&mut self, v: u64);
     fn str_addr(&mut self, label: &str);

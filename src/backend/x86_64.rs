@@ -58,7 +58,7 @@ fn plan(args: &[Arg]) -> Plan {
             i = j;
             continue;
         }
-        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32) {
+        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32 | Type::Decimal128) {
             if sc < 8 {
                 p.sse[i] = Some(sc);
                 sc += 1;
@@ -561,6 +561,18 @@ impl Backend for X86_64 {
         let plan_map: std::collections::HashMap<usize, (Option<usize>, Option<usize>)> =
             self.reg_param_plan.iter().map(|(k, c, f)| (*k, (*c, *f))).collect();
         for (k, (slot, ty)) in params.iter().enumerate() {
+            if matches!(ty.ty, Type::Decimal128) {
+                // Single 128-bit SSE lane: store the whole register.
+                if let Some(si) = p.sse[k] {
+                    self.e(format!("movups %xmm{}, -{}(%rbp)", si, slot));
+                } else if let Some(st) = p.stack[k] {
+                    self.e(format!("movq {}(%rbp), %rax", 16 + 8 * st));
+                    self.e(format!("movq %rax, -{}(%rbp)", slot));
+                    self.e(format!("movq {}(%rbp), %rax", 24 + 8 * st));
+                    self.e(format!("movq %rax, -{}(%rbp)", slot - 8));
+                }
+                continue;
+            }
             if let Some(r) = p.int[k] {
                 self.e(format!("movq %{}, %rax", REGS[r]));
             } else if let Some(si) = p.sse[k] {
@@ -1284,19 +1296,28 @@ impl Backend for X86_64 {
     fn call_direct(&mut self, name: &str, args: &[Arg], _varargs: bool) {
         let p = plan(args);
         let n = args.len();
+        // Lane sizes: _Decimal128 is one 16-byte SSE lane, others 8.
+        let sizes: Vec<usize> = args.iter().map(|a| if matches!(a.ty, Type::Decimal128) { 16 } else { 8 }).collect();
+        let total: usize = sizes.iter().sum();
+        let mut off = total;
         for i in 0..n {
-            let src = 8 * (n - 1 - i);
+            off -= sizes[i];
+            let src = off;
             if let Some(k) = p.sse[i] {
-                self.e(format!("movq {}(%rsp), %xmm{}", src, k));
+                if matches!(args[i].ty, Type::Decimal128) {
+                    self.e(format!("movups {}(%rsp), %xmm{}", src, k));
+                } else {
+                    self.e(format!("movq {}(%rsp), %xmm{}", src, k));
+                }
             } else if let Some(k) = p.int[i] {
                 self.e(format!("movq {}(%rsp), %{}", src, REGS[k]));
             } else if let Some(j) = p.stack[i] {
                 self.e(format!("movq {}(%rsp), %rax", src));
-                self.e(format!("movq %rax, {}(%rsp)", 8 * n + 8 * j));
+                self.e(format!("movq %rax, {}(%rsp)", total + 8 * j));
             }
         }
-        if n > 0 {
-            self.e(format!("addq ${}, %rsp", 8 * n));
+        if total > 0 {
+            self.e(format!("addq ${}, %rsp", total));
         }
         let nsse = p.sse.iter().filter(|x| x.is_some()).count();
         if nsse > 0 {
@@ -1312,19 +1333,27 @@ impl Backend for X86_64 {
     fn call_indirect(&mut self, args: &[Arg], _varargs: bool) {
         let p = plan(args);
         let n = args.len();
+        let sizes: Vec<usize> = args.iter().map(|a| if matches!(a.ty, Type::Decimal128) { 16 } else { 8 }).collect();
+        let total: usize = sizes.iter().sum();
+        let mut off = total;
         for i in 0..n {
-            let src = 8 * (n - 1 - i);
+            off -= sizes[i];
+            let src = off;
             if let Some(k) = p.sse[i] {
-                self.e(format!("movq {}(%rsp), %xmm{}", src, k));
+                if matches!(args[i].ty, Type::Decimal128) {
+                    self.e(format!("movups {}(%rsp), %xmm{}", src, k));
+                } else {
+                    self.e(format!("movq {}(%rsp), %xmm{}", src, k));
+                }
             } else if let Some(k) = p.int[i] {
                 self.e(format!("movq {}(%rsp), %{}", src, REGS[k]));
             } else if let Some(j) = p.stack[i] {
                 self.e(format!("movq {}(%rsp), %rax", src));
-                self.e(format!("movq %rax, {}(%rsp)", 8 * n + 8 * j));
+                self.e(format!("movq %rax, {}(%rsp)", total + 8 * j));
             }
         }
-        if n > 0 {
-            self.e(format!("addq ${}, %rsp", 8 * n));
+        if total > 0 {
+            self.e(format!("addq ${}, %rsp", total));
         }
         let r = self.reserved_stack.pop().unwrap_or(0);
         self.e(format!("movq {}(%rsp), %r11", r));
@@ -1337,6 +1366,20 @@ impl Backend for X86_64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::Decimal128) {
+            self.e("subq $16, %rsp");
+            self.e("movups %xmm0, (%rsp)");
+            self.e("movq %rsp, %rax");
+            return;
+        }
+        if matches!(ret, Type::Decimal64) {
+            self.e("movq %xmm0, %rax");
+            return;
+        }
+        if matches!(ret, Type::Decimal32) {
+            self.e("movd %xmm0, %eax");
+            return;
+        }
         if matches!(ret, Type::I128 | Type::U128) {
             self.e("pushq %rdx");
             self.e("pushq %rax");
@@ -1407,6 +1450,12 @@ impl Backend for X86_64 {
         } else if matches!(ret, Type::I128 | Type::U128) {
             self.e("movq 8(%rax), %rdx");
             self.e("movq (%rax), %rax");
+        } else if matches!(ret, Type::Decimal128) {
+            self.e("movups (%rax), %xmm0");
+        } else if matches!(ret, Type::Decimal64) {
+            self.e("movq %rax, %xmm0");
+        } else if matches!(ret, Type::Decimal32) {
+            self.e("movd %eax, %xmm0");
         } else if let Type::Complex(el) = ret {
             // acc = address of the complex temp.
             match el.as_ref() {

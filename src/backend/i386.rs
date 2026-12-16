@@ -1163,6 +1163,8 @@ impl Backend for I386 {
                 self.e("add esp, 8");
             }
             Type::F80 => {}
+            Type::Decimal128 => panic!("_Decimal128 return not supported on i386 yet"),
+            Type::Decimal32 | Type::Decimal64 => {}
             Type::I64 | Type::U64 => {}
             Type::Ptr(_) | Type::U32 | Type::U16 | Type::U8 | Type::Bool => {
                 self.e("mov edx, 0");
@@ -1186,6 +1188,8 @@ impl Backend for I386 {
                 }
             }
             Type::I128 | Type::U128 => panic!("128-bit return not supported on i386 yet"),
+            Type::Decimal128 => panic!("_Decimal128 return not supported on i386 yet"),
+            Type::Decimal32 | Type::Decimal64 => {}
             Type::Complex(el) => match el.as_ref() {
                 Type::F64 => {
                     self.e("fld qword ptr [eax+8]");

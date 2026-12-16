@@ -33,12 +33,12 @@ fn plan(args: &[Arg]) -> Plan {
             let mut j = i;
             let (mut ni, mut nd) = (0usize, 0usize);
             while j < n && args[j].group == g {
-                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32) { nd += 1; } else { ni += 1; }
+                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32 | Type::Decimal128) { nd += 1; } else { ni += 1; }
                 j += 1;
             }
             if ic + ni <= 8 && dc + nd <= 8 {
                 for k in i..j {
-                    if is_sse(&args[k].ty) || matches!(args[k].ty, Type::F32) {
+                    if is_sse(&args[k].ty) || matches!(args[k].ty, Type::F32 | Type::Decimal128) {
                         p.dbl[k] = Some(dc);
                         dc += 1;
                     } else {
@@ -55,7 +55,7 @@ fn plan(args: &[Arg]) -> Plan {
             i = j;
             continue;
         }
-        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32) {
+        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32 | Type::Decimal128) {
             if dc < 8 {
                 p.dbl[i] = Some(dc);
                 dc += 1;
@@ -191,7 +191,18 @@ impl Backend for Aarch64 {
         let p = plan(&args);
         for (k, (slot, ty)) in params.iter().enumerate() {
             let off = 16 + slot;
-            if let Some(r) = p.int[k] {
+            if matches!(ty.ty, Type::Decimal128) {
+                if let Some(d) = p.dbl[k] {
+                    self.off_reg("x9", off);
+                    self.e(format!("str q{}, [x9]", d));
+                } else if let Some(st) = p.stack[k] {
+                    self.e(format!("ldr x0, [x29, #{}]", 16 + 8 * st));
+                    self.off_reg("x9", off);
+                    self.e("str x0, [x9]");
+                    self.e(format!("ldr x0, [x29, #{}]", 24 + 8 * st));
+                    self.e("str x0, [x9, #8]");
+                }
+            } else if let Some(r) = p.int[k] {
                 self.off_reg("x9", off);
                 self.e(format!("str x{}, [x9]", r));
             } else if let Some(d) = p.dbl[k] {
@@ -213,6 +224,8 @@ impl Backend for Aarch64 {
             }
         }
     }
+
+    fn trap(&mut self) { self.e("brk #0"); }
 
     fn imm(&mut self, v: i64) {
         self.load_imm_reg("x0", v as u64);
@@ -706,7 +719,11 @@ impl Backend for Aarch64 {
         for i in 0..n {
             let src = 16 * (n - 1 - i);
             if let Some(k) = p.dbl[i] {
-                self.e(format!("ldr d{}, [sp, #{}]", k, src));
+                if matches!(args[i].ty, Type::Decimal128) {
+                    self.e(format!("ldr q{}, [sp, #{}]", k, src));
+                } else {
+                    self.e(format!("ldr d{}, [sp, #{}]", k, src));
+                }
             } else if let Some(k) = p.int[i] {
                 self.e(format!("ldr x{}, [sp, #{}]", k, src));
             } else if let Some(j) = p.stack[i] {
@@ -728,7 +745,11 @@ impl Backend for Aarch64 {
         for i in 0..n {
             let src = 16 * (n - 1 - i);
             if let Some(k) = p.dbl[i] {
-                self.e(format!("ldr d{}, [sp, #{}]", k, src));
+                if matches!(args[i].ty, Type::Decimal128) {
+                    self.e(format!("ldr q{}, [sp, #{}]", k, src));
+                } else {
+                    self.e(format!("ldr d{}, [sp, #{}]", k, src));
+                }
             } else if let Some(k) = p.int[i] {
                 self.e(format!("ldr x{}, [sp, #{}]", k, src));
             } else if let Some(j) = p.stack[i] {
@@ -746,6 +767,20 @@ impl Backend for Aarch64 {
     }
 
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::Decimal128) {
+            self.e("sub sp, sp, #32");
+            self.e("str q0, [sp]");
+            self.e("mov x0, sp");
+            return;
+        }
+        if matches!(ret, Type::Decimal64) {
+            self.e("fmov x0, d0");
+            return;
+        }
+        if matches!(ret, Type::Decimal32) {
+            self.e("fmov w0, s0");
+            return;
+        }
         if matches!(ret, Type::I128 | Type::U128) {
             // Packed result layout (hi at +8); padding slot keeps accounting.
             self.e("str xzr, [sp, #-16]!");
@@ -812,6 +847,12 @@ impl Backend for Aarch64 {
         } else if matches!(ret, Type::I128 | Type::U128) {
             self.e("ldr x1, [x0, #8]");
             self.e("ldr x0, [x0]");
+        } else if matches!(ret, Type::Decimal128) {
+            self.e("ldr q0, [x0]");
+        } else if matches!(ret, Type::Decimal64) {
+            self.e("fmov d0, x0");
+        } else if matches!(ret, Type::Decimal32) {
+            self.e("fmov s0, w0");
         } else if let Type::Complex(el) = ret {
             match el.as_ref() {
                 Type::F64 => {

@@ -1881,6 +1881,10 @@ fn encode_x87(
             a.emit(&[0xd9, 0xe8]);
             Some(Ok(()))
         }
+        "ud2" => {
+            a.emit(&[0x0f, 0x0b]);
+            Some(Ok(()))
+        }
         "fchs" => {
             a.emit(&[0xd9, 0xe0]);
             Some(Ok(()))

@@ -31,6 +31,10 @@ pub struct CodeGen<'a> {
     opt_level: u8,
     /// Deduped f64 bit-pattern constants for the x86-64 direct FP path.
     fp_consts: Vec<(String, u64)>,
+    /// Deduped 80-bit long double literal constants.
+    f80_consts: Vec<(String, [u8; 16])>,
+    /// Wide string literal data lines (complete `label:` + directive text).
+    wide_consts: Vec<String>,
     /// Loop-invariant FP constants held in callee-saved xmm regs (x86-64).
     fp_const_regs: std::collections::HashMap<u64, u32>,
     fp_const_map: std::collections::HashMap<u64, String>,
@@ -122,6 +126,8 @@ impl<'a> CodeGen<'a> {
             align_base: 0,
             opt_level: 2,
             fp_consts: Vec::new(),
+            f80_consts: Vec::new(),
+            wide_consts: Vec::new(),
             fp_const_regs: std::collections::HashMap::new(),
             fp_const_map: std::collections::HashMap::new(),
             error: None,
@@ -141,6 +147,14 @@ impl<'a> CodeGen<'a> {
         out.push_str(".balign 8\n.LCneg:\n.double -1.0\n");
         for (label, bits) in &self.fp_consts {
             out.push_str(&format!("{label}:\n.quad {}\n", *bits as i64));
+        }
+        for (label, bytes) in &self.f80_consts {
+            let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+            out.push_str(&format!(".balign 16\n{label}:\n.byte {}\n", parts.join(", ")));
+        }
+        for line in &self.wide_consts {
+            out.push_str(line);
+            out.push('\n');
         }
         for (label, s) in &self.rodata {
             out.push_str(&format!("{}:\n.string {}\n", label, quote_c(s)));
@@ -260,6 +274,18 @@ impl<'a> CodeGen<'a> {
         if matches!(ty, Type::F32) {
             let v = self.float_const(init).unwrap_or(0.0);
             self.data_lines.push(format!("{}: .long {}", name, (v as f32).to_bits()));
+            return;
+        }
+        // Wide string array: emit code units directly.
+        if let (Type::Array(elem, Some(n)), Expr::WStr(s, kind)) = (ty, init) {
+            let units = crate::ast::wstr_units(s, *kind);
+            let esz = type_size(elem);
+            let dir = if esz == 2 { ".word" } else if esz == 4 { ".long" } else { ".quad" };
+            let mut vals: Vec<String> = Vec::new();
+            for i in 0..*n {
+                vals.push(units.get(i).map(|u| u.to_string()).unwrap_or_else(|| "0".to_string()));
+            }
+            self.data_lines.push(format!("{}: {} {}", name, dir, vals.join(", ")));
             return;
         }
         // `char s[] = "..."` / `char s[N] = "..."`: emit the bytes directly.
@@ -420,6 +446,12 @@ impl<'a> CodeGen<'a> {
             }
             Type::F80 => {
                 if self.target == Target::X86_64 {
+                    if let Expr::F80Lit(b) = val {
+                        // Exact tbyte bytes (a float_const round-trip via
+                        // f64 would lose long double precision).
+                        let parts: Vec<String> = b.iter().map(|x| x.to_string()).collect();
+                        return Some((format!(".byte {}", parts.join(", ")), 16));
+                    }
                     let v = self.float_const(val).unwrap_or(0.0);
                     Some((format!(".tfloat {}", v), 10))
                 } else {
@@ -429,10 +461,17 @@ impl<'a> CodeGen<'a> {
                     Some((format!(".quad {}", bits), 8))
                 }
             }
+            Type::Decimal32 => Some((format!(".long {}", self.decimal_bits_const(val, 32) as u32), 4)),
+            Type::Decimal64 => Some((format!(".quad {}", self.decimal_bits_const(val, 64) as u64 as i64), 8)),
+            Type::Decimal128 => {
+                let b = self.decimal_bits_const(val, 128);
+                Some((format!(".quad {}\n.quad {}", b as u64 as i64, (b >> 64) as u64 as i64), 16))
+            }
             Type::I64 | Type::U64 => Some((format!(".quad {}", self.int_const(val)), 8)),
             Type::Ptr(_) | Type::Func { .. } => {
                 let label = match val {
                     Expr::Str(s) => Some(self.gen_str(s)),
+                    Expr::WStr(s, kind) => Some(self.gen_wstr(s, *kind)),
                     other => self.sym_addr(other).map(|(name, off)| {
                         if off == 0 { name } else { format!("{}{:+}", name, off) }
                     }),
@@ -532,6 +571,7 @@ impl<'a> CodeGen<'a> {
     fn int_const(&self, val: &Expr) -> i64 {
         self.parser.const_eval(val).unwrap_or_else(|| match val {
             Expr::Float(f) => *f as i64,
+            Expr::F80Lit(b) => crate::ast::f80_to_f64(b) as i64,
             _ => 0,
         })
     }
@@ -638,9 +678,35 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    fn decimal_bits_const(&self, val: &Expr, width: u8) -> u128 {
+        match val {
+            Expr::DecimalLit { bits, .. } => *bits,
+            Expr::Cast(_, inner) => self.decimal_bits_const(inner, width),
+            Expr::UnaryOp(UnOp::Neg, inner) => {
+                self.decimal_bits_const(inner, width) ^ (1u128 << (width as u32 - 1))
+            }
+            Expr::UnaryOp(UnOp::Plus, inner) => self.decimal_bits_const(inner, width),
+            Expr::Int(v) => {
+                let d = crate::ast::big_to_decimal_digits(&crate::ast::Big(vec![v.unsigned_abs()]));
+                crate::ast::encode_bid_digits(*v < 0, &d, 0, width)
+            }
+            Expr::UInt(v) => {
+                let d = crate::ast::big_to_decimal_digits(&crate::ast::Big(vec![*v]));
+                crate::ast::encode_bid_digits(false, &d, 0, width)
+            }
+            Expr::Char(v) => {
+                let d = crate::ast::big_to_decimal_digits(&crate::ast::Big(vec![v.unsigned_abs()]));
+                crate::ast::encode_bid_digits(*v < 0, &d, 0, width)
+            }
+            Expr::F80Lit(b) => crate::ast::encode_bid_from_f64(crate::ast::f80_to_f64(b), width),
+            _ => self.float_const(val).map(|f| crate::ast::encode_bid_from_f64(f, width)).unwrap_or(0),
+        }
+    }
+
     fn float_const(&self, val: &Expr) -> Option<f64> {
         match val {
             Expr::Float(f) => Some(*f),
+            Expr::F80Lit(b) => Some(crate::ast::f80_to_f64(b)),
             Expr::Int(v) => Some(*v as f64),
             Expr::UInt(v) => Some(*v as f64),
             Expr::Cast(_, inner) => self.float_const(inner),
@@ -914,6 +980,16 @@ impl<'a> CodeGen<'a> {
                     })
                     .collect()
             }
+            Expr::WStr(s, kind) => {
+                crate::ast::wstr_units(s, *kind)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, u)| InitEntry {
+                        designator: vec![DesignatorStep::Index(i)],
+                        value: Expr::Int(*u as i64),
+                    })
+                    .collect()
+            }
             other => {
                 let ety = self.parser.expr_type(other);
                 self.eval(other);
@@ -1073,7 +1149,7 @@ impl<'a> CodeGen<'a> {
                         } else if n > 1 {
                             self.lane_class(ty, k)
                         } else {
-                            ty.clone()
+                            Self::single_lane_ty(ty)
                         },
                         mem,
                         group: if n > 1 { gid } else { 0 },
@@ -1233,6 +1309,14 @@ impl<'a> CodeGen<'a> {
     /// Slots an argument occupies: a real long double is 16 bytes (two
     /// eightbytes) passed in memory.
     fn arg_lanes(&self, ty: &Type) -> usize {
+        if matches!(ty, Type::Decimal128) {
+            // One 128-bit SSE/NEON register on x86_64/AArch64; a pair of
+            // FP registers elsewhere (RISC-V fa0/fa1, i386 stack slots).
+            return match self.target {
+                Target::X86_64 | Target::Aarch64 => 1,
+                _ => 2,
+            };
+        }
         if self.is_f80(ty) {
             2
         } else if let Type::Complex(el) = ty {
@@ -1253,6 +1337,7 @@ impl<'a> CodeGen<'a> {
     fn arg_is_mem(&self, ty: &Type) -> bool {
         self.is_f80(ty)
             || matches!(ty, Type::Complex(el) if self.is_f80(el))
+            || (self.target == Target::X86 && crate::ast::decimal_width(ty).is_some())
             || (is_big_struct(ty) && type_size(ty) > 16)
     }
 
@@ -1313,6 +1398,73 @@ impl<'a> CodeGen<'a> {
         if let Type::Atomic(inner) = from {
             let inner = inner.as_ref().clone();
             return self.cast_conv(&inner, to);
+        }
+        if crate::ast::decimal_width(from).is_some() || crate::ast::decimal_width(to).is_some() {
+            if from == to {
+                return;
+            }
+            // Arguments/returns via F64 for F80 (exact widening; the
+            // reverse is a correctly-rounded narrowing to double first).
+            if matches!(from, Type::F80) {
+                self.cast_conv(from, &Type::F64);
+                return self.cast_conv(&Type::F64, to);
+            }
+            if matches!(to, Type::F80) {
+                self.cast_conv(from, &Type::F64);
+                return self.cast_conv(&Type::F64, to);
+            }
+            let Some(name) = dec_conv_name(from, to) else {
+                panic!("internal error: no decimal conversion from {:?} to {:?}", from, to)
+            };
+            let arg_ty = dec_abi_ty(from);
+            let n = self.arg_lanes(&arg_ty);
+            let mem = self.arg_is_mem(&arg_ty);
+            let mut lanes: Vec<Arg> = vec![];
+            for k in 0..n {
+                let lt = if n == 1 { arg_ty.clone() } else { self.lane_class(&arg_ty, k) };
+                lanes.push(Arg { ty: lt, mem, group: 0 });
+            }
+            let r = self.b.call_pre(&lanes, self.sp_off, false, false);
+            self.sp_off += r;
+            let pushed_bytes: usize = if matches!(from, Type::Decimal128 | Type::I128 | Type::U128) { 16 } else { self.b.slot() };
+            if matches!(from, Type::Decimal128 | Type::I128 | Type::U128) {
+                let sp0 = self.sp_off;
+                let mark = self.cx_convert_from_acc(&Type::I64, &Type::I64);
+                if self.target == Target::Aarch64 && matches!(from, Type::Decimal128) {
+                    // One 16-byte slot holding the value.
+                    self.cx_temp_addr(mark);
+                    self.b.emit("ldr q0, [x0]".into());
+                    self.b.emit("str q0, [sp, #-16]!".into());
+                    self.sp_off += 16;
+                } else {
+                    // _Decimal128 x86_64: push hi first (movups lane).
+                    let offs: [usize; 2] = if matches!(from, Type::Decimal128) && self.target == Target::X86_64 {
+                        [8, 0]
+                    } else {
+                        [0, 8]
+                    };
+                    for off in offs {
+                        self.cx_load_part(mark, off, &Type::I64);
+                        self.push();
+                    }
+                }
+                // Drop the convert temp from below the pushed argument
+                // slots so the stack is exactly the outgoing area at the
+                // call (call_pre's alignment pad assumes that).
+                let leaks = self.sp_off - sp0 - pushed_bytes;
+                if leaks > 0 {
+                    self.cx_slide_down(pushed_bytes, leaks);
+                }
+            } else {
+                self.push();
+            }
+            self.b.call_direct(&name, &lanes, false);
+            self.sp_off -= r + pushed_bytes;
+            self.b.after_call(to);
+            if matches!(to, Type::Decimal128) {
+                self.sp_off += if self.target == Target::Aarch64 { 32 } else { 16 };
+            }
+            return;
         }
         if !self.b.f80_supported() {
             // Without a real x87 F80, long double values travel as double
@@ -1496,7 +1648,19 @@ impl<'a> CodeGen<'a> {
     /// register, everything else in an integer register.
     fn lane_class(&self, ty: &Type, k: usize) -> Type {
         if let Type::Complex(el) = ty { return el.as_ref().clone(); }
-        self.chunk_float_ty(ty, k).unwrap_or(Type::I64)
+        match ty {
+            Type::Decimal32 => Type::F32,
+            Type::Decimal64 | Type::Decimal128 => Type::F64,
+            _ => self.chunk_float_ty(ty, k).unwrap_or(Type::I64),
+        }
+    }
+
+    fn single_lane_ty(ty: &Type) -> Type {
+        match ty {
+            Type::Decimal32 => Type::F32,
+            Type::Decimal64 => Type::F64,
+            t => t.clone(),
+        }
     }
 
     /// Float class of an eightbyte chunk: `Some(F32)` if every float
@@ -1524,6 +1688,25 @@ impl<'a> CodeGen<'a> {
                     | Type::U8 | Type::U16 | Type::U32 | Type::U64
                     | Type::Ptr(_)
             )
+    }
+
+    fn gen_wstr(&mut self, s: &str, kind: u8) -> String {
+        let label = format!(".Lwstr{}", self.wide_consts.len() + 1);
+        let mut units = crate::ast::wstr_units(s, kind);
+        units.push(0);
+        let (dir, align) = if kind == 2 { (".word", 2) } else { (".long", 4) };
+        let parts: Vec<String> = units.iter().map(|u| u.to_string()).collect();
+        self.wide_consts.push(format!(".balign {}\n{}:\n{} {}", align, label, dir, parts.join(", ")));
+        label
+    }
+
+    fn f80_const_label(&mut self, bytes: [u8; 16]) -> String {
+        if let Some((l, _)) = self.f80_consts.iter().find(|(_, b)| *b == bytes) {
+            return l.clone();
+        }
+        let label = format!(".LCf80{}", self.f80_consts.len() + 1);
+        self.f80_consts.push((label.clone(), bytes));
+        label
     }
 
     // ---------- x86-64 direct FP evaluation (fast path) ----------
@@ -1768,6 +1951,22 @@ impl<'a> CodeGen<'a> {
             return;
         }
         let vty = self.parser.syms[sym].ty.clone();
+        if matches!(vty, Type::Decimal32 | Type::Decimal64) {
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
+                None => self.b.global_addr(&name),
+            }
+            self.b.load_ind(if matches!(vty, Type::Decimal32) { &Type::U32 } else { &Type::U64 });
+            return;
+        }
         if self.is_f80(&vty) {
             let (slot, name, align) = {
                 let s = &self.parser.syms[sym];
@@ -1887,6 +2086,28 @@ impl<'a> CodeGen<'a> {
 
     fn store_var(&mut self, sym: SymId, from: &Type) {
         let ty = self.parser.syms[sym].ty.clone();
+        if matches!(ty, Type::Decimal32 | Type::Decimal64) {
+            if *from != ty {
+                self.cast_conv(from, &ty);
+            }
+            self.push();
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.name.clone(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => {
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                }
+            }
+            self.pop_second();
+            self.b.store_ind(if matches!(ty, Type::Decimal32) { &Type::U32 } else { &Type::U64 });
+            return;
+        }
         if matches!(ty, Type::Complex(_)) && matches!(from, Type::Complex(_)) {
             // acc = address of a complex temp holding the value.
             self.push();
@@ -2052,6 +2273,7 @@ impl<'a> CodeGen<'a> {
                     let scalar = !matches!(
                         ty,
                         Type::Array(..) | Type::Struct { .. } | Type::F32 | Type::F64 | Type::F80
+                            | Type::Atomic(_) | Type::Complex(_) | Type::BitInt(..)
                     );
                     if scalar {
                         self.b.add_const_to(slot, delta);
@@ -2077,7 +2299,7 @@ impl<'a> CodeGen<'a> {
                 for v in vars {
                     if let Some(init) = &v.init {
                         let is_agg_init = matches!(init, Expr::InitList(_))
-                            || matches!(init, Expr::Str(_)) && matches!(self.parser.syms[v.sym].ty, Type::Array(..));
+                            || (matches!(init, Expr::Str(_) | Expr::WStr(..)) && matches!(self.parser.syms[v.sym].ty, Type::Array(..)));
                         if is_agg_init {
                             self.emit_local_init(v.sym, init);
                         } else {
@@ -2354,7 +2576,7 @@ impl<'a> CodeGen<'a> {
         // Array and function designators decay to pointers outside `sizeof`
         // and `&` (both handled without this path).
         if matches!(self.parser.expr_type(e), Type::Array(..) | Type::Func { .. })
-            && !matches!(e, Expr::Str(_) | Expr::Cast(..) | Expr::Cond(..))
+            && !matches!(e, Expr::Str(_) | Expr::WStr(..) | Expr::Cast(..) | Expr::Cond(..))
         {
             self.eval_lvalue(e);
             return;
@@ -2367,7 +2589,7 @@ impl<'a> CodeGen<'a> {
             return;
         }
         if is_wide_type(&self.parser.expr_type(e))
-            && !matches!(e, Expr::Assign(..))
+            && !matches!(e, Expr::Assign(..) | Expr::DecimalLit { .. })
         {
             self.eval_wide_m(e);
             return;
@@ -2375,10 +2597,39 @@ impl<'a> CodeGen<'a> {
         match e {
             Expr::Int(v) => self.b.imm(*v),
             Expr::UInt(v) => self.b.imm(*v as i64),
+            Expr::DecimalLit { bits, width } => {
+                match width {
+                    32 => self.b.imm(*bits as i64),
+                    128 => {
+                        let mark = self.cx_new_temp(&Type::I64);
+                        self.b.imm(*bits as i64);
+                        self.cx_store_part(mark, 0, &Type::I64);
+                        self.b.imm((*bits >> 64) as i64);
+                        self.cx_store_part(mark, 8, &Type::I64);
+                        self.cx_temp_addr(mark);
+                    }
+                    _ => self.b.imm_bits(*bits as u64),
+                }
+            }
             Expr::Float(f) => self.b.imm_bits(f64::to_bits(*f)),
+            Expr::F80Lit(bytes) => {
+                if self.b.f80_supported() {
+                    // acc = address of a writable copy temp (F80 convention).
+                    let label = self.f80_const_label(*bytes);
+                    self.b.str_addr(&label);
+                    self.b.f80_copy_to_temp();
+                    self.sp_off += 16;
+                } else {
+                    self.b.imm_bits(f64::to_bits(crate::ast::f80_to_f64(bytes)));
+                }
+            }
             Expr::Char(v) => self.b.imm(*v),
             Expr::Str(s) => {
                 let label = self.gen_str(s);
+                self.b.str_addr(&label);
+            }
+            Expr::WStr(s, kind) => {
+                let label = self.gen_wstr(s, *kind);
                 self.b.str_addr(&label);
             }
             Expr::Ident(sym) => self.load_var(*sym),
@@ -3300,6 +3551,20 @@ impl<'a> CodeGen<'a> {
 
     fn eval_wide_typed_m(&mut self, e: &Expr, target_ty: &Type) -> usize {
         let from = self.parser.expr_type(e);
+        if crate::ast::decimal_width(target_ty).is_some() || crate::ast::decimal_width(&from).is_some() {
+            self.eval(e);
+            self.cast_conv(&from, target_ty);
+            if is_wide_type(target_ty) {
+                // acc = temp address holding the decimal128 value.
+                return self.cx_convert_from_acc(&Type::I64, &Type::I64);
+            }
+            let mark = self.cx_new_temp(&Type::I64);
+            self.cx_store_part(mark, 0, &Type::I64);
+            self.b.imm(0);
+            self.cx_store_part(mark, 8, &Type::I64);
+            self.cx_temp_addr(mark);
+            return mark;
+        }
         if is_wide_type(&from) {
             let mark = self.eval_wide_m(e);
             if matches!(target_ty, Type::BitInt(..)) {
@@ -3495,6 +3760,15 @@ impl<'a> CodeGen<'a> {
                 mark
             }
             Expr::UnaryOp(_, inner) => self.eval_wide_m(inner),
+            Expr::DecimalLit { bits, width: 128 } => {
+                let mark = self.cx_new_temp(&i64t);
+                self.b.imm(*bits as i64);
+                self.cx_store_part(mark, 0, &i64t);
+                self.b.imm((*bits >> 64) as i64);
+                self.cx_store_part(mark, 8, &i64t);
+                self.cx_temp_addr(mark);
+                mark
+            }
             _ => self.eval_wide_typed_m(e, &ty),
         }
     }
@@ -3508,6 +3782,14 @@ impl<'a> CodeGen<'a> {
             Type::Ptr(el) => el.as_ref().clone(),
             t => t,
         };
+        // atomic_flag is a 1-byte struct wrapper around _Bool.
+        let pty = if matches!(pty, Type::Struct { .. }) && type_size(&pty) == 1 {
+            Type::U8
+        } else {
+            pty
+        };
+        // Double exchange/CAS operate on the bit pattern as u64.
+        let inty = if matches!(pty, Type::F64) { Type::U64 } else { pty.clone() };
         let is_f32 = matches!(pty, Type::F32);
         match kind {
             AtomicKind::Fence => {
@@ -3542,7 +3824,7 @@ impl<'a> CodeGen<'a> {
                 self.eval(ptr);
                 self.pop_second();
                 if is_f32 { panic!("__atomic_exchange on float is not supported"); }
-                self.b.atomic_exchange(&pty);
+                self.b.atomic_exchange(&inty);
                 self.truncate_bitint(&pty);
             }
             AtomicKind::Cas => {
@@ -3555,7 +3837,7 @@ impl<'a> CodeGen<'a> {
                 self.eval(ptr);
                 self.pop_second();
                 if is_f32 { panic!("__atomic_compare_exchange on float is not supported"); }
-                self.b.atomic_cas(&pty);
+                self.b.atomic_cas(&inty);
                 self.drop_slots(1);
             }
             AtomicKind::FetchAdd | AtomicKind::FetchSub | AtomicKind::FetchAnd
@@ -4021,17 +4303,34 @@ impl<'a> CodeGen<'a> {
     }
 
     fn gen_call(&mut self, callee: &Expr, args: &[Expr], ret_buf: Option<SymId>) {
+        // Synthetic trap callees (__builtin_trap/__builtin_unreachable):
+        // emit a trapping instruction; execution never returns here.
+        if let Expr::Ident(sym) = callee {
+            let nm = &self.parser.syms[*sym].name;
+            if nm == "__crusty_trap" || nm == "__crusty_unreachable" {
+                self.b.trap();
+                self.b.imm(0);
+                return;
+            }
+        }
         let (ret, varargs, ptypes) = self.call_sig(callee);
         let mut types: Vec<Type> = args
             .iter()
             .enumerate()
             .map(|(i, a)| {
-                let at = self.parser.expr_type(a);
+                // Default promotions strip atomic (C11 6.5.2.2p7).
+                let at = match self.parser.expr_type(a) {
+                    Type::Atomic(inner) => (*inner).clone(),
+                    t => t,
+                };
                 ptypes.get(i).cloned().unwrap_or_else(|| {
                     // Variadic argument: default argument promotions. Floats are
                     // represented as doubles internally, but must be *classified*
-                    // as SSE for the ABI, so promote F32 to F64 here.
-                    if matches!(at, Type::F32) { Type::F64 } else { at }
+                    // as SSE for the ABI, so promote F32 to F64 here;
+                    // _Decimal32 promotes to _Decimal64.
+                    if matches!(at, Type::F32) { Type::F64 }
+                    else if matches!(at, Type::Decimal32) { Type::Decimal64 }
+                    else { at }
                 })
             })
             .collect();
@@ -4066,7 +4365,7 @@ impl<'a> CodeGen<'a> {
                 } else if n > 1 {
                     self.lane_class(t, k)
                 } else {
-                    t.clone()
+                    Self::single_lane_ty(t)
                 };
                 lane_types.push(Arg {
                     ty: if rv_vararg && matches!(lt, Type::F32 | Type::F64) {
@@ -4113,7 +4412,7 @@ impl<'a> CodeGen<'a> {
                 let from = self.parser.expr_type(arg);
                 self.eval(arg);
                 let to = &targets[i];
-                let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t);
+                let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t) || crate::ast::decimal_width(t).is_some();
                 if from != *to && numeric(&from) && numeric(to) {
                     self.cast_conv(&from, to);
                 }
@@ -4160,6 +4459,19 @@ impl<'a> CodeGen<'a> {
                 self.b.f80_arg_push();
                 continue;
             }
+            if matches!(targets[i], Type::Decimal128) && self.target == Target::Aarch64 {
+                // One 16-byte NEON slot: load the temp, store as one slot.
+                if let Expr::StmtExpr { stmts, value } = arg {
+                    self.gen_materialized_stmts(stmts);
+                    self.eval(value);
+                } else {
+                    self.eval_wide_typed_m(arg, &targets[i]);
+                }
+                self.b.emit("ldr q0, [x0]".into());
+                self.b.emit("str q0, [sp, #-16]!".into());
+                self.sp_off += 16;
+                continue;
+            }
             let cx_elem_opt = match &targets[i] {
                 Type::Complex(el) => Some(el.as_ref().clone()),
                 t if is_wide_type(t) => Some(Type::I64),
@@ -4203,7 +4515,14 @@ impl<'a> CodeGen<'a> {
                             self.push();
                         } else {
                             let esz = type_size(&elem);
-                            for off in [0usize, esz] {
+                            // _Decimal128 on x86_64 is one 16-byte SSE lane:
+                            // push hi first so movups reads [lo][hi].
+                            let offs: [usize; 2] = if matches!(targets[i], Type::Decimal128) && self.target == Target::X86_64 {
+                                [esz, 0]
+                            } else {
+                                [0, esz]
+                            };
+                            for off in offs {
                                 self.b.local_addr(slot);
                                 if off > 0 { self.b.add_const(off); }
                                 self.b.load_ind(&elem);
@@ -4237,7 +4556,12 @@ impl<'a> CodeGen<'a> {
                 } else if is_wide_type(&targets[i]) {
                     let sp_before = self.sp_off;
                     let mark = self.eval_wide_typed_m(arg, &targets[i]);
-                    for off in [0usize, 8] {
+                    let offs: [usize; 2] = if matches!(targets[i], Type::Decimal128) && self.target == Target::X86_64 {
+                        [8, 0]
+                    } else {
+                        [0, 8]
+                    };
+                    for off in offs {
                         self.cx_load_part(mark, off, &Type::I64);
                         self.push();
                     }
@@ -4300,7 +4624,7 @@ impl<'a> CodeGen<'a> {
                 self.eval(arg);
             }
             let to = &targets[i];
-            let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t);
+            let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t) || crate::ast::decimal_width(t).is_some();
             if from != *to && numeric(&from) && numeric(to) {
                 self.cast_conv(&from, to);
             }
@@ -4324,17 +4648,21 @@ impl<'a> CodeGen<'a> {
             // slots; copy those slots down over the temps so call_direct
             // sees contiguous argument slots.
         }
-        let n_pushed = lane_types.len();
+        // Bytes actually pushed for the lanes (_Decimal128 is one
+        // 16-byte lane on x86_64/AArch64, two 8-byte lanes elsewhere).
+        let n_pushed: usize = lane_types.iter().map(|a| {
+            if matches!(a.ty, Type::Decimal128) && self.arg_lanes(&Type::Decimal128) == 1 { 16 } else { self.b.slot() }
+        }).sum();
         // XMM regs are caller-saved; spill/reload allocated `double`s.
         for (i, slot) in &fp_spills {
             self.b.freg_save(*i, *slot);
         }
         if let Some(name) = direct {
             self.b.call_direct(&name, &lane_types, varargs);
-            self.sp_off -= r + n_pushed * self.b.slot();
+            self.sp_off -= r + n_pushed;
         } else {
             self.b.call_indirect(&lane_types, varargs);
-            self.sp_off -= r + n_pushed * self.b.slot() + self.b.slot();
+            self.sp_off -= r + n_pushed + self.b.slot();
         }
         }
         for (i, slot) in &fp_spills {
@@ -4464,6 +4792,10 @@ impl<'a> CodeGen<'a> {
     // ---------- lvalues: address lands in the accumulator ----------
     fn eval_lvalue(&mut self, e: &Expr) {
         match e {
+            Expr::WStr(s, kind) => {
+                let label = self.gen_wstr(s, *kind);
+                self.b.str_addr(&label);
+            }
             Expr::Ident(sym) => {
                 let s = &self.parser.syms[*sym];
                 if s.is_func {
@@ -5129,9 +5461,106 @@ pub fn usual_common_ty(l: &Type, r: &Type) -> Type {
     }
 }
 
+/// ABI type used when passing a value of `ty` to a BID libcall:
+/// decimal widths widen to their SSE lane types, small integers to
+/// the 64-bit libcall params, float to double (exact).
+fn dec_abi_ty(ty: &Type) -> Type {
+    match ty {
+        Type::Decimal32 => Type::F32,
+        Type::Decimal64 => Type::F64,
+        Type::Decimal128 => Type::Decimal128,
+        Type::F32 | Type::F64 => Type::F64,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => Type::I64,
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 => Type::U64,
+        Type::BitInt(bits, signed) => {
+            if *bits > 64 {
+                if *signed { Type::I128 } else { Type::U128 }
+            } else if *signed { Type::I64 } else { Type::U64 }
+        }
+        t => t.clone(),
+    }
+}
+
+/// libgcc BID conversion helper name for `(from, to)`, mirroring the
+/// names GCC itself calls (`__bid_extenddfdd`, `__bid_fixdddi`, ...).
+fn dec_conv_name(from: &Type, to: &Type) -> Option<String> {
+    let code = |t: &Type| -> &'static str {
+        match t {
+            Type::Decimal32 => "sd",
+            Type::Decimal64 => "dd",
+            Type::Decimal128 => "td",
+            _ => "",
+        }
+    };
+    let (fc, tc) = (code(from), code(to));
+    if !tc.is_empty() {
+        // Convert TO decimal.
+        let name = match from {
+            Type::I128 => format!("__bid_floatti{}", tc),
+            Type::U128 => format!("__bid_floatunstit{}", tc),
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__bid_floatunsdi{}", tc),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__bid_floatdi{}", tc),
+            Type::BitInt(bits, signed) => {
+                if *bits > 64 {
+                    if *signed { format!("__bid_floatti{}", tc) } else { format!("__bid_floatunsti{}", tc) }
+                } else if *signed {
+                    format!("__bid_floatdi{}", tc)
+                } else {
+                    format!("__bid_floatunsdi{}", tc)
+                }
+            }
+            Type::F32 | Type::F64 => {
+                if tc == "sd" && matches!(from, Type::F64) {
+                    "__bid_truncdfsd".to_string()
+                } else {
+                    format!("__bid_extenddf{}", tc)
+                }
+            }
+            _ if !fc.is_empty() => {
+                return Some(match (fc, tc) {
+                    ("sd", "dd") => "__bid_extendsddd2".to_string(),
+                    ("sd", "td") => "__bid_extendsdtd2".to_string(),
+                    ("dd", "td") => "__bid_extendddtd2".to_string(),
+                    ("dd", "sd") => "__bid_truncddsd2".to_string(),
+                    ("td", "dd") => "__bid_trunctddd2".to_string(),
+                    ("td", "sd") => "__bid_trunctdsd2".to_string(),
+                    _ => return None,
+                });
+            }
+            _ => return None,
+        };
+        return Some(name);
+    }
+    if !fc.is_empty() {
+        // Convert FROM decimal.
+        let name = match to {
+            Type::I128 => format!("__bid_fix{}ti", fc),
+            Type::U128 => format!("__bid_fixuns{}ti", fc),
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__bid_fixuns{}di", fc),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__bid_fix{}di", fc),
+            Type::BitInt(bits, signed) => {
+                if *bits > 64 {
+                    if *signed { format!("__bid_fix{}ti", fc) } else { format!("__bid_fixuns{}ti", fc) }
+                } else if *signed { format!("__bid_fix{}di", fc) } else { format!("__bid_fixuns{}di", fc) }
+            }
+            Type::F32 => format!("__bid_trunc{}sf", fc),
+            Type::F64 => {
+                if fc == "sd" {
+                    "__bid_extendsddf".to_string()
+                } else {
+                    format!("__bid_trunc{}df", fc)
+                }
+            }
+            _ => return None,
+        };
+        return Some(name);
+    }
+    None
+}
+
 pub fn is_wide_type(ty: &Type) -> bool {
     match ty {
-        Type::I128 | Type::U128 => true,
+        Type::I128 | Type::U128 | Type::Decimal128 => true,
         Type::BitInt(bits, _) => *bits > 64,
         Type::Atomic(e) => is_wide_type(e),
         _ => false,
