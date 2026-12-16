@@ -1138,6 +1138,14 @@ impl Backend for I386 {
                     self.e("mov eax, esp");
                     self.e("mov edx, 0");
                 }
+                Type::F80 => {
+                    // Double approximation in 16-byte part slots.
+                    self.e("sub esp, 32");
+                    self.e("fstp qword ptr [esp]");
+                    self.e("fstp qword ptr [esp+16]");
+                    self.e("mov eax, esp");
+                    self.e("mov edx, 0");
+                }
                 _ => panic!("complex return of this element type is not supported"),
             },
             Type::F64 => {
@@ -1186,6 +1194,10 @@ impl Backend for I386 {
                 Type::F32 => {
                     self.e("fld dword ptr [eax+4]");
                     self.e("fld dword ptr [eax]");
+                }
+                Type::F80 => {
+                    self.e("fld qword ptr [eax+16]");
+                    self.e("fld qword ptr [eax]");
                 }
                 _ => panic!("complex return of this element type is not supported"),
             },

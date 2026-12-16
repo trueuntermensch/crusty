@@ -1589,6 +1589,12 @@ impl Backend for Arm {
                     self.e("vmov r3, s1");
                     self.e("strd r2, r3, [sp, #-8]!");
                 }
+                Type::F80 => {
+                    // Double approximation in 16-byte part slots.
+                    self.e("sub sp, sp, #32");
+                    self.e("strd r0, r1, [sp]");
+                    self.e("strd r2, r3, [sp, #16]");
+                }
                 _ => panic!("complex return of this element type is not supported"),
             }
             self.e("mov r0, sp");
@@ -1634,6 +1640,12 @@ impl Backend for Arm {
                     self.e("vmov s0, r2");
                     self.e("ldr r2, [r12, #4]");
                     self.e("vmov s1, r2");
+                }
+                Type::F80 => {
+                    self.e("mov r12, r0");
+                    self.e("ldm r12, {r0, r1}");
+                    self.e("ldr r2, [r12, #16]");
+                    self.e("ldr r3, [r12, #20]");
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }

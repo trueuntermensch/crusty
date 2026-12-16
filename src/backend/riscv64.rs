@@ -795,6 +795,11 @@ impl Backend for RiscV64 {
                     self.e("fsw fa0, 0(sp)");
                     self.e("fsw fa1, 4(sp)");
                 }
+                Type::F80 => {
+                    self.e("addi sp, sp, -32");
+                    self.e("fsd fa0, 0(sp)");
+                    self.e("fsd fa1, 16(sp)");
+                }
                 _ => panic!("complex return of this element type is not supported"),
             }
             self.e("mv a0, sp");
@@ -834,6 +839,10 @@ impl Backend for RiscV64 {
                 Type::F32 => {
                     self.e("flw fa1, 4(a0)");
                     self.e("flw fa0, 0(a0)");
+                }
+                Type::F80 => {
+                    self.e("fld fa1, 16(a0)");
+                    self.e("fld fa0, 0(a0)");
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }

@@ -3595,9 +3595,6 @@ impl Parser {
             Type::Complex(el) => el.as_ref().clone(),
             _ => Type::F64,
         };
-        if matches!(elem, Type::F80) {
-            return Err("arithmetic on _Complex long double is not supported".into());
-        }
         let (t, stmt) = self.cx_materialize(e, &elem);
         let neg = |imag: bool| Expr::UnaryOp(UnOp::Neg, Box::new(Self::cx_part_ident(t, imag)));
         Ok(Expr::StmtExpr {
@@ -3610,6 +3607,25 @@ impl Parser {
         })
     }
 
+    /// Symbol for the libgcc complex-division helper of `elem`'s width,
+    /// declared on first use (or the user's own declaration if present).
+    fn cx_div_libcall(&mut self, elem: &Type) -> SymId {
+        let name = match elem {
+            Type::F32 => "__divsc3",
+            Type::F80 => "__divxc3",
+            _ => "__divdc3",
+        };
+        if let Some(id) = self.lookup(name) {
+            return id;
+        }
+        let cty = Type::Complex(Rc::new(elem.clone()));
+        self.define(name, Type::Func {
+            ret: Rc::new(cty.clone()),
+            params: vec![Rc::new(cty.clone()), Rc::new(cty)],
+            varargs: false,
+        }, false)
+    }
+
     /// Desugar complex binary arithmetic/equality into scalar ops on
     /// __real__/__imag__ parts over materialized temps (GNU statement
     /// expression form). `lt`/`rt` are the operand types.
@@ -3619,9 +3635,6 @@ impl Parser {
             (_, Type::Complex(el)) => el.as_ref().clone(),
             _ => unreachable!(),
         };
-        if matches!(elem, Type::F80) {
-            return Err("arithmetic on _Complex long double is not supported".into());
-        }
         let (tl, sl) = self.cx_materialize(l, &elem);
         let (tr, sr) = self.cx_materialize(r, &elem);
         let mut stmts = vec![sl, sr];
@@ -3632,28 +3645,34 @@ impl Parser {
         let bop = |o: BinOp, a: Expr, b: Expr| Expr::BinOp(o, Box::new(a), Box::new(b));
         let value = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                let (re, im) = match op {
-                    BinOp::Add => (bop(BinOp::Add, lr.clone(), rr.clone()), bop(BinOp::Add, li.clone(), ri.clone())),
-                    BinOp::Sub => (bop(BinOp::Sub, lr.clone(), rr.clone()), bop(BinOp::Sub, li.clone(), ri.clone())),
-                    BinOp::Mul => (
-                        bop(BinOp::Sub, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())),
-                        bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), ri.clone()), bop(BinOp::Mul, li.clone(), rr.clone())),
-                    ),
-                    _ => {
-                        let denom = bop(BinOp::Add, bop(BinOp::Mul, rr.clone(), rr.clone()), bop(BinOp::Mul, ri.clone(), ri.clone()));
-                        (
-                            bop(BinOp::Div, bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())), denom.clone()),
-                            bop(BinOp::Div, bop(BinOp::Sub, bop(BinOp::Mul, li.clone(), rr.clone()), bop(BinOp::Mul, lr.clone(), ri.clone())), denom),
-                        )
-                    }
-                };
                 let tres = self.alloc_local("", Type::Complex(Rc::new(elem.clone())));
-                stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
-                    ty: Type::Complex(Rc::new(elem)),
-                    re: Box::new(re),
-                    im: Box::new(im),
-                }))));
-                Expr::Ident(tres)
+                if matches!(op, BinOp::Div) {
+                    // Divide via libgcc (__divsc3/__divdc3/__divxc3):
+                    // the naive formula mishandles overflow, underflow,
+                    // infinities and division by zero.
+                    let f = self.cx_div_libcall(&elem);
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::Call {
+                        callee: Box::new(Expr::Ident(f)),
+                        args: vec![Expr::Ident(tl), Expr::Ident(tr)],
+                        ret_buf: None,
+                    }))));
+                    Expr::Ident(tres)
+                } else {
+                    let (re, im) = match op {
+                        BinOp::Add => (bop(BinOp::Add, lr.clone(), rr.clone()), bop(BinOp::Add, li.clone(), ri.clone())),
+                        BinOp::Sub => (bop(BinOp::Sub, lr.clone(), rr.clone()), bop(BinOp::Sub, li.clone(), ri.clone())),
+                        _ => (
+                            bop(BinOp::Sub, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())),
+                            bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), ri.clone()), bop(BinOp::Mul, li.clone(), rr.clone())),
+                        ),
+                    };
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
+                        ty: Type::Complex(Rc::new(elem)),
+                        re: Box::new(re),
+                        im: Box::new(im),
+                    }))));
+                    Expr::Ident(tres)
+                }
             }
             BinOp::Eq => bop(BinOp::LogAnd, bop(BinOp::Eq, lr, rr), bop(BinOp::Eq, li, ri)),
             BinOp::Ne => bop(BinOp::LogOr, bop(BinOp::Ne, lr, rr), bop(BinOp::Ne, li, ri)),
@@ -4452,10 +4471,11 @@ impl Parser {
                 Ok(Expr::Cast(Type::U64, Box::new(Expr::UInt(v))))
             }
             Some(Tok::Float(v)) => { self.advance(); Ok(Expr::Float(v)) }
-            Some(Tok::Imag(v)) => {
+            Some(Tok::Imag(v, kind)) => {
                 self.advance();
+                let elem = match kind { 1 => Type::F32, 2 => Type::F80, _ => Type::F64 };
                 Ok(Expr::ComplexLit {
-                    ty: Type::Complex(Rc::new(Type::F64)),
+                    ty: Type::Complex(Rc::new(elem)),
                     re: Box::new(Expr::Float(0.0)),
                     im: Box::new(Expr::Float(v)),
                 })
@@ -4597,6 +4617,28 @@ impl Parser {
                 let decay = |t: Type| match t { Type::Array(e, _) => Type::Ptr(e), other => other };
                 let x = decay(self.expr_type(a));
                 let y = decay(self.expr_type(b));
+                // Complex arms: result is complex with the wider element
+                // type (a scalar arm contributes its own float type).
+                let cx_elem = |t: &Type| -> Option<Type> {
+                    match t {
+                        Type::Complex(el) => Some(el.as_ref().clone()),
+                        Type::F32 | Type::F64 | Type::F80 => Some(t.clone()),
+                        _ => None,
+                    }
+                };
+                let rank = |t: &Type| match t {
+                    Type::F80 => 3,
+                    Type::F64 => 2,
+                    Type::F32 => 1,
+                    _ => 0,
+                };
+                let is_cx = |t: &Type| matches!(t, Type::Complex(_));
+                if is_cx(&x) || is_cx(&y) {
+                    let ex = cx_elem(&x).unwrap_or(Type::F64);
+                    let ey = cx_elem(&y).unwrap_or(Type::F64);
+                    let el = if rank(&ex) >= rank(&ey) { ex } else { ey };
+                    return Type::Complex(std::rc::Rc::new(el));
+                }
                 if crate::codegen::is_wide_type(&x) { x }
                 else if crate::codegen::is_wide_type(&y) { y }
                 else if matches!(x, Type::F80) || matches!(y, Type::F80) { Type::F80 }

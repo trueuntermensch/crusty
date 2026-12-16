@@ -1936,6 +1936,19 @@ fn encode_x87(
             };
             Some(memop(a, &mut enc, 0xdd, 1, &op))
         }
+        "fxch" => {
+            let op = match parse(&ops[0]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            match &op {
+                Op::St(n) => {
+                    a.emit(&[0xd9, 0xc8 + (*n as u8)]);
+                    Some(Ok(()))
+                }
+                _ => Some(Err("bad fxch".into())),
+            }
+        }
         "fstp" => {
             let op = match parse(&ops[0]) {
                 Ok(v) => v,

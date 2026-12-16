@@ -766,6 +766,13 @@ impl Backend for Aarch64 {
                     self.e("str s0, [sp]");
                     self.e("str s1, [sp, #4]");
                 }
+                Type::F80 => {
+                    // Double approximation in 16-byte part slots: value in
+                    // the low half of each part.
+                    self.e("sub sp, sp, #32");
+                    self.e("str d0, [sp]");
+                    self.e("str d1, [sp, #16]");
+                }
                 _ => panic!("complex return of this element type is not supported"),
             }
             self.e("mov x0, sp");
@@ -814,6 +821,10 @@ impl Backend for Aarch64 {
                 Type::F32 => {
                     self.e("ldr s1, [x0, #4]");
                     self.e("ldr s0, [x0]");
+                }
+                Type::F80 => {
+                    self.e("ldr d1, [x0, #16]");
+                    self.e("ldr d0, [x0]");
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }

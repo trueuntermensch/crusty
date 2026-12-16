@@ -10,7 +10,8 @@ pub enum Tok {
     ULong(u64),
     Float(f64),
     /// Imaginary literal (`2.0i`, GNU/C11 Annex G spelling).
-    Imag(f64),
+    /// Suffix kind: 0 = double, 1 = float (`f`), 2 = long double (`l`).
+    Imag(f64, u8),
     Str(String),
     Char(i64),
     Punct(String),
@@ -349,12 +350,16 @@ impl Lexer {
                             let (l, c2) = line_col(src, start);
                             return Err(format!("invalid floating literal: {} (line {}, column {})", &src[start..i], l, c2));
                         }
-                        while i < n && matches!(b[i], b'f' | b'F' | b'l' | b'L') { i += 1; }
+                        let mut hsuf: u8 = 0;
+                        while i < n && matches!(b[i], b'f' | b'F' | b'l' | b'L') {
+                            hsuf = match b[i] { b'f' | b'F' => 1, _ => 2 };
+                            i += 1;
+                        }
                         let mut himag = false;
                         if i < n && matches!(b[i], b'i' | b'I' | b'j' | b'J') {
                             himag = true;
                             i += 1;
-                            if i < n && (b[i] == b'f' || b[i] == b'F') { i += 1; }
+                            if i < n && (b[i] == b'f' || b[i] == b'F') { hsuf = 1; i += 1; }
                         }
                         let mut mant: u128 = 0;
                         let mut adj: i64 = 0;
@@ -368,7 +373,7 @@ impl Lexer {
                         let e2 = exp - 4 * ((frac_end - frac_start) as i64) + adj;
                         let v = mant as f64 * 2f64.powi(e2.clamp(-100000, 100000) as i32);
                         starts.push(start);
-                        out.push(if himag { Tok::Imag(v) } else { Tok::Float(v) });
+                        out.push(if himag { Tok::Imag(v, hsuf) } else { Tok::Float(v) });
                         continue;
                     }
                     hex_int = true;
@@ -404,7 +409,13 @@ impl Lexer {
                         if imag {
                         let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F' | 'i' | 'I' | 'j' | 'J')).parse()
                             .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
-                        out.push(Tok::Imag(v));
+                        let tb = text.as_bytes();
+                        let mpos = tb.iter().position(|&c| matches!(c, b'i' | b'I' | b'j' | b'J')).unwrap_or(0);
+                        let kind: u8 = if mpos > 0 && matches!(tb[mpos - 1], b'f' | b'F') { 1 }
+                            else if mpos > 0 && matches!(tb[mpos - 1], b'l' | b'L') { 2 }
+                            else if mpos + 1 < tb.len() && matches!(tb[mpos + 1], b'f' | b'F') { 1 }
+                            else { 0 };
+                        out.push(Tok::Imag(v, kind));
                         } else {
                         let v: f64 = text.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse()
                             .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;

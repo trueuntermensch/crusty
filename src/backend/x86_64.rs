@@ -1359,6 +1359,13 @@ impl Backend for X86_64 {
                     self.e("pushq %rax");
                     self.e("leaq (%rsp), %rax");
                 }
+                Type::F80 => {
+                    // SysV: real in %st(0), imag in %st(1) on return.
+                    self.e("subq $32, %rsp");
+                    self.e("fstpt (%rsp)");
+                    self.e("fstpt 16(%rsp)");
+                    self.e("movq %rsp, %rax");
+                }
                 _ => panic!("complex return of this element type is not supported"),
             }
             return;
@@ -1410,6 +1417,12 @@ impl Backend for X86_64 {
                 Type::F32 => {
                     self.e("movq (%rax), %rax");
                     self.e("movq %rax, %xmm0");
+                }
+                Type::F80 => {
+                    // SysV: real in %st(0), imag in %st(1) on return.
+                    self.e("fldt (%rax)");
+                    self.e("fldt 16(%rax)");
+                    self.e("fxch %st(1)");
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }
