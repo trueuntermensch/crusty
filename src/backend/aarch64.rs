@@ -7,6 +7,8 @@ struct Plan {
     dbl: Vec<Option<usize>>,
     stack: Vec<Option<usize>>,
     nstack: usize,
+    ic: usize,
+    dc: usize,
 }
 
 fn plan(args: &[Arg]) -> Plan {
@@ -16,6 +18,8 @@ fn plan(args: &[Arg]) -> Plan {
         dbl: vec![None; n],
         stack: vec![None; n],
         nstack: 0,
+        ic: 0,
+        dc: 0,
     };
     let (mut ic, mut dc, mut st) = (0usize, 0usize, 0usize);
     let mut i = 0;
@@ -73,6 +77,8 @@ fn plan(args: &[Arg]) -> Plan {
         i += 1;
     }
     p.nstack = st;
+    p.ic = ic;
+    p.dc = dc;
     p
 }
 
@@ -88,11 +94,19 @@ fn reserved(args: &[Arg]) -> usize {
 
 pub struct Aarch64 {
     pub asm: Vec<String>,
+    ctr: usize,
+    va_gp: u32,
+    va_fp: u32,
+    va_stack: usize,
 }
 
 impl Aarch64 {
     pub fn new() -> Self {
-        Aarch64 { asm: vec![] }
+        Aarch64 { asm: vec![], ctr: 0, va_gp: 0, va_fp: 0, va_stack: 0 }
+    }
+    fn lbl(&mut self) -> String {
+        self.ctr += 1;
+        format!(".La64_{}", self.ctr)
     }
     fn e(&mut self, s: impl Into<String>) {
         self.asm.push(s.into());
@@ -563,6 +577,9 @@ impl Backend for Aarch64 {
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
         let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
         let p = plan(&args);
+        self.va_gp = p.ic.min(8) as u32;
+        self.va_fp = p.dc.min(8) as u32;
+        self.va_stack = p.nstack;
         for (k, (slot, ty)) in params.iter().enumerate() {
             let off = 16 + slot;
             if matches!(ty.ty, Type::Decimal128) || matches!(ty.ty, Type::Vector(..)) {
@@ -587,16 +604,73 @@ impl Backend for Aarch64 {
                 self.off_reg("x9", off);
                 self.e("str x0, [x9]");
             }
-            if matches!(ty.ty, Type::F32) && ty.group == 0 {
-                // Parameter slot holds a real 32-bit float (packed low
-                // half from the incoming s register, stored via str d).
-                self.off_reg("x9", off);
-                self.e("ldr w0, [x9]");
-                self.e("fmov s0, w0");
-                self.e("fcvt d0, s0");
-                self.e("str s0, [x9]");
-            }
         }
+    }
+
+    fn va_save_regs(&mut self, area: usize) {
+        self.off_reg("x9", 16 + area);
+        self.e("stp x0, x1, [x9]");
+        self.e("stp x2, x3, [x9, #16]");
+        self.e("stp x4, x5, [x9, #32]");
+        self.e("stp x6, x7, [x9, #48]");
+        for i in 0..8 {
+            self.e(format!("str q{}, [x9, #{}]", i, 64 + 16 * i));
+        }
+    }
+
+    fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, area: usize) {
+        let st_off = 16 + 8 * self.va_stack;
+        self.e(format!("add x9, x29, #{}", st_off));
+        self.e("str x9, [x0]");
+        self.off_reg("x9", 16 + area);
+        self.e("add x10, x9, #64");
+        self.e("str x10, [x0, #8]");
+        self.e("add x10, x9, #192");
+        self.e("str x10, [x0, #16]");
+        let gr_offs = -((8 - self.va_gp as i32) * 8);
+        let vr_offs = -((8 - self.va_fp as i32) * 16);
+        self.load_imm_reg("x9", gr_offs as i64 as u64);
+        self.e("str w9, [x0, #24]");
+        self.load_imm_reg("x9", vr_offs as i64 as u64);
+        self.e("str w9, [x0, #28]");
+    }
+
+    fn va_copy_state(&mut self, _state: usize) {
+        for off in [0usize, 8, 16, 24] {
+            self.e(format!("ldr x9, [x1, #{}]", off));
+            self.e(format!("str x9, [x0, #{}]", off));
+        }
+    }
+
+    fn va_arg_fetch(&mut self, ty: &Type) {
+        let over = self.lbl();
+        let done = self.lbl();
+        if is_sse(ty) || matches!(ty, Type::F32) {
+            self.e("ldrsw x9, [x0, #28]");
+            self.e("cmp w9, #0");
+            self.e(format!("b.ge {}", over));
+            self.e("add w10, w9, #16");
+            self.e("str w10, [x0, #28]");
+            self.e("ldr x10, [x0, #16]");
+            self.e("add x0, x10, x9");
+            self.e(format!("b {}", done));
+        } else {
+            self.e("ldrsw x9, [x0, #24]");
+            self.e("cmp w9, #0");
+            self.e(format!("b.ge {}", over));
+            self.e("add w10, w9, #8");
+            self.e("str w10, [x0, #24]");
+            self.e("ldr x10, [x0, #8]");
+            self.e("add x0, x10, x9");
+            self.e(format!("b {}", done));
+        }
+        self.e(format!("{}:", over));
+        self.e("ldr x9, [x0]");
+        self.e("add x10, x9, #8");
+        self.e("str x10, [x0]");
+        self.e("mov x0, x9");
+        self.e(format!("{}:", done));
+        self.load_ind(ty);
     }
 
     fn trap(&mut self) { self.e("brk #0"); }
@@ -793,20 +867,20 @@ impl Backend for Aarch64 {
 
     fn atomic_load(&mut self, ty: &Type) {
         match crate::ast::type_size(ty) {
-            8 => self.e("ldr x0, [x0]"),
-            4 => self.e("ldr w0, [x0]"),
-            2 => self.e("ldrh w0, [x0]"),
-            1 => self.e("ldrb w0, [x0]"),
+            8 => self.e("ldar x0, [x0]"),
+            4 => self.e("ldar w0, [x0]"),
+            2 => self.e("ldarh w0, [x0]"),
+            1 => self.e("ldarb w0, [x0]"),
             n => panic!("atomic load of {}-byte type is not supported", n),
         }
     }
 
     fn atomic_store(&mut self, ty: &Type) {
         match crate::ast::type_size(ty) {
-            8 => self.e("str x1, [x0]"),
-            4 => self.e("str w1, [x0]"),
-            2 => self.e("strh w1, [x0]"),
-            1 => self.e("strb w1, [x0]"),
+            8 => self.e("stlr x1, [x0]"),
+            4 => self.e("stlr w1, [x0]"),
+            2 => self.e("stlrh w1, [x0]"),
+            1 => self.e("stlrb w1, [x0]"),
             n => panic!("atomic store of {}-byte type is not supported", n),
         }
     }
@@ -864,19 +938,18 @@ impl Backend for Aarch64 {
     }
 
     fn atomic_cas(&mut self, ty: &Type) {
-        let (ld_exp, ld_cur, st_cur, st_exp, oreg) = match crate::ast::type_size(ty) {
-            8 => ("ldr x3, [x2]", "ldaxr x4, [x0]", "stlxr w5, x1, [x0]", "str x4, [x2]", "x4"),
-            4 => ("ldr w3, [x2]", "ldaxr w4, [x0]", "stlxr w5, w1, [x0]", "str w4, [x2]", "w4"),
-            2 => ("ldrh w3, [x2]", "ldaxrh w4, [x0]", "stlxrh w5, w1, [x0]", "strh w4, [x2]", "w4"),
-            1 => ("ldrb w3, [x2]", "ldaxrb w4, [x0]", "stlxrb w5, w1, [x0]", "strb w4, [x2]", "w4"),
+        let (ld_exp, ld_cur, st_cur, st_exp, cur, exp) = match crate::ast::type_size(ty) {
+            8 => ("ldr x3, [x2]", "ldaxr x4, [x0]", "stlxr w5, x1, [x0]", "str x4, [x2]", "x4", "x3"),
+            4 => ("ldr w3, [x2]", "ldaxr w4, [x0]", "stlxr w5, w1, [x0]", "str w4, [x2]", "w4", "w3"),
+            2 => ("ldrh w3, [x2]", "ldaxrh w4, [x0]", "stlxrh w5, w1, [x0]", "strh w4, [x2]", "w4", "w3"),
+            1 => ("ldrb w3, [x2]", "ldaxrb w4, [x0]", "stlxrb w5, w1, [x0]", "strb w4, [x2]", "w4", "w3"),
             n => panic!("atomic compare-exchange of {}-byte type is not supported", n),
         };
-        let cur = oreg;
         self.e("ldr x2, [sp]");
         self.e(ld_exp);
         self.e("1:");
         self.e(ld_cur);
-        self.e(format!("cmp {}, x3", cur));
+        self.e(format!("cmp {}, {}", cur, exp));
         self.e("b.ne 2f");
         self.e(st_cur);
         self.e("cbnz w5, 1b");
@@ -1264,6 +1337,9 @@ impl Backend for Aarch64 {
         self.e("and x0, x0, #-16");
         self.e("sub sp, sp, x0");
         self.e("mov x0, sp");
+    }
+    fn stack_restore(&mut self) {
+        self.e("mov sp, x0");
     }
 
     fn f32_round(&mut self) {

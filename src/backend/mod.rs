@@ -101,9 +101,13 @@ pub trait Backend {
     /// registers (xmm12..) holding loop-invariant FP constants; saved
     /// in the prologue and restored in the epilogue.
     fn set_nconst_regs(&mut self, _n: usize) {}
+    fn fconst_save(&mut self) {}
+    fn fconst_restore(&mut self) {}
     /// Optional fast path (x86-64): frameless mode — no %rbp setup when
     /// the function never addresses a stack slot.
     fn set_no_frame(&mut self, _on: bool) {}
+    /// Variadic register-save reserve above frame base (`0` when fixed-arg or unused).
+    fn set_va_save(&mut self, _bytes: usize) {}
 
     /// Spill incoming argument registers into the 176-byte SysV register save
     /// area at local slot `area` (variadic function prologue).
@@ -201,6 +205,8 @@ pub trait Backend {
     fn f32_round(&mut self) {}
     /// Allocate `acc` bytes (rounded to 16) on the stack; acc = new stack ptr.
     fn alloca(&mut self);
+    /// Restore stack pointer to the address held in `acc`.
+    fn stack_restore(&mut self);
 
     fn push(&mut self);
     fn pop_second(&mut self);

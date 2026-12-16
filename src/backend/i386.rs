@@ -16,7 +16,6 @@ pub struct I386 {
     asm: Vec<String>,
     ctr: usize,
     va_first_off: usize,
-    va_next_off: usize,
 }
 
 fn width_of(ty: &Type) -> usize {
@@ -68,7 +67,6 @@ impl I386 {
             asm: vec![".intel_syntax noprefix".to_string()],
             ctr: 0,
             va_first_off: 0,
-            va_next_off: 0,
         }
     }
 
@@ -369,7 +367,6 @@ impl Backend for I386 {
     }
 
     fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, _area: usize) {
-        self.va_next_off = self.va_first_off;
         self.e("mov ecx, eax");
         self.e(format!("lea eax, [ebp+{}]", 8 + self.va_first_off));
         self.e("mov [ecx], eax");
@@ -382,14 +379,18 @@ impl Backend for I386 {
     }
 
     fn va_arg_fetch(&mut self, ty: &Type) {
-        self.e(format!("lea eax, [ebp+{}]", 8 + self.va_next_off));
+        let sz = crate::ast::type_size_for(crate::backend::Target::X86, ty);
+        let step = ((sz + 3) & !3).max(4);
+        self.e("mov ecx, [eax]");
+        self.e(format!("lea edx, [ecx+{}]", step));
+        self.e("mov [eax], edx");
+        self.e("mov eax, ecx");
         if width_of(ty) == 2 {
             self.e("mov edx, [eax+4]");
             self.e("mov eax, [eax]");
         } else {
             self.load_ind(ty);
         }
-        self.va_next_off += width_of(ty) * 4;
     }
 
     fn imm(&mut self, v: i64) {
@@ -1394,6 +1395,9 @@ impl Backend for I386 {
         self.e("sub esp, eax");
         self.e("mov eax, esp");
         self.e("mov edx, 0");
+    }
+    fn stack_restore(&mut self) {
+        self.e("mov esp, eax");
     }
 
     fn bool_normalize(&mut self) {

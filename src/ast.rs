@@ -75,6 +75,8 @@ pub enum Type {
     Atomic(TRef),
     Ptr(TRef),
     Array(TRef, Option<usize>),
+    /// Variable-length array with runtime element count in `SymId`.
+    Vla(TRef, SymId),
     Func { ret: TRef, params: Vec<TRef>, varargs: bool },
     Struct {
         name: Option<String>,
@@ -667,6 +669,11 @@ pub enum Stmt {
     /// Variable-length array: allocate `size * elem_size` bytes on the stack,
     /// store the base pointer in `sym`.
     Vla { sym: SymId, size: Expr, elem_size: usize },
+    /// Lexically scoped VLA block: saves stack pointer into `sp_save` on entry
+    /// and restores it on exit (including `break`/`continue`/`goto`).
+    VlaScope { sp_save: SymId, stmts: Vec<Stmt> },
+    /// Flat sequence of statements without introducing a lexical VLA block.
+    Seq(Vec<Stmt>),
     /// Basic inline asm (no operands): template text emitted verbatim.
     InlineAsm(String),
     /// Extended inline asm with operands/clobbers.
@@ -711,6 +718,8 @@ pub struct Sym {
     pub qnode: QNode,
     /// Optional `__asm__("sym")` link name override.
     pub asm_name: Option<String>,
+    /// True for block-scope VLA variables (slot holds base pointer).
+    pub is_vla: bool,
 }
 
 impl Sym {
@@ -792,7 +801,7 @@ pub fn type_size_for(target: Target, ty: &Type) -> usize {
         Type::Array(e, Some(n)) => type_size_for(target, e) * n,
         // Incomplete/flexible array: contributes no bytes (its offset is
         // the tail padding point); sizeof(struct) uses this.
-        Type::Array(e, None) => { let _ = e; 0 },
+        Type::Array(e, None) | Type::Vla(e, _) => { let _ = e; 0 },
         Type::Func { .. } => 0,
         Type::Struct { fields: Some(f), is_union, align, packed, .. } => {
             let size = layout_struct_for(target, f, *is_union, *packed).0;
@@ -838,7 +847,7 @@ pub fn type_align_for(target: Target, ty: &Type) -> usize {
         Type::Vector(e, n) => (type_size_for(target, e) * *n).max(type_align_for(target, e)),
         Type::Complex(e) => type_align_for(target, e),
         Type::Atomic(e) => type_align_for(target, e),
-        Type::Array(e, _) => type_align_for(target, e),
+        Type::Array(e, _) | Type::Vla(e, _) => type_align_for(target, e),
         Type::Func { .. } => 1,
         Type::Struct { fields: Some(f), is_union, align, packed, .. } => {
             let natural = layout_struct_for(target, f, *is_union, *packed).1;
@@ -947,8 +956,16 @@ pub fn pointed_size(ty: &Type) -> usize {
 
 pub fn pointed_size_for(target: Target, ty: &Type) -> usize {
     match ty {
-        Type::Ptr(e) | Type::Array(e, _) => type_size_for(target, e),
+        Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _) => type_size_for(target, e),
         _ => 1,
+    }
+}
+
+pub fn type_has_vla(ty: &Type) -> bool {
+    match ty {
+        Type::Vla(..) => true,
+        Type::Array(e, _) | Type::Atomic(e) => type_has_vla(e),
+        _ => false,
     }
 }
 
@@ -957,7 +974,7 @@ pub fn has_const_member(ty: &Type) -> bool {
         Type::Struct { fields: Some(fs), .. } => {
             fs.iter().any(|f| f.quals.is_const || has_const_member(&f.ty))
         }
-        Type::Array(e, _) => has_const_member(e),
+        Type::Array(e, _) | Type::Vla(e, _) => has_const_member(e),
         _ => false,
     }
 }

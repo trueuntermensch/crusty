@@ -234,7 +234,19 @@ fn branch_fix(a: &mut Asm, off: u64, kind: Kind, target: &str) -> Result<(), Str
 
 pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), String> {
     if mn == "fence" {
-        a.emit_u32(0x0FF0000F);
+        let mask = |s: &str| -> u32 {
+            let mut m = 0u32;
+            for c in s.chars() {
+                m |= match c { 'i' => 8, 'o' => 4, 'r' => 2, 'w' => 1, _ => 0 };
+            }
+            m
+        };
+        let (pred, succ) = if ops.len() >= 2 {
+            (mask(ops[0].trim()), mask(ops[1].trim()))
+        } else {
+            (0xf, 0xf)
+        };
+        a.emit_u32(0x0000000F | (pred << 24) | (succ << 20));
         return Ok(());
     }
     // R-type integer
@@ -470,17 +482,24 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 Err("li with symbol not supported".into())
             }
         }
-        "lr.w" | "lr.d" | "sc.w" | "sc.d" => {
-            // lr.w rd, (rs1) ; sc.w rd, rs2, (rs1)
-            let w = mn.ends_with('w');
-            let f5 = if mn.starts_with("lr") { 0x02 } else { 0x03 };
+        mn if mn.starts_with("lr.w") || mn.starts_with("lr.d") || mn.starts_with("sc.w") || mn.starts_with("sc.d") => {
+            // lr.{w,d}[.aq][.rl] rd, (rs1) ; sc.{w,d}[.aq][.rl] rd, rs2, (rs1)
+            let mut parts = mn.split('.');
+            let op_name = parts.next().unwrap();
+            let sz_name = parts.next().unwrap();
+            let ord = parts.next().unwrap_or("");
+            let aq: u32 = if ord.contains("aq") { 2 } else { 0 };
+            let rl: u32 = if ord.contains("rl") { 1 } else { 0 };
+            let w = sz_name == "w";
+            let f5 = if op_name == "lr" { 0x02 } else { 0x03 };
             let f3 = if w { 2 } else { 3 };
-            if mn.starts_with("sc") {
+            let f7 = (f5 << 2) | aq | rl;
+            if op_name == "sc" {
                 let (_, rs1) = mem_op(&ops[2])?;
-                a.emit_u32(r(0x2f, reg(&ops[0])?, f3, rs1, reg(&ops[1])?, f5 << 2));
+                a.emit_u32(r(0x2f, reg(&ops[0])?, f3, rs1, reg(&ops[1])?, f7));
             } else {
                 let (_, rs1) = mem_op(&ops[1])?;
-                a.emit_u32(r(0x2f, reg(&ops[0])?, f3, rs1, 0, f5 << 2));
+                a.emit_u32(r(0x2f, reg(&ops[0])?, f3, rs1, 0, f7));
             }
             Ok(())
         }

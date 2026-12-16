@@ -14,6 +14,9 @@ use crate::ast::*;
 pub struct RiscV64 {
     asm: Vec<String>,
     ctr: usize,
+    va_save: usize,
+    va_gp: u32,
+    va_stack: usize,
 }
 
 #[derive(Default)]
@@ -21,6 +24,8 @@ struct Plan {
     int: Vec<Option<usize>>,
     dbl: Vec<Option<usize>>,
     stack: Vec<Option<usize>>,
+    ic: usize,
+    nstack: usize,
 }
 
 fn is_dbl(ty: &Type) -> bool {
@@ -32,6 +37,8 @@ fn plan(args: &[Arg]) -> Plan {
         int: vec![None; args.len()],
         dbl: vec![None; args.len()],
         stack: vec![None; args.len()],
+        ic: 0,
+        nstack: 0,
     };
     let (mut ic, mut dc, mut st) = (0usize, 0usize, 0usize);
     let mut i = 0;
@@ -87,6 +94,8 @@ fn plan(args: &[Arg]) -> Plan {
         }
         i += 1;
     }
+    p.ic = ic;
+    p.nstack = st;
     p
 }
 
@@ -101,7 +110,7 @@ fn reserved(args: &[Arg]) -> usize {
 
 impl RiscV64 {
     pub fn new() -> RiscV64 {
-        RiscV64 { asm: Vec::new(), ctr: 0 }
+        RiscV64 { asm: Vec::new(), ctr: 0, va_save: 0, va_gp: 0, va_stack: 0 }
     }
 
     fn e(&mut self, s: impl Into<String>) {
@@ -171,13 +180,24 @@ impl Backend for RiscV64 {
         16
     }
 
+    fn set_va_save(&mut self, bytes: usize) {
+        self.va_save = bytes;
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         if !is_static {
             self.e(format!(".globl {}", name));
         }
         self.e(format!(".type {}, @function", name));
         self.e(format!("{}:", name));
-        self.e("addi sp, sp, -16");
+        if self.va_save > 0 {
+            self.e("addi sp, sp, -80");
+            for i in 0..8 {
+                self.e(format!("sd a{}, {}(sp)", i, 16 + 8 * i));
+            }
+        } else {
+            self.e("addi sp, sp, -16");
+        }
         self.e("sd s0, 8(sp)");
         self.e("sd ra, 0(sp)");
         self.e("mv s0, sp");
@@ -191,22 +211,49 @@ impl Backend for RiscV64 {
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
         let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
         let p = plan(&args);
-        for (i, (slot, arg)) in params.iter().enumerate() {
+        self.va_gp = p.ic.min(8) as u32;
+        self.va_stack = p.nstack;
+        let stack_base = if self.va_save > 0 { 80 } else { 16 };
+        for (i, (slot, _arg)) in params.iter().enumerate() {
             self.off_reg("t0", 16 + *slot);
             if let Some(k) = p.int[i] {
                 self.e(format!("sd a{}, 0(t0)", k));
             } else if let Some(k) = p.dbl[i] {
                 self.e(format!("fsd f{}, 0(t0)", k + 10));
             } else if let Some(st) = p.stack[i] {
-                self.e(format!("ld a0, {}(s0)", 16 + 8 * st));
+                self.e(format!("ld a0, {}(s0)", stack_base + 8 * st));
                 self.e("sd a0, 0(t0)");
             }
-            if matches!(arg.ty, Type::F32) && arg.group == 0 && p.dbl[i].is_some() {
-                self.e("flw fa0, 0(t0)");
-                self.e("fcvt.d.s fa0, fa0");
-                self.e("fsw fa0, 0(t0)");
-            }
         }
+    }
+
+    fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, _area: usize) {
+        let off = if self.va_gp < 8 {
+            16 + 8 * (self.va_gp as usize)
+        } else {
+            80 + 8 * self.va_stack
+        };
+        self.e(format!("addi t0, s0, {}", off));
+        self.e("sd t0, 0(a0)");
+    }
+
+    fn va_copy_state(&mut self, _state: usize) {
+        self.e("sd a1, 0(a0)");
+    }
+
+    fn va_arg_fetch(&mut self, ty: &Type) {
+        let sz = type_size(ty);
+        let align = type_align(ty);
+        let step = ((sz + 7) & !7).max(8);
+        self.e("ld t0, 0(a0)");
+        if align >= 16 {
+            self.e("addi t0, t0, 15");
+            self.e("andi t0, t0, -16");
+        }
+        self.e(format!("addi t1, t0, {}", step));
+        self.e("sd t1, 0(a0)");
+        self.e("mv a0, t0");
+        self.load_ind(ty);
     }
 
     fn trap(&mut self) { self.e("ebreak"); }
@@ -358,6 +405,7 @@ impl Backend for RiscV64 {
     }
 
     fn atomic_load(&mut self, ty: &Type) {
+        self.e("fence rw, rw");
         match type_size(ty) {
             8 => self.e("ld a0, 0(a0)"),
             4 => self.e("lwu a0, 0(a0)"),
@@ -365,10 +413,12 @@ impl Backend for RiscV64 {
             1 => self.e("lbu a0, 0(a0)"),
             n => panic!("atomic load of size {} not supported", n),
         }
+        self.e("fence r, rw");
     }
 
     fn atomic_store(&mut self, ty: &Type) {
         // acc = addr, second = value; acc stays the address.
+        self.e("fence rw, w");
         match type_size(ty) {
             8 => self.e("sd a1, 0(a0)"),
             4 => self.e("sw a1, 0(a0)"),
@@ -376,6 +426,7 @@ impl Backend for RiscV64 {
             1 => self.e("sb a1, 0(a0)"),
             n => panic!("atomic store of size {} not supported", n),
         }
+        self.e("fence rw, rw");
     }
 
     fn atomic_exchange(&mut self, ty: &Type) {
@@ -384,35 +435,35 @@ impl Backend for RiscV64 {
         self.e(format!("{}:", lbl));
         match size {
             8 => {
-                self.e("lr.d t0, 0(a0)");
-                self.e("sc.d t1, a1, 0(a0)");
+                self.e("lr.d.aqrl t0, 0(a0)");
+                self.e("sc.d.rl t1, a1, 0(a0)");
                 self.e(format!("bnez t1, {}", lbl));
                 self.e("mv a0, t0");
             }
             4 => {
-                self.e("lr.w t0, 0(a0)");
-                self.e("sc.w t1, a1, 0(a0)");
+                self.e("lr.w.aqrl t0, 0(a0)");
+                self.e("sc.w.rl t1, a1, 0(a0)");
                 self.e(format!("bnez t1, {}", lbl));
                 self.e("mv a0, t0");
             }
             2 => {
-                self.e("lr.w t0, 0(a0)");
+                self.e("lr.w.aqrl t0, 0(a0)");
                 self.e("li a2, -65536");
                 self.e("and t1, t0, a2");
                 self.e("li a2, 65535");
                 self.e("and a2, a1, a2");
                 self.e("or t1, t1, a2");
-                self.e("sc.w a2, t1, 0(a0)");
+                self.e("sc.w.rl a2, t1, 0(a0)");
                 self.e(format!("bnez a2, {}", lbl));
                 self.e("li a2, 65535");
                 self.e("and a0, t0, a2");
             }
             1 => {
-                self.e("lr.w t0, 0(a0)");
+                self.e("lr.w.aqrl t0, 0(a0)");
                 self.e("andi t1, t0, -256");
                 self.e("andi a2, a1, 255");
                 self.e("or t1, t1, a2");
-                self.e("sc.w a2, t1, 0(a0)");
+                self.e("sc.w.rl a2, t1, 0(a0)");
                 self.e(format!("bnez a2, {}", lbl));
                 self.e("andi a0, t0, 255");
             }
@@ -422,16 +473,11 @@ impl Backend for RiscV64 {
 
     fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
         let size = type_size(ty);
-        let (lr, sc) = match size {
-            8 => ("lr.d", "sc.d"),
-            4 => ("lr.w", "sc.w"),
-            n => panic!("atomic fetch-op of size {} not supported", n),
-        };
         let alu = match op {
             BinOp::Add => "add t1, t0, a1",
             BinOp::Sub => "sub t1, t0, a1",
             BinOp::BitAnd => "and t1, t0, a1",
-            BinOp::BitOr => "or t1, t1, a1",
+            BinOp::BitOr => "or t1, t0, a1",
             BinOp::BitXor => "xor t1, t0, a1",
             BinOp::Shl => "sll t1, t0, a1",
             BinOp::Shr => {
@@ -444,38 +490,107 @@ impl Backend for RiscV64 {
             _ => panic!("atomic fetch-op not supported for this op"),
         };
         let lbl = self.lbl();
-        self.e(format!("{}:", lbl));
-        self.e(format!("{} t0, 0(a0)", lr));
-        self.e(alu);
-        self.e(format!("{} a2, t1, 0(a0)", sc));
-        self.e(format!("bnez a2, {}", lbl));
-        self.e("mv a0, t0");
+        match size {
+            8 | 4 => {
+                let (lr, sc) = if size == 8 { ("lr.d.aqrl", "sc.d.rl") } else { ("lr.w.aqrl", "sc.w.rl") };
+                self.e(format!("{}:", lbl));
+                self.e(format!("{} t0, 0(a0)", lr));
+                self.e(alu);
+                self.e(format!("{} a2, t1, 0(a0)", sc));
+                self.e(format!("bnez a2, {}", lbl));
+                self.e("mv a0, t0");
+            }
+            1 | 2 => {
+                let mask: i64 = if size == 1 { 0xff } else { 0xffff };
+                self.e("andi a2, a0, -4");
+                self.e("andi a3, a0, 3");
+                self.e("slli a3, a3, 3");
+                self.e(format!("li a4, {}", mask));
+                self.e("sll a4, a4, a3");
+                self.e(format!("{}:", lbl));
+                self.e("lr.w.aqrl a5, 0(a2)");
+                self.e("srl t0, a5, a3");
+                self.e(format!("li t1, {}", mask));
+                self.e("and t0, t0, t1");
+                self.e(alu);
+                self.e("and t1, t1, a4");
+                self.e("sll t1, t1, a3");
+                self.e("and t1, t1, a4");
+                self.e("not a6, a4");
+                self.e("and a6, a5, a6");
+                self.e("or t1, a6, t1");
+                self.e("sc.w.rl a6, t1, 0(a2)");
+                self.e(format!("bnez a6, {}", lbl));
+                self.e("mv a0, t0");
+            }
+            n => panic!("atomic fetch-op of size {} not supported", n),
+        }
     }
 
     fn atomic_cas(&mut self, ty: &Type) {
         // acc = addr, second = desired, [sp] = expected-value address.
         let size = type_size(ty);
-        let (ld_exp, lr, sc, sd_op) = match size {
-            8 => ("ld", "lr.d", "sc.d", "sd"),
-            4 => ("lwu", "lr.w", "sc.w", "sw"),
-            n => panic!("atomic compare-exchange of size {} not supported", n),
-        };
         let retry = self.lbl();
         let fail = self.lbl();
         let done = self.lbl();
         self.e("ld t0, 0(sp)");
-        self.e(format!("{} a2, 0(t0)", ld_exp));
-        self.e(format!("{}:", retry));
-        self.e(format!("{} t1, 0(a0)", lr));
-        self.e(format!("bne t1, a2, {}", fail));
-        self.e(format!("{} a3, a1, 0(a0)", sc));
-        self.e(format!("bnez a3, {}", retry));
-        self.e("li a0, 1");
-        self.e(format!("j {}", done));
-        self.e(format!("{}:", fail));
-        self.e(format!("{} t1, 0(t0)", sd_op));
-        self.e("li a0, 0");
-        self.e(format!("{}:", done));
+        match size {
+            8 | 4 => {
+                let (ld_exp, lr, sc, sd_op) = if size == 8 {
+                    ("ld", "lr.d.aqrl", "sc.d.rl", "sd")
+                } else {
+                    ("lwu", "lr.w.aqrl", "sc.w.rl", "sw")
+                };
+                self.e(format!("{} a2, 0(t0)", ld_exp));
+                self.e(format!("{}:", retry));
+                self.e(format!("{} t1, 0(a0)", lr));
+                self.e(format!("bne t1, a2, {}", fail));
+                self.e(format!("{} a3, a1, 0(a0)", sc));
+                self.e(format!("bnez a3, {}", retry));
+                self.e("li a0, 1");
+                self.e(format!("j {}", done));
+                self.e(format!("{}:", fail));
+                self.e(format!("{} t1, 0(t0)", sd_op));
+                self.e("li a0, 0");
+                self.e(format!("{}:", done));
+            }
+            1 | 2 => {
+                let (ld_exp, sd_op, mask) = if size == 1 {
+                    ("lbu", "sb", 0xffi64)
+                } else {
+                    ("lhu", "sh", 0xffffi64)
+                };
+                self.e(format!("{} a2, 0(t0)", ld_exp));
+                self.e("andi a4, a0, -4");
+                self.e("andi a3, a0, 3");
+                self.e("slli a3, a3, 3");
+                self.e(format!("li a5, {}", mask));
+                self.e("sll a5, a5, a3");
+                self.e(format!("{}:", retry));
+                self.e("lr.w.aqrl t1, 0(a4)");
+                self.e("srl a6, t1, a3");
+                self.e(format!("li a7, {}", mask));
+                self.e("and a6, a6, a7");
+                self.e(format!("bne a6, a2, {}", fail));
+                self.e("and t1, t1, a5");
+                self.e("xor a6, a6, a6");
+                self.e("lr.w t1, 0(a4)");
+                self.e("and a6, a1, a7");
+                self.e("sll a6, a6, a3");
+                self.e("not a7, a5");
+                self.e("and t1, t1, a7");
+                self.e("or t1, t1, a6");
+                self.e("sc.w.rl a6, t1, 0(a4)");
+                self.e(format!("bnez a6, {}", retry));
+                self.e("li a0, 1");
+                self.e(format!("j {}", done));
+                self.e(format!("{}:", fail));
+                self.e(format!("{} a6, 0(t0)", sd_op));
+                self.e("li a0, 0");
+                self.e(format!("{}:", done));
+            }
+            n => panic!("atomic compare-exchange of size {} not supported", n),
+        }
     }
 
     fn push(&mut self) {
@@ -877,7 +992,11 @@ impl Backend for RiscV64 {
         self.e("mv sp, s0");
         self.e("ld s0, 8(sp)");
         self.e("ld ra, 0(sp)");
-        self.e("addi sp, sp, 16");
+        if self.va_save > 0 {
+            self.e("addi sp, sp, 80");
+        } else {
+            self.e("addi sp, sp, 16");
+        }
         self.e("ret");
     }
 
@@ -888,6 +1007,9 @@ impl Backend for RiscV64 {
         self.e("andi a0, a0, -16");
         self.e("sub sp, sp, a0");
         self.e("mv a0, sp");
+    }
+    fn stack_restore(&mut self) {
+        self.e("mv sp, a0");
     }
 
     fn f32_round(&mut self) {

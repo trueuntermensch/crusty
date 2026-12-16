@@ -9,8 +9,9 @@ pub struct CodeGen<'a> {
     pub parser: &'a Parser,
     target: Target,
     pub labels: usize,
-    pub break_stack: Vec<String>,
-    pub cont_stack: Vec<(String, usize)>,
+    pub break_stack: Vec<(String, usize)>,
+    pub cont_stack: Vec<(String, usize, usize)>,
+    vla_stack: Vec<SymId>,
     pub sw_depth: usize,
     pub data_lines: Vec<String>,
     pub rodata: Vec<(String, Vec<u8>)>,
@@ -552,6 +553,7 @@ impl<'a> CodeGen<'a> {
             labels: 0,
             break_stack: vec![],
             cont_stack: vec![],
+            vla_stack: vec![],
             sw_depth: 0,
             data_lines: vec![],
             rodata: vec![],
@@ -682,6 +684,30 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Emit runtime byte size of `ty` (including nested `Type::Vla` dimensions) into `acc`.
+    fn emit_type_size(&mut self, ty: &Type) {
+        match ty {
+            Type::Vla(elem, dim) => {
+                self.load_var(*dim);
+                self.push();
+                self.emit_type_size(elem);
+                self.pop_second();
+                self.b.binop(BinOp::Mul, false, &Type::I64);
+            }
+            Type::Array(elem, Some(n)) if crate::ast::type_has_vla(elem) => {
+                self.emit_type_size(elem);
+                self.push();
+                self.b.imm(*n as i64);
+                self.pop_second();
+                self.b.binop(BinOp::Mul, false, &Type::I64);
+            }
+            other => {
+                let sz = self.type_size(&self.parser.resolve_ty(other)) as i64;
+                self.b.imm(sz);
+            }
+        }
+    }
+
     fn push(&mut self) {
         self.b.push();
         self.sp_off += self.b.slot();
@@ -715,14 +741,24 @@ impl<'a> CodeGen<'a> {
                 (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls)
             })
             .collect();
-        let mut in_tls_section = false;
+        #[derive(PartialEq, Eq)]
+        enum Sec { Data, Tdata, Tbss }
+        let mut cur_sec = Sec::Data;
         for (name, ty, init, explicit_align, is_static, tls) in globals {
-            if tls && !in_tls_section {
-                self.data_lines.push(if init.is_some() { ".section .tdata,\"awT\",@progbits".into() } else { ".section .tbss,\"awT\",@nobits".into() });
-                in_tls_section = true;
-            } else if !tls && in_tls_section {
-                self.data_lines.push(".section .data".into());
-                in_tls_section = false;
+            let target_sec = if !tls {
+                Sec::Data
+            } else if init.is_some() {
+                Sec::Tdata
+            } else {
+                Sec::Tbss
+            };
+            if target_sec != cur_sec {
+                match target_sec {
+                    Sec::Data => self.data_lines.push(".section .data".into()),
+                    Sec::Tdata => self.data_lines.push(".section .tdata,\"awT\",@progbits".into()),
+                    Sec::Tbss => self.data_lines.push(".section .tbss,\"awT\",@nobits".into()),
+                }
+                cur_sec = target_sec;
             }
             let align = explicit_align.unwrap_or_else(|| self.type_align(&ty)).max(1);
             self.data_lines.push(format!(".balign {}", align));
@@ -737,7 +773,7 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
-        if in_tls_section {
+        if cur_sec != Sec::Data {
             self.data_lines.push(".section .data".into());
         }
     }
@@ -1588,6 +1624,7 @@ impl<'a> CodeGen<'a> {
         self.b.set_nregs(nregs);
         self.b.set_nfregs(nfregs);
         self.b.set_nconst_regs(self.fp_const_regs.len());
+        self.b.set_va_save(if func.va_area.is_some() { 1 } else { 0 });
         // Frameless (x86-64): no %rbp setup when no stack slot is ever
         // addressed — all params live in callee registers, no locals,
         // no sret/va/VLA/inline-asm/alloca.
@@ -2676,6 +2713,7 @@ impl<'a> CodeGen<'a> {
                     Some(a) => self.b.local_addr_aligned(slot, a),
                     None => self.b.local_addr(slot),
                 },
+                None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
                 None => self.b.global_addr(&name),
             }
             self.b.f80_copy_to_temp();
@@ -2710,6 +2748,7 @@ impl<'a> CodeGen<'a> {
                     Some(a) => self.b.local_addr_aligned(slot, a),
                     None => self.b.local_addr(slot),
                 },
+                None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
                 None => self.b.global_addr(&name),
             }
             self.b.load_ind(&vty);
@@ -2902,7 +2941,9 @@ impl<'a> CodeGen<'a> {
                     Some(a) => self.b.local_addr_aligned(slot, a),
                     None => self.b.local_addr(slot),
                 },
-                None => self.b.global_addr(&name),
+                None => {
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                }
             }
             self.b.f80_store_ind();
             self.sp_off -= self.b.slot();
@@ -3462,7 +3503,16 @@ impl<'a> CodeGen<'a> {
             Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => {
                 self.gen_inline_asm_ext(template, outputs, inputs, clobbers);
             }
-            Stmt::Block(stmts) => self.gen_stmts(stmts),
+            Stmt::Block(stmts) | Stmt::Seq(stmts) => self.gen_stmts(stmts),
+            Stmt::VlaScope { sp_save, stmts } => {
+                self.b.stack_addr();
+                self.store_var(*sp_save, &Type::I64);
+                self.vla_stack.push(*sp_save);
+                self.gen_stmts(stmts);
+                self.vla_stack.pop();
+                self.load_var(*sp_save);
+                self.b.stack_restore();
+            }
             Stmt::Expr(e) => self.gen_expr_stmt(e),
             Stmt::Decl(vars) => {
                 for v in vars {
@@ -3547,8 +3597,8 @@ impl<'a> CodeGen<'a> {
                 let end = self.new_label("whileend");
                 self.b.jmp(&cond_label);
                 self.b.label(&start);
-                self.break_stack.push(end.clone());
-                self.cont_stack.push((cond_label.clone(), self.sw_depth));
+                self.break_stack.push((end.clone(), self.vla_stack.len()));
+                self.cont_stack.push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
                 self.gen_stmt(body);
                 self.break_stack.pop();
                 self.cont_stack.pop();
@@ -3562,8 +3612,8 @@ impl<'a> CodeGen<'a> {
                 let cond_label = self.new_label("docond");
                 let end = self.new_label("dowhend");
                 self.b.label(&start);
-                self.break_stack.push(end.clone());
-                self.cont_stack.push((cond_label.clone(), self.sw_depth));
+                self.break_stack.push((end.clone(), self.vla_stack.len()));
+                self.cont_stack.push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
                 self.gen_stmt(body);
                 self.break_stack.pop();
                 self.cont_stack.pop();
@@ -3586,8 +3636,8 @@ impl<'a> CodeGen<'a> {
                     let cond_label = self.new_label("forcond");
                     self.b.jmp(&cond_label);
                     self.b.label(&body_label);
-                    self.break_stack.push(end.clone());
-                    self.cont_stack.push((step_label.clone(), self.sw_depth));
+                    self.break_stack.push((end.clone(), self.vla_stack.len()));
+                    self.cont_stack.push((step_label.clone(), self.sw_depth, self.vla_stack.len()));
                     self.gen_stmt(body);
                     self.break_stack.pop();
                     self.cont_stack.pop();
@@ -3601,8 +3651,8 @@ impl<'a> CodeGen<'a> {
                     self.b.label(&end);
                 } else {
                     self.b.label(&step_label);
-                    self.break_stack.push(end.clone());
-                    self.cont_stack.push((step_label.clone(), self.sw_depth));
+                    self.break_stack.push((end.clone(), self.vla_stack.len()));
+                    self.cont_stack.push((step_label.clone(), self.sw_depth, self.vla_stack.len()));
                     self.gen_stmt(body);
                     self.break_stack.pop();
                     self.cont_stack.pop();
@@ -3622,7 +3672,7 @@ impl<'a> CodeGen<'a> {
                 self.sw_depth += 2;
                 let ty = self.parser.expr_type(tag);
                 let end_label = self.new_label("swend");
-                self.break_stack.push(end_label.clone());
+                self.break_stack.push((end_label.clone(), self.vla_stack.len()));
                 let mut labels: Vec<String> = vec![];
                 for _ in cases.iter() {
                     labels.push(self.new_label("case"));
@@ -3724,12 +3774,20 @@ impl<'a> CodeGen<'a> {
                 self.gen_stmt(body);
             }
             Stmt::Break => {
-                if let Some(l) = self.break_stack.last().cloned() {
+                if let Some((l, vd)) = self.break_stack.last().cloned() {
+                    if let Some(&sp_save) = self.vla_stack.get(vd) {
+                        self.load_var(sp_save);
+                        self.b.stack_restore();
+                    }
                     self.b.jmp(&l);
                 }
             }
             Stmt::Continue => {
-                if let Some((l, d)) = self.cont_stack.last().cloned() {
+                if let Some((l, d, vd)) = self.cont_stack.last().cloned() {
+                    if let Some(&sp_save) = self.vla_stack.get(vd) {
+                        self.load_var(sp_save);
+                        self.b.stack_restore();
+                    }
                     let extra = self.sw_depth.saturating_sub(d);
                     if extra > 0 {
                         self.b.drop_slots(extra);
@@ -3744,7 +3802,7 @@ impl<'a> CodeGen<'a> {
     fn eval(&mut self, e: &Expr) {
         // Array and function designators decay to pointers outside `sizeof`
         // and `&` (both handled without this path).
-        if matches!(self.parser.expr_type(e), Type::Array(..) | Type::Func { .. })
+        if matches!(self.parser.expr_type(e), Type::Array(..) | Type::Vla(..) | Type::Func { .. })
             && !matches!(e, Expr::Str(_) | Expr::WStr(..) | Expr::Cast(..) | Expr::Qual(..) | Expr::Cond(..))
         {
             self.eval_lvalue(e);
@@ -3918,31 +3976,47 @@ impl<'a> CodeGen<'a> {
                 self.b.label(&end);
             }
             Expr::Sizeof { ty, e } => {
-                let sz = if let Some(ty) = ty {
-                    self.type_size(&self.parser.resolve_ty(ty))
+                if let Some(ty) = ty {
+                    let rt = self.parser.resolve_ty(ty);
+                    if crate::ast::type_has_vla(&rt) {
+                        self.emit_type_size(&rt);
+                    } else {
+                        self.b.imm(self.type_size(&rt) as i64);
+                    }
                 } else if let Some(Expr::Str(s)) = e.as_deref() {
-                    // `sizeof "literal"` is the length including the NUL;
-                    // the Str expression itself carries no length.
-                    s.len() + 1
+                    self.b.imm((s.len() + 1) as i64);
                 } else if let Some(e) = e {
-                    self.type_size(&self.parser.resolve_ty(&self.parser.expr_type(e)))
+                    let rt = self.parser.resolve_ty(&self.parser.expr_type(e));
+                    if crate::ast::type_has_vla(&rt) {
+                        self.emit_type_size(&rt);
+                    } else {
+                        self.b.imm(self.type_size(&rt) as i64);
+                    }
                 } else {
-                    0
-                };
-                self.b.imm(sz as i64);
+                    self.b.imm(0);
+                }
             }
             Expr::Index(base, idx) => {
                 self.eval_index_base(base);
                 self.push();
                 self.eval(idx);
-                self.pop_second();
                 let elem = match self.parser.expr_type(base) {
-                    Type::Array(e, _) => e.as_ref().clone(),
+                    Type::Array(e, _) | Type::Vla(e, _) => e.as_ref().clone(),
                     Type::Vector(e, _) => e.as_ref().clone(),
                     Type::Ptr(e) => e.as_ref().clone(),
                     other => other,
                 };
-                self.b.add_scaled(self.type_size(&elem));
+                if crate::ast::type_has_vla(&elem) {
+                    self.push();
+                    self.emit_type_size(&elem);
+                    self.pop_second();
+                    self.b.binop(BinOp::Mul, false, &Type::I64);
+                    self.pop_second();
+                    self.b.add_scaled(1);
+                } else {
+                    self.pop_second();
+                    self.b.add_scaled(self.type_size(&elem));
+                }
                 self.load_value(&elem);
             }
             Expr::Field(base, name) => {
@@ -3983,13 +4057,21 @@ impl<'a> CodeGen<'a> {
                 self.load_var(*sym);
             }
             Expr::VaStart { ap, state } => {
-                self.eval_lvalue(ap);
+                if matches!(self.target, Target::X86_64 | Target::Aarch64) {
+                    self.eval(ap);
+                } else {
+                    self.eval_lvalue(ap);
+                }
                 if let Some((area, gp, fp)) = self.va_info {
                     self.b.va_start_state(self.sym_slot(*state), gp, fp, area);
                 }
             }
             Expr::VaArg(ap, ty) => {
-                self.eval(ap);
+                if matches!(self.target, Target::X86_64 | Target::Aarch64) {
+                    self.eval(ap);
+                } else {
+                    self.eval_lvalue(ap);
+                }
                 self.b.va_arg_fetch(ty);
             }
             Expr::VaEnd(ap) => {
@@ -3998,7 +4080,11 @@ impl<'a> CodeGen<'a> {
             Expr::VaCopy { dst, src, state } => {
                 self.eval(src);
                 self.push();
-                self.eval_lvalue(dst);
+                if matches!(self.target, Target::X86_64 | Target::Aarch64) {
+                    self.eval(dst);
+                } else {
+                    self.eval_lvalue(dst);
+                }
                 self.pop_second();
                 self.b.va_copy_state(self.sym_slot(*state));
             }
@@ -4083,7 +4169,7 @@ impl<'a> CodeGen<'a> {
                 }
                 let ptr_scale = match op {
                     BinOp::Add | BinOp::Sub => match &lty {
-                        Type::Ptr(e) | Type::Array(e, _) if is_int_ty(&rty) => {
+                        Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _) if is_int_ty(&rty) => {
                             Some(self.type_size(e))
                         }
                         _ => None,
@@ -4095,7 +4181,8 @@ impl<'a> CodeGen<'a> {
                     BinOp::Sub => match (&lty, &rty) {
                         (Type::Ptr(e), Type::Ptr(_)) | (Type::Array(e, _), Type::Ptr(_))
                         | (Type::Ptr(e), Type::Array(_, _))
-                        | (Type::Array(e, _), Type::Array(_, _)) => Some(self.type_size(e)),
+                        | (Type::Array(e, _), Type::Array(_, _))
+                        | (Type::Vla(e, _), _) | (_, Type::Vla(e, _)) => Some(self.type_size(e)),
                         _ => None,
                     },
                     _ => None,
@@ -4202,8 +4289,7 @@ impl<'a> CodeGen<'a> {
             UnOp::Deref => {
                 self.eval(e);
                 let ty = match self.parser.expr_type(e) {
-                    Type::Ptr(t) => t.as_ref().clone(),
-                    Type::Array(t, _) => t.as_ref().clone(),
+                    Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => t.as_ref().clone(),
                     other => other,
                 };
                 self.load_value(&ty);
@@ -5595,11 +5681,16 @@ impl<'a> CodeGen<'a> {
         let imm = |this: &Self, e: &Expr| -> i64 {
             this.parser.const_eval_ice(e).unwrap_or(0)
         };
-        // Load args[b] into %xmm1, then args[a] into %xmm0.
+        // Load args[b] into %xmm1, then args[a] into %xmm0 (spilling b across eval(a)).
         let binop2 = |this: &mut Self, a: &Expr, b: &Expr, ins: &str| {
             this.eval(b);
-            this.b.emit("movaps %xmm0, %xmm1".into());
+            this.b.emit("subq $16, %rsp".into());
+            this.sp_off += 16;
+            this.b.emit("movups %xmm0, (%rsp)".into());
             this.eval(a);
+            this.b.emit("movups (%rsp), %xmm1".into());
+            this.b.emit("addq $16, %rsp".into());
+            this.sp_off -= 16;
             this.b.emit(format!("{} %xmm1, %xmm0", ins));
         };
         let unop1 = |this: &mut Self, a: &Expr, ins: &str| {
@@ -5632,18 +5723,26 @@ impl<'a> CodeGen<'a> {
             "loadh_epi64" => {
                 self.eval(&args[1]);
                 self.b.emit("movq (%rax), %xmm1".into());
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("movups %xmm1, (%rsp)".into());
                 self.eval(&args[0]);
+                self.b.emit("movups (%rsp), %xmm1".into());
+                self.b.emit("addq $16, %rsp".into());
+                self.sp_off -= 16;
                 self.b.emit("punpcklqdq %xmm1, %xmm0".into());
             }
-            "loadh_ps" => {
+            "loadh_ps" | "loadh_pd" => {
+                let ins = if canon == "loadh_ps" { "movhps" } else { "movhpd" };
                 self.eval(&args[0]);
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("movups %xmm0, (%rsp)".into());
                 self.eval(&args[1]);
-                self.b.emit("movhps (%rax), %xmm0".into());
-            }
-            "loadh_pd" => {
-                self.eval(&args[0]);
-                self.eval(&args[1]);
-                self.b.emit("movhpd (%rax), %xmm0".into());
+                self.b.emit("movups (%rsp), %xmm0".into());
+                self.b.emit("addq $16, %rsp".into());
+                self.sp_off -= 16;
+                self.b.emit(format!("{} (%rax), %xmm0", ins));
             }
             // ---- stores ----
             "store_ps" => store_ptr(self, &args[0], &args[1], "movaps"),
@@ -5663,7 +5762,8 @@ impl<'a> CodeGen<'a> {
                 self.push();
                 self.eval(&args[1]);
                 self.pop_second();
-                self.b.emit("movq %xmm0, 8(%rcx)".into());
+                self.b.emit("punpckhqdq %xmm0, %xmm0".into());
+                self.b.emit("movq %xmm0, (%rcx)".into());
             }
             "storeh_ps" => store_ptr(self, &args[0], &args[1], "movhps"),
             "storeh_pd" => store_ptr(self, &args[0], &args[1], "movhpd"),
@@ -5853,10 +5953,16 @@ impl<'a> CodeGen<'a> {
             "cvthigh_ps" => binop2(self, &args[0], &args[1], "shufps $238,"),
             "cvtsi32_ss" | "cvtsi32_sd" => {
                 let opcode = if canon == "cvtsi32_ss" { "cvtsi2ss" } else { "cvtsi2sd" };
-                self.eval(&args[1]);
-                self.b.emit("movd %eax, %xmm1".into());
-                self.b.emit(format!("{} %xmm1, %xmm1", opcode));
                 self.eval(&args[0]);
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("movups %xmm0, (%rsp)".into());
+                self.eval(&args[1]);
+                self.b.emit("movaps %xmm0, %xmm1".into());
+                self.b.emit(format!("{} %eax, %xmm1", opcode));
+                self.b.emit("movups (%rsp), %xmm0".into());
+                self.b.emit("addq $16, %rsp".into());
+                self.sp_off -= 16;
                 let merge = if canon == "cvtsi32_ss" { "movss %xmm1, %xmm0" } else { "movsd %xmm1, %xmm0" };
                 self.b.emit(merge.into());
             }
@@ -5865,17 +5971,27 @@ impl<'a> CodeGen<'a> {
             "cvtsd_si32" => { self.eval(&args[0]); self.b.emit("cvtsd2si %xmm0, %rax".into()); }
             "cvttsd_si32" => { self.eval(&args[0]); self.b.emit("cvttsd2si %xmm0, %rax".into()); }
             "cvtsd_ss" => {
-                self.eval(&args[1]);
-                self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
-                self.b.emit("movaps %xmm0, %xmm1".into());
                 self.eval(&args[0]);
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("movups %xmm0, (%rsp)".into());
+                self.eval(&args[1]);
+                self.b.emit("cvtsd2ss %xmm0, %xmm1".into());
+                self.b.emit("movups (%rsp), %xmm0".into());
+                self.b.emit("addq $16, %rsp".into());
+                self.sp_off -= 16;
                 self.b.emit("movss %xmm1, %xmm0".into());
             }
             "cvtss_sd" => {
-                self.eval(&args[1]);
-                self.b.emit("cvtss2sd %xmm0, %xmm0".into());
-                self.b.emit("movaps %xmm0, %xmm1".into());
                 self.eval(&args[0]);
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("movups %xmm0, (%rsp)".into());
+                self.eval(&args[1]);
+                self.b.emit("cvtss2sd %xmm0, %xmm1".into());
+                self.b.emit("movups (%rsp), %xmm0".into());
+                self.b.emit("addq $16, %rsp".into());
+                self.sp_off -= 16;
                 self.b.emit("movsd %xmm1, %xmm0".into());
             }
             "cvtss_f32" => {
@@ -5903,9 +6019,14 @@ impl<'a> CodeGen<'a> {
             }
             "insert_epi32" => {
                 self.eval(&args[0]);
-                self.b.emit("movaps %xmm0, %xmm1".into());
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("movups %xmm0, (%rsp)".into());
                 self.eval(&args[1]);
                 let iv = imm(self, &args[2]);
+                self.b.emit("movups (%rsp), %xmm1".into());
+                self.b.emit("addq $16, %rsp".into());
+                self.sp_off -= 16;
                 self.b.emit(format!("pinsrd ${}, %eax, %xmm1", iv));
                 self.b.emit("movaps %xmm1, %xmm0".into());
             }
@@ -6396,6 +6517,11 @@ impl<'a> CodeGen<'a> {
                 self.b.emit("fcvt s0, d0".into());
                 self.b.emit("fmov w0, s0".into());
             }
+            if matches!(to, Type::F32) && self.target == Target::RiscV64 {
+                self.b.emit("fmv.d.x fa0, a0".into());
+                self.b.emit("fcvt.s.d fa0, fa0".into());
+                self.b.emit("fmv.x.d a0, fa0".into());
+            }
             self.push();
             // Temps leaked while evaluating this argument (complex/F80
             // subexpressions) sit between it and the previous outgoing
@@ -6407,10 +6533,11 @@ impl<'a> CodeGen<'a> {
         let n_pushed: usize = lane_types.iter().map(|a| {
             if (matches!(a.ty, Type::Decimal128) || matches!(a.ty, Type::Vector(..))) && self.arg_lanes(&a.ty) == 1 { 16 } else { self.b.slot() }
         }).sum();
-        // XMM regs are caller-saved; spill/reload allocated `double`s.
+        // XMM regs are caller-saved; spill/reload allocated `double`s and const regs.
         for (i, slot) in &fp_spills {
             self.b.freg_save(*i, *slot);
         }
+        self.b.fconst_save();
         if let Some(name) = direct {
             self.b.call_direct(&name, &lane_types, varargs);
             self.sp_off -= r + n_pushed;
@@ -6419,6 +6546,7 @@ impl<'a> CodeGen<'a> {
             self.sp_off -= r + n_pushed + self.b.slot();
         }
         }
+        self.b.fconst_restore();
         for (i, slot) in &fp_spills {
             self.b.freg_restore(*i, *slot);
         }
@@ -6538,7 +6666,7 @@ impl<'a> CodeGen<'a> {
     /// pointers are dereferenced to the stored pointer value.
     fn eval_index_base(&mut self, base: &Expr) {
         match self.parser.expr_type(base) {
-            Type::Array(..) | Type::Vector(..) => self.eval_lvalue(base),
+            Type::Array(..) | Type::Vla(..) | Type::Vector(..) => self.eval_lvalue(base),
             _ => self.eval(base),
         }
     }
@@ -6556,7 +6684,13 @@ impl<'a> CodeGen<'a> {
                     let name = s.link_name().to_string();
                     self.b.func_addr(&name);
                 } else if let Some(slot) = s.slot {
-                    if let Some(a) = s.align { self.b.local_addr_aligned(slot, a); } else { self.b.local_addr(slot); }
+                    if s.is_vla {
+                        self.b.local_load(slot);
+                    } else if let Some(a) = s.align {
+                        self.b.local_addr_aligned(slot, a);
+                    } else {
+                        self.b.local_addr(slot);
+                    }
                 } else if s.tls {
                     self.b.tls_addr(&s.link_name().to_string());
                 } else {
@@ -6567,14 +6701,23 @@ impl<'a> CodeGen<'a> {
                 self.eval_index_base(base);
                 self.push();
                 self.eval(idx);
-                self.pop_second();
                 let elem = match self.parser.expr_type(base) {
-                    Type::Array(e, _) => e.as_ref().clone(),
+                    Type::Array(e, _) | Type::Vla(e, _) => e.as_ref().clone(),
                     Type::Vector(e, _) => e.as_ref().clone(),
                     Type::Ptr(e) => e.as_ref().clone(),
                     other => other,
                 };
-                self.b.add_scaled(self.type_size(&elem));
+                if crate::ast::type_has_vla(&elem) {
+                    self.push();
+                    self.emit_type_size(&elem);
+                    self.pop_second();
+                    self.b.binop(BinOp::Mul, false, &Type::I64);
+                    self.pop_second();
+                    self.b.add_scaled(1);
+                } else {
+                    self.pop_second();
+                    self.b.add_scaled(self.type_size(&elem));
+                }
             }
             Expr::Field(base, name) => {
                 self.eval_lvalue(base);
@@ -6643,7 +6786,7 @@ fn stmts_have_loop(stmts: &[Stmt]) -> bool {
 fn stmt_has_break_continue(s: &Stmt) -> bool {
     match s {
         Stmt::Break | Stmt::Continue | Stmt::Goto { .. } => true,
-        Stmt::Block(v) => v.iter().any(stmt_has_break_continue),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_break_continue),
         Stmt::If { then, els, .. } => {
             stmt_has_break_continue(then) || els.as_ref().map_or(false, |e| stmt_has_break_continue(e))
         }
@@ -6659,7 +6802,7 @@ fn stmt_has_break_continue(s: &Stmt) -> bool {
 
 fn stmt_assigns_sym(s: &Stmt, iv: SymId) -> bool {
     match s {
-        Stmt::Block(v) => v.iter().any(|x| stmt_assigns_sym(x, iv)),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(|x| stmt_assigns_sym(x, iv)),
         Stmt::Decl(vars) => vars
             .iter()
             .any(|v| v.init.as_ref().map_or(false, |e| expr_assigns_sym(e, iv))),
@@ -6735,8 +6878,8 @@ fn stmt_has_frameless_blocker_stmts(stmts: &[Stmt], syms: &[crate::ast::Sym]) ->
 
 fn stmt_has_frameless_blocker(s: &Stmt, syms: &[crate::ast::Sym]) -> bool {
     match s {
-        Stmt::InlineAsm(_) | Stmt::InlineAsmExt { .. } | Stmt::Vla { .. } => true,
-        Stmt::Block(v) => stmt_has_frameless_blocker_stmts(v, syms),
+        Stmt::InlineAsm(_) | Stmt::InlineAsmExt { .. } | Stmt::Vla { .. } | Stmt::VlaScope { .. } => true,
+        Stmt::Block(v) | Stmt::Seq(v) => stmt_has_frameless_blocker_stmts(v, syms),
         Stmt::Decl(vars) => vars
             .iter()
             .any(|v| v.init.as_ref().map_or(false, |e| expr_has_alloca_call(e, syms))),
@@ -6806,7 +6949,7 @@ fn expr_has_alloca_call(e: &Expr, syms: &[crate::ast::Sym]) -> bool {
 fn stmt_has_label(s: &Stmt) -> bool {
     match s {
         Stmt::Label { .. } => true,
-        Stmt::Block(v) => v.iter().any(stmt_has_label),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_label),
         Stmt::If { then, els, .. } => stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)),
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_label(body),
         Stmt::For { init, body, .. } => {
@@ -6819,7 +6962,7 @@ fn stmt_has_label(s: &Stmt) -> bool {
 
 fn collect_fp_consts_stmt(s: &Stmt, out: &mut Vec<u64>) {
     match s {
-        Stmt::Block(v) => v.iter().for_each(|x| collect_fp_consts_stmt(x, out)),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().for_each(|x| collect_fp_consts_stmt(x, out)),
         Stmt::Decl(vars) => vars.iter().for_each(|v| {
             if let Some(i) = &v.init {
                 collect_fp_consts_expr(i, out);
@@ -6943,7 +7086,7 @@ fn stmts_have_call(stmts: &[Stmt]) -> bool {
 
 fn stmt_has_call(s: &Stmt) -> bool {
     match s {
-        Stmt::Block(v) => stmts_have_call(v),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_call(v),
         Stmt::Decl(vars) => vars.iter().any(|v| v.init.as_ref().map_or(false, expr_has_call)),
         Stmt::Expr(e) => expr_has_call(e),
         Stmt::If { cond, then, els } => {
@@ -6993,7 +7136,7 @@ fn expr_has_call(e: &Expr) -> bool {
 fn stmt_has_loop(s: &Stmt) -> bool {
     match s {
         Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => true,
-        Stmt::Block(v) => stmts_have_loop(v),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_loop(v),
         Stmt::If { then, els, .. } => {
             stmt_has_loop(then) || els.as_ref().map_or(false, |e| stmt_has_loop(e))
         }
@@ -7005,7 +7148,7 @@ fn stmt_has_loop(s: &Stmt) -> bool {
 fn collect_decls(s: &Stmt, out: &mut Vec<SymId>) {
     match s {
         Stmt::Decl(vars) => out.extend(vars.iter().map(|v| v.sym)),
-        Stmt::Block(v) => {
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
             for s in v {
                 collect_decls(s, out);
             }
@@ -7100,7 +7243,7 @@ fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
         // variable stays in a register while `&var` reads an uninitialised
         // stack slot.
         Stmt::Label { body, .. } => addr_taken_stmt(body, out),
-        Stmt::Block(v) => {
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
             for s in v {
                 addr_taken_stmt(s, out);
             }

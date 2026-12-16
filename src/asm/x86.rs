@@ -201,6 +201,8 @@ fn parse_mem_att(s: &str) -> Result<Op, String> {
         Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::GotPcRel)
     } else if let Some(sym) = dp.strip_suffix("@GOTTPOFF") {
         Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::GotTpOff)
+    } else if let Some(sym) = dp.strip_suffix("@TLSGD") {
+        Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::TlsGd)
     } else if let Some(sym) = dp.strip_suffix("@TPOFF") {
         Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::TpOff32)
     } else if let Some(v) = super::parse_num(&dp) {
@@ -730,7 +732,8 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
             return finish_and_emit(a, &enc, &rmb, disp, &None);
         }
         enc.opcode = if is_call { 0xe8 } else { 0xe9 };
-        let e = parse_expr(target)?;
+        let target_clean = target.strip_suffix("@PLT").unwrap_or(target);
+        let e = parse_expr(target_clean)?;
         let sym = e.sym.ok_or_else(|| format!("{} needs label", mn))?;
         let field = enc.emit(a, &[], None) ;
         let _ = field;
@@ -2245,6 +2248,7 @@ pub fn reloc(f: &Fix, mode64: bool) -> (u32, i64) {
         Kind::Plt32 => (4, -4),
         Kind::GotPcRel => (9, -4),
         Kind::GotTpOff => (22, -4),
+        Kind::TlsGd => (19, -4),
         Kind::TpOff32 => (23, 0),
         Kind::Abs32 => (if mode64 { 10 } else { 1 }, 0),
         Kind::Abs32S => (if mode64 { 11 } else { 1 }, 0),

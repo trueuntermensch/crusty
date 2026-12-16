@@ -1,5 +1,6 @@
 // src/parser.rs - C99-ish parser with symbol table
 use crate::ast::*;
+use crate::backend::Target;
 use crate::lexer::Tok;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -54,8 +55,8 @@ pub struct Parser {
     constexpr_syms: std::collections::HashSet<SymId>,
     static_counter: usize,
     cur_func: String,
-    /// VLA size expression stashed by parse_suffixes.
-    pending_vla: Option<Expr>,
+    /// VLA dimension expressions stashed by `parse_suffixes_q`.
+    pending_vla: Vec<(SymId, Expr)>,
     /// Headers opened by the preprocessor, with a system-header flag.
     pub deps: Vec<(std::path::PathBuf, bool)>,
     /// Current recursive-descent nesting depth (expressions/statements).
@@ -130,7 +131,8 @@ fn scan_stmt_inline(s: &Stmt, self_sym: SymId, count: &mut usize) -> bool {
         return true;
     }
     match s {
-        Stmt::Block(v) => v.iter().any(|x| scan_stmt_inline(x, self_sym, count)),
+        Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|x| scan_stmt_inline(x, self_sym, count)),
+        Stmt::VlaScope { .. } | Stmt::Vla { .. } => true,
         Stmt::Decl(vars) => vars
             .iter()
             .any(|v| v.init.as_ref().map_or(false, |e| scan_expr_inline(e, self_sym, count))),
@@ -157,7 +159,6 @@ fn scan_stmt_inline(s: &Stmt, self_sym: SymId, count: &mut usize) -> bool {
         }
         Stmt::Return(e) => e.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count)),
         Stmt::Label { body, .. } => scan_stmt_inline(body, self_sym, count),
-        Stmt::Vla { size, .. } => scan_expr_inline(size, self_sym, count),
         _ => false,
     }
 }
@@ -271,7 +272,7 @@ impl Parser {
             constexpr_syms: std::collections::HashSet::new(),
             static_counter: 0,
             cur_func: String::new(),
-            pending_vla: None,
+            pending_vla: Vec::new(),
             deps,
             depth: 0,
             std_mode,
@@ -370,6 +371,7 @@ impl Parser {
             tls: false,
             qnode: QNode::default(),
             asm_name: None,
+            is_vla: false,
         });
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
         id
@@ -415,7 +417,38 @@ impl Parser {
                     _ => ty.clone(),
                 }
             }
+            Type::Array(e, n) => Type::Array(Rc::new(self.resolve_ty(e)), *n),
+            Type::Vla(e, d) => Type::Vla(Rc::new(self.resolve_ty(e)), *d),
             _ => ty.clone(),
+        }
+    }
+    fn va_list_type(&self) -> Type {
+        match self.target {
+            Target::X86_64 => Type::Array(Rc::new(Type::Ptr(Rc::new(Type::Void))), Some(3)),
+            Target::Aarch64 => Type::Array(Rc::new(Type::Ptr(Rc::new(Type::Void))), Some(4)),
+            Target::RiscV64 | Target::Arm | Target::X86 => Type::Ptr(Rc::new(Type::Void)),
+        }
+    }
+    fn va_area_bytes(&self) -> usize {
+        match self.target {
+            Target::X86_64 => 176,
+            Target::Aarch64 => 192,
+            Target::RiscV64 | Target::Arm | Target::X86 => 1,
+        }
+    }
+    fn type_size_expr(&self, ty: &Type) -> Expr {
+        match ty {
+            Type::Vla(elem, dim) => Expr::BinOp(
+                BinOp::Mul,
+                Box::new(Expr::Cast(Type::I64, Box::new(Expr::Ident(*dim)))),
+                Box::new(self.type_size_expr(elem)),
+            ),
+            Type::Array(elem, Some(n)) if crate::ast::type_has_vla(elem) => Expr::BinOp(
+                BinOp::Mul,
+                Box::new(Expr::Int(*n as i64)),
+                Box::new(self.type_size_expr(elem)),
+            ),
+            other => Expr::Int(self.type_size(&self.resolve_ty(other)) as i64),
         }
     }
     fn define_struct(&mut self, name: &str, ty: Type, also_typedef: bool) {
@@ -443,6 +476,7 @@ impl Parser {
             tls: false,
             qnode: QNode::default(),
             asm_name: None,
+            is_vla: false,
         });
         let idx = self.scopes.len().saturating_sub(2);
         self.scopes[idx].insert(name.to_string(), id);
@@ -569,6 +603,11 @@ impl Parser {
     fn fold_stmt(&self, s: Stmt) -> Stmt {
         match s {
             Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| self.fold_stmt(x)).collect()),
+            Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| self.fold_stmt(x)).collect()),
+            Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
+                sp_save,
+                stmts: stmts.into_iter().map(|x| self.fold_stmt(x)).collect(),
+            },
             Stmt::Decl(vars) => Stmt::Decl(
                 vars.into_iter()
                     .map(|mut vd| {
@@ -1089,6 +1128,11 @@ impl Parser {
                 size: self.remap_expr(size, map),
                 elem_size,
             },
+            Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
+                sp_save: map.get(&sp_save).copied().unwrap_or(sp_save),
+                stmts: stmts.into_iter().map(|x| self.remap_stmt(x, map)).collect(),
+            },
+            Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| self.remap_stmt(x, map)).collect()),
             Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => Stmt::InlineAsmExt {
                 template,
                 outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.remap_expr(*o.expr, map)); o }).collect(),
@@ -1112,6 +1156,17 @@ impl Parser {
                     .map(|x| self.inline_stmt(x, caller, targets, frame_next))
                     .collect(),
             ),
+            Stmt::Seq(v) => Stmt::Seq(
+                v.into_iter()
+                    .map(|x| self.inline_stmt(x, caller, targets, frame_next))
+                    .collect(),
+            ),
+            Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
+                sp_save,
+                stmts: stmts.into_iter()
+                    .map(|x| self.inline_stmt(x, caller, targets, frame_next))
+                    .collect(),
+            },
             Stmt::Decl(vars) => Stmt::Decl(
                 vars.into_iter()
                     .map(|mut vd| {
@@ -1318,7 +1373,9 @@ impl Parser {
             }
             Stmt::CaseLabel(Some(e)) => self.check_expr(e),
             Stmt::CaseLabel(None) => Ok(()),
-            Stmt::Block(v) => { for s in v { self.check_stmt(s)?; } Ok(()) }
+            Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                for s in v { self.check_stmt(s)?; } Ok(())
+            }
             Stmt::Expr(e) | Stmt::Return(Some(e)) => self.check_expr(e),
             Stmt::Return(None) => Ok(()),
             Stmt::Decl(vars) => {
@@ -1529,7 +1586,7 @@ impl Parser {
                 self.last_extern,
                 self.last_tls,
                 self.pending_align,
-                self.pending_vla.take(),
+                std::mem::take(&mut self.pending_vla),
                 self.last_inline,
                 self.last_gnu_inline,
                 self.last_asm_name.clone(),
@@ -1543,6 +1600,7 @@ impl Parser {
                         let varargs = *varargs;
                         let trial_asm = trial_attrs.asm_name.clone();
                         let trial_gnu_inl = trial_attrs.gnu_inline;
+                        let trial_vla = std::mem::take(&mut self.pending_vla);
                         let (la, lc, ls, le, lt, pa, pv, li, lg, lasm) = saved_flags;
                         self.last_auto = la;
                         self.last_constexpr = lc;
@@ -1566,6 +1624,8 @@ impl Parser {
                         self.collect_params_at = Some(span_pos);
                         let _ = self.parse_declarator_q(base.clone(), base_q.clone())?;
                         self.collect_params_at = None;
+                        let _ = trial_vla;
+                        let param_vla = std::mem::take(&mut self.pending_vla);
                         let params: Vec<SymId> = self
                             .def_params
                             .iter()
@@ -1587,15 +1647,19 @@ impl Parser {
                             None
                         };
                         let va_area = if varargs {
-                            Some(self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(176))))
+                            Some(self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(self.va_area_bytes()))))
                         } else {
                             None
                         };
                         let body = self.parse_block()?;
-                        let body = match body {
+                        let mut body = match body {
                             Stmt::Block(v) => v,
                             other => vec![other],
                         };
+                        if !param_vla.is_empty() {
+                            let pdefs = param_vla.into_iter().map(|(sym, e)| VarDef { sym, init: Some(e) }).collect();
+                            body.insert(0, Stmt::Decl(pdefs));
+                        }
                         let fidx = self.funcs.len();
                         let gnu_inl = is_gnu_inline_decl || trial_gnu_inl;
                         if !is_static_decl {
@@ -1841,15 +1905,20 @@ impl Parser {
             None
         };
         let va_area = if varargs {
-            Some(self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(176))))
+            Some(self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(self.va_area_bytes()))))
         } else {
             None
         };
+        let param_vla = std::mem::take(&mut self.pending_vla);
         let body = self.parse_block()?;
-        let body = match body {
+        let mut body = match body {
             Stmt::Block(v) => v,
             other => vec![other],
         };
+        if !param_vla.is_empty() {
+            let pdefs = param_vla.into_iter().map(|(sym, e)| VarDef { sym, init: Some(e) }).collect();
+            body.insert(0, Stmt::Decl(pdefs));
+        }
         let fidx = self.funcs.len();
         if !is_static {
             if is_inline {
@@ -2126,7 +2195,7 @@ impl Parser {
                     saw_storage = true;
                     self.advance();
                 }
-                "__builtin_va_list" => { ty = Some(Type::Ptr(Rc::new(Type::Void))); saw = true; self.advance(); }
+                "__builtin_va_list" => { ty = Some(self.va_list_type()); saw = true; self.advance(); }
                 "__attribute__" | "__attribute" | "__asm__" | "__asm" | "__extension__" => {
                     let attrs = self.parse_gnu_attrs()?;
                     if let Some(a) = attrs.aligned {
@@ -2719,7 +2788,7 @@ impl Parser {
     }
 
     fn parse_suffixes_q(&mut self, ty: Type, q: QNode) -> Result<(Type, QNode), String> {
-        let mut dims: Vec<(Option<usize>, Quals)> = Vec::new();
+        let mut dims: Vec<(Option<usize>, Option<SymId>, Quals)> = Vec::new();
         while self.is_punct("[") {
             self.advance();
             let mut aq = Quals::default();
@@ -2739,22 +2808,32 @@ impl Parser {
                 }
             }
             let mut size: Option<usize> = None;
+            let mut vla_dim: Option<SymId> = None;
             if self.is_punct("*") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]") {
                 self.advance();
             } else if !self.is_punct("]") {
                 let e = self.parse_expr()?;
                 size = match self.const_eval_ice(&e) {
                     Some(v) if v >= 0 => Some(v as usize),
-                    _ => { self.pending_vla = Some(e); None }
+                    _ if self.in_func => {
+                        let dsym = self.alloc_local("", Type::I64);
+                        self.pending_vla.push((dsym, e));
+                        vla_dim = Some(dsym);
+                        None
+                    }
+                    _ => None,
                 };
             }
             self.expect_punct("]")?;
-            dims.push((size, aq));
+            dims.push((size, vla_dim, aq));
         }
         let mut ty = ty;
         let mut q = q;
-        for (size, aq) in dims.into_iter().rev() {
-            ty = Type::Array(Rc::new(ty), size);
+        for (size, vla_dim, aq) in dims.into_iter().rev() {
+            ty = match vla_dim {
+                Some(dsym) => Type::Vla(Rc::new(ty), dsym),
+                None => Type::Array(Rc::new(ty), size),
+            };
             q = QNode::wrap(aq, q);
         }
         while self.is_punct("(") {
@@ -2790,7 +2869,7 @@ impl Parser {
             let (pname, pty, pq, d_attrs) = self.parse_declarator_q(ty, base_q)?;
             if self.collect_params_at == Some(open_pos) {
                 let (adj, adj_q) = match pty.clone() {
-                    Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(pq.quals, pq.child())),
+                    Type::Array(e, _) | Type::Vla(e, _) => (Type::Ptr(e), QNode::wrap(pq.quals, pq.child())),
                     Type::Func { .. } => (Type::Ptr(Rc::new(pty.clone())), QNode::wrap(Quals::default(), pq.clone())),
                     other => (other, pq.clone()),
                 };
@@ -2822,11 +2901,19 @@ impl Parser {
         let mut stmts = vec![];
         self.scopes.push(HashMap::new());
         while !self.is_punct("}") && !self.at_end() {
-            stmts.push(self.parse_stmt()?);
+            match self.parse_stmt()? {
+                Stmt::Seq(v) => stmts.extend(v),
+                s => stmts.push(s),
+            }
         }
         self.expect_punct("}")?;
         self.scopes.pop();
-        Ok(Stmt::Block(stmts))
+        if stmts.iter().any(|s| matches!(s, Stmt::Vla { .. })) {
+            let sp_save = self.alloc_local("", Type::I64);
+            Ok(Stmt::VlaScope { sp_save, stmts })
+        } else {
+            Ok(Stmt::Block(stmts))
+        }
     }
 
     // C23 `[[...]]` attribute: skip it (no semantics). `[` `[` ... `]` `]`.
@@ -3253,9 +3340,15 @@ impl Parser {
             }
             Expr::Qual(_, inner) => self.const_eval(inner),
             Expr::Sizeof { ty, e } => {
-                if let Some(t) = ty { Some(self.type_size(&self.resolve_ty(t)) as i64) }
+                if let Some(t) = ty {
+                    let rt = self.resolve_ty(t);
+                    if crate::ast::type_has_vla(&rt) { None } else { Some(self.type_size(&rt) as i64) }
+                }
                 else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i64) }
-                else if let Some(inner) = e { Some(self.type_size(&self.resolve_ty(&self.expr_type(inner))) as i64) }
+                else if let Some(inner) = e {
+                    let rt = self.resolve_ty(&self.expr_type(inner));
+                    if crate::ast::type_has_vla(&rt) { None } else { Some(self.type_size(&rt) as i64) }
+                }
                 else { None }
             }
             Expr::UnaryOp(op, a) => {
@@ -3429,7 +3522,11 @@ impl Parser {
                 self.constexpr_syms.contains(sym) || self.syms.get(*sym).map(|s| s.const_value.is_some()).unwrap_or(false)
             }
             Expr::Cast(_, a) | Expr::Qual(_, a) => self.is_constant_expr(a),
-            Expr::Sizeof { .. } => true,
+            Expr::Sizeof { ty, e } => {
+                if let Some(t) = ty { !crate::ast::type_has_vla(t) }
+                else if let Some(x) = e { !crate::ast::type_has_vla(&self.expr_type(x)) }
+                else { true }
+            }
             Expr::UnaryOp(op, a) => match op {
                 UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot => self.is_constant_expr(a),
                 UnOp::Addr => self.is_address_constant(a),
@@ -3541,7 +3638,7 @@ impl Parser {
     /// they are dropped naturally, as the standard requires).
     fn deduce_auto_ty(&self, init: &Expr) -> Type {
         match self.expr_type(init) {
-            Type::Array(elem, _) => Type::Ptr(elem),
+            Type::Array(elem, _) | Type::Vla(elem, _) => Type::Ptr(elem),
             t @ Type::Func { .. } => Type::Ptr(std::rc::Rc::new(t)),
             other => other,
         }
@@ -3828,8 +3925,12 @@ impl Parser {
             if self.last_constexpr {
                 return Err("'constexpr' cannot be used in a typedef".into());
             }
+            let mut td_vla = vec![];
             loop {
                 let (name, ty, q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
+                for (dsym, expr) in self.pending_vla.drain(..) {
+                    td_vla.push(VarDef { sym: dsym, init: Some(expr) });
+                }
                 let name = name.ok_or("typedef without name")?;
                 let id = self.define(&name, ty, false);
                 self.syms[id].is_typedef = true;
@@ -3842,7 +3943,8 @@ impl Parser {
                 break;
             }
             self.expect_punct(";")?;
-            return Ok(Stmt::Empty);
+            if td_vla.is_empty() { return Ok(Stmt::Empty); }
+            return Ok(Stmt::Decl(td_vla));
         }
         let (base, base_q) = self.parse_type_spec_q()?;
         let is_extern = self.last_extern;
@@ -3857,6 +3959,7 @@ impl Parser {
         let align = self.pending_align;
         let spec_asm_name = self.last_asm_name.clone();
         let mut vars = vec![];
+        let mut extra_stmts = vec![];
         loop {
             let (name, ty, mut q, d_attrs) = if is_auto {
                 // C23: `auto` requires a plain identifier declarator.
@@ -3881,7 +3984,8 @@ impl Parser {
                 (a, b) => a.or(b),
             };
             let asm_name = d_attrs.asm_name.or_else(|| spec_asm_name.clone());
-            let vla = self.pending_vla.take();
+            let vla_dims = std::mem::take(&mut self.pending_vla);
+            let is_vla_arr = crate::ast::type_has_vla(&ty);
             let is_func_decl = matches!(ty, Type::Func { .. });
             if is_extern || is_func_decl {
                 if is_extern && self.is_punct("=") {
@@ -3905,14 +4009,14 @@ impl Parser {
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
             }
-            if name.is_none() && vla.is_none() {
+            if name.is_none() && vla_dims.is_empty() {
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
             }
             let mut init = None;
             let mut ty = ty;
             // Make the name visible inside its own initializer (C scope rule).
-            let pre_sym = if vla.is_none() && !is_static {
+            let pre_sym = if !is_vla_arr && !is_static {
                 name.as_ref().map(|n| {
                     let sym = self.define(n, ty.clone(), false);
                     sym
@@ -3948,20 +4052,21 @@ impl Parser {
             } else {
                 None
             };
-            // VLA `int a[n];`: `a` is a pointer to runtime alloca storage.
-            if let Some(size_expr) = vla {
-                let elem = match &ty {
-                    Type::Array(e, _) => e.as_ref().clone(),
-                    _ => Type::I32,
-                };
-                let elem_size = self.type_size(&elem) as i64;
-                let sym = self.alloc_local(name.as_deref().unwrap_or(""), Type::Ptr(Rc::new(elem)));
-                self.syms[sym].qnode = QNode::wrap(Quals::default(), q.child());
-                self.expect_punct(";")?;
-                return Ok(Stmt::Block(vec![
-                    Stmt::Decl(vars),
-                    Stmt::Vla { sym, size: size_expr, elem_size: elem_size as usize },
-                ]));
+            for (dsym, dexpr) in vla_dims {
+                vars.push(VarDef { sym: dsym, init: Some(dexpr) });
+            }
+            if is_vla_arr {
+                let sym = self.alloc_local(name.as_deref().unwrap_or(""), ty.clone());
+                self.syms[sym].is_vla = true;
+                self.syms[sym].qnode = q;
+                self.syms[sym].align = eff_align;
+                let size_expr = self.type_size_expr(&ty);
+                if !vars.is_empty() {
+                    extra_stmts.push(Stmt::Decl(std::mem::take(&mut vars)));
+                }
+                extra_stmts.push(Stmt::Vla { sym, size: size_expr, elem_size: 1 });
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
             }
             if is_static {
                 // Static locals live in `.data`, not in the stack frame.
@@ -3997,7 +4102,14 @@ impl Parser {
             break;
         }
         self.expect_punct(";")?;
-        Ok(Stmt::Decl(vars))
+        if extra_stmts.is_empty() {
+            Ok(Stmt::Decl(vars))
+        } else {
+            if !vars.is_empty() {
+                extra_stmts.push(Stmt::Decl(vars));
+            }
+            Ok(Stmt::Seq(extra_stmts))
+        }
     }
 
     fn parse_expr_stmt(&mut self) -> Result<Stmt, String> {
@@ -4013,14 +4125,14 @@ impl Parser {
         let mut cur_stmts: Vec<Stmt> = vec![];
         fn stmt_has_case_label(s: &Stmt) -> bool {
             match s {
-                Stmt::Block(v) => v.iter().any(stmt_has_case_label),
+                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_case_label),
                 Stmt::CaseLabel(_) => true,
                 _ => false,
             }
         }
         fn flatten_block_labels(s: Stmt, out: &mut Vec<Stmt>) {
             match s {
-                Stmt::Block(v) => for x in v { flatten_block_labels(x, out); },
+                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => for x in v { flatten_block_labels(x, out); },
                 other => out.push(other),
             }
         }
@@ -4823,13 +4935,23 @@ impl Parser {
             self.advance();
             if self.is_punct("(") {
                 let save = self.pos;
+                let pv_len = self.pending_vla.len();
                 self.advance();
                 if let Ok(ty) = self.parse_type_name() {
                     if self.is_punct(")") {
                         self.advance();
+                        let vla_dims: Vec<(SymId, Expr)> = self.pending_vla.drain(pv_len..).collect();
+                        if !vla_dims.is_empty() {
+                            let defs = vla_dims.into_iter().map(|(sym, e)| VarDef { sym, init: Some(e) }).collect();
+                            return Ok(Expr::StmtExpr {
+                                stmts: vec![Stmt::Decl(defs)],
+                                value: Box::new(Expr::Sizeof { ty: Some(ty), e: None }),
+                            });
+                        }
                         return Ok(Expr::Sizeof { ty: Some(ty), e: None });
                     }
                 }
+                self.pending_vla.truncate(pv_len);
                 self.pos = save;
             }
             let e = self.parse_unary()?;
@@ -5207,8 +5329,7 @@ impl Parser {
                     let _last = self.parse_assign()?;
                 }
                 self.expect_punct(")")?;
-                let state = self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(24)));
-                Ok(Some(Expr::VaStart { ap: Box::new(ap), state }))
+                Ok(Some(Expr::VaStart { ap: Box::new(ap), state: 0 }))
             }
             "__builtin_va_arg" => {
                 self.advance();
@@ -5233,8 +5354,7 @@ impl Parser {
                 self.expect_punct(",")?;
                 let src = self.parse_assign()?;
                 self.expect_punct(")")?;
-                let state = self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(24)));
-                Ok(Some(Expr::VaCopy { dst: Box::new(dst), src: Box::new(src), state }))
+                Ok(Some(Expr::VaCopy { dst: Box::new(dst), src: Box::new(src), state: 0 }))
             }
             "__builtin_tgmath" => {
                 // `__builtin_tgmath(f, d, l, cf, c, cl, arg)`: dispatch to
@@ -5823,13 +5943,13 @@ impl Parser {
                 let b = self.expr_type(r);
                 // Pointer arithmetic preserves the pointer type.
                 if matches!(op, BinOp::Add | BinOp::Sub) {
-                    if matches!(a, Type::Ptr(_) | Type::Array(..)) && is_int_ty(&b) {
-                        return match a { Type::Array(e, _) => Type::Ptr(e), t => t };
+                    if matches!(a, Type::Ptr(_) | Type::Array(..) | Type::Vla(..)) && is_int_ty(&b) {
+                        return match a { Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e), t => t };
                     }
                     if matches!(op, BinOp::Add)
-                        && matches!(b, Type::Ptr(_) | Type::Array(..)) && is_int_ty(&a)
+                        && matches!(b, Type::Ptr(_) | Type::Array(..) | Type::Vla(..)) && is_int_ty(&a)
                     {
-                        return match b { Type::Array(e, _) => Type::Ptr(e), t => t };
+                        return match b { Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e), t => t };
                     }
                 }
                 // Comparisons/logical operators yield `int`, never the operand type.
@@ -5912,7 +6032,7 @@ impl Parser {
             }
             Expr::UnaryOp(op, e) => match op {
                 UnOp::Deref => match self.expr_type(e) {
-                    Type::Ptr(t) | Type::Array(t, _) => self.resolve_ty(&t),
+                    Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => self.resolve_ty(&t),
                     other => other,
                 },
                 UnOp::Addr => Type::Ptr(Rc::new(self.expr_type(e))),
@@ -5923,7 +6043,7 @@ impl Parser {
             Expr::Assign(_, l, _) => self.expr_type(l),
             Expr::Cast(ty, _) => ty.clone(),
             Expr::Cond(_, a, b) => {
-                let decay = |t: Type| match t { Type::Array(e, _) => Type::Ptr(e), other => other };
+                let decay = |t: Type| match t { Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e), other => other };
                 let x = decay(self.expr_type(a));
                 let y = decay(self.expr_type(b));
                 // Complex arms: result is complex with the wider element
@@ -5968,7 +6088,7 @@ impl Parser {
             Expr::Index(base, _) => {
                 let t = self.expr_type(base);
                 match t {
-                    Type::Array(elem, _) => elem.as_ref().clone(),
+                    Type::Array(elem, _) | Type::Vla(elem, _) => elem.as_ref().clone(),
                     Type::Vector(elem, _) => elem.as_ref().clone(),
                     Type::Ptr(elem) => elem.as_ref().clone(),
                     other => other,

@@ -245,7 +245,15 @@ fn branch_fix(a: &mut Asm, off: u64, kind: Kind, target: &str, aux: u64) -> Resu
 
 pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), String> {
     if mn == "dmb" {
-        a.emit_u32(0xF57FF05F);
+        let opt = ops.first().map(|s| s.trim()).unwrap_or("");
+        let code = match opt {
+            "ish" => 0xF57FF05B,
+            "ishst" => 0xF57FF05A,
+            "osh" => 0xF57FF053,
+            "st" => 0xF57FF05E,
+            _ => 0xF57FF05F,
+        };
+        a.emit_u32(code);
         return Ok(());
     }
     if mn == "dsb" {

@@ -23,6 +23,7 @@ pub enum Kind {
     GotPcRel,
     GotTpOff,
     TpOff32,
+    TlsGd,
     Abs32S,
     // RISC-V
     RvHi20,

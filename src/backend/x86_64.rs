@@ -9,6 +9,8 @@ struct Plan {
     sse: Vec<Option<usize>>,
     stack: Vec<Option<usize>>,
     nstack: usize,
+    ic: usize,
+    sc: usize,
 }
 
 fn plan(args: &[Arg]) -> Plan {
@@ -18,6 +20,8 @@ fn plan(args: &[Arg]) -> Plan {
         sse: vec![None; n],
         stack: vec![None; n],
         nstack: 0,
+        ic: 0,
+        sc: 0,
     };
     let (mut ic, mut sc, mut st) = (0usize, 0usize, 0usize);
     let mut i = 0;
@@ -76,6 +80,8 @@ fn plan(args: &[Arg]) -> Plan {
         i += 1;
     }
     p.nstack = st;
+    p.ic = ic;
+    p.sc = sc;
     p
 }
 
@@ -92,6 +98,9 @@ pub struct X86_64 {
     reg_param_plan: Vec<(usize, Option<usize>, Option<usize>)>,
     nconst_regs: usize,
     no_frame: bool,
+    va_gp: u32,
+    va_fp: u32,
+    va_stack: usize,
 }
 
 const CREGS: [&str; 4] = ["%r12", "%r13", "%r14", "%r15"];
@@ -133,6 +142,9 @@ impl X86_64 {
             reg_param_plan: Vec::new(),
             nconst_regs: 0,
             no_frame: false,
+            va_gp: 0,
+            va_fp: 0,
+            va_stack: 0,
         }
     }
     fn e(&mut self, s: impl Into<String>) {
@@ -985,6 +997,9 @@ impl Backend for X86_64 {
             self.e("subq $16, %rsp");
             self.e(format!("movups %xmm{}, (%rsp)", 12 + i));
         }
+        if self.nconst_regs > 0 {
+            self.e(format!("subq ${}, %rsp", 16 * self.nconst_regs));
+        }
     }
 
     fn func_end(&mut self, name: &str) {
@@ -998,6 +1013,18 @@ impl Backend for X86_64 {
     fn set_nconst_regs(&mut self, n: usize) {
         self.nconst_regs = n;
     }
+    fn fconst_save(&mut self) {
+        let base = self.frame + 8 * self.nregs + 16 * self.nconst_regs;
+        for i in 0..self.nconst_regs {
+            self.e(format!("movups %xmm{}, -{}(%rbp)", 12 + i, base + 16 * (i + 1)));
+        }
+    }
+    fn fconst_restore(&mut self) {
+        let base = self.frame + 8 * self.nregs + 16 * self.nconst_regs;
+        for i in 0..self.nconst_regs {
+            self.e(format!("movups -{}(%rbp), %xmm{}", base + 16 * (i + 1), 12 + i));
+        }
+    }
 
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
@@ -1006,6 +1033,9 @@ impl Backend for X86_64 {
     fn params(&mut self, params: &[(usize, Arg)], _varargs: bool) {
         let args: Vec<Arg> = params.iter().map(|(_, a)| a.clone()).collect();
         let p = plan(&args);
+        self.va_gp = p.ic.min(6) as u32;
+        self.va_fp = p.sc.min(8) as u32;
+        self.va_stack = p.nstack * 8;
         let plan_map: std::collections::HashMap<usize, (Option<usize>, Option<usize>)> =
             self.reg_param_plan.iter().map(|(k, c, f)| (*k, (*c, *f))).collect();
         for (k, (slot, ty)) in params.iter().enumerate() {
@@ -1070,29 +1100,24 @@ impl Backend for X86_64 {
         }
     }
 
-    fn va_start_state(&mut self, state: usize, gp: u32, fp: u32, area: usize) {
-        self.e(format!("leaq -{}(%rbp), %rdx", state));
-        self.e(format!("movl ${}, (%rdx)", gp * 8));
-        self.e(format!("movl ${}, 4(%rdx)", 48 + fp * 16));
-        self.e("leaq 16(%rbp), %rcx");
+    fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, area: usize) {
+        self.e("movq %rax, %rdx");
+        self.e(format!("movl ${}, (%rdx)", self.va_gp * 8));
+        self.e(format!("movl ${}, 4(%rdx)", 48 + self.va_fp * 16));
+        self.e(format!("leaq {}(%rbp), %rcx", 16 + self.va_stack));
         self.e("movq %rcx, 8(%rdx)");
         self.e(format!("leaq -{}(%rbp), %rcx", area));
         self.e("movq %rcx, 16(%rdx)");
-        self.e("movq %rdx, (%rax)");
-        self.e("movq %rdx, %rax");
     }
 
-    fn va_copy_state(&mut self, state: usize) {
-        // %rcx = source state, %rax = destination variable address.
-        self.e(format!("leaq -{}(%rbp), %rdx", state));
+    fn va_copy_state(&mut self, _state: usize) {
+        // %rcx = source va_list ptr, %rax = destination va_list ptr.
         self.e("movq (%rcx), %r8");
         self.e("movq 8(%rcx), %r9");
         self.e("movq 16(%rcx), %r10");
-        self.e("movq %r8, (%rdx)");
-        self.e("movq %r9, 8(%rdx)");
-        self.e("movq %r10, 16(%rdx)");
-        self.e("movq %rdx, (%rax)");
-        self.e("movq %rdx, %rax");
+        self.e("movq %r8, (%rax)");
+        self.e("movq %r9, 8(%rax)");
+        self.e("movq %r10, 16(%rax)");
     }
 
     fn va_arg_fetch(&mut self, ty: &Type) {
@@ -1265,9 +1290,34 @@ impl Backend for X86_64 {
     }
 
     fn tls_addr(&mut self, name: &str) {
-        // Initial-exec model: TP-relative offset via GOT.
-        self.e(format!("movq {}@GOTTPOFF(%rip), %rax", name));
-        self.e("addq %fs:0, %rax");
+        if self.pic {
+            // General-dynamic TLS for shared libraries / PIC (`dlopen` safe).
+            self.e("movq %rsp, %rax");
+            self.e("andq $-16, %rsp");
+            self.e("subq $16, %rsp");
+            self.e("movq %rax, (%rsp)");
+            self.e("subq $16, %rsp");
+            self.e("movups %xmm0, (%rsp)");
+            for r in ["rdi", "rsi", "rdx", "rcx", "r8", "r9", "r10", "r11"] {
+                self.e(format!("pushq %{}", r));
+            }
+            self.e(".byte 0x66");
+            self.e(format!("leaq {}@TLSGD(%rip), %rdi", name));
+            self.e(".byte 0x66");
+            self.e(".byte 0x66");
+            self.e(".byte 0x48");
+            self.e("call __tls_get_addr@PLT");
+            for r in ["r11", "r10", "r9", "r8", "rcx", "rdx", "rsi", "rdi"] {
+                self.e(format!("popq %{}", r));
+            }
+            self.e("movups (%rsp), %xmm0");
+            self.e("addq $16, %rsp");
+            self.e("movq (%rsp), %rsp");
+        } else {
+            // Initial-exec model: TP-relative offset via GOT.
+            self.e(format!("movq {}@GOTTPOFF(%rip), %rax", name));
+            self.e("addq %fs:0, %rax");
+        }
     }
 
     fn i128_libcall(&mut self, name: &str, shift: bool) {
@@ -2010,6 +2060,9 @@ impl Backend for X86_64 {
         self.e("andq $-16, %rax");
         self.e("subq %rax, %rsp");
         self.e("movq %rsp, %rax");
+    }
+    fn stack_restore(&mut self) {
+        self.e("movq %rax, %rsp");
     }
 
     fn f32_round(&mut self) {

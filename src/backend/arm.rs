@@ -93,6 +93,8 @@ fn reserved(p: &Plan) -> usize {
 pub struct Arm {
     pub asm: Vec<String>,
     nlabel: usize,
+    va_save: usize,
+    va_off: usize,
 }
 
 impl Arm {
@@ -104,6 +106,8 @@ impl Arm {
                 ".syntax unified".into(),
             ],
             nlabel: 0,
+            va_save: 0,
+            va_off: 0,
         }
     }
     fn e(&mut self, s: impl Into<String>) {
@@ -909,6 +913,10 @@ impl Backend for Arm {
         16
     }
 
+    fn set_va_save(&mut self, bytes: usize) {
+        self.va_save = bytes;
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         if !is_static { self.e(format!(".globl {}", name)); }
         self.e(format!(".type {}, %function", name));
@@ -919,6 +927,9 @@ impl Backend for Arm {
         // [r11,#16], r4-r9, lr at [r11,#44]) so r11 (mov below) is
         // 16-aligned. The saved entry sp is the base of incoming stack
         // arguments (params()) and is restored into sp in ret().
+        if self.va_save > 0 {
+            self.e("push {r0, r1, r2, r3}");
+        }
         self.e("mov r12, sp");
         self.e("bic sp, sp, #15");
         self.e("push {r4, r5, r6, r7, r8, r9, lr}");
@@ -929,12 +940,58 @@ impl Backend for Arm {
         self.sub_sp(frame);
     }
 
+    fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, _area: usize) {
+        self.e("ldr r12, [r11, #12]");
+        if self.va_off > 0 {
+            self.e(format!("add r12, r12, #{}", self.va_off));
+        }
+        self.e("str r12, [r0]");
+    }
+
+    fn va_copy_state(&mut self, _state: usize) {
+        self.e("str r2, [r0]");
+    }
+
+    fn va_arg_fetch(&mut self, ty: &Type) {
+        let sz = crate::ast::type_size_for(crate::backend::Target::Arm, ty);
+        let align = crate::ast::type_align_for(crate::backend::Target::Arm, ty);
+        let step = ((sz + 3) & !3).max(4);
+        self.e("ldr r2, [r0]");
+        if align >= 8 {
+            self.e("add r2, r2, #7");
+            self.e("bic r2, r2, #7");
+        }
+        self.e(format!("add r3, r2, #{}", step));
+        self.e("str r3, [r0]");
+        self.e("mov r0, r2");
+        self.load_ind(ty);
+    }
+
     fn func_end(&mut self, name: &str) {
         self.e(format!(".size {}, .-{}", name, name));
     }
 
     fn params(&mut self, params: &[(usize, Arg)], varargs: bool) {
         let p = plan(params.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>().as_slice(), varargs);
+        let mut core_used = 0usize;
+        for loc in &p.loc {
+            match loc {
+                Loc::Core(k) => {
+                    let w = if p.width[0] == 2 { 2 } else { 1 };
+                    let _ = w;
+                    core_used = core_used.max(*k + 1);
+                }
+                _ => {}
+            }
+        }
+        let mut max_core = 0usize;
+        for (i, loc) in p.loc.iter().enumerate() {
+            if let Loc::Core(k) = loc {
+                max_core = max_core.max(*k + p.width[i]);
+            }
+        }
+        self.va_off = if max_core < 4 { max_core * 4 } else { 16 + p.stack_bytes };
+        let stack_base = if self.va_save > 0 { 16 } else { 0 };
         // Reverse order: the widening of 32-bit parameters uses r0/r1 as
         // scratch, and an earlier parameter may still live there.
         for i in (0..params.len()).rev() {
@@ -967,7 +1024,7 @@ impl Backend for Arm {
                     // Incoming stack args are based at the saved entry sp,
                     // which bic on entry may have shifted by up to 8 bytes.
                     self.e("ldr r12, [r11, #12]");
-                    let src = soff;
+                    let src = soff + stack_base;
                     if p.width[i] == 2 {
                         self.e(format!("ldrd r8, r9, [r12, #{}]", src));
                     } else {
@@ -1210,15 +1267,18 @@ impl Backend for Arm {
             1 => self.e("ldrb r0, [r0]"),
             n => panic!("atomic load of {}-byte type is not supported on ARM32", n),
         }
+        self.e("dmb ish");
     }
 
     fn atomic_store(&mut self, ty: &Type) {
+        self.e("dmb ish");
         match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
             4 => self.e("str r2, [r0]"),
             2 => self.e("strh r2, [r0]"),
             1 => self.e("strb r2, [r0]"),
             n => panic!("atomic store of {}-byte type is not supported on ARM32", n),
         }
+        self.e("dmb ish");
     }
 
     fn atomic_exchange(&mut self, ty: &Type) {
@@ -1228,11 +1288,13 @@ impl Backend for Arm {
             1 => ("ldrexb r3, [r0]", "strexb r12, r2, [r0]"),
             n => panic!("atomic exchange of {}-byte type is not supported on ARM32", n),
         };
+        self.e("dmb ish");
         self.e("1:");
         self.e(ld);
         self.e(st);
         self.e("cmp r12, #0");
         self.e("bne 1b");
+        self.e("dmb ish");
         self.e("mov r0, r3");
     }
 
@@ -1258,12 +1320,14 @@ impl Backend for Arm {
             }),
             n => panic!("atomic fetch-op of {}-byte type is not supported on ARM32", n),
         };
+        self.e("dmb ish");
         self.e("1:");
         self.e(ld);
         self.e(alu);
         self.e(st);
         self.e("cmp r12, #0");
         self.e("bne 1b");
+        self.e("dmb ish");
         self.e("mov r0, r3");
     }
 
@@ -1277,6 +1341,7 @@ impl Backend for Arm {
         // r0 = ptr, r2 = desired, [sp] = expected address (-> r3).
         self.e("ldr r3, [sp]");
         self.e(ld_exp);
+        self.e("dmb ish");
         self.e("1:");
         self.e(ld_cur);
         self.e("cmp r12, r1");
@@ -1284,6 +1349,7 @@ impl Backend for Arm {
         self.e(st_cur);
         self.e("cmp r12, #0");
         self.e("bne 1b");
+        self.e("dmb ish");
         self.e("mov r0, #1");
         self.e("b 3f");
         self.e("2:");
@@ -1752,6 +1818,9 @@ impl Backend for Arm {
         self.e("pop {r4, r5, r6, r7, r8, r9}");
         self.e("ldr r11, [r11, #16]");
         self.e("mov sp, r12");
+        if self.va_save > 0 {
+            self.e("add sp, sp, #16");
+        }
         self.e("bx lr");
     }
 
@@ -1764,6 +1833,9 @@ impl Backend for Arm {
         self.e("bic r0, r0, #15");
         self.e("sub sp, sp, r0");
         self.e("mov r0, sp");
+    }
+    fn stack_restore(&mut self) {
+        self.e("mov sp, r0");
     }
 
     fn bool_normalize(&mut self) {
