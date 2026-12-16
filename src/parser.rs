@@ -20,6 +20,8 @@ pub struct Parser {
     pub globals: Vec<GlobalVar>,
     pub frame_size: usize,
     pub in_func: bool,
+    /// Target architecture for ABI layout (`sizeof`, `_Alignof`, struct layout).
+    pub target: crate::backend::Target,
     /// size of `long` in bytes (4 on ILP32 targets such as ARM32)
     pub long_size: usize,
     /// `static` seen by the most recent parse_type_spec call.
@@ -36,6 +38,18 @@ pub struct Parser {
     last_auto: bool,
     /// C23 `constexpr` seen by the most recent parse_type_spec call.
     last_constexpr: bool,
+    /// `inline` seen by the most recent parse_type_spec call.
+    last_inline: bool,
+    /// `__attribute__((gnu_inline))` seen on the current declaration.
+    last_gnu_inline: bool,
+    /// `__asm__("sym")` seen on declaration specifiers.
+    last_asm_name: Option<String>,
+    /// `__attribute__((packed))` seen on declaration specifiers.
+    pending_packed: bool,
+    /// Inline function definitions `(func_idx, is_gnu_inline)` for C99 linkage.
+    inline_defs: Vec<(usize, bool)>,
+    /// Global names with any non-`inline` or external definition in this TU.
+    non_inline_decls: std::collections::HashSet<String>,
     /// Symbols declared `constexpr` (for constness checks).
     constexpr_syms: std::collections::HashSet<SymId>,
     static_counter: usize,
@@ -66,12 +80,38 @@ pub struct Parser {
 /// the host stack.
 const MAX_DEPTH: usize = 512;
 
-struct ParamList { types: Vec<TRef>, varargs: bool }
+#[derive(Default, Clone)]
+struct GnuAttrs {
+    vector_size: Option<usize>,
+    packed: bool,
+    aligned: Option<usize>,
+    asm_name: Option<String>,
+    gnu_inline: bool,
+}
+
+impl GnuAttrs {
+    fn merge(&mut self, other: GnuAttrs) {
+        if let Some(v) = other.vector_size { self.vector_size = Some(v); }
+        self.packed |= other.packed;
+        self.gnu_inline |= other.gnu_inline;
+        if let Some(a) = other.aligned {
+            self.aligned = Some(self.aligned.map_or(a, |x| x.max(a)));
+        }
+        if let Some(s) = other.asm_name { self.asm_name = Some(s); }
+    }
+}
+
+struct ParamList { types: Vec<TRef>, quals: Vec<QNode>, varargs: bool }
 
 /// Slot allocation for inlined temporaries: mirrors `place_local` sizing.
-fn alloc_inline_slot(frame_next: &mut usize, ty: &Type, align: Option<usize>) -> usize {
-    let nat = align_up(type_size(ty), 8).max(8);
-    let a = align.unwrap_or(8).max(8).max(type_align(ty));
+fn alloc_inline_slot(
+    frame_next: &mut usize,
+    ty: &Type,
+    align: Option<usize>,
+    target: crate::backend::Target,
+) -> usize {
+    let nat = align_up(type_size_for(target, ty), 8).max(8);
+    let a = align.unwrap_or(8).max(8).max(type_align_for(target, ty));
     *frame_next = align_up(*frame_next, a);
     *frame_next += align_up(nat, a);
     if align.is_some() || a > 8 {
@@ -141,7 +181,7 @@ fn scan_expr_inline(e: &Expr, self_sym: SymId, count: &mut usize) -> bool {
         }
         Expr::BinOp(_, a, b) => scan_expr_inline(a, self_sym, count) || scan_expr_inline(b, self_sym, count),
         Expr::UnaryOp(_, a) => scan_expr_inline(a, self_sym, count),
-        Expr::Cast(_, a) => scan_expr_inline(a, self_sym, count),
+        Expr::Cast(_, a) | Expr::Qual(_, a) => scan_expr_inline(a, self_sym, count),
         Expr::Cond(a, b, c) => {
             scan_expr_inline(a, self_sym, count)
                 || scan_expr_inline(b, self_sym, count)
@@ -213,6 +253,7 @@ impl Parser {
             globals: vec![],
             frame_size: 0,
             in_func: false,
+            target,
             long_size: if matches!(target, crate::backend::Target::Arm | crate::backend::Target::X86) { 4 } else { 8 },
             last_static: false,
             last_tls: false,
@@ -221,6 +262,12 @@ impl Parser {
             last_extern: false,
             last_auto: false,
             last_constexpr: false,
+            last_inline: false,
+            last_gnu_inline: false,
+            last_asm_name: None,
+            pending_packed: false,
+            inline_defs: vec![],
+            non_inline_decls: std::collections::HashSet::new(),
             constexpr_syms: std::collections::HashSet::new(),
             static_counter: 0,
             cur_func: String::new(),
@@ -283,6 +330,24 @@ impl Parser {
     }
     fn at_end(&self) -> bool { self.pos >= self.toks.len() }
 
+    fn is_cpp(&self) -> bool {
+        self.file_name.ends_with(".cpp")
+            || self.file_name.ends_with(".cc")
+            || self.file_name.ends_with(".cxx")
+    }
+    pub fn type_size(&self, ty: &Type) -> usize {
+        type_size_for(self.target, ty)
+    }
+    pub fn type_align(&self, ty: &Type) -> usize {
+        type_align_for(self.target, ty)
+    }
+    fn compute_layout(&self, fields: &[StructField], is_union: bool, packed: bool) -> Vec<FieldLayout> {
+        compute_layout_for(self.target, fields, is_union, packed)
+    }
+    fn struct_return_mem(&self, ty: &Type) -> bool {
+        struct_return_mem_for(self.target, ty)
+    }
+
     // ---------- symbols ----------
     fn lookup(&self, name: &str) -> Option<SymId> {
         for s in self.scopes.iter().rev() {
@@ -303,13 +368,23 @@ impl Parser {
             const_value: None,
             align: None,
             tls: false,
+            qnode: QNode::default(),
+            asm_name: None,
         });
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
         id
     }
-    fn typedef_of(&self, name: &str) -> Option<Type> {
+    fn typedef_of_q(&self, name: &str) -> Option<(Type, QNode, Option<usize>)> {
         let id = self.lookup(name)?;
-        if self.syms[id].is_typedef { Some(self.resolve_ty(&self.syms[id].ty)) } else { None }
+        if self.syms[id].is_typedef {
+            Some((
+                self.resolve_ty(&self.syms[id].ty),
+                self.syms[id].qnode.clone(),
+                self.syms[id].align,
+            ))
+        } else {
+            None
+        }
     }
     fn struct_lookup(&self, name: &str) -> Option<Type> {
         self.struct_scopes.iter().rev()
@@ -322,14 +397,20 @@ impl Parser {
     /// 8-byte incomplete type.
     pub fn resolve_ty(&self, ty: &Type) -> Type {
         match ty {
-            Type::Struct { name: Some(n), fields: None, align: ref_align, .. } => {
+            Type::Struct { name: Some(n), fields: None, align: ref_align, packed: ref_packed, .. } => {
                 match self.struct_lookup(n) {
-                    Some(Type::Struct { fields: Some(f), is_union, align, .. }) => {
+                    Some(Type::Struct { fields: Some(f), is_union, align, packed, .. }) => {
                         let merged = match (align, *ref_align) {
                             (Some(a), Some(b)) => Some(a.max(b)),
                             (a, b) => a.or(b),
                         };
-                        Type::Struct { name: Some(n.clone()), fields: Some(f), is_union, align: merged }
+                        Type::Struct {
+                            name: Some(n.clone()),
+                            fields: Some(f),
+                            is_union,
+                            align: merged,
+                            packed: packed || *ref_packed,
+                        }
                     }
                     _ => ty.clone(),
                 }
@@ -337,11 +418,15 @@ impl Parser {
             _ => ty.clone(),
         }
     }
-    fn define_struct(&mut self, name: &str, ty: Type) {
+    fn define_struct(&mut self, name: &str, ty: Type, also_typedef: bool) {
         self.struct_scopes.last_mut().unwrap().insert(name.to_string(), ty.clone());
-        // C++ `class Foo`/`struct Foo` name is usable as a bare type.
-        let id = self.define(name, ty, false);
-        self.syms[id].is_typedef = true;
+        // In C, struct/union tags live in their own namespace separate from
+        // variables, functions, and typedefs. Bare tag lookup without `struct`
+        // is only allowed for C++ `class` or C++ source files.
+        if also_typedef || self.is_cpp() {
+            let id = self.define(name, ty, false);
+            self.syms[id].is_typedef = true;
+        }
     }
     fn define_outer(&mut self, name: &str, ty: Type) -> SymId {
         let id = self.syms.len();
@@ -356,6 +441,8 @@ impl Parser {
             const_value: None,
             align: None,
             tls: false,
+            qnode: QNode::default(),
+            asm_name: None,
         });
         let idx = self.scopes.len().saturating_sub(2);
         self.scopes[idx].insert(name.to_string(), id);
@@ -391,10 +478,10 @@ impl Parser {
     /// Give an already-defined local its stack slot (used when the name must be
     /// visible inside its own initializer, e.g. `T *p = alloc(sizeof(*p))`).
     fn place_local(&mut self, sym: SymId, ty: Type, align: Option<usize>) {
-        let nat = align_up(type_size(&ty), 8).max(8);
+        let nat = align_up(self.type_size(&ty), 8).max(8);
         // Effective alignment: explicit _Alignas, at least 8, and at least
         // the type's natural alignment (covers struct-level _Alignas types).
-        let a = align.unwrap_or(8).max(8).max(type_align(&ty));
+        let a = align.unwrap_or(8).max(8).max(self.type_align(&ty));
         let sym_align = if align.is_some() || a > 8 { Some(a) } else { None };
         self.frame_size = align_up(self.frame_size, a);
         self.frame_size += align_up(nat, a);
@@ -436,7 +523,7 @@ impl Parser {
         // initialised definition) must only produce one symbol, as GCC does.
         // Symbols are looked up by name because a redefinition allocates a
         // fresh SymId.
-        let names: Vec<String> = self.globals.iter().map(|g| self.syms[g.sym].name.clone()).collect();
+        let names: Vec<String> = self.globals.iter().map(|g| self.syms[g.sym].link_name().to_string()).collect();
         let initialized: HashSet<&str> = self.globals.iter().zip(&names)
             .filter(|(g, _)| g.init.is_some()).map(|(_, n)| n.as_str()).collect();
         let mut emitted: HashSet<String> = HashSet::new();
@@ -449,6 +536,15 @@ impl Parser {
         }
         let mut idx = 0;
         self.globals.retain(|_| { let k = keep[idx]; idx += 1; k });
+        // Resolve C99 `inline` linkage: pure inline definitions (no external
+        // declaration or non-gnu_inline `extern inline` in this TU) emit with
+        // internal linkage so shared header helpers link cleanly across TUs.
+        for &(fidx, gnu_inline) in &self.inline_defs {
+            let lname = self.funcs[fidx].name.clone();
+            if gnu_inline || !self.non_inline_decls.contains(&lname) {
+                self.funcs[fidx].is_static = true;
+            }
+        }
         self.fold_program();
         if self.opt_level >= 2 {
             self.inline_program();
@@ -535,14 +631,17 @@ impl Parser {
 
     fn is_pure_expr(&self, e: &Expr) -> bool {
         match e {
-            Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Float(_) | Expr::Str(_) | Expr::Ident(_) => true,
+            Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Float(_) | Expr::Str(_) => true,
+            Expr::Ident(sym) => !self.syms[*sym].is_volatile(),
             Expr::BinOp(_, a, b) => self.is_pure_expr(a) && self.is_pure_expr(b),
+            Expr::UnaryOp(UnOp::Deref, _) => false,
             Expr::UnaryOp(_, a) => self.is_pure_expr(a),
             Expr::Cast(_, a) => self.is_pure_expr(a),
+            Expr::Qual(q, a) => !q.quals.is_volatile && self.is_pure_expr(a),
             Expr::Cond(a, b, c) => self.is_pure_expr(a) && self.is_pure_expr(b) && self.is_pure_expr(c),
             Expr::Sizeof { e, .. } => e.as_ref().map_or(true, |x| self.is_pure_expr(x)),
-            Expr::Index(a, b) => self.is_pure_expr(a) && self.is_pure_expr(b),
-            Expr::Field(a, _) | Expr::PtrField(a, _) => self.is_pure_expr(a),
+            Expr::Index(_, _) | Expr::PtrField(_, _) => false,
+            Expr::Field(a, _) => !self.expr_qnode(e).quals.is_volatile && self.is_pure_expr(a),
             Expr::Comma(v) => v.iter().all(|x| self.is_pure_expr(x)),
             Expr::InitList(es) => es.iter().all(|en| self.is_pure_expr(&en.value)),
             Expr::CompoundLit { entries, .. } => entries.iter().all(|en| self.is_pure_expr(&en.value)),
@@ -687,7 +786,7 @@ impl Parser {
             Expr::Cast(to, inner) => {
                 let inner = self.fold_expr(*inner);
                 let ity = self.expr_type(&inner);
-                if ity == to {
+                if ity == to && !matches!(&inner, Expr::Qual(..)) {
                     return inner;
                 }
                 match (&to, &inner) {
@@ -701,6 +800,7 @@ impl Parser {
                 }
                 Expr::Cast(to, Box::new(inner))
             }
+            Expr::Qual(q, inner) => Expr::Qual(q, Box::new(self.fold_expr(*inner))),
             Expr::Cond(c, a, b) => {
                 let c = self.fold_expr(*c);
                 let a = self.fold_expr(*a);
@@ -794,7 +894,7 @@ impl Parser {
         if f.sret.is_some() || f.va_area.is_some() || f.params.len() > 8 {
             return false;
         }
-        if crate::ast::struct_return_mem(&f.ret) {
+        if self.struct_return_mem(&f.ret) {
             return false;
         }
         if matches!(f.ret, Type::F80 | Type::Complex(_)) || crate::codegen::is_wide_type(&f.ret) {
@@ -832,7 +932,7 @@ impl Parser {
 
     fn clone_sym_in_frame(&mut self, old: SymId, frame_next: &mut usize) -> SymId {
         let mut ns = self.syms[old].clone();
-        let slot = alloc_inline_slot(frame_next, &ns.ty.clone(), ns.align);
+        let slot = alloc_inline_slot(frame_next, &ns.ty.clone(), ns.align, self.target);
         ns.slot = Some(slot);
         self.syms.push(ns);
         self.syms.len() - 1
@@ -884,6 +984,7 @@ impl Parser {
             Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(self.remap_expr(*l, map)), Box::new(self.remap_expr(*r, map))),
             Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.remap_expr(*a, map))),
             Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.remap_expr(*a, map))),
+            Expr::Qual(q, a) => Expr::Qual(q, Box::new(self.remap_expr(*a, map))),
             Expr::Cond(a, b, c) => Expr::Cond(
                 Box::new(self.remap_expr(*a, map)),
                 Box::new(self.remap_expr(*b, map)),
@@ -1111,6 +1212,7 @@ impl Parser {
             ),
             Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
             Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
+            Expr::Qual(q, a) => Expr::Qual(q, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
             Expr::Cond(a, b, c) => Expr::Cond(
                 Box::new(self.inline_expr(*a, caller, targets, frame_next)),
                 Box::new(self.inline_expr(*b, caller, targets, frame_next)),
@@ -1266,7 +1368,7 @@ impl Parser {
             Expr::UnaryOp(_, a) => self.check_expr(a),
             Expr::IncDec { e, .. } => self.check_expr(e),
             Expr::Assign(_, l, r) => { self.check_expr(l)?; self.check_expr(r) }
-            Expr::Cast(_, a) => self.check_expr(a),
+            Expr::Cast(_, a) | Expr::Qual(_, a) => self.check_expr(a),
             Expr::Cond(a, b, c) => {
                 self.check_expr(a)?; self.check_expr(b)?; self.check_expr(c)
             }
@@ -1340,23 +1442,32 @@ impl Parser {
         }
         if self.is_kw("typedef") {
             self.advance();
-            let base = self.parse_type_spec()?;
+            let (base, base_q) = self.parse_type_spec_q()?;
+            let spec_align = self.pending_align;
             if self.last_auto {
                 return Err("'auto' cannot be used in a typedef".into());
             }
             if self.last_constexpr {
                 return Err("'constexpr' cannot be used in a typedef".into());
             }
-            let (name, ty) = self.parse_declarator(base)?;
-            let name = name.ok_or("typedef without name")?;
-            let id = self.define(&name, ty, false);
-            self.syms[id].is_typedef = true;
-            self.skip_gnu_attrs()?;
+            loop {
+                let (name, ty, q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
+                let name = name.ok_or("typedef without name")?;
+                let id = self.define(&name, ty, false);
+                self.syms[id].is_typedef = true;
+                self.syms[id].qnode = q;
+                self.syms[id].align = match (spec_align, d_attrs.aligned) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
+            }
             self.expect_punct(";")?;
             return Ok(());
         }
         let save = self.pos;
-        let base = match self.parse_type_spec() {
+        let (base, base_q) = match self.parse_type_spec_q() {
             Ok(t) => t,
             Err(_) => { if std::env::var_os("CRUSTY_DEBUG").is_some() { let lo = self.pos.saturating_sub(10); let hi = (self.pos + 10).min(self.toks.len()); eprintln!("decl start fail at {}: {:?}", self.pos, &self.toks[lo..hi]); } self.pos = save; return Err("expected a declaration or function definition".into()); }
         };
@@ -1364,15 +1475,18 @@ impl Parser {
         let is_static_decl = self.last_static;
         let is_tls_decl = self.last_tls;
         let is_constexpr = self.last_constexpr;
+        let is_inline_decl = self.last_inline;
+        let is_gnu_inline_decl = self.last_gnu_inline;
+        let spec_asm_name = self.last_asm_name.clone();
         if self.last_auto {
             // C23 deduced declaration at file scope: plain identifier,
             // single declarator, initializer required.
-            self.skip_gnu_attrs()?;
+            let _ = self.parse_gnu_attrs()?;
             if self.is_punct("*") || self.is_punct("(") || self.is_punct("[") {
                 return Err("'auto' requires a plain identifier as declarator".into());
             }
             let name = self.expect_ident()?;
-            self.skip_gnu_attrs()?;
+            let d_attrs = self.parse_gnu_attrs()?;
             if !self.is_punct("=") {
                 return Err("'auto' requires an initialized declaration".into());
             }
@@ -1386,8 +1500,13 @@ impl Parser {
                 return Err("'auto' may only be used with a single declarator".into());
             }
             let sym = self.define(&name, ty.clone(), true);
-            self.syms[sym].align = self.pending_align;
+            self.syms[sym].align = match (self.pending_align, d_attrs.aligned) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             self.syms[sym].tls = is_tls_decl;
+            self.syms[sym].qnode = QNode::from_quals(base_q.quals);
+            self.syms[sym].asm_name = d_attrs.asm_name.or(spec_asm_name);
             if is_constexpr {
                 self.check_constexpr_init(&ty, &init)?;
                 self.constexpr_syms.insert(sym);
@@ -1411,15 +1530,20 @@ impl Parser {
                 self.last_tls,
                 self.pending_align,
                 self.pending_vla.take(),
+                self.last_inline,
+                self.last_gnu_inline,
+                self.last_asm_name.clone(),
             );
             self.param_spans.clear();
-            let trial = self.parse_declarator(base.clone());
-            if let Ok((Some(name), Type::Func { ret, params: ptypes, varargs })) = &trial {
+            let trial = self.parse_declarator_q(base.clone(), base_q.clone());
+            if let Ok((Some(name), Type::Func { ret, params: ptypes, varargs }, _, trial_attrs)) = &trial {
                 if self.is_punct("{") {
                     if let Some((span_pos, _)) = self.param_spans.iter().find(|(_, ts)| *ts == *ptypes).cloned() {
                         let ret = (**ret).clone();
                         let varargs = *varargs;
-                        let (la, lc, ls, le, lt, pa, pv) = saved_flags;
+                        let trial_asm = trial_attrs.asm_name.clone();
+                        let trial_gnu_inl = trial_attrs.gnu_inline;
+                        let (la, lc, ls, le, lt, pa, pv, li, lg, lasm) = saved_flags;
                         self.last_auto = la;
                         self.last_constexpr = lc;
                         self.last_static = ls;
@@ -1427,14 +1551,20 @@ impl Parser {
                         self.last_tls = lt;
                         self.pending_align = pa;
                         self.pending_vla = pv;
+                        self.last_inline = li;
+                        self.last_gnu_inline = lg;
+                        self.last_asm_name = lasm.clone();
                         self.pos = save2;
                         self.in_func = true;
                         self.frame_size = 0;
-                        self.cur_func = name.clone();
+                        let prior_asm = self.scopes[0].get(name).and_then(|&id| self.syms[id].asm_name.clone());
+                        let asm_name = trial_asm.or(lasm).or(prior_asm);
+                        let link_name = asm_name.clone().unwrap_or_else(|| name.clone());
+                        self.cur_func = link_name.clone();
                         self.scopes.push(HashMap::new());
                         self.def_params.clear();
                         self.collect_params_at = Some(span_pos);
-                        let _ = self.parse_declarator(base.clone())?;
+                        let _ = self.parse_declarator_q(base.clone(), base_q.clone())?;
                         self.collect_params_at = None;
                         let params: Vec<SymId> = self
                             .def_params
@@ -1445,12 +1575,13 @@ impl Parser {
                         let param_types: Vec<TRef> =
                             params.iter().map(|p| Rc::new(self.syms[*p].ty.clone())).collect();
                         let fsym = self.define_outer(
-                            &name,
+                            name,
                             Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs },
                         );
                         self.syms[fsym].is_func = true;
                         self.syms[fsym].defined = true;
-                        let sret = if struct_return_mem(&ret) {
+                        self.syms[fsym].asm_name = asm_name;
+                        let sret = if self.struct_return_mem(&ret) {
                             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
                         } else {
                             None
@@ -1465,8 +1596,20 @@ impl Parser {
                             Stmt::Block(v) => v,
                             other => vec![other],
                         };
+                        let fidx = self.funcs.len();
+                        let gnu_inl = is_gnu_inline_decl || trial_gnu_inl;
+                        if !is_static_decl {
+                            if is_inline_decl {
+                                if is_extern && !gnu_inl {
+                                    self.non_inline_decls.insert(link_name.clone());
+                                }
+                                self.inline_defs.push((fidx, gnu_inl));
+                            } else {
+                                self.non_inline_decls.insert(link_name.clone());
+                            }
+                        }
                         self.funcs.push(FuncDef {
-                            name: name.clone(),
+                            name: link_name,
                             sym: fsym,
                             ret,
                             params,
@@ -1482,7 +1625,7 @@ impl Parser {
                     }
                 }
             }
-            let (la, lc, ls, le, lt, pa, pv) = saved_flags;
+            let (la, lc, ls, le, lt, pa, pv, li, lg, lasm) = saved_flags;
             self.last_auto = la;
             self.last_constexpr = lc;
             self.last_static = ls;
@@ -1490,59 +1633,106 @@ impl Parser {
             self.last_tls = lt;
             self.pending_align = pa;
             self.pending_vla = pv;
+            self.last_inline = li;
+            self.last_gnu_inline = lg;
+            self.last_asm_name = lasm;
             self.pos = save2;
         }
         // Function definition/prototype: [*...] Ident '(' — this also covers
         // pointer return types such as `void *malloc(unsigned long);`.
         let save_fn = self.pos;
-        let mut ret_stars = 0usize;
+        let mut ret_quals_list: Vec<Quals> = Vec::new();
         while self.is_punct("*") {
             self.advance();
-            while self.is_kw("const") || self.is_kw("volatile") || self.is_kw("restrict")
-                || self.is_kw("__restrict") || self.is_kw("__restrict_arr") { self.advance(); }
-            ret_stars += 1;
+            let mut pq = Quals::default();
+            loop {
+                if self.is_kw("const") || self.is_kw("__const") || self.is_kw("__const__") {
+                    pq.is_const = true; self.advance();
+                } else if self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") {
+                    pq.is_volatile = true; self.advance();
+                } else if self.is_kw("restrict") || self.is_kw("__restrict")
+                    || self.is_kw("__restrict__") || self.is_kw("__restrict_arr") {
+                    pq.is_restrict = true; self.advance();
+                } else {
+                    break;
+                }
+            }
+            ret_quals_list.push(pq);
         }
         if let Some(Tok::Ident(name)) = self.cur() {
             if self.toks.get(self.pos + 1).map(|t| t == &Tok::Punct("(".to_string())).unwrap_or(false) {
                 let fname = name.clone();
                 let mut ret = base.clone();
-                for _ in 0..ret_stars {
+                let mut ret_q = base_q.clone();
+                for pq in ret_quals_list {
                     ret = Type::Ptr(Rc::new(ret));
+                    ret_q = QNode::wrap(pq, ret_q);
                 }
                 self.advance(); // name
-                let fstatic = self.last_static;
                 if is_constexpr {
                     return Err("'constexpr' cannot be used on a function declaration".into());
                 }
-                return self.parse_func_def(ret, fname, fstatic);
+                return self.parse_func_def_full(
+                    ret, fname, is_static_decl, is_extern, is_inline_decl, is_gnu_inline_decl, ret_q, spec_asm_name,
+                );
             }
         }
         self.pos = save_fn;
         // global var decl list
         let align = self.pending_align;
         loop {
-            let (name, ty) = self.parse_declarator(base.clone())?;
+            let (name, ty, mut q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
             let Some(name) = name else { break; }; // struct/enum definitions, etc.
+            let prior = self.scopes[0].get(&name).copied();
+            let eff_align = match (align, d_attrs.aligned) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let prior_asm = prior.and_then(|pid| self.syms[pid].asm_name.clone());
+            let asm_name = d_attrs.asm_name.or_else(|| spec_asm_name.clone()).or(prior_asm);
+            let eff_tls = is_tls_decl || prior.map_or(false, |pid| self.syms[pid].tls);
+            let mut ty = ty;
+            if matches!(ty, Type::Array(_, None)) {
+                if let Some(pid) = prior {
+                    if matches!(self.syms[pid].ty, Type::Array(_, Some(_))) {
+                        ty = self.syms[pid].ty.clone();
+                    }
+                }
+            }
             let sym = self.define(&name, ty.clone(), true);
-            self.syms[sym].align = align;
-            self.syms[sym].tls = is_tls_decl;
+            self.syms[sym].align = eff_align;
+            self.syms[sym].tls = eff_tls;
+            self.syms[sym].asm_name = asm_name;
+            if matches!(ty, Type::Func { .. }) {
+                self.syms[sym].is_func = true;
+                if let Some(pid) = prior {
+                    self.syms[sym].defined = self.syms[pid].defined;
+                }
+                if !is_static_decl && (!is_inline_decl || (is_extern && !is_gnu_inline_decl)) {
+                    self.non_inline_decls.insert(self.syms[sym].link_name().to_string());
+                }
+            }
             if self.is_punct("=") {
                 self.advance();
                 let init = self.parse_initializer()?;
-                let ty = complete_array(ty, &init);
+                ty = self.complete_array(ty, &init);
                 if is_constexpr {
                     self.check_constexpr_init(&ty, &init)?;
                     self.constexpr_syms.insert(sym);
                     if let Some(v) = self.const_eval_ice(&init) { self.syms[sym].const_value = Some(v); }
+                    q.quals.is_const = true;
                 }
                 self.syms[sym].ty = ty;
-                self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: is_tls_decl });
+                self.syms[sym].qnode = q;
+                self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: eff_tls });
             } else if is_constexpr {
                 return Err("'constexpr' requires an initialized declaration".into());
-            } else if !is_extern {
-                self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: is_tls_decl });
+            } else {
+                self.syms[sym].qnode = q;
+                if !is_extern && !matches!(self.syms[sym].ty, Type::Func { .. }) {
+                    self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: eff_tls });
+                }
             }
-            self.skip_gnu_attrs()?;
             if self.is_punct(",") { self.advance(); continue; }
             break;
         }
@@ -1550,11 +1740,20 @@ impl Parser {
         Ok(())
     }
 
-    fn parse_func_def(&mut self, ret: Type, name: String, is_static: bool) -> Result<(), String> {
+    fn parse_func_def_full(
+        &mut self,
+        ret: Type,
+        name: String,
+        is_static: bool,
+        is_extern: bool,
+        is_inline: bool,
+        gnu_inline: bool,
+        _ret_q: QNode,
+        spec_asm_name: Option<String>,
+    ) -> Result<(), String> {
         self.expect_punct("(")?;
         self.in_func = true;
         self.frame_size = 0;
-        self.cur_func = name.clone();
         // Parameters live in their own scope so a parameter may shadow the
         // function's own name (e.g. `uint64_t shuffle(..., *shuffle, ...)`).
         self.scopes.push(HashMap::new());
@@ -1564,28 +1763,38 @@ impl Parser {
             if self.is_punct(")") { break; }
             if self.is_punct("...") { self.advance(); varargs = true; break; }
             if self.is_punct(",") { self.advance(); continue; }
-            let ty = self.parse_type_spec()?;
+            let (ty, pq) = self.parse_type_spec_q()?;
+            let spec_align = self.pending_align;
             if self.last_auto {
                 return Err("storage class specified for parameter (C23 'auto' deduction is not allowed on parameters)".into());
             }
             if self.last_constexpr {
                 return Err("'constexpr' is not allowed on parameters".into());
             }
-            let (_n, ty) = self.parse_declarator(ty)?;
+            let (_n, ty, pq, d_attrs) = self.parse_declarator_q(ty, pq)?;
             // Array and function parameters adjust to pointers.
-            let ty = match ty {
-                Type::Array(e, _) => Type::Ptr(e),
-                Type::Func { .. } => Type::Ptr(Rc::new(ty)),
-                other => other,
+            let (ty, pq) = match ty {
+                Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(Quals::default(), pq.child())),
+                Type::Func { .. } => (Type::Ptr(Rc::new(ty)), QNode::wrap(Quals::default(), pq)),
+                other => (other, pq),
             };
-            let sym = self.alloc_local(_n.as_deref().unwrap_or(""), ty);
+            let palign = match (spec_align, d_attrs.aligned) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let sym = self.alloc_local_aligned(_n.as_deref().unwrap_or(""), ty, palign);
+            self.syms[sym].qnode = pq;
             params.push(sym);
-            self.skip_gnu_attrs()?;
             if self.is_punct(",") { self.advance(); continue; }
             break;
         }
         self.expect_punct(")")?;
-        self.skip_gnu_attrs()?;
+        let tail_attrs = self.parse_gnu_attrs()?;
+        let gnu_inline = gnu_inline || tail_attrs.gnu_inline;
+        let prior_asm = self.scopes[0].get(&name).and_then(|&id| self.syms[id].asm_name.clone());
+        let asm_name = tail_attrs.asm_name.or(spec_asm_name).or(prior_asm);
+        let link_name = asm_name.clone().unwrap_or_else(|| name.clone());
+        self.cur_func = link_name.clone();
         let visible: Vec<SymId> = params
             .iter()
             .cloned()
@@ -1601,7 +1810,21 @@ impl Parser {
             let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
             self.syms[fsym].is_func = true;
             self.syms[fsym].defined = false;
-            self.funcs.push(FuncDef { name, sym: fsym, ret, params, body: vec![], frame_size: 0, sret: None, va_area: None, is_static });
+            self.syms[fsym].asm_name = asm_name;
+            if !is_static && (!is_inline || (is_extern && !gnu_inline)) {
+                self.non_inline_decls.insert(link_name.clone());
+            }
+            self.funcs.push(FuncDef {
+                name: link_name,
+                sym: fsym,
+                ret,
+                params,
+                body: vec![],
+                frame_size: 0,
+                sret: None,
+                va_area: None,
+                is_static,
+            });
             self.scopes.pop();
             self.in_func = false;
             return Ok(());
@@ -1611,7 +1834,8 @@ impl Parser {
         let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
         self.syms[fsym].is_func = true;
         self.syms[fsym].defined = true;
-        let sret = if struct_return_mem(&ret) {
+        self.syms[fsym].asm_name = asm_name;
+        let sret = if self.struct_return_mem(&ret) {
             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
         } else {
             None
@@ -1626,7 +1850,28 @@ impl Parser {
             Stmt::Block(v) => v,
             other => vec![other],
         };
-        self.funcs.push(FuncDef { name, sym: fsym, ret, params, body, frame_size: self.frame_size, sret, va_area, is_static });
+        let fidx = self.funcs.len();
+        if !is_static {
+            if is_inline {
+                if is_extern && !gnu_inline {
+                    self.non_inline_decls.insert(link_name.clone());
+                }
+                self.inline_defs.push((fidx, gnu_inline));
+            } else {
+                self.non_inline_decls.insert(link_name.clone());
+            }
+        }
+        self.funcs.push(FuncDef {
+            name: link_name,
+            sym: fsym,
+            ret,
+            params,
+            body,
+            frame_size: self.frame_size,
+            sret,
+            va_area,
+            is_static,
+        });
         self.scopes.pop();
         self.in_func = false;
         Ok(())
@@ -1634,29 +1879,45 @@ impl Parser {
 
     // ---------- types ----------
     fn parse_type_spec(&mut self) -> Result<Type, String> {
+        Ok(self.parse_type_spec_q()?.0)
+    }
+
+    fn parse_type_spec_q(&mut self) -> Result<(Type, QNode), String> {
         self.last_static = false;
         self.last_tls = false;
         self.pending_align = None;
         self.last_extern = false;
         self.last_auto = false;
         self.last_constexpr = false;
+        self.last_inline = false;
+        self.last_gnu_inline = false;
+        self.last_asm_name = None;
+        self.pending_packed = false;
         while self.skip_c23_attr()? {}
         let mut ty: Option<Type> = None;
+        let mut typedef_q: Option<QNode> = None;
+        let mut quals = Quals::default();
         let mut saw = false;
         let mut saw_storage = false;
         let mut is_unsigned = false;
         let mut complex_pending = false;
         let mut atomic_pending = false;
         let mut auto_seen = false;
+        let mut long_count = 0u8;
+        let mut saw_double = false;
         loop {
             let s = match self.cur() {
                 Some(Tok::Ident(s)) => s.clone(),
                 _ => break,
             };
             if ty.is_none() {
-                if let Some(t) = self.typedef_of(&s) {
+                if let Some((t, q, t_align)) = self.typedef_of_q(&s) {
                     self.advance();
                     ty = Some(t);
+                    typedef_q = Some(q);
+                    if let Some(a) = t_align {
+                        self.pending_align = Some(self.pending_align.map_or(a, |x| x.max(a)));
+                    }
                     saw = true;
                     continue;
                 }
@@ -1691,40 +1952,33 @@ impl Parser {
                 }
                 "long" => {
                     self.advance();
-                    if self.is_kw("double") {
-                        self.advance();
-                        ty = Some(Type::F80); saw = true;
-                        continue;
-                    }
-                    ty = Some(match ty {
-                        Some(Type::F64) => Type::F64,
-                        Some(Type::Void) => Type::Void,
-                        Some(Type::I32) | Some(Type::U32) => Type::I64,
-                        _ => {
-                            if self.long_size == 4 {
-                                Type::I32
-                            } else {
-                                Type::I64
-                            }
-                        }
+                    long_count += 1;
+                    ty = Some(if saw_double {
+                        Type::F80
+                    } else if long_count >= 2 || self.long_size == 8 {
+                        Type::I64
+                    } else {
+                        Type::I32
                     });
                     saw = true;
                 }
                 "float" => { ty = Some(Type::F32); saw = true; self.advance(); }
                 "double" => {
-                    // `long double`: stored as `double`.
-                    ty = Some(Type::F64); saw = true; self.advance();
+                    self.advance();
+                    saw_double = true;
+                    ty = Some(if long_count >= 1 { Type::F80 } else { Type::F64 });
+                    saw = true;
                 }
                 "signed" | "__signed" | "__signed__" => { self.advance(); saw = true; }
                 "unsigned" | "__unsigned" | "__unsigned__" => { self.advance(); is_unsigned = true; saw = true; }
-                "struct" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(false)?); saw = true; }
+                "struct" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(false, false)?); saw = true; }
                 // C++-ish `class Name {...}` only when a tag follows; in C,
                 // `class` is an ordinary identifier (`const T *class;`).
                 "class" if matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(_))) => {
                     if ty.is_some() { break; }
-                    ty = Some(self.parse_struct_spec(false)?); saw = true;
+                    ty = Some(self.parse_struct_spec(false, true)?); saw = true;
                 }
-                "union" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(true)?); saw = true; }
+                "union" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(true, false)?); saw = true; }
                 "enum" => { if ty.is_some() { break; } ty = Some(self.parse_enum_spec()?); saw = true; }
                 // GNU `__auto_type`: deduce from the declarator's
                 // initializer by lookahead (used by glibc <stdatomic.h>).
@@ -1744,37 +1998,51 @@ impl Parser {
                         }
                         j += 1;
                     }
-                    let deduced = match found_eq {
+                    let (deduced, dq) = match found_eq {
                         Some(eq) => {
                             self.pos = eq + 1;
                             match self.parse_assign() {
-                                Ok(e) => self.expr_type(&e),
-                                Err(_) => Type::I32,
+                                Ok(e) => (self.expr_type(&e), self.expr_qnode(&e)),
+                                Err(_) => (Type::I32, QNode::default()),
                             }
                         }
-                        None => Type::I32,
+                        None => (Type::I32, QNode::default()),
                     };
                     self.pos = base_pos;
                     ty = Some(deduced);
+                    typedef_q = Some(dq);
                     saw = true;
                 }
                 // C23 `typeof` / `typeof_unqual`.
                 "typeof" | "typeof_unqual" | "__typeof__" | "__typeof" => {
-                    if s == "typeof" || s == "typeof_unqual" { self.require_std(5, "typeof/typeof_unqual")?; }
+                    let is_unqual = s == "typeof_unqual";
+                    if s == "typeof" || is_unqual { self.require_std(5, "typeof/typeof_unqual")?; }
                     self.advance();
                     self.expect_punct("(")?;
                     let save = self.pos;
-                    let t = if let Ok(inner) = self.parse_type_spec() {
-                        inner
+                    let (mut t, mut q) = if let Ok((inner, iq, _)) = self.parse_type_name_q() {
+                        if self.is_punct(")") {
+                            (inner, iq)
+                        } else {
+                            self.pos = save;
+                            let e = self.parse_expr()?;
+                            (self.expr_type(&e), self.expr_qnode(&e))
+                        }
                     } else {
                         self.pos = save;
-                        // Full expression (commas allowed, e.g.
-                        // `__typeof__((void)0, *p)` in system headers).
                         let e = self.parse_expr()?;
-                        self.expr_type(&e)
+                        (self.expr_type(&e), self.expr_qnode(&e))
                     };
                     self.expect_punct(")")?;
-                    ty = Some(t); saw = true;
+                    if is_unqual {
+                        if let Type::Atomic(inner) = t {
+                            t = (*inner).clone();
+                        }
+                        q = q.strip_top(&t);
+                    }
+                    ty = Some(t);
+                    typedef_q = Some(q);
+                    saw = true;
                 }
                 // `_Complex` / `__complex__` qualifier (before or after the
                 // floating type: `_Complex double`, `double _Complex`).
@@ -1789,10 +2057,7 @@ impl Parser {
                     saw = true;
                 }
                 // `_Bool` (C99) / `bool` (C23); stored as 1-byte int.
-                // (No 0/1 normalization on assignment yet.)
                 "_Bool" | "bool" => {
-                    // `bool` is a keyword only from C23 (typedef lookup
-                    // above wins in older modes, e.g. via <stdbool.h>).
                     if s == "bool" { self.require_std(5, "bool")?; }
                     ty = Some(Type::Bool); saw = true; self.advance();
                 }
@@ -1803,9 +2068,6 @@ impl Parser {
                 "static" => { self.last_static = true; saw_storage = true; self.advance(); }
                 "extern" => { self.last_extern = true; saw_storage = true; self.advance(); }
                 "auto" => {
-                    // C23 type deduction when no type was given yet; as a
-                    // storage-class qualifier with an explicit type it
-                    // keeps the old C89 meaning.
                     if ty.is_none() {
                         auto_seen = true;
                     }
@@ -1833,15 +2095,28 @@ impl Parser {
                     saw_storage = true;
                     self.advance();
                 }
-                // C11/C23 keywords accepted and ignored (no semantics).
                 "register" => { saw_storage = true; self.advance(); }
-                "const" | "volatile" | "inline" | "restrict"
-                | "__const" | "__const__"
-                | "_Noreturn" | "noreturn" => {
-                    match s.as_str() {
-                        "_Noreturn" => self.require_std(3, "_Noreturn")?,
-                        _ => {}
-                    }
+                "const" | "__const" | "__const__" => {
+                    quals.is_const = true;
+                    saw_storage = true;
+                    self.advance();
+                }
+                "volatile" | "__volatile" | "__volatile__" => {
+                    quals.is_volatile = true;
+                    saw_storage = true;
+                    self.advance();
+                }
+                "restrict" | "__restrict" | "__restrict__" | "__restrict_arr" => {
+                    quals.is_restrict = true;
+                    self.advance();
+                }
+                "inline" | "__inline" | "__inline__" => {
+                    self.last_inline = true;
+                    saw_storage = true;
+                    self.advance();
+                }
+                "_Noreturn" | "noreturn" => {
+                    if s == "_Noreturn" { self.require_std(3, "_Noreturn")?; }
                     self.advance();
                 }
                 "_Thread_local" | "thread_local" | "__thread" => {
@@ -1852,12 +2127,17 @@ impl Parser {
                     self.advance();
                 }
                 "__builtin_va_list" => { ty = Some(Type::Ptr(Rc::new(Type::Void))); saw = true; self.advance(); }
-                // C23 `[[...]]` attributes: parsed and ignored.
-                "__attribute__" => { self.advance(); self.skip_parens()?; }
-                "__asm__" | "__asm" => { self.advance(); if self.is_punct("(") { self.skip_parens()?; } }
-                // GNU/C23 keywords accepted and ignored; `__builtin_va_list` = void*.
-                "__extension__" | "__restrict" | "__restrict_arr" | "__inline" | "__inline__"
-                | "__volatile" | "__volatile__" | "__nonnull"
+                "__attribute__" | "__attribute" | "__asm__" | "__asm" | "__extension__" => {
+                    let attrs = self.parse_gnu_attrs()?;
+                    if let Some(a) = attrs.aligned {
+                        self.pending_align = Some(self.pending_align.map_or(a, |x| x.max(a)));
+                    }
+                    if attrs.packed { self.pending_packed = true; }
+                    if attrs.gnu_inline { self.last_gnu_inline = true; }
+                    if let Some(v) = attrs.vector_size { self.pending_vector = Some(v); }
+                    if let Some(nm) = attrs.asm_name { self.last_asm_name = Some(nm); }
+                }
+                "__nonnull"
                 | "__attribute_malloc__" | "__attribute_pure__" | "__attribute_const__"
                 | "__attribute_used__" | "__attribute_noinline__" | "__attribute_deprecated__"
                 | "__attribute_format__" | "__attribute_format_arg__" | "__wur"
@@ -1871,14 +2151,16 @@ impl Parser {
                     self.expect_punct("(")?;
                     let save = self.pos;
                     let a = if let Ok(t) = self.parse_type_name() {
-                        type_align(&t)
+                        self.type_align(&t)
                     } else {
                         self.pos = save;
                         let e = self.parse_assign()?;
                         self.const_eval_ice(&e).map(|v| v.max(0) as usize).unwrap_or(0)
                     };
                     self.expect_punct(")")?;
-                    if a.is_power_of_two() && a > 0 { self.pending_align = Some(a); }
+                    if a.is_power_of_two() && a > 0 {
+                        self.pending_align = Some(self.pending_align.map_or(a, |x| x.max(a)));
+                    }
                 }
                 _ => break,
             }
@@ -1890,7 +2172,7 @@ impl Parser {
                     self.require_std(5, "'auto' type deduction")?;
                 }
                 self.last_auto = auto_seen;
-                return Ok(Type::I32);
+                return Ok((Type::I32, QNode::from_quals(quals)));
             }
         if std::env::var_os("CRUSTY_DEBUG").is_some() {
             let lo = self.pos.saturating_sub(30);
@@ -1926,24 +2208,31 @@ impl Parser {
             self.require_std(5, "'auto' type deduction")?;
         }
         self.last_auto = auto_seen && ty.is_none();
-        Ok(ty.unwrap_or(Type::Void))
+        let final_ty = ty.unwrap_or(Type::Void);
+        let base_q = if let Some(mut q) = typedef_q {
+            q.quals.merge(quals);
+            propagate_array_quals(&final_ty, &mut q, quals);
+            q
+        } else {
+            QNode::from_quals(quals)
+        };
+        Ok((final_ty, base_q))
     }
 
-    fn parse_struct_spec(&mut self, is_union: bool) -> Result<Type, String> {
+    fn parse_struct_spec(&mut self, is_union: bool, is_class: bool) -> Result<Type, String> {
         let saved_extern = self.last_extern;
         let saved_static = self.last_static;
         let saved_align = self.pending_align;
-        let _kw = if is_union { "union" } else { "struct" };
+        let saved_inline = self.last_inline;
+        let saved_gnu_inline = self.last_gnu_inline;
+        let saved_asm = self.last_asm_name.clone();
+        let saved_packed = self.pending_packed;
         self.expect_ident()?; // the keyword
         // GNU attributes may sit between keyword, tag and body:
         // `struct __attribute__((packed)) S { ... }`.
-        self.skip_gnu_attrs()?;
-        // `_Alignas(N)` after the struct/union keyword applies to the type:
-        // `struct _Alignas(16) S { ... }` (extension; gcc/clang reject this
-        // placement in C). An `_Alignas` before `struct` applies to the
-        // declared object via pending_align (saved_align), not to the type,
-        // matching gcc: `_Alignas(16) struct S { ... } v;` aligns v only.
-        let mut struct_align: Option<usize> = None;
+        let head_attrs = self.parse_gnu_attrs()?;
+        let mut struct_align: Option<usize> = head_attrs.aligned;
+        let mut struct_packed = head_attrs.packed;
         while matches!(self.cur(), Some(Tok::Ident(s)) if s == "_Alignas" || s == "alignas") {
             let is_c11 = matches!(self.cur(), Some(Tok::Ident(s)) if s == "_Alignas");
             if is_c11 { self.require_std(3, "_Alignas")?; }
@@ -1951,7 +2240,7 @@ impl Parser {
             self.expect_punct("(")?;
             let save = self.pos;
             let a = if let Ok(t) = self.parse_type_name() {
-                type_align(&t)
+                self.type_align(&t)
             } else {
                 self.pos = save;
                 let e = self.parse_assign()?;
@@ -1962,11 +2251,14 @@ impl Parser {
                 struct_align = Some(struct_align.map_or(a, |x| x.max(a)));
             }
         }
-        let effective_align = struct_align;
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
             Some(self.expect_ident()?)
         } else { None };
-        self.skip_gnu_attrs()?;
+        let mid_attrs = self.parse_gnu_attrs()?;
+        if mid_attrs.packed { struct_packed = true; }
+        if let Some(a) = mid_attrs.aligned {
+            struct_align = Some(struct_align.map_or(a, |x| x.max(a)));
+        }
         let mut fields: Option<Vec<StructField>> = None;
         if self.is_punct("{") {
             self.expect_punct("{")?;
@@ -1984,28 +2276,52 @@ impl Parser {
                     let _ = self.expect_punct(":");
                     continue;
                 }
-                let base = self.parse_type_spec()?;
+                let (base, base_q) = self.parse_type_spec_q()?;
                 if self.last_auto {
                     return Err("'auto' is not allowed in a struct/union member declaration".into());
                 }
                 if self.last_constexpr {
                     return Err("'constexpr' is not allowed in a struct/union member declaration".into());
                 }
-                let falign = self.pending_align;
+                let falign_spec = self.pending_align;
+                let fpacked_spec = self.pending_packed;
                 loop {
-                    let (fname, fty) = self.parse_declarator(base.clone())?;
+                    let (fname, fty, fq, f_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
                     let mut bit_width = None;
                     if self.is_punct(":") {
                         self.advance();
                         let w = self.parse_cond()?;
                         bit_width = self.const_eval_ice(&w).map(|v| v.max(0) as usize);
                     }
+                    let falign = match (falign_spec, f_attrs.aligned) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let fpacked = fpacked_spec || f_attrs.packed;
                     if let Some(n) = fname {
-                        fl.push(StructField { name: n, ty: fty, align: falign, bit_width, bit_offset: 0 });
+                        fl.push(StructField {
+                            name: n,
+                            ty: fty,
+                            align: falign,
+                            bit_width,
+                            bit_offset: 0,
+                            quals: fq.quals,
+                            qnode: fq,
+                            packed: fpacked,
+                        });
                     } else if bit_width.is_none() && matches!(fty, Type::Struct { fields: Some(_), .. }) {
                         // C11 anonymous struct/union member: keep it in the
                         // layout, its fields are looked up through it.
-                        fl.push(StructField { name: String::new(), ty: fty, align: falign, bit_width: None, bit_offset: 0 });
+                        fl.push(StructField {
+                            name: String::new(),
+                            ty: fty,
+                            align: falign,
+                            bit_width: None,
+                            bit_offset: 0,
+                            quals: fq.quals,
+                            qnode: fq,
+                            packed: fpacked,
+                        });
                     }
                     if self.is_punct(",") { self.advance(); continue; }
                     break;
@@ -2013,43 +2329,56 @@ impl Parser {
                 self.expect_punct(";")?;
             }
             self.expect_punct("}")?;
+            let tail_attrs = self.parse_gnu_attrs()?;
+            if tail_attrs.packed { struct_packed = true; }
+            if let Some(a) = tail_attrs.aligned {
+                struct_align = Some(struct_align.map_or(a, |x| x.max(a)));
+            }
             fields = Some(fl);
         }
+        let restore = |p: &mut Self| {
+            p.last_extern = saved_extern;
+            p.last_static = saved_static;
+            p.pending_align = saved_align;
+            p.last_inline = saved_inline;
+            p.last_gnu_inline = saved_gnu_inline;
+            p.last_asm_name = saved_asm;
+            p.pending_packed = saved_packed;
+        };
+        let effective_align = struct_align;
         if let (Some(n), Some(f)) = (&name, &fields) {
-            // A forward declaration may already carry an _Alignas for this
-            // tag; the definition's alignment is the max of both.
-            let prior_align = self.struct_scopes.iter().rev().find_map(|m| m.get(n))
-                .and_then(|t| match t { Type::Struct { align, .. } => *align, _ => None });
+            let (prior_align, prior_packed) = self.struct_scopes.iter().rev().find_map(|m| m.get(n))
+                .map(|t| match t {
+                    Type::Struct { align, packed, .. } => (*align, *packed),
+                    _ => (None, false),
+                })
+                .unwrap_or((None, false));
             let ty_align = match (effective_align, prior_align) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
-            let ty = Type::Struct { name: Some(n.clone()), fields: Some(f.clone()), is_union, align: ty_align };
-            self.define_struct(n, ty.clone());
-            self.last_extern = saved_extern;
-            self.last_static = saved_static;
-            self.pending_align = saved_align;
+            let ty = Type::Struct {
+                name: Some(n.clone()),
+                fields: Some(f.clone()),
+                is_union,
+                align: ty_align,
+                packed: struct_packed || prior_packed,
+            };
+            self.define_struct(n, ty.clone(), is_class);
+            restore(self);
             Ok(ty)
         } else if fields.is_none() {
-            // Reference to an already-defined struct/union: return the full
-            // definition so sizeof/layout see the fields.
             if let Some(n) = &name {
-                if let Some(ty) = self.struct_scopes.iter().rev().find_map(|m| m.get(n)) {
-                    self.last_extern = saved_extern;
-                    self.last_static = saved_static;
-                    self.pending_align = saved_align;
-                    return Ok(ty.clone());
+                if let Some(ty) = self.struct_scopes.iter().rev().find_map(|m| m.get(n)).cloned() {
+                    restore(self);
+                    return Ok(ty);
                 }
             }
-            self.last_extern = saved_extern;
-            self.last_static = saved_static;
-            self.pending_align = saved_align;
-            Ok(Type::Struct { name: name.clone(), fields, is_union, align: effective_align })
+            restore(self);
+            Ok(Type::Struct { name, fields, is_union, align: effective_align, packed: struct_packed })
         } else {
-            self.last_extern = saved_extern;
-            self.last_static = saved_static;
-            self.pending_align = saved_align;
-            Ok(Type::Struct { name: name.clone(), fields, is_union, align: effective_align })
+            restore(self);
+            Ok(Type::Struct { name, fields, is_union, align: effective_align, packed: struct_packed })
         }
     }
 
@@ -2184,35 +2513,93 @@ impl Parser {
         if self.is_kw("__asm__") || self.is_kw("__asm") {
             return true;
         }
-        self.is_kw("asm")
-            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "(")
+        if !self.is_kw("asm") {
+            return false;
+        }
+        let mut i = self.pos + 1;
+        while let Some(Tok::Ident(q)) = self.toks.get(i) {
+            if matches!(
+                q.as_str(),
+                "volatile" | "__volatile" | "__volatile__" | "inline" | "__inline" | "__inline__" | "goto"
+            ) {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        matches!(self.toks.get(i), Some(Tok::Punct(p)) if p == "(")
     }
 
-    fn skip_gnu_attrs(&mut self) -> Result<(), String> {
+    fn parse_gnu_attrs(&mut self) -> Result<GnuAttrs, String> {
+        let mut out = GnuAttrs::default();
         loop {
             if self.is_kw("__attribute__") || self.is_kw("__attribute") {
                 self.advance();
-                // Scan the parenthesized group, recording vector_size(N).
                 if self.is_punct("(") {
                     let mut depth = 0i32;
                     while !self.at_end() {
-                        if self.is_kw("vector_size") {
-                            self.advance();
-                            if self.is_punct("(") {
-                                self.advance();
-                                if let Some(Tok::Int(v)) = self.cur().cloned() {
-                                    self.pending_vector = Some(v.max(0) as usize);
-                                }
-                                // consume to matching ')' of the inner group
-                                let mut d2 = 1i32;
-                                while !self.at_end() && d2 > 0 {
-                                    if self.is_punct("(") { d2 += 1; }
-                                    if self.is_punct(")") { d2 -= 1; }
+                        if depth == 2 {
+                            if let Some(Tok::Ident(id)) = self.cur().cloned() {
+                                let cname = id.trim_matches('_');
+                                if cname == "packed" {
+                                    out.packed = true;
                                     self.advance();
+                                    continue;
                                 }
-                                continue;
+                                if cname == "gnu_inline" {
+                                    out.gnu_inline = true;
+                                    self.advance();
+                                    continue;
+                                }
+                                if cname == "aligned" {
+                                    self.advance();
+                                    if self.is_punct("(") {
+                                        self.advance();
+                                        let val = if !self.is_punct(")") {
+                                            self.parse_assign().ok().and_then(|e| self.const_eval_ice(&e))
+                                        } else {
+                                            None
+                                        };
+                                        let mut d2 = 1i32;
+                                        while !self.at_end() && d2 > 0 {
+                                            if self.is_punct("(") { d2 += 1; }
+                                            if self.is_punct(")") { d2 -= 1; }
+                                            self.advance();
+                                        }
+                                        if let Some(v) = val {
+                                            let a = v.max(0) as usize;
+                                            if a.is_power_of_two() && a > 0 {
+                                                out.aligned = Some(out.aligned.map_or(a, |x| x.max(a)));
+                                            }
+                                        }
+                                    } else {
+                                        out.aligned = Some(out.aligned.map_or(16, |x| x.max(16)));
+                                    }
+                                    continue;
+                                }
+                                if cname == "vector_size" {
+                                    self.advance();
+                                    if self.is_punct("(") {
+                                        self.advance();
+                                        let val = if !self.is_punct(")") {
+                                            self.parse_assign().ok().and_then(|e| self.const_eval_ice(&e))
+                                        } else {
+                                            None
+                                        };
+                                        let mut d2 = 1i32;
+                                        while !self.at_end() && d2 > 0 {
+                                            if self.is_punct("(") { d2 += 1; }
+                                            if self.is_punct(")") { d2 -= 1; }
+                                            self.advance();
+                                        }
+                                        if let Some(v) = val {
+                                            out.vector_size = Some(v.max(0) as usize);
+                                            self.pending_vector = out.vector_size;
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
-                            continue;
                         }
                         if self.is_punct("(") { depth += 1; }
                         if self.is_punct(")") {
@@ -2228,19 +2615,40 @@ impl Parser {
                 }
             } else if self.is_kw("__asm__") || self.is_kw("__asm") || self.is_kw("asm") {
                 self.advance();
-                self.skip_parens()?;
+                if self.is_punct("(") {
+                    self.advance();
+                    let mut bytes: Vec<u8> = Vec::new();
+                    let mut saw_str = false;
+                    while let Some(Tok::Str(b)) = self.cur().cloned() {
+                        saw_str = true;
+                        bytes.extend_from_slice(&b);
+                        self.advance();
+                    }
+                    let mut d = 1i32;
+                    while !self.at_end() && d > 0 {
+                        if self.is_punct("(") { d += 1; }
+                        if self.is_punct(")") { d -= 1; }
+                        self.advance();
+                    }
+                    if saw_str {
+                        let s = String::from_utf8_lossy(&bytes).into_owned();
+                        if !s.is_empty() {
+                            out.asm_name = Some(s);
+                        }
+                    }
+                }
             } else if self.is_kw("__extension__") {
                 self.advance();
             } else {
                 break;
             }
         }
-        Ok(())
+        Ok(out)
     }
 
     fn wrap_vector(&mut self, ty: Type) -> Result<Type, String> {
         if let Some(bytes) = self.pending_vector.take() {
-            let esz = type_size(&ty);
+            let esz = self.type_size(&ty);
             if esz == 0 || bytes == 0 || bytes % esz != 0 {
                 return Err(format!("vector_size({}) is not a multiple of the element size", bytes));
             }
@@ -2249,26 +2657,35 @@ impl Parser {
         Ok(ty)
     }
 
-    fn parse_declarator(&mut self, base: Type) -> Result<(Option<String>, Type), String> {
-        self.skip_gnu_attrs()?;
+    fn parse_declarator_q(
+        &mut self,
+        base: Type,
+        base_q: QNode,
+    ) -> Result<(Option<String>, Type, QNode, GnuAttrs), String> {
+        let mut attrs = self.parse_gnu_attrs()?;
         let mut ty = base;
+        let mut q = base_q;
         while self.is_punct("*") {
             self.advance();
-            // CV-qualifiers may follow `*`.
-            while self.is_kw("const") || self.is_kw("volatile") || self.is_kw("restrict")
-                || self.is_kw("__restrict") || self.is_kw("__restrict_arr")
-                || self.is_kw("_Atomic") {
-                let atomic = self.is_kw("_Atomic");
-                self.advance();
-                if atomic && self.is_punct("(") { self.skip_parens()?; }
+            let mut pq = Quals::default();
+            loop {
+                if self.is_kw("const") || self.is_kw("__const") || self.is_kw("__const__") {
+                    pq.is_const = true; self.advance();
+                } else if self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") {
+                    pq.is_volatile = true; self.advance();
+                } else if self.is_kw("restrict") || self.is_kw("__restrict")
+                    || self.is_kw("__restrict__") || self.is_kw("__restrict_arr") {
+                    pq.is_restrict = true; self.advance();
+                } else if self.is_kw("_Atomic") {
+                    self.advance();
+                    if self.is_punct("(") { self.skip_parens()?; }
+                } else {
+                    break;
+                }
             }
             ty = Type::Ptr(Rc::new(ty));
+            q = QNode::wrap(pq, q);
         }
-        // Parenthesized declarator: `int (*f)(int)`, `int (*a)[5]`, and
-        // nested forms such as `void (*(*sym)(int))(void)` (a pointer to
-        // a function returning a function pointer). Parse the inner
-        // declarator against a placeholder type, then fill the
-        // placeholder with the outer suffixes applied to the base type.
         if self.is_punct("(") {
             self.advance();
             self.static_counter += 1;
@@ -2278,38 +2695,44 @@ impl Parser {
                 fields: None,
                 is_union: false,
                 align: None,
+                packed: false,
             };
-            let (name, inner_ty) = self.parse_declarator(placeholder)?;
+            let (name, inner_ty, inner_q, inner_attrs) = self.parse_declarator_q(placeholder, QNode::default())?;
+            attrs.merge(inner_attrs);
             self.expect_punct(")")?;
-            let outer = self.parse_suffixes(ty)?;
-            let ty = subst_decl_marker(inner_ty, &marker, outer);
+            let (outer_ty, outer_q) = self.parse_suffixes_q(ty, q)?;
+            let tail_attrs = self.parse_gnu_attrs()?;
+            attrs.merge(tail_attrs);
+            let q = subst_decl_marker_q(&inner_ty, inner_q, &marker, outer_q);
+            let ty = subst_decl_marker(inner_ty, &marker, outer_ty);
             let ty = self.wrap_vector(ty)?;
-            return Ok((name, ty));
+            return Ok((name, ty, q, attrs));
         }
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
             Some(self.expect_ident()?)
         } else { None };
-        let ty = self.parse_suffixes(ty)?;
-        // GNU attributes / asm labels may follow the declarator:
-        // `long long x __attribute__((aligned(8)));`, `int f(void) __asm__("f");`
-        self.skip_gnu_attrs()?;
+        let (ty, q) = self.parse_suffixes_q(ty, q)?;
+        let tail_attrs = self.parse_gnu_attrs()?;
+        attrs.merge(tail_attrs);
         let ty = self.wrap_vector(ty)?;
-        Ok((name, ty))
+        Ok((name, ty, q, attrs))
     }
 
-    /// Array/function suffixes of a declarator. `int a[2][3]` is an array
-    /// of 2 arrays of 3 ints, so dimensions are wrapped from the inside out.
-    fn parse_suffixes(&mut self, ty: Type) -> Result<Type, String> {
-        let mut dims: Vec<Option<usize>> = Vec::new();
+    fn parse_suffixes_q(&mut self, ty: Type, q: QNode) -> Result<(Type, QNode), String> {
+        let mut dims: Vec<(Option<usize>, Quals)> = Vec::new();
         while self.is_punct("[") {
             self.advance();
-            // C99 array-parameter qualifiers: `int a[static restrict 4]`,
-            // `int a[restrict]`, prototype `int a[*]`.
+            let mut aq = Quals::default();
             loop {
-                if self.is_kw("static") || self.is_kw("const") || self.is_kw("volatile")
-                    || self.is_kw("restrict") || self.is_kw("__restrict")
+                if self.is_kw("const") || self.is_kw("__const") || self.is_kw("__const__") {
+                    aq.is_const = true; self.advance();
+                } else if self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") {
+                    aq.is_volatile = true; self.advance();
+                } else if self.is_kw("restrict") || self.is_kw("__restrict")
                     || self.is_kw("__restrict__") || self.is_kw("__restrict_arr")
                     || self.is_kw("_Restrict") {
+                    aq.is_restrict = true; self.advance();
+                } else if self.is_kw("static") {
                     self.advance();
                 } else {
                     break;
@@ -2326,59 +2749,71 @@ impl Parser {
                 };
             }
             self.expect_punct("]")?;
-            dims.push(size);
+            dims.push((size, aq));
         }
         let mut ty = ty;
-        for size in dims.into_iter().rev() {
+        let mut q = q;
+        for (size, aq) in dims.into_iter().rev() {
             ty = Type::Array(Rc::new(ty), size);
+            q = QNode::wrap(aq, q);
         }
         while self.is_punct("(") {
             let pl = self.parse_func_params()?;
             ty = Type::Func { ret: Rc::new(ty), params: pl.types, varargs: pl.varargs };
+            q = QNode { quals: Quals::default(), inner: Some(Box::new(q)), params: pl.quals };
         }
-        Ok(ty)
+        Ok((ty, q))
     }
 
-    /// A type name (no declarator identifier), for casts and `sizeof`.
     fn parse_type_name(&mut self) -> Result<Type, String> {
-        let base = self.parse_type_spec()?;
-        let (_name, ty) = self.parse_declarator(base)?;
-        Ok(ty)
+        Ok(self.parse_type_name_q()?.0)
+    }
+
+    fn parse_type_name_q(&mut self) -> Result<(Type, QNode, GnuAttrs), String> {
+        let (base, base_q) = self.parse_type_spec_q()?;
+        let (_name, ty, q, attrs) = self.parse_declarator_q(base, base_q)?;
+        Ok((ty, q, attrs))
     }
 
     fn parse_func_params(&mut self) -> Result<ParamList, String> {
         let open_pos = self.pos;
         self.expect_punct("(")?;
         let mut types: Vec<TRef> = vec![];
+        let mut pquals: Vec<QNode> = vec![];
         let mut varargs = false;
         loop {
             if self.is_punct(")") { break; }
             if self.is_punct("...") { self.advance(); varargs = true; break; }
             if self.is_punct(",") { self.advance(); continue; }
-            let ty = self.parse_type_spec()?;
-            let (pname, pty) = self.parse_declarator(ty)?;
+            let (ty, base_q) = self.parse_type_spec_q()?;
+            let spec_align = self.pending_align;
+            let (pname, pty, pq, d_attrs) = self.parse_declarator_q(ty, base_q)?;
             if self.collect_params_at == Some(open_pos) {
-                // Function-definition reparse: allocate parameter symbols
-                // (with array/function adjustment) for the body scope.
-                let adj = match pty.clone() {
-                    Type::Array(e, _) => Type::Ptr(e),
-                    Type::Func { .. } => Type::Ptr(Rc::new(pty.clone())),
-                    other => other,
+                let (adj, adj_q) = match pty.clone() {
+                    Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(pq.quals, pq.child())),
+                    Type::Func { .. } => (Type::Ptr(Rc::new(pty.clone())), QNode::wrap(Quals::default(), pq.clone())),
+                    other => (other, pq.clone()),
                 };
-                let sym = self.alloc_local(pname.as_deref().unwrap_or(""), adj);
+                let palign = match (spec_align, d_attrs.aligned) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let sym = self.alloc_local_aligned(pname.as_deref().unwrap_or(""), adj, palign);
+                self.syms[sym].qnode = adj_q;
                 self.def_params.push(sym);
             }
             types.push(Rc::new(pty));
+            pquals.push(pq);
             if self.is_punct(",") { self.advance(); continue; }
             break;
         }
         self.expect_punct(")")?;
-        // A lone `(void)` parameter list means no parameters.
         if types.len() == 1 && matches!(*types[0], Type::Void) && !varargs {
             types.clear();
+            pquals.clear();
         }
         self.param_spans.push((open_pos, types.clone()));
-        Ok(ParamList { types, varargs })
+        Ok(ParamList { types, quals: pquals, varargs })
     }
 
     // ---------- statements ----------
@@ -2574,10 +3009,11 @@ impl Parser {
                 };
                 Some(Self::canon_const128(v, to))
             }
+            Expr::Qual(_, inner) => self.const_eval_i128(inner),
             Expr::Sizeof { ty, e } => {
-                if let Some(t) = ty { Some(type_size(&self.resolve_ty(t)) as i128) }
+                if let Some(t) = ty { Some(self.type_size(&self.resolve_ty(t)) as i128) }
                 else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i128) }
-                else if let Some(inner) = e { Some(type_size(&self.resolve_ty(&self.expr_type(inner))) as i128) }
+                else if let Some(inner) = e { Some(self.type_size(&self.resolve_ty(&self.expr_type(inner))) as i128) }
                 else { None }
             }
             Expr::UnaryOp(op, a) => {
@@ -2714,6 +3150,7 @@ impl Parser {
                 }
                 _ => None,
             },
+            Expr::Qual(_, inner) => self.const_eval_f64(inner),
             Expr::Sizeof { .. } => self.const_eval(e).map(|v| v as f64),
             Expr::UnaryOp(op, a) => match op {
                 UnOp::Neg => Some(-self.const_eval_f64(a)?),
@@ -2742,7 +3179,7 @@ impl Parser {
                 fn has_float(e: &Expr) -> bool {
                     match e {
                         Expr::Float(_) => true,
-                        Expr::Cast(_, inner) => has_float(inner),
+                        Expr::Cast(_, inner) | Expr::Qual(_, inner) => has_float(inner),
                         Expr::UnaryOp(_, a) => has_float(a),
                         Expr::BinOp(_, a, b) => has_float(a) || has_float(b),
                         Expr::Cond(c, a, b) => has_float(c) || has_float(a) || has_float(b),
@@ -2814,10 +3251,11 @@ impl Parser {
                     _ => Some(v),
                 }
             }
+            Expr::Qual(_, inner) => self.const_eval(inner),
             Expr::Sizeof { ty, e } => {
-                if let Some(t) = ty { Some(type_size(&self.resolve_ty(t)) as i64) }
+                if let Some(t) = ty { Some(self.type_size(&self.resolve_ty(t)) as i64) }
                 else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i64) }
-                else if let Some(inner) = e { Some(type_size(&self.resolve_ty(&self.expr_type(inner))) as i64) }
+                else if let Some(inner) = e { Some(self.type_size(&self.resolve_ty(&self.expr_type(inner))) as i64) }
                 else { None }
             }
             Expr::UnaryOp(op, a) => {
@@ -2990,7 +3428,7 @@ impl Parser {
             Expr::Ident(sym) => {
                 self.constexpr_syms.contains(sym) || self.syms.get(*sym).map(|s| s.const_value.is_some()).unwrap_or(false)
             }
-            Expr::Cast(_, a) => self.is_constant_expr(a),
+            Expr::Cast(_, a) | Expr::Qual(_, a) => self.is_constant_expr(a),
             Expr::Sizeof { .. } => true,
             Expr::UnaryOp(op, a) => match op {
                 UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot => self.is_constant_expr(a),
@@ -3017,7 +3455,7 @@ impl Parser {
     fn is_null_const(&self, e: &Expr) -> bool {
         match e {
             Expr::Int(0) | Expr::UInt(0) | Expr::Char(0) => true,
-            Expr::Cast(_, a) => self.is_null_const(a),
+            Expr::Cast(_, a) | Expr::Qual(_, a) => self.is_null_const(a),
             Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value) == Some(0),
             _ => false,
         }
@@ -3079,6 +3517,21 @@ impl Parser {
                     self.syms[*sym].name
                 ));
             }
+        }
+        let q = self.expr_qnode(e);
+        if q.quals.is_const {
+            if let Expr::Ident(sym) = e {
+                return Err(format!(
+                    "{} of read-only variable '{}'",
+                    what,
+                    self.syms[*sym].name
+                ));
+            }
+            return Err(format!("{} of read-only location", what));
+        }
+        let ty = self.resolve_ty(&self.expr_type(e));
+        if crate::ast::has_const_member(&ty) {
+            return Err(format!("{} of read-only member in struct", what));
         }
         Ok(())
     }
@@ -3367,7 +3820,8 @@ impl Parser {
     fn parse_local_decl(&mut self) -> Result<Stmt, String> {
         if self.is_kw("typedef") {
             self.advance();
-            let base = self.parse_type_spec()?;
+            let (base, base_q) = self.parse_type_spec_q()?;
+            let spec_align = self.pending_align;
             if self.last_auto {
                 return Err("'auto' cannot be used in a typedef".into());
             }
@@ -3375,32 +3829,38 @@ impl Parser {
                 return Err("'constexpr' cannot be used in a typedef".into());
             }
             loop {
-                let (name, ty) = self.parse_declarator(base.clone())?;
+                let (name, ty, q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
                 let name = name.ok_or("typedef without name")?;
                 let id = self.define(&name, ty, false);
                 self.syms[id].is_typedef = true;
-                self.skip_gnu_attrs()?;
+                self.syms[id].qnode = q;
+                self.syms[id].align = match (spec_align, d_attrs.aligned) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
             }
             self.expect_punct(";")?;
             return Ok(Stmt::Empty);
         }
-        let base = self.parse_type_spec()?;
+        let (base, base_q) = self.parse_type_spec_q()?;
+        let is_extern = self.last_extern;
         let is_static = self.last_static;
         let is_tls = self.last_tls;
-        if is_tls && !is_static && !self.last_extern {
+        if is_tls && !is_static && !is_extern {
             // C11: a block-scope _Thread_local object needs static/extern.
             return Err("function-scope variable implicitly auto and declared '_Thread_local'".into());
         }
         let is_constexpr = self.last_constexpr;
         let is_auto = self.last_auto;
         let align = self.pending_align;
+        let spec_asm_name = self.last_asm_name.clone();
         let mut vars = vec![];
         loop {
-            let (name, ty) = if is_auto {
+            let (name, ty, mut q, d_attrs) = if is_auto {
                 // C23: `auto` requires a plain identifier declarator.
-                self.skip_gnu_attrs()?;
+                let _ = self.parse_gnu_attrs()?;
                 if self.is_punct("*") || self.is_punct("(") || self.is_punct("[") {
                     return Err("'auto' requires a plain identifier as declarator".into());
                 }
@@ -3408,15 +3868,47 @@ impl Parser {
                     return Err("'auto' requires a plain identifier as declarator".into());
                 }
                 let name = self.expect_ident()?;
-                self.skip_gnu_attrs()?;
-                (Some(name), Type::Void)
+                let d_attrs = self.parse_gnu_attrs()?;
+                (Some(name), Type::Void, QNode::from_quals(base_q.quals), d_attrs)
             } else {
-                self.parse_declarator(base.clone())?
+                self.parse_declarator_q(base.clone(), base_q.clone())?
             };
             if is_auto && !self.is_punct("=") {
                 return Err("'auto' requires an initialized declaration".into());
             }
+            let eff_align = match (align, d_attrs.aligned) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let asm_name = d_attrs.asm_name.or_else(|| spec_asm_name.clone());
             let vla = self.pending_vla.take();
+            let is_func_decl = matches!(ty, Type::Func { .. });
+            if is_extern || is_func_decl {
+                if is_extern && self.is_punct("=") {
+                    return Err("extern block-scope declaration cannot have an initializer".into());
+                }
+                if let Some(n) = &name {
+                    let prior = self.scopes.first().and_then(|m| m.get(n)).copied();
+                    let final_ty = match (&ty, prior) {
+                        (Type::Array(_, None), Some(pid)) if matches!(self.syms[pid].ty, Type::Array(_, Some(_))) => {
+                            self.syms[pid].ty.clone()
+                        }
+                        _ => ty.clone(),
+                    };
+                    let sym = self.define(n, final_ty, true);
+                    self.syms[sym].is_func = is_func_decl || prior.map_or(false, |pid| self.syms[pid].is_func);
+                    self.syms[sym].tls = is_tls || prior.map_or(false, |pid| self.syms[pid].tls);
+                    self.syms[sym].align = eff_align;
+                    self.syms[sym].qnode = q;
+                    self.syms[sym].asm_name = asm_name.or_else(|| prior.and_then(|pid| self.syms[pid].asm_name.clone()));
+                }
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
+            }
+            if name.is_none() && vla.is_none() {
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
+            }
             let mut init = None;
             let mut ty = ty;
             // Make the name visible inside its own initializer (C scope rule).
@@ -3440,7 +3932,7 @@ impl Parser {
                         return Err("'auto' may only be used with a single declarator".into());
                     }
                 } else {
-                    ty = complete_array(ty, &i);
+                    ty = self.complete_array(ty, &i);
                 }
                 init = Some(i);
             }
@@ -3462,9 +3954,9 @@ impl Parser {
                     Type::Array(e, _) => e.as_ref().clone(),
                     _ => Type::I32,
                 };
-                let elem_size = type_size(&elem) as i64;
+                let elem_size = self.type_size(&elem) as i64;
                 let sym = self.alloc_local(name.as_deref().unwrap_or(""), Type::Ptr(Rc::new(elem)));
-                // flush vars so far into a block
+                self.syms[sym].qnode = QNode::wrap(Quals::default(), q.child());
                 self.expect_punct(";")?;
                 return Ok(Stmt::Block(vec![
                     Stmt::Decl(vars),
@@ -3477,6 +3969,7 @@ impl Parser {
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
                     if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
+                    q.quals.is_const = true;
                 }
                 self.static_counter += 1;
                 self.syms[sym].name = format!(
@@ -3484,16 +3977,20 @@ impl Parser {
                 );
                 self.syms[sym].defined = true;
                 self.syms[sym].tls = is_tls;
+                self.syms[sym].align = eff_align;
+                self.syms[sym].qnode = q;
                 self.globals.push(GlobalVar { sym, init, is_static: true, tls: is_tls });
             } else {
                 let sym = match pre_sym {
-                    Some(sym) => { self.place_local(sym, ty, align); sym }
-                    None => self.alloc_local_aligned(name.as_deref().unwrap_or(""), ty, align),
+                    Some(sym) => { self.place_local(sym, ty, eff_align); sym }
+                    None => self.alloc_local_aligned(name.as_deref().unwrap_or(""), ty, eff_align),
                 };
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
                     if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
+                    q.quals.is_const = true;
                 }
+                self.syms[sym].qnode = q;
                 vars.push(VarDef { sym, init });
             }
             if self.is_punct(",") { self.advance(); continue; }
@@ -4239,7 +4736,7 @@ impl Parser {
         if self.is_punct("(") {
             let save = self.pos;
             self.advance();
-            if let Ok(ty) = self.parse_type_name() {
+            if let Ok((ty, q, _)) = self.parse_type_name_q() {
                 if self.is_punct(")") {
                     self.advance();
                     if self.is_punct("{") {
@@ -4248,17 +4745,20 @@ impl Parser {
                             Expr::InitList(v) => v,
                             other => vec![InitEntry { designator: vec![], value: other }],
                         };
-                        let ty = complete_array(ty, &Expr::InitList(entries.clone()));
+                        let ty = self.complete_array(ty, &Expr::InitList(entries.clone()));
                         let sym = if !self.in_func {
                             self.alloc_static_compound(ty.clone(), entries.clone())
                         } else {
                             self.alloc_local("", ty.clone())
                         };
+                        self.syms[sym].qnode = q.clone();
                         let lit = Expr::CompoundLit { sym, entries };
-                        return self.parse_postfix_from(lit);
+                        let wrapped = if q.has_any() { Expr::Qual(q, Box::new(lit)) } else { lit };
+                        return self.parse_postfix_from(wrapped);
                     }
                     let e = self.parse_unary()?;
-                    return Ok(Expr::Cast(ty, Box::new(e)));
+                    let c = Expr::Cast(ty, Box::new(e));
+                    return Ok(if q.has_any() { Expr::Qual(q, Box::new(c)) } else { c });
                 }
             }
             self.pos = save;
@@ -4353,13 +4853,13 @@ impl Parser {
                     if incomplete {
                         return Err("_Alignof applied to an incomplete type".into());
                     }
-                    type_align(&ty)
+                    self.type_align(&ty)
                 } else { self.pos = save; 0 }
             } else { self.pos = save; 0 };
             let align = if align == 0 {
                 // fall back to expression form
                 let e = self.parse_unary()?;
-                let mut al = type_align(&self.expr_type(&e));
+                let mut al = self.type_align(&self.expr_type(&e));
                 // _Alignof(x) reflects an _Alignas on x's declaration.
                 if let Expr::Ident(sym) = &e {
                     if let Some(a) = self.syms[*sym].align {
@@ -4371,13 +4871,15 @@ impl Parser {
             self.expect_punct(")")?;
             return Ok(Expr::Int(align as i64));
         }
-        // C11 `_Generic` (simple exact-type match; controlling expr not evaluated).
+        // C11 `_Generic` (exact-type match preserving pointee qualifiers; controlling expr strips top-level).
         if self.is_kw("_Generic") {
             self.require_std(3, "_Generic")?;
             self.advance();
             self.expect_punct("(")?;
             let controlling = self.parse_assign()?;
             let ctrl_ty = self.expr_type(&controlling);
+            let ctrl_q = self.expr_qnode(&controlling);
+            let ctrl_key = match_q_ctrl(&ctrl_ty, &ctrl_q);
             self.expect_punct(",")?;
             let mut chosen: Option<Expr> = None;
             let mut default: Option<Expr> = None;
@@ -4388,10 +4890,10 @@ impl Parser {
                     let e = self.parse_assign()?;
                     if default.is_none() { default = Some(e); }
                 } else {
-                    let ty = self.parse_type_name()?;
+                    let (ty, q, _) = self.parse_type_name_q()?;
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
-                    if chosen.is_none() && match_assoc_ty(&ty) == match_ty(&ctrl_ty) { chosen = Some(e); }
+                    if chosen.is_none() && match_q_assoc(&ty, &q) == ctrl_key { chosen = Some(e); }
                 }
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
@@ -4486,7 +4988,7 @@ impl Parser {
                     },
                 };
                 let ret_buf = match ret {
-                    Some(t) if struct_return_mem(&t) => Some(self.alloc_local("", t)),
+                    Some(t) if self.struct_return_mem(&t) => Some(self.alloc_local("", t)),
                     _ => None,
                 };
                 e = Expr::Call { callee: Box::new(e), args, ret_buf };
@@ -5303,7 +5805,8 @@ impl Parser {
                 Some(crate::ast::wstr_units(s, *kind).len() + 1),
             ),
             Expr::Char(_) => Type::I32,
-            Expr::Str(_) => Type::Array(Rc::new(Type::I8), Some(0)),
+            Expr::Str(s) => Type::Array(Rc::new(Type::I8), Some(s.len() + 1)),
+            Expr::Qual(_, inner) => self.expr_type(inner),
             Expr::Ident(sym) => self.syms[*sym].ty.clone(),
             Expr::Call { callee, .. } => {
                 match &self.expr_type(callee) {
@@ -5343,7 +5846,9 @@ impl Parser {
                 else if matches!(a, Type::F64) || matches!(b, Type::F64) { Type::F64 }
                 else if matches!(a, Type::F32) || matches!(b, Type::F32) { Type::F32 }
                 else if let (Type::BitInt(ab, asg), Type::BitInt(bb, bsg)) = (&a, &b) {
-                    Type::BitInt((*ab).max(*bb), *asg && *bsg)
+                    let bits = (*ab).max(*bb);
+                    let sg = if ab == bb { *asg && *bsg } else if ab > bb { *asg } else { *bsg };
+                    Type::BitInt(bits, sg)
                 } else if matches!(a, Type::I128 | Type::U128) || matches!(b, Type::I128 | Type::U128) {
                     if matches!(op, BinOp::Shl | BinOp::Shr) {
                         if matches!(a, Type::I128 | Type::U128) { a.clone() } else { b.clone() }
@@ -5352,10 +5857,32 @@ impl Parser {
                     } else {
                         Type::I128
                     }
-                } else if let Type::BitInt(bits, sg) = &a {
-                    if *bits > 32 { Type::BitInt(*bits, *sg) } else { b.clone() }
-                } else if let Type::BitInt(bits, sg) = &b {
-                    if *bits > 32 { Type::BitInt(*bits, *sg) } else { a.clone() }
+                } else if matches!(a, Type::BitInt(..)) || matches!(b, Type::BitInt(..)) {
+                    fn promoted(t: &Type) -> Type {
+                        match t {
+                            Type::I8 | Type::I16 | Type::U8 | Type::U16 | Type::Bool => Type::I32,
+                            other => other.clone(),
+                        }
+                    }
+                    fn std_width(t: &Type) -> Option<u16> {
+                        match t {
+                            Type::I32 | Type::U32 => Some(32),
+                            Type::I64 | Type::U64 => Some(64),
+                            _ => None,
+                        }
+                    }
+                    let (bi_bits, bi_sg, other) = if let Type::BitInt(bits, sg) = &a {
+                        (*bits, *sg, promoted(&b))
+                    } else if let Type::BitInt(bits, sg) = &b {
+                        (*bits, *sg, promoted(&a))
+                    } else {
+                        unreachable!()
+                    };
+                    if let Some(ow) = std_width(&other) {
+                        if bi_bits > ow { Type::BitInt(bi_bits, bi_sg) } else { other }
+                    } else {
+                        Type::BitInt(bi_bits, bi_sg)
+                    }
                 } else {
                     // Usual arithmetic conversions (integer promotions,
                     // then the common-type ladder) — losing unsignedness
@@ -5505,22 +6032,170 @@ impl Parser {
         }
     }
 
-    /// Find a member by name, descending into anonymous struct/union members.
-    fn find_field(&self, ty: &Type, name: &str) -> Option<(usize, FieldLayout)> {
+    fn find_field_full(&self, ty: &Type, name: &str) -> Option<(usize, FieldLayout, QNode)> {
         let st = match ty { Type::Ptr(e) | Type::Array(e, _) => e.as_ref(), other => other };
-        let fields = self.resolve_struct(st)?;
-        let is_union = matches!(st, Type::Struct { is_union: true, .. });
-        for l in compute_layout(&fields, is_union) {
+        let st = self.resolve_ty(st);
+        let (fields, is_union, packed) = match &st {
+            Type::Struct { fields: Some(f), is_union, packed, .. } => (f.clone(), *is_union, *packed),
+            _ => return None,
+        };
+        let layouts = self.compute_layout(&fields, is_union, packed);
+        for (l, sf) in layouts.into_iter().zip(fields.iter()) {
             if l.name == name {
-                return Some((l.byte_off, l));
+                return Some((l.byte_off, l, sf.qnode.clone()));
             }
             if l.name.is_empty() && matches!(&l.ty, Type::Struct { fields: Some(_), .. }) {
-                if let Some((off, sub)) = self.find_field(&l.ty, name) {
-                    return Some((l.byte_off + off, sub));
+                if let Some((off, sub, mut sq)) = self.find_field_full(&l.ty, name) {
+                    sq.quals.merge(sf.quals);
+                    return Some((l.byte_off + off, sub, sq));
                 }
             }
         }
         None
+    }
+
+    fn find_field(&self, ty: &Type, name: &str) -> Option<(usize, FieldLayout)> {
+        self.find_field_full(ty, name).map(|(off, lay, _)| (off, lay))
+    }
+
+    fn expr_qnode(&self, e: &Expr) -> QNode {
+        match e {
+            Expr::Qual(q, _) => q.clone(),
+            Expr::Ident(sym) => self.syms[*sym].qnode.clone(),
+            Expr::CompoundLit { sym, .. } => self.syms[*sym].qnode.clone(),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.expr_qnode(inner).child(),
+            Expr::UnaryOp(UnOp::Addr, inner) => QNode::wrap(Quals::default(), self.expr_qnode(inner)),
+            Expr::Index(base, _) => self.expr_qnode(base).child(),
+            Expr::Field(base, name) => {
+                let bq = self.expr_qnode(base);
+                let bt = self.expr_type(base);
+                let mut fq = self.find_field_full(&bt, name).map(|(_, _, q)| q).unwrap_or_default();
+                fq.quals.merge(bq.quals);
+                fq
+            }
+            Expr::PtrField(base, name) => {
+                let pq = self.expr_qnode(base).child();
+                let bt = self.expr_type(base);
+                let mut fq = self.find_field_full(&bt, name).map(|(_, _, q)| q).unwrap_or_default();
+                fq.quals.merge(pq.quals);
+                fq
+            }
+            Expr::Comma(v) => v.last().map(|x| self.expr_qnode(x)).unwrap_or_default(),
+            Expr::StmtExpr { value, .. } => self.expr_qnode(value),
+            Expr::Cond(_, a, b) => {
+                let mut qa = self.expr_qnode(a);
+                let qb = self.expr_qnode(b);
+                qa.quals.merge(qb.quals);
+                if let (Some(ia), Some(ib)) = (qa.inner.as_mut(), qb.inner.as_ref()) {
+                    ia.quals.merge(ib.quals);
+                }
+                qa
+            }
+            _ => QNode::default(),
+        }
+    }
+
+    fn elem_scalar_count(&self, ty: &Type) -> usize {
+        let ty = self.resolve_ty(ty);
+        match ty {
+            Type::Array(e, Some(n)) => n * self.elem_scalar_count(&e),
+            Type::Vector(e, n) => n * self.elem_scalar_count(&e),
+            Type::Struct { fields: Some(f), is_union, .. } => {
+                if is_union {
+                    f.first().map(|x| self.elem_scalar_count(&x.ty)).unwrap_or(1)
+                } else {
+                    f.iter().map(|x| self.elem_scalar_count(&x.ty)).sum::<usize>().max(1)
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    fn complete_array(&self, ty: Type, init: &Expr) -> Type {
+        let Type::Array(elem, None) = ty else { return ty };
+        let n = match init {
+            Expr::Str(s) => s.len() + 1,
+            Expr::WStr(s, kind) => crate::ast::wstr_units(s, *kind).len() + 1,
+            Expr::InitList(entries) => {
+                let elem_res = self.resolve_ty(&elem);
+                let is_agg = matches!(elem_res, Type::Array(..) | Type::Struct { .. } | Type::Vector(..));
+                if !is_agg {
+                    let mut n = 0usize;
+                    let mut cur = 0usize;
+                    for ent in entries {
+                        let idx = match ent.designator.first() {
+                            Some(DesignatorStep::Index(j)) => *j + 1,
+                            _ => cur + 1,
+                        };
+                        cur = idx;
+                        n = n.max(idx);
+                    }
+                    n
+                } else {
+                    let unit = self.elem_scalar_count(&elem_res).max(1);
+                    let elem_is_char_arr = matches!(&elem_res, Type::Array(inner, _) if matches!(**inner, Type::I8 | Type::U8 | Type::I32 | Type::U16 | Type::U32));
+                    let mut cur = 0usize;
+                    let mut sub = 0usize;
+                    let mut max_n = 0usize;
+                    for ent in entries {
+                        if let Some(DesignatorStep::Index(j)) = ent.designator.first() {
+                            cur = *j;
+                            sub = 0;
+                            max_n = max_n.max(cur + 1);
+                            if ent.designator.len() == 1 {
+                                cur += 1;
+                            }
+                            continue;
+                        }
+                        if sub == 0 {
+                            match &ent.value {
+                                Expr::InitList(_) => {
+                                    cur += 1;
+                                    max_n = max_n.max(cur);
+                                }
+                                Expr::Str(_) | Expr::WStr(..) if elem_is_char_arr => {
+                                    cur += 1;
+                                    max_n = max_n.max(cur);
+                                }
+                                _ if matches!(elem_res, Type::Struct { .. })
+                                    && matches!(self.resolve_ty(&self.expr_type(&ent.value)), Type::Struct { .. }) =>
+                                {
+                                    cur += 1;
+                                    max_n = max_n.max(cur);
+                                }
+                                _ => {
+                                    sub += 1;
+                                    max_n = max_n.max(cur + 1);
+                                    if sub >= unit {
+                                        cur += 1;
+                                        sub = 0;
+                                    }
+                                }
+                            }
+                        } else {
+                            match &ent.value {
+                                Expr::InitList(inner) if inner.len() > 1 => {
+                                    cur += 2;
+                                    sub = 0;
+                                    max_n = max_n.max(cur);
+                                }
+                                _ => {
+                                    sub += 1;
+                                    max_n = max_n.max(cur + 1);
+                                    if sub >= unit {
+                                        cur += 1;
+                                        sub = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    max_n
+                }
+            }
+            _ => return Type::Array(elem, None),
+        };
+        Type::Array(elem, Some(n))
     }
 
     /// `Some((byte_off, bit_off, width, member_ty))` if `name` is a bitfield.
@@ -5536,10 +6211,8 @@ impl Parser {
 }
 
 
-// `_Generic` matching: drop qualifiers, decay arrays/functions to pointers.
 fn match_ty(ty: &Type) -> Type {
     match ty {
-        // C11: the controlling expression's type has atomic removed.
         Type::Atomic(e) => match_ty(e),
         Type::Array(e, _) => Type::Ptr(e.clone()),
         Type::Func { ret, params, varargs } => Type::Ptr(Rc::new(Type::Func {
@@ -5551,18 +6224,67 @@ fn match_ty(ty: &Type) -> Type {
     }
 }
 
-/// `_Generic` association matching: decay only (atomic is *not* removed
-/// from association types — gcc does not match `_Atomic(int)` against a
-/// plain `int` controlling expression).
-fn match_assoc_ty(ty: &Type) -> Type {
+fn match_q_ctrl(ty: &Type, q: &QNode) -> (Type, QNode) {
     match ty {
-        Type::Array(e, _) => Type::Ptr(e.clone()),
-        Type::Func { ret, params, varargs } => Type::Ptr(Rc::new(Type::Func {
-            ret: ret.clone(),
-            params: params.clone(),
-            varargs: *varargs,
-        })),
-        t => t.clone(),
+        Type::Atomic(e) => match_q_ctrl(e, &q.child()),
+        Type::Array(e, _) => (Type::Ptr(e.clone()), QNode::wrap(Quals::default(), q.child())),
+        Type::Func { ret, params, varargs } => (
+            Type::Ptr(Rc::new(Type::Func {
+                ret: ret.clone(),
+                params: params.clone(),
+                varargs: *varargs,
+            })),
+            QNode::wrap(Quals::default(), q.clone()),
+        ),
+        t => (t.clone(), q.clone().strip_top(t)),
+    }
+}
+
+fn match_q_assoc(ty: &Type, q: &QNode) -> (Type, QNode) {
+    match ty {
+        Type::Array(e, _) => (Type::Ptr(e.clone()), QNode::wrap(q.quals, q.child())),
+        Type::Func { ret, params, varargs } => (
+            Type::Ptr(Rc::new(Type::Func {
+                ret: ret.clone(),
+                params: params.clone(),
+                varargs: *varargs,
+            })),
+            QNode::wrap(Quals::default(), q.clone()),
+        ),
+        t => (t.clone(), q.clone()),
+    }
+}
+
+fn propagate_array_quals(ty: &Type, q: &mut QNode, quals: Quals) {
+    if !quals.any() { return; }
+    if let Type::Array(elem, _) = ty {
+        let mut inner = q.inner.take().unwrap_or_else(|| Box::new(QNode::default()));
+        inner.quals.merge(quals);
+        propagate_array_quals(elem, &mut inner, quals);
+        q.inner = Some(inner);
+    }
+}
+
+fn subst_decl_marker_q(ty: &Type, q: QNode, marker: &str, repl: QNode) -> QNode {
+    match ty {
+        Type::Struct { name, fields: None, .. } if name.as_deref() == Some(marker) => repl,
+        Type::Ptr(inner) | Type::Array(inner, _) | Type::Complex(inner) => {
+            let mut nq = q;
+            let ci = nq.inner.take().map(|b| *b).unwrap_or_default();
+            nq.inner = Some(Box::new(subst_decl_marker_q(inner, ci, marker, repl)));
+            nq
+        }
+        Type::Func { ret, params, .. } => {
+            let mut nq = q;
+            let ci = nq.inner.take().map(|b| *b).unwrap_or_default();
+            nq.inner = Some(Box::new(subst_decl_marker_q(ret, ci, marker, repl.clone())));
+            let old_p = std::mem::take(&mut nq.params);
+            nq.params = params.iter().enumerate()
+                .map(|(i, p)| subst_decl_marker_q(p, old_p.get(i).cloned().unwrap_or_default(), marker, repl.clone()))
+                .collect();
+            nq
+        }
+        _ => q,
     }
 }
 
@@ -5586,10 +6308,11 @@ fn subst_decl_marker(ty: Type, marker: &str, repl: Type) -> Type {
         Type::Complex(el) => {
             Type::Complex(Rc::new(subst_decl_marker((*el).clone(), marker, repl)))
         }
-        Type::Struct { name, fields: Some(fs), is_union, align } => Type::Struct {
+        Type::Struct { name, fields: Some(fs), is_union, align, packed } => Type::Struct {
             name,
             is_union,
             align,
+            packed,
             fields: Some(
                 fs.into_iter()
                     .map(|f| StructField {
@@ -5601,28 +6324,6 @@ fn subst_decl_marker(ty: Type, marker: &str, repl: Type) -> Type {
         },
         other => other,
     }
-}
-
-/// Fill in an incomplete array bound from a string or brace initializer.
-fn complete_array(ty: Type, init: &Expr) -> Type {
-    let Type::Array(elem, None) = ty else { return ty };
-    let n = match init {
-        Expr::Str(s) => s.len() + 1,
-        Expr::WStr(s, kind) => crate::ast::wstr_units(s, *kind).len() + 1,
-        Expr::InitList(entries) => {
-            let mut n = 0usize;
-            for (i, ent) in entries.iter().enumerate() {
-                let idx = match ent.designator.first() {
-                    Some(DesignatorStep::Index(j)) => *j + 1,
-                    _ => i + 1,
-                };
-                n = n.max(idx);
-            }
-            n
-        }
-        _ => return Type::Array(elem, None),
-    };
-    Type::Array(elem, Some(n))
 }
 
 fn sanitize(s: &str) -> String {

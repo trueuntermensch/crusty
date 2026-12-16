@@ -1351,7 +1351,7 @@ impl Cpp {
             put("__SIZEOF_POINTER__", "4");
             put("__SIZEOF_SIZE_T__", "4");
             put("__SIZEOF_PTRDIFF_T__", "4");
-            put("__SIZEOF_LONG_DOUBLE__", "8");
+            put("__SIZEOF_LONG_DOUBLE__", if target == crate::backend::Target::X86 { "12" } else { "8" });
             put("__LONG_MAX__", "2147483647L");
             put("__ULONG_MAX__", "4294967295UL");
             put("__INTMAX_MAX__", "9223372036854775807LL");

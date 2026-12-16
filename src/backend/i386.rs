@@ -536,7 +536,7 @@ impl Backend for I386 {
     fn copy_ind(&mut self, ty: &Type) {
         self.e("mov esi, eax");
         self.e("mov edi, ecx");
-        let size = type_size(ty);
+        let size = type_size_for(crate::backend::Target::X86, ty);
         let mut off = 0usize;
         while off + 4 <= size {
             self.e(format!("mov eax, [edi+{}]", off));
@@ -890,7 +890,7 @@ impl Backend for I386 {
                 self.e("add esp, 8");
             }
             _ => {
-                let step = pointed_size(ty);
+                let step = pointed_size_for(crate::backend::Target::X86, ty);
                 self.e("mov eax, [esi]");
                 self.e("mov edx, [esi+4]");
                 self.e("mov ecx, eax");
@@ -1299,10 +1299,10 @@ impl Backend for I386 {
                     self.e("mov edx, 0");
                 }
                 Type::F80 => {
-                    // Double approximation in 16-byte part slots.
-                    self.e("sub esp, 32");
+                    // Double approximation in 12-byte long double slots on i386.
+                    self.e("sub esp, 24");
                     self.e("fstp qword ptr [esp]");
-                    self.e("fstp qword ptr [esp+16]");
+                    self.e("fstp qword ptr [esp+12]");
                     self.e("mov eax, esp");
                     self.e("mov edx, 0");
                 }
@@ -1340,7 +1340,7 @@ impl Backend for I386 {
     fn ret(&mut self, ret: &Type) {
         match ret {
             Type::Struct { .. } => {
-                let lanes = (type_size(ret) + 7) / 8;
+                let lanes = (type_size_for(crate::backend::Target::X86, ret) + 7) / 8;
                 self.e("mov ecx, eax");
                 for k in (0..lanes).rev() {
                     self.e(format!("mov eax, [ecx+{}]", 8 * k));
@@ -1360,7 +1360,7 @@ impl Backend for I386 {
                     self.e("fld dword ptr [eax]");
                 }
                 Type::F80 => {
-                    self.e("fld qword ptr [eax+16]");
+                    self.e("fld qword ptr [eax+12]");
                     self.e("fld qword ptr [eax]");
                 }
                 _ => panic!("complex return of this element type is not supported"),

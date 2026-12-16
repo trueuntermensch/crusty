@@ -1098,7 +1098,7 @@ impl Backend for Arm {
 
     fn copy_ind(&mut self, ty: &Type) {
         // r0 = dst, r2 = src
-        let size = crate::ast::type_size(ty);
+        let size = crate::ast::type_size_for(crate::backend::Target::Arm, ty);
         self.e("mov r12, r0");
         let mut off = 0usize;
         while off < size {
@@ -1204,7 +1204,7 @@ impl Backend for Arm {
     }
 
     fn atomic_load(&mut self, ty: &Type) {
-        match crate::ast::type_size(ty) {
+        match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
             4 => self.e("ldr r0, [r0]"),
             2 => self.e("ldrh r0, [r0]"),
             1 => self.e("ldrb r0, [r0]"),
@@ -1213,7 +1213,7 @@ impl Backend for Arm {
     }
 
     fn atomic_store(&mut self, ty: &Type) {
-        match crate::ast::type_size(ty) {
+        match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
             4 => self.e("str r2, [r0]"),
             2 => self.e("strh r2, [r0]"),
             1 => self.e("strb r2, [r0]"),
@@ -1222,7 +1222,7 @@ impl Backend for Arm {
     }
 
     fn atomic_exchange(&mut self, ty: &Type) {
-        let (ld, st) = match crate::ast::type_size(ty) {
+        let (ld, st) = match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
             4 => ("ldrex r3, [r0]", "strex r12, r2, [r0]"),
             2 => ("ldrexh r3, [r0]", "strexh r12, r2, [r0]"),
             1 => ("ldrexb r3, [r0]", "strexb r12, r2, [r0]"),
@@ -1237,7 +1237,7 @@ impl Backend for Arm {
     }
 
     fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
-        let (ld, st, alu) = match crate::ast::type_size(ty) {
+        let (ld, st, alu) = match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
             4 => ("ldrex r3, [r0]", "strex r12, r1, [r0]", match op {
                 BinOp::Add => "add r1, r3, r2", BinOp::Sub => "sub r1, r3, r2",
                 BinOp::BitAnd => "and r1, r3, r2", BinOp::BitOr => "orr r1, r3, r2",
@@ -1268,7 +1268,7 @@ impl Backend for Arm {
     }
 
     fn atomic_cas(&mut self, ty: &Type) {
-        let (ld_exp, ld_cur, st_cur, st_exp) = match crate::ast::type_size(ty) {
+        let (ld_exp, ld_cur, st_cur, st_exp) = match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
             4 => ("ldr r1, [r3]", "ldrex r12, [r0]", "strex r12, r2, [r0]", "str r12, [r3]"),
             2 => ("ldrh r1, [r3]", "ldrexh r12, [r0]", "strexh r12, r2, [r0]", "strh r12, [r3]"),
             1 => ("ldrb r1, [r3]", "ldrexb r12, [r0]", "strexb r12, r2, [r0]", "strb r12, [r3]"),
@@ -1459,10 +1459,10 @@ impl Backend for Arm {
             ));
             self.e("vmov r4, r5, d0");
         } else if inc {
-            self.e(format!("adds r4, r2, #{}", pointed_size(ty)));
+            self.e(format!("adds r4, r2, #{}", pointed_size_for(crate::backend::Target::Arm, ty)));
             self.e("adc r5, r3, #0");
         } else {
-            self.e(format!("subs r4, r2, #{}", pointed_size(ty)));
+            self.e(format!("subs r4, r2, #{}", pointed_size_for(crate::backend::Target::Arm, ty)));
             self.e("sbc r5, r3, #0");
         }
         self.e("strd r4, r5, [r12]");
@@ -1678,10 +1678,10 @@ impl Backend for Arm {
                     self.e("strd r2, r3, [sp, #-8]!");
                 }
                 Type::F80 => {
-                    // Double approximation in 16-byte part slots.
-                    self.e("sub sp, sp, #32");
+                    // Double approximation in 8-byte slots on ARM32.
+                    self.e("sub sp, sp, #16");
                     self.e("strd r0, r1, [sp]");
-                    self.e("strd r2, r3, [sp, #16]");
+                    self.e("strd r2, r3, [sp, #8]");
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }
@@ -1707,7 +1707,7 @@ impl Backend for Arm {
 
     fn ret(&mut self, ret: &Type) {
         if matches!(ret, Type::Struct { .. }) {
-            let lanes = (crate::ast::type_size(ret) + 7) / 8;
+            let lanes = (crate::ast::type_size_for(crate::backend::Target::Arm, ret) + 7) / 8;
             for k in (0..lanes).rev() {
                 self.e(format!("ldrd r{}, r{}, [r0, #{}]", 2 * k, 2 * k + 1, 8 * k));
             }
@@ -1732,8 +1732,8 @@ impl Backend for Arm {
                 Type::F80 => {
                     self.e("mov r12, r0");
                     self.e("ldm r12, {r0, r1}");
-                    self.e("ldr r2, [r12, #16]");
-                    self.e("ldr r3, [r12, #20]");
+                    self.e("ldr r2, [r12, #8]");
+                    self.e("ldr r3, [r12, #12]");
                 }
                 _ => panic!("complex return of this element type is not supported"),
             }

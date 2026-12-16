@@ -55,6 +55,7 @@ for src in tests/cases/*.c tests/cases/*.cpp; do
     fi
     case "$name" in
         *c23*|*embed*|*bitint*|t82_*|t83_*) cc="gcc -std=c23 -w" ;;
+        *gnu*) cc="gcc -std=gnu11 -w" ;;
         t14_decls) cc="gcc -std=gnu89 -w" ;;
         *) case "$src" in *.cpp) cc="g++ -std=c++17" ;; *) cc="gcc -std=c11 -w" ;; esac ;;
     esac

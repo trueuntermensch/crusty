@@ -1,7 +1,59 @@
 // src/ast.rs - AST + type helpers
 use std::rc::Rc;
+use crate::backend::Target;
 
 pub type TRef = Rc<Type>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Quals {
+    pub is_const: bool,
+    pub is_volatile: bool,
+    pub is_restrict: bool,
+}
+
+impl Quals {
+    pub fn any(self) -> bool {
+        self.is_const || self.is_volatile || self.is_restrict
+    }
+    pub fn merge(&mut self, other: Quals) {
+        self.is_const |= other.is_const;
+        self.is_volatile |= other.is_volatile;
+        self.is_restrict |= other.is_restrict;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QNode {
+    pub quals: Quals,
+    pub inner: Option<Box<QNode>>,
+    pub params: Vec<QNode>,
+}
+
+impl QNode {
+    pub fn from_quals(quals: Quals) -> Self {
+        QNode { quals, inner: None, params: Vec::new() }
+    }
+    pub fn wrap(quals: Quals, inner: QNode) -> Self {
+        QNode { quals, inner: Some(Box::new(inner)), params: Vec::new() }
+    }
+    pub fn has_any(&self) -> bool {
+        self.quals.any()
+            || self.inner.as_ref().map_or(false, |n| n.has_any())
+            || self.params.iter().any(|p| p.has_any())
+    }
+    pub fn child(&self) -> QNode {
+        self.inner.as_deref().cloned().unwrap_or_default()
+    }
+    pub fn strip_top(mut self, ty: &Type) -> Self {
+        self.quals = Quals::default();
+        if let Type::Array(elem, _) = ty {
+            let mut inner = self.inner.unwrap_or_default();
+            *inner = inner.strip_top(elem);
+            self.inner = Some(inner);
+        }
+        self
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
@@ -24,7 +76,13 @@ pub enum Type {
     Ptr(TRef),
     Array(TRef, Option<usize>),
     Func { ret: TRef, params: Vec<TRef>, varargs: bool },
-    Struct { name: Option<String>, fields: Option<Vec<StructField>>, is_union: bool, align: Option<usize> },
+    Struct {
+        name: Option<String>,
+        fields: Option<Vec<StructField>>,
+        is_union: bool,
+        align: Option<usize>,
+        packed: bool,
+    },
     /// C23 `_BitInt(N)` (bits, signed). Stored in the smallest integer
     /// container; values are truncated to N bits on assignment and casts.
     BitInt(u16, bool),
@@ -34,12 +92,18 @@ pub enum Type {
 pub struct StructField {
     pub name: String,
     pub ty: Type,
-    /// Explicit `_Alignas(N)` on this member, if any.
+    /// Explicit `_Alignas(N)` or `__attribute__((aligned(N)))` on this member, if any.
     pub align: Option<usize>,
     /// Bitfield width `name : N`, if any.
     pub bit_width: Option<usize>,
     /// Bit position within the storage unit (computed at layout).
     pub bit_offset: usize,
+    /// Top-level qualifiers on this member (`const`/`volatile`/`restrict`).
+    pub quals: Quals,
+    /// Nested qualifiers along this member's type (e.g., `const int *`).
+    pub qnode: QNode,
+    /// Member-level `__attribute__((packed))`.
+    pub packed: bool,
 }
 
 pub type SymId = usize;
@@ -83,6 +147,9 @@ pub enum Expr {
     IncDec { inc: bool, pre: bool, e: Box<Expr> },
     Assign(AssignOp, Box<Expr>, Box<Expr>),
     Cast(Type, Box<Expr>),
+    /// Preserves type qualifiers (`const`/`volatile`/`restrict`) on an expression
+    /// (notably pointer casts like `*(const int *)p` or `*(volatile int *)p`).
+    Qual(QNode, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     Sizeof { ty: Option<Type>, e: Option<Box<Expr>> },
     Index(Box<Expr>, Box<Expr>),
@@ -640,6 +707,19 @@ pub struct Sym {
     pub align: Option<usize>,
     /// `_Thread_local` object (TLS storage).
     pub tls: bool,
+    /// Type qualifiers (`const`, `volatile`, `restrict`) along the type tree.
+    pub qnode: QNode,
+    /// Optional `__asm__("sym")` link name override.
+    pub asm_name: Option<String>,
+}
+
+impl Sym {
+    pub fn link_name(&self) -> &str {
+        self.asm_name.as_deref().unwrap_or(&self.name)
+    }
+    pub fn is_volatile(&self) -> bool {
+        self.qnode.quals.is_volatile
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -668,7 +748,18 @@ pub struct GlobalVar {
     pub tls: bool,
 }
 
+pub fn target_ptr_size(target: Target) -> usize {
+    match target {
+        Target::Arm | Target::X86 => 4,
+        _ => 8,
+    }
+}
+
 pub fn type_size(ty: &Type) -> usize {
+    type_size_for(Target::X86_64, ty)
+}
+
+pub fn type_size_for(target: Target, ty: &Type) -> usize {
     match ty {
         Type::Void => 0,
         Type::Bool => 1,
@@ -686,31 +777,40 @@ pub fn type_size(ty: &Type) -> usize {
         },
         Type::F32 => 4,
         Type::F64 => 8,
-        Type::F80 => 16,
+        Type::F80 => match target {
+            Target::X86 => 12,
+            Target::Arm => 8,
+            _ => 16,
+        },
         Type::Decimal32 => 4,
         Type::Decimal64 => 8,
         Type::Decimal128 => 16,
-        Type::Vector(e, n) => type_size(e) * *n,
-        Type::Complex(e) => 2 * type_size(e),
-        Type::Atomic(e) => type_size(e),
-        Type::Ptr(_) => 8,
-        Type::Array(e, Some(n)) => type_size(e) * n,
+        Type::Vector(e, n) => type_size_for(target, e) * *n,
+        Type::Complex(e) => 2 * type_size_for(target, e),
+        Type::Atomic(e) => type_size_for(target, e),
+        Type::Ptr(_) => target_ptr_size(target),
+        Type::Array(e, Some(n)) => type_size_for(target, e) * n,
         // Incomplete/flexible array: contributes no bytes (its offset is
         // the tail padding point); sizeof(struct) uses this.
         Type::Array(e, None) => { let _ = e; 0 },
         Type::Func { .. } => 0,
-        Type::Struct { fields: Some(f), is_union, align, .. } => {
-            let size = layout_struct(f, *is_union).0;
+        Type::Struct { fields: Some(f), is_union, align, packed, .. } => {
+            let size = layout_struct_for(target, f, *is_union, *packed).0;
             match align {
                 Some(a) if *a > 0 => align_up(size, *a),
                 _ => size,
             }
         }
-        Type::Struct { .. } => 8,
+        Type::Struct { .. } => target_ptr_size(target),
     }
 }
 
 pub fn type_align(ty: &Type) -> usize {
+    type_align_for(Target::X86_64, ty)
+}
+
+pub fn type_align_for(target: Target, ty: &Type) -> usize {
+    let i64_align = if target == Target::X86 { 4 } else { 8 };
     match ty {
         Type::Void => 1,
         Type::Bool => 1,
@@ -718,36 +818,47 @@ pub fn type_align(ty: &Type) -> usize {
         Type::I16 | Type::U16 => 2,
         Type::F32 => 4,
         Type::I32 | Type::U32 => 4,
-        Type::I64 | Type::U64 | Type::F64 | Type::Ptr(_) => 8,
+        Type::I64 | Type::U64 | Type::F64 => i64_align,
+        Type::Ptr(_) => target_ptr_size(target),
         Type::I128 | Type::U128 => 16,
         Type::BitInt(bits, _) => match bits {
             0..=8 => 1,
             9..=16 => 2,
             17..=32 => 4,
-            _ => 8,
+            _ => i64_align,
         },
-        Type::F80 => 16,
+        Type::F80 => match target {
+            Target::X86 => 4,
+            Target::Arm => 8,
+            _ => 16,
+        },
         Type::Decimal32 => 4,
-        Type::Decimal64 => 8,
+        Type::Decimal64 => i64_align,
         Type::Decimal128 => 16,
-        Type::Vector(e, n) => (type_size(e) * *n).max(type_align(e)),
-        Type::Complex(e) => type_align(e),
-        Type::Atomic(e) => type_align(e),
-        Type::Array(e, _) => type_align(e),
+        Type::Vector(e, n) => (type_size_for(target, e) * *n).max(type_align_for(target, e)),
+        Type::Complex(e) => type_align_for(target, e),
+        Type::Atomic(e) => type_align_for(target, e),
+        Type::Array(e, _) => type_align_for(target, e),
         Type::Func { .. } => 1,
-        Type::Struct { fields: Some(f), is_union, align, .. } => {
-            let natural = layout_struct(f, *is_union).1;
+        Type::Struct { fields: Some(f), is_union, align, packed, .. } => {
+            let natural = layout_struct_for(target, f, *is_union, *packed).1;
             match align {
                 Some(a) => natural.max(*a),
                 None => natural,
             }
         }
-        Type::Struct { .. } => 8,
+        Type::Struct { .. } => target_ptr_size(target),
     }
 }
 
 pub fn field_align(f: &StructField) -> usize {
-    f.align.unwrap_or_else(|| type_align(&f.ty)).max(1)
+    field_align_for(Target::X86_64, f, false)
+}
+
+pub fn field_align_for(target: Target, f: &StructField, struct_packed: bool) -> usize {
+    f.align.unwrap_or_else(|| {
+        if struct_packed || f.packed { 1 } else { type_align_for(target, &f.ty) }
+    }).max(1)
 }
 
 /// C struct/union layout: fields are naturally aligned, the total size is
@@ -763,10 +874,19 @@ pub struct FieldLayout {
 /// Compute field layout. Bitfields are packed contiguously in bit order,
 /// starting at the current byte offset; non-bitfield members re-align.
 pub fn compute_layout(fields: &[StructField], is_union: bool) -> Vec<FieldLayout> {
+    compute_layout_for(Target::X86_64, fields, is_union, false)
+}
+
+pub fn compute_layout_for(
+    target: Target,
+    fields: &[StructField],
+    is_union: bool,
+    struct_packed: bool,
+) -> Vec<FieldLayout> {
     let mut out = vec![];
     let mut bitpos = 0usize; // absolute bit offset (non-union)
     for f in fields {
-        let a = field_align(f);
+        let a = field_align_for(target, f, struct_packed);
         if let Some(w) = f.bit_width {
             let total_bit = if is_union { 0 } else { bitpos };
             out.push(FieldLayout {
@@ -781,26 +901,35 @@ pub fn compute_layout(fields: &[StructField], is_union: bool) -> Vec<FieldLayout
         let byte = if is_union { 0 } else { bitpos.div_ceil(8) };
         let byte = if is_union { byte } else { align_up(byte, a) };
         out.push(FieldLayout { name: f.name.clone(), ty: f.ty.clone(), byte_off: byte, bit: None });
-        let s = type_size(&f.ty);
+        let s = type_size_for(target, &f.ty);
         if !is_union { bitpos = (byte + s) * 8; }
     }
     out
 }
 
 pub fn layout_struct(fields: &[StructField], is_union: bool) -> (usize, usize) {
+    layout_struct_for(Target::X86_64, fields, is_union, false)
+}
+
+pub fn layout_struct_for(
+    target: Target,
+    fields: &[StructField],
+    is_union: bool,
+    struct_packed: bool,
+) -> (usize, usize) {
     let mut max_align = 1usize;
     let mut max_size = 0usize;
     for f in fields {
-        max_align = max_align.max(field_align(f));
-        max_size = max_size.max(type_size(&f.ty));
+        max_align = max_align.max(field_align_for(target, f, struct_packed));
+        max_size = max_size.max(type_size_for(target, &f.ty));
     }
-    let lay = compute_layout(fields, is_union);
+    let lay = compute_layout_for(target, fields, is_union, struct_packed);
     let mut end_bits = 0usize;
     let mut end = 0usize;
     for l in &lay {
         match l.bit {
             Some((_, w)) => end_bits = end_bits.max(l.byte_off * 8 + (w + l.bit.unwrap().0)),
-            None => end = end.max(l.byte_off + type_size(&l.ty)),
+            None => end = end.max(l.byte_off + type_size_for(target, &l.ty)),
         }
     }
     let end_from_bits = end_bits.div_ceil(8);
@@ -813,9 +942,23 @@ pub fn align_up(v: usize, a: usize) -> usize {
 }
 
 pub fn pointed_size(ty: &Type) -> usize {
+    pointed_size_for(Target::X86_64, ty)
+}
+
+pub fn pointed_size_for(target: Target, ty: &Type) -> usize {
     match ty {
-        Type::Ptr(e) | Type::Array(e, _) => type_size(e),
+        Type::Ptr(e) | Type::Array(e, _) => type_size_for(target, e),
         _ => 1,
+    }
+}
+
+pub fn has_const_member(ty: &Type) -> bool {
+    match ty {
+        Type::Struct { fields: Some(fs), .. } => {
+            fs.iter().any(|f| f.quals.is_const || has_const_member(&f.ty))
+        }
+        Type::Array(e, _) => has_const_member(e),
+        _ => false,
     }
 }
 
@@ -845,7 +988,11 @@ pub fn is_int_ty(ty: &Type) -> bool {
 
 /// Struct returns larger than one register use a hidden pointer (sret).
 pub fn is_big_struct(ty: &Type) -> bool {
-    matches!(ty, Type::Struct { .. }) && type_size(ty) > 8
+    is_big_struct_for(Target::X86_64, ty)
+}
+
+pub fn is_big_struct_for(target: Target, ty: &Type) -> bool {
+    matches!(ty, Type::Struct { .. }) && type_size_for(target, ty) > 8
 }
 
 /// Float class of an eightbyte chunk of `ty`: `Some(F32)` if every float
@@ -853,18 +1000,21 @@ pub fn is_big_struct(ty: &Type) -> bool {
 /// `None` if the chunk is not all-float. Operates on the type as written
 /// (nested struct fields must be present).
 pub fn chunk_float_ty(ty: &Type, k: usize) -> Option<Type> {
-    let fields = match ty {
-        Type::Struct { fields: Some(f), .. } => f,
+    chunk_float_ty_for(Target::X86_64, ty, k)
+}
+
+pub fn chunk_float_ty_for(target: Target, ty: &Type, k: usize) -> Option<Type> {
+    let (fields, is_union, packed) = match ty {
+        Type::Struct { fields: Some(f), is_union, packed, .. } => (f, *is_union, *packed),
         _ => return None,
     };
-    let is_union = matches!(ty, Type::Struct { is_union: true, .. });
     let (lo, hi) = (8 * k, 8 * k + 8);
     let mut found: Option<Type> = None;
-    for l in compute_layout(fields, is_union) {
+    for l in compute_layout_for(target, fields, is_union, packed) {
         if l.bit.is_some() {
             return None;
         }
-        let sz = type_size(&l.ty);
+        let sz = type_size_for(target, &l.ty);
         let (a, b) = (l.byte_off, l.byte_off + sz);
         if a >= hi || b <= lo || sz == 0 {
             continue;
@@ -876,7 +1026,7 @@ pub fn chunk_float_ty(ty: &Type, k: usize) -> Option<Type> {
                     if sa >= hi || sb <= lo {
                         continue;
                     }
-                    match chunk_float_ty(&l.ty, j) {
+                    match chunk_float_ty_for(target, &l.ty, j) {
                         Some(Type::F64) => found = Some(Type::F64),
                         Some(_) => { if found.is_none() { found = Some(Type::F32); } }
                         None => return None,
@@ -901,19 +1051,18 @@ pub fn chunk_float_ty(ty: &Type, k: usize) -> Option<Type> {
 
 /// True if every eightbyte of `ty` holds only naturally-aligned integer
 /// scalars (register class INTEGER in SysV terms).
-fn chunk_is_int(ty: &Type, k: usize) -> bool {
-    let fields = match ty {
-        Type::Struct { fields: Some(f), .. } => f,
+fn chunk_is_int_for(target: Target, ty: &Type, k: usize) -> bool {
+    let (fields, is_union, packed) = match ty {
+        Type::Struct { fields: Some(f), is_union, packed, .. } => (f, *is_union, *packed),
         _ => return false,
     };
-    let is_union = matches!(ty, Type::Struct { is_union: true, .. });
     let (lo, hi) = (8 * k, 8 * k + 8);
     let mut touched = false;
-    for l in compute_layout(fields, is_union) {
+    for l in compute_layout_for(target, fields, is_union, packed) {
         if l.bit.is_some() {
             return false;
         }
-        let sz = type_size(&l.ty);
+        let sz = type_size_for(target, &l.ty);
         let (a, b) = (l.byte_off, l.byte_off + sz);
         if a >= hi || b <= lo || sz == 0 {
             continue;
@@ -926,7 +1075,7 @@ fn chunk_is_int(ty: &Type, k: usize) -> bool {
                     if sa >= hi || sb <= lo {
                         continue;
                     }
-                    if !chunk_is_int(&l.ty, j) {
+                    if !chunk_is_int_for(target, &l.ty, j) {
                         return false;
                     }
                 }
@@ -935,13 +1084,13 @@ fn chunk_is_int(ty: &Type, k: usize) -> bool {
                 if *n == 0 || !is_int_ty(e) && !matches!(e.as_ref(), Type::Ptr(_)) {
                     return false;
                 }
-                if a % type_align(e).max(1) != 0 {
+                if a % type_align_for(target, e).max(1) != 0 {
                     return false;
                 }
                 let _ = n;
             }
             t if is_int_ty(t) || matches!(t, Type::Ptr(_)) => {
-                if a % type_align(t).max(1) != 0 {
+                if a % type_align_for(target, t).max(1) != 0 {
                     return false;
                 }
             }
@@ -956,15 +1105,19 @@ fn chunk_is_int(ty: &Type, k: usize) -> bool {
 /// MEMORY class. Register-classifiable structs (<= 16 bytes) are
 /// returned in registers.
 pub fn struct_return_mem(ty: &Type) -> bool {
+    struct_return_mem_for(Target::X86_64, ty)
+}
+
+pub fn struct_return_mem_for(target: Target, ty: &Type) -> bool {
     if !matches!(ty, Type::Struct { .. }) {
         return false;
     }
-    let size = type_size(ty);
+    let size = type_size_for(target, ty);
     if size > 16 {
         return true;
     }
     for k in 0..(size + 7) / 8 {
-        if chunk_float_ty(ty, k).is_none() && !chunk_is_int(ty, k) {
+        if chunk_float_ty_for(target, ty, k).is_none() && !chunk_is_int_for(target, ty, k) {
             return true;
         }
     }
@@ -1206,7 +1359,16 @@ mod tests {
     use super::*;
 
     fn field(name: &str, ty: Type) -> StructField {
-        StructField { name: name.into(), ty, align: None, bit_width: None, bit_offset: 0 }
+        StructField {
+            name: name.into(),
+            ty,
+            align: None,
+            bit_width: None,
+            bit_offset: 0,
+            quals: Quals::default(),
+            qnode: QNode::default(),
+            packed: false,
+        }
     }
 
     #[test]
@@ -1227,7 +1389,7 @@ mod tests {
             field("x", Type::I32),
             field("d", Type::I8),
         ];
-        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None };
+        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None, packed: false };
         assert_eq!(type_align(&ty), 4);
         assert_eq!(type_size(&ty), 12);
         let lay = compute_layout(&fields, false);
@@ -1243,7 +1405,7 @@ mod tests {
             field("n", Type::I32),
             field("buf", Type::Array(Rc::new(Type::I32), None)),
         ];
-        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None };
+        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None, packed: false };
         assert_eq!(type_size(&ty), 4);
         let lay = compute_layout(&fields, false);
         assert_eq!(lay[1].byte_off, 4);
@@ -1252,8 +1414,28 @@ mod tests {
     #[test]
     fn union_size_is_largest_member() {
         let fields = vec![field("c", Type::Array(Rc::new(Type::I8), Some(5))), field("x", Type::I32)];
-        let ty = Type::Struct { name: None, fields: Some(fields), is_union: true, align: None };
+        let ty = Type::Struct { name: None, fields: Some(fields), is_union: true, align: None, packed: false };
         // largest member is 5 bytes, rounded up to alignment 4 -> 8
         assert_eq!(type_size(&ty), 8);
+    }
+
+    #[test]
+    fn ilp32_and_packed_layouts() {
+        let ptr = Type::Ptr(Rc::new(Type::Void));
+        assert_eq!(type_size_for(Target::X86, &ptr), 4);
+        assert_eq!(type_align_for(Target::X86, &ptr), 4);
+        assert_eq!(type_size_for(Target::Arm, &ptr), 4);
+        assert_eq!(type_align_for(Target::Arm, &ptr), 4);
+        assert_eq!(type_align_for(Target::X86, &Type::I64), 4);
+        assert_eq!(type_align_for(Target::Arm, &Type::I64), 8);
+        assert_eq!(type_size_for(Target::X86, &Type::F80), 12);
+        assert_eq!(type_align_for(Target::X86, &Type::F80), 4);
+        assert_eq!(type_size_for(Target::Arm, &Type::F80), 8);
+        assert_eq!(type_align_for(Target::Arm, &Type::F80), 8);
+
+        let pf = vec![field("a", Type::I8), field("b", Type::I32)];
+        let packed = Type::Struct { name: None, fields: Some(pf), is_union: false, align: None, packed: true };
+        assert_eq!(type_align(&packed), 1);
+        assert_eq!(type_size(&packed), 5);
     }
 }
