@@ -2,9 +2,8 @@
 
 # crusty — a small C compiler in Rust
 
-`crusty` is a compact C99-subset compiler written in Rust (~24k lines including
-five backends), with C11/C17/C23 support and a full token-stream
-preprocessor. It emits GNU
+`crusty` is a compact C compiler written in Rust (~24k lines including
+five backends), with a full token-stream preprocessor. It emits GNU
 assembly for **x86-64**, **AArch64**, **ARM32**, **i386** and **RISC-V64**, assembles
 its own output with a built-in assembler (ELF objects written directly), links
 freestanding programs with a built-in linker, and delegates hosted linking to
