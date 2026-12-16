@@ -3625,6 +3625,28 @@ impl Parser {
                 let v = self.vec_desugar_binop(bop, l.clone(), r, &lt, &rt)?;
                 return Ok(Expr::Assign(AssignOp::Set, Box::new(l), Box::new(v)));
             }
+            // Wide integer compound assignment (`__int128`, `_BitInt>64`):
+            // `w -= 7` -> `w = w - 7` so codegen sees a plain wide binop.
+            if *op != "=" && crate::codegen::is_wide_type(&self.expr_type(&l)) {
+                let bop = match *op {
+                    "+=" => BinOp::Add,
+                    "-=" => BinOp::Sub,
+                    "*=" => BinOp::Mul,
+                    "/=" => BinOp::Div,
+                    "%=" => BinOp::Mod,
+                    "&=" => BinOp::BitAnd,
+                    "|=" => BinOp::BitOr,
+                    "^=" => BinOp::BitXor,
+                    "<<=" => BinOp::Shl,
+                    ">>=" => BinOp::Shr,
+                    _ => return Err(format!("operator {} is not defined for wide integer operands", op)),
+                };
+                return Ok(Expr::Assign(
+                    AssignOp::Set,
+                    Box::new(l.clone()),
+                    Box::new(Expr::BinOp(bop, Box::new(l), Box::new(r))),
+                ));
+            }
             // Decimal compound assignment: `d += w` -> `d = d + w`.
             if *op != "=" && crate::ast::decimal_width(&self.expr_type(&l)).is_some() {
                 let bop = match *op {

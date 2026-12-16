@@ -1818,14 +1818,18 @@ impl<'a> CodeGen<'a> {
 
     fn reg_candidate(&self, sym: SymId, taken: &HashSet<SymId>) -> bool {
         let s = &self.parser.syms[sym];
+        // Narrow integer types (I8/I16/U8/U16) stay in their slots:
+        // a CREG holds a full 64-bit value and `x++`/`x--` on it is a
+        // 64-bit add, which does not wrap at the type's width
+        // (`short s = 32767; s++` gave 32768), and register loads do
+        // not sign/zero-extend. Slots are width-correct: stores
+        // canonicalize and loads use movs/movz from memory.
         s.slot.is_some()
             && !s.is_global
             && !taken.contains(&sym)
             && matches!(
                 &s.ty,
-                Type::I8 | Type::I16 | Type::I32 | Type::I64
-                    | Type::U8 | Type::U16 | Type::U32 | Type::U64
-                    | Type::Ptr(_)
+                Type::I32 | Type::I64 | Type::U32 | Type::U64 | Type::Ptr(_)
             )
     }
 
