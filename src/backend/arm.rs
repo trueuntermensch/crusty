@@ -27,6 +27,11 @@ fn width_of(ty: &Type) -> usize {
     }
 }
 
+fn arm_mod_imm(v: usize) -> bool {
+    let Ok(u) = u32::try_from(v) else { return false };
+    (0..16).any(|r| u.rotate_left(2 * r) <= 0xff)
+}
+
 fn align8(v: usize) -> usize {
     (v + 7) & !7
 }
@@ -138,11 +143,13 @@ impl Arm {
     fn sub_imm(&mut self, dst: &str, base: &str, off: usize) {
         if off == 0 {
             self.e(format!("mov {}, {}", dst, base));
-        } else if off <= 4095 {
+        } else if arm_mod_imm(off) {
             self.e(format!("sub {}, {}, #{}", dst, base, off));
         } else {
             self.e(format!("movw r9, #{}", off & 0xffff));
-            self.e(format!("movt r9, #{}", (off >> 16) & 0xffff));
+            if (off >> 16) != 0 {
+                self.e(format!("movt r9, #{}", (off >> 16) & 0xffff));
+            }
             self.e(format!("sub {}, {}, r9", dst, base));
         }
     }
@@ -151,11 +158,13 @@ impl Arm {
         if bytes == 0 {
             return;
         }
-        if bytes <= 4095 {
+        if arm_mod_imm(bytes) {
             self.e(format!("sub sp, sp, #{}", bytes));
         } else {
             self.e(format!("movw r9, #{}", bytes & 0xffff));
-            self.e(format!("movt r9, #{}", (bytes >> 16) & 0xffff));
+            if (bytes >> 16) != 0 {
+                self.e(format!("movt r9, #{}", (bytes >> 16) & 0xffff));
+            }
             self.e("sub sp, sp, r9");
         }
     }
@@ -164,11 +173,13 @@ impl Arm {
         if bytes == 0 {
             return;
         }
-        if bytes <= 4095 {
+        if arm_mod_imm(bytes) {
             self.e(format!("add sp, sp, #{}", bytes));
         } else {
             self.e(format!("movw r9, #{}", bytes & 0xffff));
-            self.e(format!("movt r9, #{}", (bytes >> 16) & 0xffff));
+            if (bytes >> 16) != 0 {
+                self.e(format!("movt r9, #{}", (bytes >> 16) & 0xffff));
+            }
             self.e("add sp, sp, r9");
         }
     }
@@ -709,7 +720,7 @@ impl Arm {
         // hi_double = (double)hi_u into d2; A restored into d0 afterwards.
         self.e("mov r0, r8");
         self.e("mov r1, r9");
-        self.e(format!("bl {}", if signed { "__aeabi_l2d" } else { "__aeabi_ul2d" }));
+        self.e(format!("bl {}", if signed { ".Lcrc_l2d" } else { ".Lcrc_ul2d" }));
         self.e("vmov d0, r0, r1");
         self.e("vmov r6, r7, d0");
         self.e("vmov d0, r10, r11");
@@ -785,12 +796,12 @@ impl Arm {
         self.e("mov r7, r1");
         self.e("mov r0, r2");
         self.e("mov r1, r3");
-        self.e("bl __aeabi_ul2d");
+        self.e("bl .Lcrc_ul2d");
         self.e("vmov d0, r0, r1");
         self.e("vmov r10, r11, d0");
         self.e("mov r0, r6");
         self.e("mov r1, r7");
-        self.e("bl __aeabi_ul2d");
+        self.e("bl .Lcrc_ul2d");
         self.e("vmov d0, r0, r1");
         self.e("vmov d1, r10, r11");
         self.e("movw r10, #0");
@@ -809,8 +820,66 @@ impl Arm {
         self.e("bx lr");
     }
 
+    // Convert u64 (r0:r1) to IEEE double bits in r0:r1 without libgcc's
+    // __aeabi_ul2d/__aeabi_l2d (vfpv3-d16 lacks 64-bit integer vcvt).
+    fn emit_u64_to_double_helpers(&mut self) {
+        self.e(".Lcrc_l2d:");
+        self.e("mov r12, #0");
+        self.e("cmp r1, #0");
+        self.e("bpl .Lcrc_ul2d_go");
+        self.e("mov r12, #1");
+        self.e("rsbs r0, r0, #0");
+        self.e("rsc r1, r1, #0");
+        self.e("b .Lcrc_ul2d_go");
+        self.e(".Lcrc_ul2d:");
+        self.e("mov r12, #0");
+        self.e(".Lcrc_ul2d_go:");
+        self.e("orrs r3, r0, r1");
+        self.e("bne .Lcrc_ul2d_nz");
+        self.e("mov r0, #0");
+        self.e("mov r1, #0");
+        self.e("bx lr");
+        self.e(".Lcrc_ul2d_nz:");
+        self.e("mov r3, #0");
+        self.e(".Lcrc_ul2d_norm:");
+        self.e("tst r1, #0x80000000");
+        self.e("bne .Lcrc_ul2d_normdone");
+        self.e("movs r0, r0, lsl #1");
+        self.e("adc r1, r1, r1");
+        self.e("add r3, r3, #1");
+        self.e("b .Lcrc_ul2d_norm");
+        self.e(".Lcrc_ul2d_normdone:");
+        self.e("mov r2, r1, lsl #21");
+        self.e("orr r2, r2, r0, lsr #11");
+        self.e("mov r1, r1, lsr #11");
+        self.e("bic r1, r1, #0x100000");
+        self.e("tst r0, #0x400");
+        self.e("beq .Lcrc_ul2d_rdone");
+        self.e("tst r0, #0x800");
+        self.e("bne .Lcrc_ul2d_inc");
+        self.e("movs r0, r0, lsl #22");
+        self.e("bne .Lcrc_ul2d_inc");
+        self.e("b .Lcrc_ul2d_rdone");
+        self.e(".Lcrc_ul2d_inc:");
+        self.e("adds r2, r2, #1");
+        self.e("adc r1, r1, #0");
+        self.e(".Lcrc_ul2d_rdone:");
+        self.e("mov r0, r1, lsr #20");
+        self.e("mov r1, r1, lsl #12");
+        self.e("mov r1, r1, lsr #12");
+        self.e("sub r3, r3, r0");
+        self.e("movw r0, #1086");
+        self.e("sub r0, r0, r3");
+        self.e("mov r0, r0, lsl #20");
+        self.e("orr r1, r1, r0");
+        self.e("orr r1, r1, r12, lsl #31");
+        self.e("mov r0, r2");
+        self.e("bx lr");
+    }
+
     fn append_i128_helpers(&mut self) {
         self.emit_d2u64_helpers();
+        self.emit_u64_to_double_helpers();
         self.emit_i128_mul();
         self.emit_i128_div(".Lcrc_udiv128", false, false);
         self.emit_i128_div(".Lcrc_umod128", false, true);
@@ -961,11 +1030,13 @@ impl Backend for Arm {
         if off == 0 {
             return;
         }
-        if off <= 4095 {
+        if arm_mod_imm(off) {
             self.e(format!("add r0, r0, #{}", off));
         } else {
             self.e(format!("movw r12, #{}", off & 0xffff));
-            self.e(format!("movt r12, #{}", (off >> 16) & 0xffff));
+            if (off >> 16) != 0 {
+                self.e(format!("movt r12, #{}", (off >> 16) & 0xffff));
+            }
             self.e("add r0, r0, r12");
         }
     }

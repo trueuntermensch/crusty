@@ -47,7 +47,7 @@ fn freg(s: &str) -> Result<(u32, u32), String> {
     }
     Err(format!("bad aarch64 fp reg {}", s))
 }
-fn fsize_log(ty: u32, letter: u8) -> u32 {
+fn fsize_log(_ty: u32, letter: u8) -> u32 {
     match letter {
         b'b' => 0,
         b'h' => 1,
@@ -158,6 +158,7 @@ fn encode_bitmask(value: u64, size: u32) -> Result<(u32, u32, u32), String> {
 }
 
 // ---------------- memory operands ----------------
+#[allow(dead_code)]
 enum Mem {
     Unsigned(u32, i64), // rn, imm (unscaled value)
     Unscaled(u32, i64), // rn, imm9
@@ -522,6 +523,31 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
     }
     // ---- data processing 2-source / madd / div ----
     match mn {
+        "adc" | "adcs" | "sbc" | "sbcs" => {
+            let sf = sf_of(&ops[0])?;
+            let var: u32 = match mn {
+                "adc" => 0,
+                "adcs" => 1,
+                "sbc" => 2,
+                _ => 3,
+            };
+            let w = (sf << 31) | 0x1a000000 | (var << 29)
+                | (reg64(&ops[2])? << 16) | (reg64(&ops[1])? << 5) | reg64(&ops[0])?;
+            a.emit_u32(w);
+            return Ok(());
+        }
+        "umulh" => {
+            let _ = sf_of(&ops[0])?;
+            let w = 0x9bc07c00 | (reg64(&ops[2])? << 16) | (reg64(&ops[1])? << 5) | reg64(&ops[0])?;
+            a.emit_u32(w);
+            return Ok(());
+        }
+        "clz" => {
+            let sf = sf_of(&ops[0])?;
+            let w = (sf << 31) | 0x5ac01000 | (reg64(&ops[1])? << 5) | reg64(&ops[0])?;
+            a.emit_u32(w);
+            return Ok(());
+        }
         "sdiv" | "udiv" | "lsl" | "lsr" | "asr" | "ror" => {
             let sf = sf_of(&ops[0])?;
             let rd = reg64(&ops[0])?;
@@ -915,7 +941,6 @@ fn encode_fp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         "fcmp" => {
             let (rn, ty) = freg(&ops[0])?;
             let mut rm = 0u32;
-            let mut opc = 0u32; // bits11:10 is_reg
             let mut opbits = 0u32;
             if ops[1].trim().starts_with('#') {
                 let v: f64 = ops[1].trim().trim_start_matches('#').parse().map_err(|_| "bad fcmp imm")?;
@@ -926,7 +951,6 @@ fn encode_fp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             } else {
                 rm = freg(&ops[1])?.0;
             }
-            let _ = opc;
             let w = 0x1e200000 | (ty << 22) | (rm << 16) | (0b0010 << 12) | (rn << 5) | opbits;
             a.emit_u32(w);
             Ok(())

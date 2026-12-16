@@ -1918,6 +1918,7 @@ impl Parser {
                 Some(Type::I16) => Type::U16,
                 Some(Type::I32) | Some(Type::Bool) | None => Type::U32,
                 Some(Type::I64) => Type::U64,
+                Some(Type::I128) => Type::U128,
                 other => other.unwrap_or(Type::U32),
             });
         }
@@ -3963,8 +3964,8 @@ impl Parser {
                 _ => None,
             }
         };
-        let (le, ln) = vec_parts(lt).unwrap_or((Type::Void, 0));
-        let (re_, rn) = vec_parts(rt).unwrap_or((Type::Void, 0));
+        let (le, _ln) = vec_parts(lt).unwrap_or((Type::Void, 0));
+        let (re_, _rn) = vec_parts(rt).unwrap_or((Type::Void, 0));
         let lvec = vec_parts(lt);
         let rvec = vec_parts(rt);
         // Result element type via a fake scalar binop (usual conversions).

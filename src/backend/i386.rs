@@ -115,10 +115,10 @@ impl I386 {
     fn divmod_name(op: BinOp, ty: &Type) -> &'static str {
         let signed = is_signed_int(ty);
         match (op, signed) {
-            (BinOp::Div, true) => "__divdi3",
-            (BinOp::Div, false) => "__udivdi3",
-            (BinOp::Mod, true) => "__moddi3",
-            _ => "__umoddi3",
+            (BinOp::Div, true) => ".Lcrc_sdivdi3",
+            (BinOp::Div, false) => ".Lcrc_udivdi3",
+            (BinOp::Mod, true) => ".Lcrc_smoddi3",
+            _ => ".Lcrc_umoddi3",
         }
     }
 
@@ -150,6 +150,163 @@ impl I386 {
         }
         (base, total)
     }
+
+    // Self-contained 64-bit division/modulo helpers (replace libgcc's
+    // __divdi3/__udivdi3/__moddi3/__umoddi3 on i386).
+    fn append_div_helpers(&mut self) {
+        // Internal: eax:edx / esi:edi -> quotient eax:edx, remainder esi:edi;
+        // clobbers ebx, ebp, ecx.
+        self.e(".Lcrc_udivmod64:");
+        self.e("xor ebx, ebx");
+        self.e("xor ebp, ebp");
+        self.e("mov ecx, 64");
+        self.e(".Lcrc_udiv64_loop:");
+        self.e("add eax, eax");
+        self.e("adc edx, edx");
+        self.e("jb .Lcrc_udiv64_top1");
+        self.e("add ebx, ebx");
+        self.e("adc ebp, ebp");
+        self.e("jb .Lcrc_udiv64_sub0");
+        self.e("cmp ebp, edi");
+        self.e("jb .Lcrc_udiv64_nosub0");
+        self.e("ja .Lcrc_udiv64_sub0");
+        self.e("cmp ebx, esi");
+        self.e("jb .Lcrc_udiv64_nosub0");
+        self.e(".Lcrc_udiv64_sub0:");
+        self.e("sub ebx, esi");
+        self.e("sbb ebp, edi");
+        self.e("or eax, 1");
+        self.e(".Lcrc_udiv64_nosub0:");
+        self.e("dec ecx");
+        self.e("jne .Lcrc_udiv64_loop");
+        self.e("jmp .Lcrc_udiv64_done");
+        self.e(".Lcrc_udiv64_top1:");
+        self.e("add ebx, ebx");
+        self.e("adc ebp, ebp");
+        self.e("jb .Lcrc_udiv64_sub1_or");
+        self.e("or ebx, 1");
+        self.e("cmp ebp, edi");
+        self.e("jb .Lcrc_udiv64_nosub1");
+        self.e("ja .Lcrc_udiv64_sub1");
+        self.e("cmp ebx, esi");
+        self.e("jb .Lcrc_udiv64_nosub1");
+        self.e("jmp .Lcrc_udiv64_sub1");
+        self.e(".Lcrc_udiv64_sub1_or:");
+        self.e("or ebx, 1");
+        self.e(".Lcrc_udiv64_sub1:");
+        self.e("sub ebx, esi");
+        self.e("sbb ebp, edi");
+        self.e("or eax, 1");
+        self.e(".Lcrc_udiv64_nosub1:");
+        self.e("dec ecx");
+        self.e("jne .Lcrc_udiv64_loop");
+        self.e(".Lcrc_udiv64_done:");
+        self.e("mov esi, ebx");
+        self.e("mov edi, ebp");
+        self.e("ret");
+
+        self.e(".Lcrc_udivdi3:");
+        self.e("push ebx");
+        self.e("push esi");
+        self.e("push edi");
+        self.e("push ebp");
+        self.e("mov eax, [esp+20]");
+        self.e("mov edx, [esp+24]");
+        self.e("mov esi, [esp+28]");
+        self.e("mov edi, [esp+32]");
+        self.e("call .Lcrc_udivmod64");
+        self.e("pop ebp");
+        self.e("pop edi");
+        self.e("pop esi");
+        self.e("pop ebx");
+        self.e("ret");
+
+        self.e(".Lcrc_umoddi3:");
+        self.e("push ebx");
+        self.e("push esi");
+        self.e("push edi");
+        self.e("push ebp");
+        self.e("mov eax, [esp+20]");
+        self.e("mov edx, [esp+24]");
+        self.e("mov esi, [esp+28]");
+        self.e("mov edi, [esp+32]");
+        self.e("call .Lcrc_udivmod64");
+        self.e("mov eax, esi");
+        self.e("mov edx, edi");
+        self.e("pop ebp");
+        self.e("pop edi");
+        self.e("pop esi");
+        self.e("pop ebx");
+        self.e("ret");
+
+        for (name, is_mod) in [(".Lcrc_sdivdi3", false), (".Lcrc_smoddi3", true)] {
+            let qpos = format!("{}_qpos", name);
+            let bpos = format!("{}_bpos", name);
+            let apos = format!("{}_apos", name);
+            self.e(format!("{}:", name));
+            self.e("push ebx");
+            self.e("push esi");
+            self.e("push edi");
+            self.e("push ebp");
+            self.e("sub esp, 4");
+            self.e("mov eax, [esp+24]");
+            self.e("mov edx, [esp+28]");
+            self.e("mov esi, [esp+32]");
+            self.e("mov edi, [esp+36]");
+            self.e("mov ecx, edx");
+            self.e("shr ecx, 31");
+            self.e("mov ebx, edi");
+            self.e("shr ebx, 31");
+            self.e("shl ebx, 1");
+            self.e("or ecx, ebx");
+            self.e("mov [esp], ecx");
+            self.e("test edx, edx");
+            self.e(format!("jns {}", apos));
+            self.e("not eax");
+            self.e("not edx");
+            self.e("add eax, 1");
+            self.e("adc edx, 0");
+            self.e(format!("{}:", apos));
+            self.e("test edi, edi");
+            self.e(format!("jns {}", bpos));
+            self.e("not esi");
+            self.e("not edi");
+            self.e("add esi, 1");
+            self.e("adc edi, 0");
+            self.e(format!("{}:", bpos));
+            self.e("call .Lcrc_udivmod64");
+            if is_mod {
+                self.e("mov eax, esi");
+                self.e("mov edx, edi");
+                self.e("mov ecx, [esp]");
+                self.e("test ecx, 1");
+                self.e(format!("je {}", qpos));
+                self.e("not eax");
+                self.e("not edx");
+                self.e("add eax, 1");
+                self.e("adc edx, 0");
+                self.e(format!("{}:", qpos));
+            } else {
+                self.e("mov ecx, [esp]");
+                self.e("mov ebx, ecx");
+                self.e("shr ebx, 1");
+                self.e("xor ecx, ebx");
+                self.e("test ecx, 1");
+                self.e(format!("je {}", qpos));
+                self.e("not eax");
+                self.e("not edx");
+                self.e("add eax, 1");
+                self.e("adc edx, 0");
+                self.e(format!("{}:", qpos));
+            }
+            self.e("add esp, 4");
+            self.e("pop ebp");
+            self.e("pop edi");
+            self.e("pop esi");
+            self.e("pop ebx");
+            self.e("ret");
+        }
+    }
 }
 
 impl Backend for I386 {
@@ -164,6 +321,9 @@ impl Backend for I386 {
     }
     fn frame_align(&self) -> usize {
         16
+    }
+    fn finish(&mut self) {
+        self.append_div_helpers();
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {

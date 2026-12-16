@@ -21,8 +21,6 @@ const SHF_TLS: u64 = 0x400;
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
-const STT_SECTION: u8 = 3;
-const STT_TLS: u8 = 6;
 
 const SHN_UNDEF: u16 = 0;
 const SHN_ABS: u16 = 0xfff1;
@@ -45,7 +43,6 @@ struct OSec {
 struct OSym {
     name: String,
     bind: u8,
-    typ: u8,
     shndx: u16,
     value: u64,
     size: u64,
@@ -192,7 +189,6 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
                 OSym {
                     name: get_str(soff, ssize, rd32(data, o)),
                     bind: data[o + 4] >> 4,
-                    typ: data[o + 4] & 0xf,
                     shndx: rd16(data, o + 6),
                     value: rd64(data, o + 8),
                     size: rd64(data, o + 16),
@@ -201,7 +197,6 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
                 OSym {
                     name: get_str(soff, ssize, rd32(data, o)),
                     bind: data[o + 12] >> 4,
-                    typ: data[o + 12] & 0xf,
                     shndx: rd16(data, o + 14),
                     value: rd32(data, o + 4) as u64,
                     size: rd32(data, o + 8) as u64,
@@ -397,7 +392,6 @@ struct Resolver<'x> {
     out_secs: Vec<OutSec>,
     // global name -> (obj, sym idx) of definition
     defs: HashMap<String, (usize, usize)>,
-    commons: HashMap<String, (u64, u64)>, // name -> (align, size)
     common_addr: HashMap<String, u64>,
     tls_total: u64,
     tls_base: u64, // vaddr of TLS block start
@@ -551,7 +545,7 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
     let mut archives: Vec<(Vec<Member>, HashMap<String, usize>, Vec<bool>)> = Vec::new();
     let mut undefined: HashMap<String, bool> = HashMap::new(); // name -> weak?
     let mut archive_order: Vec<usize> = Vec::new(); // indices into archives (in command order)
-    let mut load_obj = |obj: Obj, objs: &mut Vec<Obj>, undefined: &mut HashMap<String, bool>| {
+    let load_obj = |obj: Obj, objs: &mut Vec<Obj>, undefined: &mut HashMap<String, bool>| {
         for s in &obj.syms {
             if s.bind != STB_LOCAL && s.shndx != SHN_UNDEF {
                 undefined.remove(&s.name);
@@ -679,10 +673,6 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
     }
 
     // ---- GOT slot pre-scan ----
-    #[derive(Hash, PartialEq, Eq, Clone)]
-    enum Need {
-        G(usize, usize, bool), // obj, symidx, tls
-    }
     let got_needs: Vec<(usize, usize, bool)> = {
         let mut needs: Vec<(usize, usize, bool)> = Vec::new();
         let mut seen: HashMap<GotKey, ()> = HashMap::new();
@@ -735,7 +725,7 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
     };
     let page: u64 = 0x1000;
     let phnum: u64 = 5; // 3 LOAD + PT_TLS + PT_GNU_STACK (phnum adjusted if no TLS)
-    let hdr_size = if is64 { 64 + phnum * 56 } else { 52 + phnum * 32 };
+    let _hdr_size = if is64 { 64 + phnum * 56 } else { 52 + phnum * 32 };
 
     // output sections in category order
     let cats = [Cat::Text, Cat::Rodata, Cat::TlsData, Cat::TlsBss, Cat::Data, Cat::Bss];
@@ -876,7 +866,6 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
         sec_map: sec_map.clone(),
         out_secs,
         defs,
-        commons: commons.clone(),
         common_addr,
         tls_total,
         tls_base,
@@ -1008,7 +997,6 @@ fn got_slot_value(r: &Resolver, key: &GotKey) -> Result<u64, String> {
             let s = OSym {
                 name: String::new(),
                 bind: STB_LOCAL,
-                typ: STT_TLS,
                 shndx: *sec as u16,
                 value: *v,
                 size: 0,
@@ -1134,7 +1122,7 @@ fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls
     write_at(&mut out, 0, &hdr);
     // phdrs
     let mut ph: Vec<u8> = Vec::new();
-    let mut push_ph = |typ: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64, ph: &mut Vec<u8>| {
+    let push_ph = |typ: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64, ph: &mut Vec<u8>| {
         if is64 {
             w32(ph, typ);
             w32(ph, flags);
@@ -1181,7 +1169,7 @@ fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls
     let shstr_off = align_up(file_size, 1);
     write_at(&mut out, shstr_off, &shstr.0);
     let mut sh: Vec<u8> = Vec::new();
-    let mut push_sh = |name_off: u32, typ: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64, sh: &mut Vec<u8>| {
+    let push_sh = |name_off: u32, typ: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64, sh: &mut Vec<u8>| {
         if is64 {
             w32(sh, name_off);
             w32(sh, typ);

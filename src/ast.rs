@@ -285,7 +285,7 @@ impl Big {
 }
 
 /// Decimal digits of a non-negative Big (most significant first).
-pub fn big_to_decimal_digits(n: &Big) -> Vec<u8> {
+pub(crate) fn big_to_decimal_digits(n: &Big) -> Vec<u8> {
     if n.is_zero() {
         return vec![0];
     }

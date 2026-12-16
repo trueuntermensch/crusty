@@ -514,6 +514,434 @@ fn inv_cc(cc: &str) -> Option<&'static str> {
     })
 }
 
+
+impl X86_64 {
+    fn append_i128_helpers(&mut self) {
+        self.emit_i128_mul();
+        self.emit_i128_divmod(".Lcrc_udivmod128", false);
+        self.emit_i128_divmod(".Lcrc_sdivmod128", true);
+        self.e(".Lcrc_udiv128:");
+        self.e("jmp .Lcrc_udivmod128");
+        self.e(".Lcrc_umod128:");
+        self.e("subq $8, %rsp");
+        self.e("call .Lcrc_udivmod128");
+        self.e("addq $8, %rsp");
+        self.e("movq %r8, %rax");
+        self.e("movq %r9, %rdx");
+        self.e("ret");
+        self.e(".Lcrc_sdiv128:");
+        self.e("jmp .Lcrc_sdivmod128");
+        self.e(".Lcrc_smod128:");
+        self.e("subq $8, %rsp");
+        self.e("call .Lcrc_sdivmod128");
+        self.e("addq $8, %rsp");
+        self.e("movq %r8, %rax");
+        self.e("movq %r9, %rdx");
+        self.e("ret");
+        self.emit_i128_shift(".Lcrc_ashl128", 0);
+        self.emit_i128_shift(".Lcrc_lshr128", 1);
+        self.emit_i128_shift(".Lcrc_ashr128", 2);
+        self.emit_i128_fix_double(".Lcrc_fixdfti", true);
+        self.emit_i128_fix_double(".Lcrc_fixunsdfti", false);
+        self.emit_i128_float_i128(".Lcrc_floattidf", true);
+        self.emit_i128_float_i128(".Lcrc_floatuntidf", false);
+    }
+
+    fn emit_i128_mul(&mut self) {
+        // rdi:rsi * rdx:rcx -> low 128 bits in rax:rdx (signedness irrelevant).
+        self.e(".Lcrc_mul128:");
+        self.e("movq %rdx, %r8");
+        self.e("movq %rdi, %rax");
+        self.e("mulq %r8");
+        self.e("movq %rax, %r9");
+        self.e("movq %rdx, %r10");
+        self.e("movq %rdi, %rax");
+        self.e("mulq %rcx");
+        self.e("addq %rax, %r10");
+        self.e("movq %rsi, %rax");
+        self.e("mulq %r8");
+        self.e("addq %rax, %r10");
+        self.e("movq %r9, %rax");
+        self.e("movq %r10, %rdx");
+        self.e("ret");
+    }
+
+    fn emit_i128_divmod(&mut self, label: &str, signed: bool) {
+        let lp = format!("{}_loop", label);
+        let sub = format!("{}_sub", label);
+        let nosub = format!("{}_nosub", label);
+        self.e(format!("{}:", label));
+        if signed {
+            let apos = format!("{}_apos", label);
+            let bpos = format!("{}_bpos", label);
+            self.e("subq $8, %rsp");
+            self.e("movq %rsi, %r10");
+            self.e("shrq $63, %r10");
+            self.e("movq %rcx, %r11");
+            self.e("shrq $63, %r11");
+            self.e("movq %r10, %rax");
+            self.e("shlq $1, %r11");
+            self.e("orq %r11, %rax");
+            self.e("movq %rax, (%rsp)");
+            self.e("testq %r10, %r10");
+            self.e(format!("je {}", apos));
+            self.e("notq %rdi");
+            self.e("notq %rsi");
+            self.e("addq $1, %rdi");
+            self.e("adcq $0, %rsi");
+            self.e(format!("{}:", apos));
+            self.e("testq $2, %r11");
+            self.e(format!("je {}", bpos));
+            self.e("notq %rdx");
+            self.e("notq %rcx");
+            self.e("addq $1, %rdx");
+            self.e("adcq $0, %rcx");
+            self.e(format!("{}:", bpos));
+        }
+        self.e("movq %rdx, %r10");
+        self.e("movq %rcx, %r11");
+        self.e("movq %rdi, %rax");
+        self.e("movq %rsi, %rdx");
+        self.e("movq %r10, %rdi");
+        self.e("movq %r11, %rsi");
+        self.e("xorq %r8, %r8");
+        self.e("xorq %r9, %r9");
+        self.e("movl $128, %r10d");
+        self.e(format!("{}:", lp));
+        self.e("movq %rdx, %r11");
+        self.e("shrq $63, %r11");
+        self.e("addq %rax, %rax");
+        self.e("adcq %rdx, %rdx");
+        self.e("addq %r8, %r8");
+        self.e("adcq %r9, %r9");
+        self.e("setb %cl");
+        self.e("orq %r11, %r8");
+        self.e("movzbq %cl, %rcx");
+        self.e("testq %rcx, %rcx");
+        self.e(format!("jne {}", sub));
+        self.e("cmpq %rsi, %r9");
+        self.e(format!("jb {}", nosub));
+        self.e(format!("ja {}", sub));
+        self.e("cmpq %rdi, %r8");
+        self.e(format!("jb {}", nosub));
+        self.e(format!("{}:", sub));
+        self.e("subq %rdi, %r8");
+        self.e("sbbq %rsi, %r9");
+        self.e("orq $1, %rax");
+        self.e(format!("{}:", nosub));
+        self.e("decl %r10d");
+        self.e(format!("jne {}", lp));
+        if signed {
+            let qpos = format!("{}_qpos", label);
+            let rpos = format!("{}_rpos", label);
+            self.e("movq (%rsp), %rcx");
+            self.e("addq $8, %rsp");
+            self.e("movq %rcx, %r10");
+            self.e("shrq $1, %r10");
+            self.e("xorq %rcx, %r10");
+            self.e("testq $1, %r10");
+            self.e(format!("je {}", qpos));
+            self.e("notq %rax");
+            self.e("notq %rdx");
+            self.e("addq $1, %rax");
+            self.e("adcq $0, %rdx");
+            self.e(format!("{}:", qpos));
+            self.e("testq $1, %rcx");
+            self.e(format!("je {}", rpos));
+            self.e("notq %r8");
+            self.e("notq %r9");
+            self.e("addq $1, %r8");
+            self.e("adcq $0, %r9");
+            self.e(format!("{}:", rpos));
+        }
+        self.e("ret");
+    }
+
+    fn emit_i128_shift(&mut self, label: &str, kind: u8) {
+        // A in rdi:rsi, count in edx (ABI int); result rax:rdx.
+        let done = format!("{}_done", label);
+        let high = format!("{}_ge64", label);
+        let zero = format!("{}_zero", label);
+        self.e(format!("{}:", label));
+        self.e("movl %edx, %ecx");
+        self.e("movq %rsi, %rdx");
+        self.e("movq %rdi, %rax");
+        self.e("testl %ecx, %ecx");
+        self.e(format!("je {}", done));
+        if kind == 2 {
+            self.e("cmpl $128, %ecx");
+            self.e(format!("jb {}", high));
+            self.e("sarq $63, %rdx");
+            self.e("movq %rdx, %rax");
+            self.e("ret");
+            self.e(format!("{}:", high));
+            self.e("cmpl $64, %ecx");
+            let lt64 = format!("{}_lt64", label);
+            self.e(format!("jb {}", lt64));
+            self.e("movq %rdx, %rax");
+            self.e("sarq $63, %rdx");
+            self.e("subl $64, %ecx");
+            self.e("sarq %cl, %rax");
+            self.e("ret");
+            self.e(format!("{}:", lt64));
+        } else {
+            self.e("cmpl $128, %ecx");
+            self.e(format!("jae {}", zero));
+            self.e("cmpl $64, %ecx");
+            self.e(format!("jae {}", high));
+        }
+        self.e("movq %rax, %r8");
+        if kind == 0 {
+            self.e("shlq %cl, %rax");
+            self.e("shlq %cl, %rdx");
+            self.e("movl $64, %r9d");
+            self.e("subl %ecx, %r9d");
+            self.e("movl %r9d, %ecx");
+            self.e("shrq %cl, %r8");
+            self.e("orq %r8, %rdx");
+        } else if kind == 1 {
+            self.e("movq %rdx, %r8");
+            self.e("shrq %cl, %rax");
+            self.e("shrq %cl, %rdx");
+            self.e("movl $64, %r9d");
+            self.e("subl %ecx, %r9d");
+            self.e("movl %r9d, %ecx");
+            self.e("shlq %cl, %r8");
+            self.e("orq %r8, %rax");
+        } else {
+            self.e("movq %rdx, %r8");
+            self.e("shrq %cl, %rax");
+            self.e("sarq %cl, %rdx");
+            self.e("movl $64, %r9d");
+            self.e("subl %ecx, %r9d");
+            self.e("movl %r9d, %ecx");
+            self.e("shlq %cl, %r8");
+            self.e("orq %r8, %rax");
+        }
+        self.e("ret");
+        if kind != 2 {
+            self.e(format!("{}:", zero));
+            self.e("xorl %eax, %eax");
+            self.e("xorl %edx, %edx");
+            self.e("ret");
+            self.e(format!("{}:", high));
+            self.e("subl $64, %ecx");
+            if kind == 0 {
+                self.e("shlq %cl, %rax");
+                self.e("movq %rax, %rdx");
+                self.e("xorl %eax, %eax");
+            } else {
+                self.e("shrq %cl, %rdx");
+                self.e("movq %rdx, %rax");
+                self.e("xorl %edx, %edx");
+            }
+        }
+        self.e(format!("{}:", done));
+        self.e("ret");
+    }
+
+    fn emit_i128_fix_double(&mut self, label: &str, signed: bool) {
+        // xmm0 double -> integer in rax:rdx (truncation toward zero).
+        let zero = format!("{}_zero", label);
+        let special = format!("{}_special", label);
+        let overflow = format!("{}_overflow", label);
+        let ovpos = format!("{}_ovpos", label);
+        let ovneg = format!("{}_ovneg", label);
+        let large = format!("{}_large", label);
+        let ge64 = format!("{}_ge64", label);
+        let have = format!("{}_have", label);
+        let neg = format!("{}_neg", label);
+        let negsafe = format!("{}_negsafe", label);
+        self.e(format!("{}:", label));
+        self.e("movq %xmm0, %rax");
+        self.e("movq %rax, %r10");
+        self.e("shrq $63, %r10");
+        self.e("movq %rax, %rcx");
+        self.e("shrq $52, %rcx");
+        self.e("andq $2047, %rcx");
+        self.e("movabsq $4503599627370495, %r11");
+        self.e("movq %rax, %rdx");
+        self.e("andq %r11, %rdx");
+        self.e("movabsq $4503599627370496, %r11");
+        self.e("orq %r11, %rdx");
+        self.e("testq %rcx, %rcx");
+        self.e(format!("je {}", zero));
+        self.e("cmpl $2047, %ecx");
+        self.e(format!("je {}", special));
+        if !signed {
+            self.e("testq %r10, %r10");
+            self.e(format!("jne {}", zero));
+        }
+        self.e("subl $1023, %ecx");
+        self.e(format!("jl {}", zero));
+        self.e("cmpl $128, %ecx");
+        self.e(format!("jge {}", overflow));
+        self.e("cmpl $52, %ecx");
+        self.e(format!("jg {}", large));
+        self.e("movl $52, %r11d");
+        self.e("subl %ecx, %r11d");
+        self.e("movl %r11d, %ecx");
+        self.e("movq %rdx, %rax");
+        self.e("shrq %cl, %rax");
+        self.e("xorq %rdx, %rdx");
+        self.e(format!("jmp {}", have));
+        self.e(format!("{}:", large));
+        self.e("subl $52, %ecx");
+        self.e("cmpl $64, %ecx");
+        self.e(format!("jge {}", ge64));
+        self.e("movl %ecx, %r9d");
+        self.e("movl $64, %ecx");
+        self.e("subl %r9d, %ecx");
+        self.e("movq %rdx, %r8");
+        self.e("shrq %cl, %r8");
+        self.e("movl %r9d, %ecx");
+        self.e("movq %rdx, %rax");
+        self.e("shlq %cl, %rax");
+        self.e("movq %r8, %rdx");
+        self.e(format!("jmp {}", have));
+        self.e(format!("{}:", ge64));
+        self.e("subl $64, %ecx");
+        self.e("movq %rdx, %rax");
+        self.e("shlq %cl, %rax");
+        self.e("movq %rax, %rdx");
+        self.e("xorq %rax, %rax");
+        self.e(format!("{}:", have));
+        if signed {
+            self.e("testq %r10, %r10");
+            self.e(format!("jne {}", neg));
+            self.e("testq %rdx, %rdx");
+            self.e(format!("js {}", ovpos));
+            self.e("ret");
+            self.e(format!("{}:", neg));
+            self.e("testq %rdx, %rdx");
+            self.e(format!("jns {}", negsafe));
+            self.e("movabsq $0x8000000000000000, %r11");
+            self.e("cmpq %r11, %rdx");
+            self.e(format!("jne {}", ovneg));
+            self.e("testq %rax, %rax");
+            self.e(format!("jne {}", ovneg));
+            self.e(format!("{}:", negsafe));
+            self.e("notq %rax");
+            self.e("notq %rdx");
+            self.e("addq $1, %rax");
+            self.e("adcq $0, %rdx");
+            self.e("ret");
+        } else {
+            self.e("ret");
+        }
+        self.e(format!("{}:", zero));
+        self.e("xorl %eax, %eax");
+        self.e("xorl %edx, %edx");
+        self.e("ret");
+        self.e(format!("{}:", overflow));
+        if signed {
+            self.e("testq %r10, %r10");
+            self.e(format!("jne {}", ovneg));
+            self.e(format!("{}:", ovpos));
+            self.e("movq $-1, %rax");
+            self.e("movabsq $0x7fffffffffffffff, %rdx");
+            self.e("ret");
+            self.e(format!("{}:", ovneg));
+            self.e("xorl %eax, %eax");
+            self.e("movabsq $0x8000000000000000, %rdx");
+            self.e("ret");
+        } else {
+            self.e("movq $-1, %rax");
+            self.e("movq $-1, %rdx");
+            self.e("ret");
+        }
+        self.e(format!("{}:", special));
+        self.e("movabsq $4503599627370496, %r11");
+        self.e("cmpq %r11, %rdx");
+        if signed {
+            let nan = format!("{}_nan", label);
+            self.e(format!("jne {}", nan));
+            self.e("testq %r10, %r10");
+            self.e(format!("jne {}", ovneg));
+            self.e(format!("jmp {}", ovpos));
+            self.e(format!("{}:", nan));
+            self.e(format!("jmp {}", zero));
+        } else {
+            self.e(format!("jne {}", zero));
+            self.e("testq %r10, %r10");
+            self.e(format!("jne {}", zero));
+            self.e(format!("jmp {}", overflow));
+        }
+    }
+
+    fn emit_i128_float_i128(&mut self, label: &str, signed: bool) {
+        // A in rdi:rsi -> double bits in rax and xmm0.
+        let zero = format!("{}_zero", label);
+        let norm = format!("{}_norm", label);
+        let normdone = format!("{}_normdone", label);
+        let rdone = format!("{}_rdone", label);
+        let inc = format!("{}_inc", label);
+        self.e(format!("{}:", label));
+        if signed {
+            let nosign = format!("{}_nosign", label);
+            self.e("xorl %edx, %edx");
+            self.e("testq %rsi, %rsi");
+            self.e(format!("jns {}", nosign));
+            self.e("movl $1, %edx");
+            self.e("notq %rdi");
+            self.e("notq %rsi");
+            self.e("addq $1, %rdi");
+            self.e("adcq $0, %rsi");
+            self.e(format!("{}:", nosign));
+        } else {
+            self.e("xorl %edx, %edx");
+        }
+        self.e("movq %rdi, %r8");
+        self.e("movq %rsi, %r9");
+        self.e("movq %r8, %rax");
+        self.e("orq %r9, %rax");
+        self.e(format!("je {}", zero));
+        self.e("xorl %r10d, %r10d");
+        self.e(format!("{}:", norm));
+        self.e("testq %r9, %r9");
+        self.e(format!("js {}", normdone));
+        self.e("addq %r8, %r8");
+        self.e("adcq %r9, %r9");
+        self.e("incl %r10d");
+        self.e(format!("jmp {}", norm));
+        self.e(format!("{}:", normdone));
+        self.e("movq %r9, %rax");
+        self.e("shrq $11, %rax");
+        self.e("movq %r9, %rcx");
+        self.e("shrq $10, %rcx");
+        self.e("andq $1, %rcx");
+        self.e("testq %rcx, %rcx");
+        self.e(format!("je {}", rdone));
+        self.e("movq %r9, %r11");
+        self.e("andq $1023, %r11");
+        self.e("orq %r8, %r11");
+        self.e("testq %r11, %r11");
+        self.e(format!("jne {}", inc));
+        self.e("testq $1, %rax");
+        self.e(format!("je {}", rdone));
+        self.e(format!("{}:", inc));
+        self.e("addq $1, %rax");
+        self.e(format!("{}:", rdone));
+        self.e("movq %rax, %rcx");
+        self.e("shrq $53, %rcx");
+        self.e("movl $1150, %esi");
+        self.e("subl %r10d, %esi");
+        self.e("addl %ecx, %esi");
+        self.e("movabsq $4503599627370495, %r11");
+        self.e("andq %r11, %rax");
+        self.e("shlq $52, %rsi");
+        self.e("orq %rsi, %rax");
+        self.e("shlq $63, %rdx");
+        self.e("orq %rdx, %rax");
+        self.e("movq %rax, %xmm0");
+        self.e("ret");
+        self.e(format!("{}:", zero));
+        self.e("xorl %eax, %eax");
+        self.e("movq %rax, %xmm0");
+        self.e("ret");
+    }
+}
+
 impl Backend for X86_64 {
     fn emit(&mut self, s: String) {
         self.asm.push(s);
@@ -523,6 +951,7 @@ impl Backend for X86_64 {
     }
     fn finish(&mut self) {
         self.peephole();
+        self.append_i128_helpers();
     }
     fn slot(&self) -> usize {
         8
@@ -859,7 +1288,7 @@ impl Backend for X86_64 {
             self.e("movq 8(%rax), %rcx");
             self.e("addq $24, %rsp");
         }
-        self.e(format!("call {}", name));
+        self.e(format!("call {}", super::i128_helper_label(name)));
         self.e("movq %rax, %r10");
         self.e("movq %rdx, %rax");
         self.e("pushq %rax");
@@ -869,10 +1298,8 @@ impl Backend for X86_64 {
     }
 
     fn i128_from_double(&mut self, signed: bool) {
-        // acc holds f64 bits: double -> __int128 is __fixdfti (the
-        // __fixtfdi long-double variant silently misread the operand).
         self.e("movq %rax, %xmm0");
-        self.e(format!("call {}", if signed { "__fixdfti" } else { "__fixunsdfti" }));
+        self.e(format!("call {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
         self.e("movq %rax, %r10");
         self.e("movq %rdx, %rax");
         self.e("pushq %rax");
@@ -884,7 +1311,7 @@ impl Backend for X86_64 {
     fn i128_to_double(&mut self, signed: bool) {
         self.e("movq 8(%rax), %rsi");
         self.e("movq (%rax), %rdi");
-        self.e(format!("call {}", if signed { "__floattidf" } else { "__floatuntidf" }));
+        self.e(format!("call {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
         self.e("movq %xmm0, %rax");
     }
 

@@ -1,7 +1,7 @@
 // src/asm/arm.rs - ARM32 (ARM state, AAPCS) assembler encoder for
 // crusty-emitted assembly.
 
-use super::{parse_expr, parse_num, Asm, Expr, Fix, Kind};
+use super::{parse_expr, parse_num, Asm, Fix, Kind};
 
 fn reg(s: &str) -> Result<u32, String> {
     let t = s.trim();
@@ -380,7 +380,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         "sxtb" | "sxth" | "sxtab" | "sxtah" | "uxtb" | "uxth" | "uxtab" | "uxtah" => {
             // sxtb rd, rn[, ror #n] ; sxtab rd, rn, rm[, ror #n]
             let is_add = mn.contains("ta");
-            let (rd, rn, rm_op) = if is_add {
+            let (_rd, rn, rm_op) = if is_add {
                 (reg(&ops[0])?, reg(&ops[1])?, Some((reg(&ops[2])?, 3)))
             } else {
                 (reg(&ops[0])?, reg(&ops[1])?, None)

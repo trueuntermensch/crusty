@@ -40,7 +40,6 @@ struct Enc {
     opcode2: Option<u8>, // 0x0f escape second byte
     reg_field: u32,
     rm: Option<Op>,
-    imm: Option<ImmEnc>,
     lock: bool,
 }
 
@@ -50,19 +49,6 @@ enum ImmEnc {
     I32(i64),
     I64(u64),
     Sym(Expr, Kind, u32), // expr, kind, byte width
-}
-
-fn reg_code(name: &str) -> Option<(u32, u32, bool)> {
-    // (code, size, hi-byte) for AT&T names without %
-    let (s, code) = name.split_at(1);
-    let n: u32 = if s == "r" {
-        // r1..r15 or rip/rsp handled by table below via full match
-        return gp_reg_full(name);
-    } else {
-        code.parse().ok()?
-    };
-    let _ = n;
-    gp_reg_full(name)
 }
 
 fn gp_reg_full(name: &str) -> Option<(u32, u32, bool)> {
@@ -284,7 +270,6 @@ fn parse_mem_intel(s: &str) -> Result<Op, String> {
     let mut base = None;
     let mut index = None;
     let mut scale = 1u32;
-    let mut disp = Disp::Num(0);
     let mut add: i64 = 0;
     let mut sym: Option<String> = None;
     for t in &terms {
@@ -336,11 +321,11 @@ fn parse_mem_intel(s: &str) -> Result<Op, String> {
             None => add += sign * e.add,
         }
     }
-    if let Some(sy) = sym {
-        disp = Disp::Sym(Expr { sym: Some(sy), add }, Kind::Abs32);
+    let disp = if let Some(sy) = sym {
+        Disp::Sym(Expr { sym: Some(sy), add }, Kind::Abs32)
     } else {
-        disp = Disp::Num(add);
-    }
+        Disp::Num(add)
+    };
     Ok(Op::Mem(Mem {
         seg: 0,
         base,
@@ -364,7 +349,6 @@ impl Enc {
             opcode2: None,
             reg_field: 0,
             rm: None,
-            imm: None,
             lock: false,
         }
     }
@@ -1142,7 +1126,7 @@ fn encode_alu(
             let (rmb, disp) = build_rm(enc, dst_op)?;
             finish_and_emit(a, enc, &rmb, disp, &Some(imm_enc))
         }
-        (Op::Reg(sc, _), Op::Reg(dc, _)) => {
+        (Op::Reg(sc, _), Op::Reg(_dc, _)) => {
             enc.opcode = adjust(op_rm_reg);
             set_reg_field(enc, *sc);
             let (rmb, disp) = build_rm(enc, dst)?;
@@ -1286,7 +1270,7 @@ fn encode_mov(
             let (rmb, disp) = build_rm(enc, dst_op)?;
             finish_and_emit(a, enc, &rmb, disp, &Some(imm_enc))
         }
-        (Op::Reg(sc, _), Op::Reg(dc, _)) => {
+        (Op::Reg(sc, _), Op::Reg(_dc, _)) => {
             enc.opcode = if size == 1 { 0x88 } else { 0x89 };
             set_reg_field(enc, *sc);
             let (rmb, disp) = build_rm(enc, dst)?;
@@ -1564,7 +1548,7 @@ fn encode_test(
             let (rmb, disp) = build_rm(enc, dst_op)?;
             finish_and_emit(a, enc, &rmb, disp, &Some(ie))
         }
-        (Op::Reg(sc, _), Op::Reg(dc, _)) => {
+        (Op::Reg(sc, _), Op::Reg(_dc, _)) => {
             enc.opcode = if size == 1 { 0x84 } else { 0x85 };
             set_reg_field(enc, *sc);
             let (rmb, disp) = build_rm(enc, dst)?;
@@ -1598,7 +1582,7 @@ fn encode_sse(
         enc.opcode = 0x0f;
         enc.opcode2 = Some(opc2);
         match (src, dst) {
-            (Op::Xmm(sc), Op::Xmm(dc)) => {
+            (Op::Xmm(_sc), Op::Xmm(dc)) => {
                 set_reg_field(enc, *dc);
                 let (rmb, disp) = build_rm(enc, src)?;
                 finish_and_emit(a, enc, &rmb, disp, &None)
@@ -1822,18 +1806,6 @@ fn encode_sse(
                 _ => Some(Err("cvttsd2si dst reg".into())),
             }
         }
-        "cvtsd2ss" | "cvtss2sd" => {
-            let src = match parse(&ops[0]) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let dst = match parse(&ops[1]) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let prefix = if mn == "cvtsd2ss" { 0xf2 } else { 0xf3 };
-            Some(two(a, &mut enc, 0x5a, prefix, &src, &dst))
-        }
         "ucomisd" | "ucomiss" => {
             let src = match parse(&ops[0]) {
                 Ok(v) => v,
@@ -1882,7 +1854,7 @@ fn encode_sse(
                     };
                     Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
                 }
-                (Op::Xmm(sc), Op::Reg(dc, sz)) => {
+                (Op::Xmm(sc), Op::Reg(_dc, sz)) => {
                     if *sz == 8 {
                         enc.rex_w = true;
                     }
@@ -1895,7 +1867,7 @@ fn encode_sse(
                     };
                     Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
                 }
-                (Op::Xmm(sc), Op::Xmm(dc)) => {
+                (Op::Xmm(sc), Op::Xmm(_dc)) => {
                     enc.opcode = 0x0f;
                     enc.opcode2 = Some(0x7e);
                     enc.rex_w = true;

@@ -144,13 +144,12 @@ pub fn write(
         info: u32,
         align: u64,
         entsize: u64,
-        data_off: usize, // offset into file buffer (0 for nobits/null)
     }
     let nuser = secs.len();
     let first_gen = 1 + nuser as u32; // final index of first generated section
     let symtab_idx = first_gen;
     let strtab_idx = first_gen + 1;
-    let shstrtab_idx = first_gen + 2;
+    let _shstrtab_idx = first_gen + 2;
     // One reloc section per user section that has relocs, in section order.
     let mut reloc_secs: Vec<usize> = Vec::new(); // user sec indices with relocs
     for (i, _) in secs.iter().enumerate() {
@@ -167,7 +166,7 @@ pub fn write(
 
     let mut shstr = StrTab::new();
     let mut outs: Vec<Out> = Vec::new();
-    outs.push(Out { name_off: 0, typ: SHT_NULL, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0, data_off: 0 });
+    outs.push(Out { name_off: 0, typ: SHT_NULL, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
 
     // User sections' contents.
     for s in secs {
@@ -189,7 +188,6 @@ pub fn write(
             info: 0,
             align,
             entsize: s.entsize,
-            data_off,
         });
     }
 
@@ -202,7 +200,7 @@ pub fn write(
     };
     let mut strtab = StrTab::new();
     let mut symtab: Vec<u8> = Vec::new();
-    let mut emit_sym = |name_off: u32, info: u8, other: u8, shndx: u16, value: u64, size: u64, buf: &mut Vec<u8>| {
+    let emit_sym = |name_off: u32, info: u8, other: u8, shndx: u16, value: u64, size: u64, buf: &mut Vec<u8>| {
         if is64 {
             put32(buf, name_off);
             buf.push(info);
@@ -254,7 +252,6 @@ pub fn write(
         info: first_global,
         align: if is64 { 8 } else { 4 },
         entsize: if is64 { 24 } else { 16 },
-        data_off: 0,
     });
 
     let strtab_off = out.len() as u64;
@@ -269,7 +266,6 @@ pub fn write(
         info: 0,
         align: 1,
         entsize: 0,
-        data_off: 0,
     });
 
     // Relocation sections.
@@ -310,7 +306,6 @@ pub fn write(
             info: (usec + 1) as u32,
             align: if is64 { 8 } else { 4 },
             entsize: if is64 { if rela { 24 } else { 16 } } else { if rela { 12 } else { 8 } },
-            data_off: 0,
         });
     }
 
@@ -329,7 +324,6 @@ pub fn write(
         info: 0,
         align: 1,
         entsize: 0,
-        data_off: 0,
     });
 
     // Section headers.

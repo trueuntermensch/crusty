@@ -894,7 +894,7 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
     // Global symbols referenced but never defined become undefined externs.
     let mut named_syms: Vec<elf::Symbol> = Vec::new();
     let mut named_index: HashMap<String, usize> = HashMap::new();
-    let mut get_named = |name: &str, named_syms: &mut Vec<elf::Symbol>, named_index: &mut HashMap<String, usize>| -> usize {
+    let get_named = |name: &str, named_syms: &mut Vec<elf::Symbol>, named_index: &mut HashMap<String, usize>| -> usize {
         if let Some(&i) = named_index.get(name) {
             return i;
         }

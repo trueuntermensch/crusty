@@ -148,6 +148,377 @@ impl Aarch64 {
             _ => "nop".into(),
         }
     }
+
+    fn append_i128_helpers(&mut self) {
+        self.emit_i128_mul();
+        self.emit_i128_divmod(".Lcrc_udivmod128", false);
+        self.emit_i128_divmod(".Lcrc_sdivmod128", true);
+        self.e(".Lcrc_udiv128:");
+        self.e("b .Lcrc_udivmod128");
+        self.e(".Lcrc_umod128:");
+        self.e("stp x29, x30, [sp, #-16]!");
+        self.e("bl .Lcrc_udivmod128");
+        self.e("ldp x29, x30, [sp], #16");
+        self.e("mov x0, x8");
+        self.e("mov x1, x9");
+        self.e("ret");
+        self.e(".Lcrc_sdiv128:");
+        self.e("b .Lcrc_sdivmod128");
+        self.e(".Lcrc_smod128:");
+        self.e("stp x29, x30, [sp, #-16]!");
+        self.e("bl .Lcrc_sdivmod128");
+        self.e("ldp x29, x30, [sp], #16");
+        self.e("mov x0, x8");
+        self.e("mov x1, x9");
+        self.e("ret");
+        self.emit_i128_shift(".Lcrc_ashl128", 0);
+        self.emit_i128_shift(".Lcrc_lshr128", 1);
+        self.emit_i128_shift(".Lcrc_ashr128", 2);
+        self.emit_i128_fix_double(".Lcrc_fixdfti", true);
+        self.emit_i128_fix_double(".Lcrc_fixunsdfti", false);
+        self.emit_i128_float_i128(".Lcrc_floattidf", true);
+        self.emit_i128_float_i128(".Lcrc_floatuntidf", false);
+    }
+
+    fn emit_i128_mul(&mut self) {
+        // x0:x1 * x2:x3 -> low 128 bits in x0:x1.
+        self.e(".Lcrc_mul128:");
+        self.e("mul x9, x0, x2");
+        self.e("umulh x10, x0, x2");
+        self.e("madd x10, x0, x3, x10");
+        self.e("madd x10, x1, x2, x10");
+        self.e("mov x0, x9");
+        self.e("mov x1, x10");
+        self.e("ret");
+    }
+
+    fn emit_i128_divmod(&mut self, label: &str, signed: bool) {
+        let lp = format!("{}_loop", label);
+        let sub = format!("{}_sub", label);
+        let nosub = format!("{}_nosub", label);
+        self.e(format!("{}:", label));
+        if signed {
+            let apos = format!("{}_apos", label);
+            let bpos = format!("{}_bpos", label);
+            let qpos = format!("{}_qpos", label);
+            let rpos = format!("{}_rpos", label);
+            self.e("sub sp, sp, #16");
+            self.e("lsr x11, x1, #63");
+            self.e("lsr x12, x3, #63");
+            self.e("lsl x12, x12, #1");
+            self.e("orr x11, x11, x12");
+            self.e("str x11, [sp]");
+            self.e("tst x11, #1");
+            self.e(format!("b.eq {}", apos));
+            self.e("subs x0, xzr, x0");
+            self.e("sbc x1, xzr, x1");
+            self.e(format!("{}:", apos));
+            self.e("tst x11, #2");
+            self.e(format!("b.eq {}", bpos));
+            self.e("subs x2, xzr, x2");
+            self.e("sbc x3, xzr, x3");
+            self.e(format!("{}:", bpos));
+            let _ = (&qpos, &rpos);
+        }
+        self.e("mov x6, #0");
+        self.e("mov x7, #0");
+        self.e("mov x10, #128");
+        self.e(format!("{}:", lp));
+        self.e("lsr x11, x1, #63");
+        self.e("mov x12, x0");
+        self.e("lsl x0, x0, #1");
+        self.e("lsl x1, x1, #1");
+        self.e("orr x1, x1, x12, lsr #63");
+        self.e("mov x13, x6");
+        self.e("lsl x6, x6, #1");
+        self.e("lsr x14, x7, #63");
+        self.e("lsl x7, x7, #1");
+        self.e("orr x7, x7, x13, lsr #63");
+        self.e("orr x6, x6, x11");
+        self.e("cbnz x14, " .to_string() + &sub);
+        self.e("cmp x7, x3");
+        self.e(format!("b.hi {}", sub));
+        self.e(format!("b.lo {}", nosub));
+        self.e("cmp x6, x2");
+        self.e(format!("b.lo {}", nosub));
+        self.e(format!("{}:", sub));
+        self.e("subs x6, x6, x2");
+        self.e("sbc x7, x7, x3");
+        self.e("orr x0, x0, #1");
+        self.e(format!("{}:", nosub));
+        self.e("subs x10, x10, #1");
+        self.e(format!("b.ne {}", lp));
+        self.e("mov x8, x6");
+        self.e("mov x9, x7");
+        if signed {
+            let qpos = format!("{}_qpos", label);
+            let rpos = format!("{}_rpos", label);
+            self.e("ldr x11, [sp]");
+            self.e("add sp, sp, #16");
+            self.e("eor x12, x11, x11, lsr #1");
+            self.e("tst x12, #1");
+            self.e(format!("b.eq {}", qpos));
+            self.e("subs x0, xzr, x0");
+            self.e("sbc x1, xzr, x1");
+            self.e(format!("{}:", qpos));
+            self.e("tst x11, #1");
+            self.e(format!("b.eq {}", rpos));
+            self.e("subs x8, xzr, x8");
+            self.e("sbc x9, xzr, x9");
+            self.e(format!("{}:", rpos));
+        }
+        self.e("ret");
+    }
+
+    fn emit_i128_shift(&mut self, label: &str, kind: u8) {
+        let zero = format!("{}_zero", label);
+        let done = format!("{}_done", label);
+        let ge64 = format!("{}_ge64", label);
+        let sign = format!("{}_sign", label);
+        self.e(format!("{}:", label));
+        self.e("and x2, x2, #255");
+        if kind == 2 {
+            self.e("cmp x2, #128");
+            self.e(format!("b.hs {}", sign));
+        } else {
+            self.e("cmp x2, #128");
+            self.e(format!("b.hs {}", zero));
+        }
+        self.e("cbz x2, " .to_string() + &done);
+        self.e("cmp x2, #64");
+        self.e(format!("b.hs {}", ge64));
+        self.e("mov x3, #64");
+        self.e("sub x3, x3, x2");
+        match kind {
+            0 => {
+                self.e("lsr x3, x0, x3");
+                self.e("lsl x1, x1, x2");
+                self.e("orr x1, x1, x3");
+                self.e("lsl x0, x0, x2");
+            }
+            1 => {
+                self.e("lsl x3, x1, x3");
+                self.e("lsr x0, x0, x2");
+                self.e("orr x0, x0, x3");
+                self.e("lsr x1, x1, x2");
+            }
+            _ => {
+                self.e("lsl x3, x1, x3");
+                self.e("lsr x0, x0, x2");
+                self.e("orr x0, x0, x3");
+                self.e("asr x1, x1, x2");
+            }
+        }
+        self.e("ret");
+        self.e(format!("{}:", ge64));
+        self.e("sub x2, x2, #64");
+        match kind {
+            0 => {
+                self.e("lsl x1, x0, x2");
+                self.e("mov x0, #0");
+            }
+            1 => {
+                self.e("lsr x0, x1, x2");
+                self.e("mov x1, #0");
+            }
+            _ => {
+                self.e("asr x0, x1, x2");
+                self.e("asr x1, x1, #63");
+            }
+        }
+        self.e("ret");
+        if kind != 2 {
+            self.e(format!("{}:", zero));
+            self.e("mov x0, #0");
+            self.e("mov x1, #0");
+            self.e("ret");
+        } else {
+            self.e(format!("{}:", sign));
+            self.e("asr x1, x1, #63");
+            self.e("mov x0, x1");
+            self.e("ret");
+        }
+        self.e(format!("{}:", done));
+        self.e("ret");
+    }
+
+    fn emit_i128_fix_double(&mut self, label: &str, signed: bool) {
+        // d0 double -> integer in x0:x1 (truncation toward zero).
+        let zero = format!("{}_zero", label);
+        let special = format!("{}_special", label);
+        let overflow = format!("{}_overflow", label);
+        let ovpos = format!("{}_ovpos", label);
+        let ovneg = format!("{}_ovneg", label);
+        let large = format!("{}_large", label);
+        let ge64 = format!("{}_ge64", label);
+        let have = format!("{}_have", label);
+        let done = format!("{}_done", label);
+        let topbit = format!("{}_topbit", label);
+        self.e(format!("{}:", label));
+        self.e("fmov x4, d0");
+        self.e("lsr x5, x4, #63");
+        self.e("lsr x6, x4, #52");
+        self.e("and x6, x6, #2047");
+        self.e("lsl x7, x4, #12");
+        self.e("lsr x7, x7, #12");
+        self.e("mov x8, #1");
+        self.e("lsl x8, x8, #52");
+        self.e("orr x7, x7, x8");
+        self.e("cbz x6, " .to_string() + &zero);
+        self.e("cmp x6, #2047");
+        self.e(format!("b.eq {}", special));
+        if !signed {
+            self.e("cbnz x5, " .to_string() + &zero);
+        }
+        self.e("sub x6, x6, #1023");
+        self.e("cmp x6, #0");
+        self.e("b.lt " .to_string() + &zero);
+        self.e("cmp x6, #128");
+        self.e(format!("b.ge {}", overflow));
+        self.e("cmp x6, #52");
+        self.e(format!("b.gt {}", large));
+        self.e("mov x9, #52");
+        self.e("sub x9, x9, x6");
+        self.e("lsr x0, x7, x9");
+        self.e("mov x1, #0");
+        self.e(format!("b {}", have));
+        self.e(format!("{}:", large));
+        self.e("sub x9, x6, #52");
+        self.e("cmp x9, #64");
+        self.e(format!("b.ge {}", ge64));
+        self.e("lsl x0, x7, x9");
+        self.e("mov x10, #64");
+        self.e("sub x10, x10, x9");
+        self.e("lsr x1, x7, x10");
+        self.e(format!("b {}", have));
+        self.e(format!("{}:", ge64));
+        self.e("sub x9, x9, #64");
+        self.e("lsl x1, x7, x9");
+        self.e("mov x0, #0");
+        self.e(format!("{}:", have));
+        if signed {
+            self.e("lsr x10, x1, #63");
+            self.e("cbnz x10, " .to_string() + &topbit);
+            self.e("cbz x5, " .to_string() + &done);
+            self.e("subs x0, xzr, x0");
+            self.e("sbc x1, xzr, x1");
+            self.e("ret");
+            self.e(format!("{}:", topbit));
+            self.e("cbz x5, " .to_string() + &ovpos);
+            self.e("mov x10, #1");
+            self.e("lsl x10, x10, #63");
+            self.e("cmp x1, x10");
+            self.e("b.ne " .to_string() + &ovneg);
+            self.e("cbnz x0, " .to_string() + &ovneg);
+            self.e("subs x0, xzr, x0");
+            self.e("sbc x1, xzr, x1");
+            self.e("ret");
+            self.e(format!("{}:", done));
+            self.e("ret");
+        } else {
+            self.e("ret");
+        }
+        self.e(format!("{}:", zero));
+        self.e("mov x0, #0");
+        self.e("mov x1, #0");
+        self.e("ret");
+        self.e(format!("{}:", overflow));
+        if signed {
+            self.e("cbz x5, " .to_string() + &ovpos);
+            self.e(format!("{}:", ovneg));
+            self.e("mov x0, #0");
+            self.e("mov x1, #1");
+            self.e("lsl x1, x1, #63");
+            self.e("ret");
+            self.e(format!("{}:", ovpos));
+            self.e("movn x0, #0");
+            self.e("movn x1, #0");
+            self.e("lsr x1, x1, #1");
+            self.e("ret");
+        } else {
+            self.e("movn x0, #0");
+            self.e("movn x1, #0");
+            self.e("ret");
+        }
+        self.e(format!("{}:", special));
+        self.e("mov x10, #1");
+        self.e("lsl x10, x10, #52");
+        self.e("cmp x7, x10");
+        if signed {
+            let nan = format!("{}_nan", label);
+            self.e("b.ne " .to_string() + &nan);
+            self.e("cbz x5, " .to_string() + &ovpos);
+            self.e("b " .to_string() + &ovneg);
+            self.e(format!("{}:", nan));
+            self.e(format!("b {}", zero));
+        } else {
+            self.e("b.ne " .to_string() + &zero);
+            self.e("cbnz x5, " .to_string() + &zero);
+            self.e(format!("b {}", overflow));
+        }
+    }
+
+    fn emit_i128_float_i128(&mut self, label: &str, signed: bool) {
+        // x0:x1 -> double bits in d0.
+        let zero = format!("{}_zero", label);
+        let nosign = format!("{}_nosign", label);
+        let norm = format!("{}_norm", label);
+        let normdone = format!("{}_normdone", label);
+        let rdone = format!("{}_rdone", label);
+        let inc = format!("{}_inc", label);
+        self.e(format!("{}:", label));
+        if signed {
+            self.e("lsr x2, x1, #63");
+            self.e("cbz x2, " .to_string() + &nosign);
+            self.e("subs x0, xzr, x0");
+            self.e("sbc x1, xzr, x1");
+        } else {
+            self.e("mov x2, #0");
+        }
+        self.e(format!("{}:", nosign));
+        self.e("mov x9, x0");
+        self.e("orr x9, x9, x1");
+        self.e("cbz x9, " .to_string() + &zero);
+        self.e("mov x10, #0");
+        self.e(format!("{}:", norm));
+        self.e("lsr x9, x1, #63");
+        self.e("cbnz x9, " .to_string() + &normdone);
+        self.e("lsr x9, x0, #63");
+        self.e("lsl x0, x0, #1");
+        self.e("lsl x1, x1, #1");
+        self.e("orr x1, x1, x9");
+        self.e("add x10, x10, #1");
+        self.e(format!("b {}", norm));
+        self.e(format!("{}:", normdone));
+        self.e("lsr x3, x1, #11");
+        self.e("lsr x4, x1, #10");
+        self.e("and x4, x4, #1");
+        self.e("and x5, x1, #1023");
+        self.e("orr x5, x5, x0");
+        self.e("cbz x4, " .to_string() + &rdone);
+        self.e("cbnz x5, " .to_string() + &inc);
+        self.e("and x6, x3, #1");
+        self.e("cbz x6, " .to_string() + &rdone);
+        self.e(format!("{}:", inc));
+        self.e("add x3, x3, #1");
+        self.e(format!("{}:", rdone));
+        self.e("lsr x6, x3, #53");
+        self.e("mov x7, #1150");
+        self.e("sub x7, x7, x10");
+        self.e("add x7, x7, x6");
+        self.e("lsl x7, x7, #52");
+        self.e("lsl x3, x3, #12");
+        self.e("lsr x3, x3, #12");
+        self.e("orr x3, x3, x7");
+        self.e("lsl x2, x2, #63");
+        self.e("orr x3, x3, x2");
+        self.e("fmov d0, x3");
+        self.e("ret");
+        self.e(format!("{}:", zero));
+        self.e("mov x3, #0");
+        self.e("fmov d0, x3");
+        self.e("ret");
+    }
 }
 
 impl Backend for Aarch64 {
@@ -162,6 +533,9 @@ impl Backend for Aarch64 {
     }
     fn frame_align(&self) -> usize {
         16
+    }
+    fn finish(&mut self) {
+        self.append_i128_helpers();
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
@@ -392,7 +766,7 @@ impl Backend for Aarch64 {
             self.e("ldr x3, [x9, #8]");
             self.e("add sp, sp, #32");
         }
-        self.e(format!("bl {}", name));
+        self.e(format!("bl {}", super::i128_helper_label(name)));
         // Packed result layout (hi at +8), matching cx_load_part offsets;
         // the padding slot above keeps the 2-slot stack accounting.
         self.e("str xzr, [sp, #-16]!");
@@ -403,7 +777,7 @@ impl Backend for Aarch64 {
 
     fn i128_from_double(&mut self, signed: bool) {
         self.e("fmov d0, x0");
-        self.e(format!("bl {}", if signed { "__fixtfdi" } else { "__fixunstfdi" }));
+        self.e(format!("bl {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
         self.e("str xzr, [sp, #-16]!");
         self.e("str x0, [sp, #-16]!");
         self.e("str x1, [sp, #8]");
@@ -413,7 +787,7 @@ impl Backend for Aarch64 {
     fn i128_to_double(&mut self, signed: bool) {
         self.e("ldr x1, [x0, #8]");
         self.e("ldr x0, [x0]");
-        self.e(format!("bl {}", if signed { "__floattidf" } else { "__floatuntidf" }));
+        self.e(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
         self.e("fmov x0, d0");
     }
 

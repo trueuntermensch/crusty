@@ -1,6 +1,6 @@
 // src/codegen.rs - target-independent AST walker over a stack-machine model
 use crate::ast::*;
-use crate::backend::{is_sse, Arg, Backend, Target};
+use crate::backend::{i128_helper_label, is_sse, Arg, Backend, Target};
 use crate::parser::Parser;
 use std::collections::{BTreeMap, HashSet};
 
@@ -1848,8 +1848,12 @@ impl<'a> CodeGen<'a> {
             self.eval(e);
             self.cast_conv(&ty, &Type::Bool);
         } else {
+            let base = self.sp_off;
             self.eval(e);
             self.truncate_bitint(&ty);
+            let leaked = self.sp_off - base;
+            if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
+            self.sp_off = base;
         }
     }
 
@@ -2117,6 +2121,10 @@ impl<'a> CodeGen<'a> {
                     self.cx_temp_addr(m);
                 }
             } else if is_double_ty(from) {
+                if self.is_f80(from) {
+                    self.b.f80_to_double();
+                    self.sp_off -= 16;
+                }
                 self.align_stack_for_call();
                 self.b.i128_from_double(is_signed_ty(to));
                 self.sp_off += 2 * self.b.slot();
@@ -4706,6 +4714,10 @@ impl<'a> CodeGen<'a> {
         }
         if is_double_ty(&from) {
             self.eval(e);
+            if self.is_f80(&from) {
+                self.b.f80_to_double();
+                self.sp_off -= 16;
+            }
             self.align_stack_for_call();
             self.b.i128_from_double(is_signed_ty(target_ty));
             self.sp_off += 2 * self.b.slot();
@@ -4725,7 +4737,7 @@ impl<'a> CodeGen<'a> {
             self.push();
             self.b.imm(63);
             self.pop_second();
-            self.b.binop(BinOp::Shr, false, &from);
+            self.b.binop(BinOp::Shr, false, &Type::I64);
             self.cx_store_part(mark, 8, &Type::I64);
         }
         if matches!(target_ty, Type::BitInt(..)) {
@@ -4842,7 +4854,7 @@ impl<'a> CodeGen<'a> {
         self.b.emit("movq 8(%r10), %rsi".into());
         self.b.emit("movq (%rax), %rdx".into());
         self.b.emit("movq 8(%rax), %rcx".into());
-        self.b.emit(format!("call {}", name));
+        self.b.emit(format!("call {}", i128_helper_label(name)));
         self.b.emit("pushq %rdx".into());
         self.b.emit("pushq %rax".into());
         self.b.emit("movq %rsp, %rax".into());
@@ -4866,7 +4878,7 @@ impl<'a> CodeGen<'a> {
         self.b.emit("movq %rax, %r10".into());
         self.b.emit("movq (%r10), %rdi".into());
         self.b.emit("movq 8(%r10), %rsi".into());
-        self.b.emit(format!("call {}", name));
+        self.b.emit(format!("call {}", i128_helper_label(name)));
         self.b.emit("pushq %rdx".into());
         self.b.emit("pushq %rax".into());
         self.b.emit("movq %rsp, %rax".into());
@@ -4877,7 +4889,7 @@ impl<'a> CodeGen<'a> {
     fn eval_wide_m(&mut self, e: &Expr) -> usize {
         let mark = self.eval_wide_m_inner(e);
         let ty = self.parser.expr_type(e);
-        if matches!(ty, Type::BitInt(..)) {
+        if is_wide_type(&ty) && matches!(ty, Type::BitInt(..)) {
             self.truncate_wide(mark, &ty);
         }
         self.cx_temp_addr(mark);
@@ -4886,6 +4898,9 @@ impl<'a> CodeGen<'a> {
 
     fn eval_wide_m_inner(&mut self, e: &Expr) -> usize {
         let ty = self.parser.expr_type(e);
+        if !is_wide_type(&ty) {
+            return self.eval_wide_typed_m(e, &Type::I128);
+        }
         let i64t = Type::I64;
         match e {
             Expr::Ident(_) | Expr::Index(..) | Expr::Field(..) | Expr::PtrField(..)
@@ -4893,7 +4908,11 @@ impl<'a> CodeGen<'a> {
                 self.eval_lvalue(e);
                 self.cx_convert_from_acc(&i64t, &i64t)
             }
-            Expr::CompoundLit { sym, .. } => {
+            Expr::CompoundLit { sym, entries } => {
+                if !self.parser.syms[*sym].is_global {
+                    let init = Expr::InitList(entries.clone());
+                    self.emit_local_init(*sym, &init);
+                }
                 self.compound_lit_addr(*sym);
                 self.cx_convert_from_acc(&i64t, &i64t)
             }
@@ -5106,7 +5125,8 @@ impl<'a> CodeGen<'a> {
                 panic!("internal error: wide compound assignment reached codegen (parser desugaring missed it)");
             }
             let sp_before_rhs = self.sp_off;
-            let is_lval = matches!(r,
+            let rty = self.parser.expr_type(r);
+            let is_lval = is_wide_type(&rty) && matches!(r,
                 Expr::Ident(_) | Expr::Index(..) | Expr::Field(..)
                 | Expr::PtrField(..) | Expr::UnaryOp(UnOp::Deref, _));
             if is_lval {

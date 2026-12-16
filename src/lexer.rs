@@ -48,7 +48,7 @@ fn decimal_to_f80(digits: &[u8], exp10: i32) -> [u8; 16] {
         n.mul_small(10);
         n.add_small(d as u32);
     }
-    let (bin_exp, mant, guard, mut sticky) = if exp10 >= 0 {
+    let (bin_exp, mant, guard, sticky) = if exp10 >= 0 {
         n.mul_pow10(exp10 as u32);
         big_round_top64(&n, 0)
     } else {
@@ -518,7 +518,7 @@ impl Lexer {
                         }
                         let mut hsuf: u8 = 0;
                         // Decimal suffix (df/dd/dl) after the exponent.
-                        let mut hdec: u8 = 0;
+                        let hdec: u8 = 0;
                         if i + 1 < n && (b[i] == b'd' || b[i] == b'D') && matches!(b[i + 1], b'f' | b'F' | b'd' | b'D' | b'l' | b'L') {
                             // GCC: decimal suffixes are not allowed on
                             // hexadecimal floating constants.

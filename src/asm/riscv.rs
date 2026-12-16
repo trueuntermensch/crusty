@@ -203,10 +203,9 @@ fn emit_li(a: &mut Asm, rd: u32, v: i64) {
     let mut x = v as i128;
     while x != 0 {
         // least significant digit in -2048..2047
-        let mut d = ((x & 0xfff) as i64) - if x & 0x800 != 0 { 0 } else { 0 };
         // take low 12 bits as signed chunk with borrow:
         let low12 = (x & 0xfff) as i64;
-        d = if low12 >= 2048 { low12 - 4096 } else { low12 };
+        let d = if low12 >= 2048 { low12 - 4096 } else { low12 };
         digits.push(d);
         x = (x - d as i128) >> 12;
     }

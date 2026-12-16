@@ -64,6 +64,22 @@ pub struct Arg {
     pub group: u32,
 }
 
+/// Local per-object replacement label for an `__int128` runtime helper.
+/// Keeps generated objects free of libgcc/GNU helper references.
+pub fn i128_helper_label(name: &str) -> &str {
+    match name {
+        "__multi3" => ".Lcrc_mul128",
+        "__divti3" => ".Lcrc_sdiv128",
+        "__udivti3" => ".Lcrc_udiv128",
+        "__modti3" => ".Lcrc_smod128",
+        "__umodti3" => ".Lcrc_umod128",
+        "__ashlti3" => ".Lcrc_ashl128",
+        "__lshrti3" => ".Lcrc_lshr128",
+        "__ashrti3" => ".Lcrc_ashr128",
+        other => other,
+    }
+}
+
 pub trait Backend {
     fn emit(&mut self, s: String);
     fn asm(&self) -> &Vec<String>;
