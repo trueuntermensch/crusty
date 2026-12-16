@@ -3831,18 +3831,28 @@ impl Parser {
     }
 
     fn cx_desugar_neg(&mut self, e: Expr) -> Result<Expr, String> {
+        self.cx_desugar_sign(e, true, true)
+    }
+
+    /// Materialize a complex operand and rebuild it with optional part
+    /// negations: `-z` = (-re, -im), `~z` = (re, -im) (GCC's complex
+    /// `~` is the conjugate).
+    fn cx_desugar_sign(&mut self, e: Expr, neg_re: bool, neg_im: bool) -> Result<Expr, String> {
         let elem = match self.expr_type(&e) {
             Type::Complex(el) => el.as_ref().clone(),
             _ => Type::F64,
         };
         let (t, stmt) = self.cx_materialize(e, &elem);
-        let neg = |imag: bool| Expr::UnaryOp(UnOp::Neg, Box::new(Self::cx_part_ident(t, imag)));
+        let part = |imag: bool, neg: bool| {
+            let p = Self::cx_part_ident(t, imag);
+            if neg { Expr::UnaryOp(UnOp::Neg, Box::new(p)) } else { p }
+        };
         Ok(Expr::StmtExpr {
             stmts: vec![stmt],
             value: Box::new(Expr::ComplexLit {
                 ty: Type::Complex(Rc::new(elem)),
-                re: Box::new(neg(false)),
-                im: Box::new(neg(true)),
+                re: Box::new(part(false, neg_re)),
+                im: Box::new(part(true, neg_im)),
             }),
         })
     }
@@ -4172,7 +4182,11 @@ impl Parser {
             let rhs = self.parse_binary(prec + 1)?;
             let lt = self.expr_type(&lhs);
             let rt = self.expr_type(&rhs);
-            if crate::ast::is_decimal_ty(&lt) || crate::ast::is_decimal_ty(&rt) {
+            // `&&`/`||` are ordinary boolean operators on any scalar
+            // (complex/decimal/vector included): no operand desugaring.
+            if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+                lhs = Expr::BinOp(op, Box::new(lhs), Box::new(rhs));
+            } else if crate::ast::is_decimal_ty(&lt) || crate::ast::is_decimal_ty(&rt) {
                 lhs = self.dec_desugar_binop(op, lhs, rhs, &lt, &rt)?;
             } else if matches!(lt, Type::Vector(..)) || matches!(rt, Type::Vector(..)) {
                 lhs = self.vec_desugar_binop(op, lhs, rhs, &lt, &rt)?;
@@ -4273,6 +4287,10 @@ impl Parser {
             let e = self.parse_unary()?;
             if op == UnOp::Neg && matches!(self.expr_type(&e), Type::Complex(_)) {
                 return self.cx_desugar_neg(e);
+            }
+            if op == UnOp::BitNot && matches!(self.expr_type(&e), Type::Complex(_)) {
+                // GCC's `~` on a complex value conjugates it.
+                return self.cx_desugar_sign(e, false, true);
             }
             if op == UnOp::Neg && matches!(self.expr_type(&e), Type::Vector(..)) {
                 return self.vec_desugar_neg(e);
@@ -5277,7 +5295,7 @@ impl Parser {
                     }
                 }
                 // Comparisons/logical operators yield `int`, never the operand type.
-                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::LogAnd | BinOp::LogOr) {
                     Type::I32
                 } else if crate::ast::decimal_width(&a).is_some() || crate::ast::decimal_width(&b).is_some() {
                     // Decimal wins over binary float and integer types.

@@ -1388,6 +1388,27 @@ impl<'a> CodeGen<'a> {
             self.push();
             self.b.f80_cmp(BinOp::Ne);
             self.sp_off = base;
+        } else if matches!(ty, Type::Complex(_)) {
+            // A complex value is true if either part is nonzero (the temp
+            // address in acc is always nonzero, so test the parts).
+            let elem = self.cx_elem(&ty);
+            let base = self.sp_off;
+            let mark = self.eval_cx(e);
+            self.cx_load_part(mark, 0, &elem);
+            self.cast_conv(&elem, &Type::Bool);
+            self.push();
+            self.cx_load_part(mark, type_size(&elem), &elem);
+            self.cast_conv(&elem, &Type::Bool);
+            self.pop_second();
+            self.b.binop(BinOp::BitOr, false, &Type::I32);
+            let leaked = self.sp_off - base;
+            if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
+            self.sp_off = base;
+        } else if is_double_ty(&ty) || crate::ast::is_decimal_ty(&ty) {
+            // -0.0 has nonzero bits but is false; decimal zero is not the
+            // all-zero bit pattern either. Compare against zero properly.
+            self.eval(e);
+            self.cast_conv(&ty, &Type::Bool);
         } else {
             self.eval(e);
             self.truncate_bitint(&ty);
@@ -1434,6 +1455,24 @@ impl<'a> CodeGen<'a> {
             if matches!(to, Type::F80) {
                 self.cast_conv(from, &Type::F64);
                 return self.cast_conv(&Type::F64, to);
+            }
+            // _BitInt converts through the integer libcall types: the
+            // BID helpers only produce plain int / __int128.
+            if matches!(to, Type::BitInt(bits, _) if *bits <= 64) {
+                self.cast_conv(from, &Type::I64);
+                return self.cast_conv(&Type::I64, to);
+            }
+            if matches!(to, Type::BitInt(..)) {
+                self.cast_conv(from, &Type::I128);
+                return self.cast_conv(&Type::I128, to);
+            }
+            if matches!(from, Type::BitInt(bits, _) if *bits <= 64) {
+                self.cast_conv(&Type::I64, to);
+                return;
+            }
+            if matches!(from, Type::BitInt(..)) {
+                self.cast_conv(&Type::I128, to);
+                return;
             }
             let Some(name) = dec_conv_name(from, to) else {
                 panic!("internal error: no decimal conversion from {:?} to {:?}", from, to)
@@ -2418,7 +2457,9 @@ impl<'a> CodeGen<'a> {
                 }
             }
         } else if is_double_ty(&ty) && !is_double_ty(from) {
-            self.b.cast(from, &Type::F64);
+            // cast_conv, not b.cast: wide (__int128) sources leave a temp
+            // address in acc and need the i128_to_double libcall path.
+            self.cast_conv(from, &Type::F64);
         }
         if let Some(r) = self.freg_of.get(sym).copied().flatten() {
             self.b.freg_store(r);
@@ -3914,6 +3955,21 @@ impl<'a> CodeGen<'a> {
                 }
                 self.sp_off
             }
+            Expr::UnaryOp(UnOp::BitNot, inner) => {
+                // Conjugate (GCC's `~` on complex): negate the imaginary part
+                // in place. Defensive: the parser desugars this already, but
+                // falling to the `_` arm here would recurse forever.
+                let m = self.eval_cx_typed(inner, &ty);
+                let esz = type_size(&elem);
+                self.cx_load_part(m, esz, &elem);
+                if self.is_f80(&elem) {
+                    self.b.f80_neg();
+                } else {
+                    self.b.neg(&elem);
+                }
+                self.cx_store_part(m, esz, &elem);
+                m
+            }
             Expr::BinOp(..) => panic!("internal error: complex binary op reached codegen (parser desugaring missed it)"),
             _ => {
                 self.eval_cx_typed(e, &ty)
@@ -4140,10 +4196,6 @@ impl<'a> CodeGen<'a> {
                 mr
             }
             BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                self.align_stack_for_call();
-                let _ml = self.eval_wide_m(l);
-                self.push(); // addr of a (backend consumes this slot)
-                let _mr = self.eval_wide_m(r);
                 let name = match (op, signed) {
                     (BinOp::Mul, _) => "__multi3",
                     (BinOp::Div, true) => "__divti3",
@@ -4151,6 +4203,20 @@ impl<'a> CodeGen<'a> {
                     (BinOp::Mod, true) => "__modti3",
                     _ => "__umodti3",
                 };
+                if self.target == Target::X86_64 {
+                    let ml = self.eval_wide_m(l);
+                    let mr = self.eval_wide_m(r);
+                    let mark = self.wide_libcall_regs(name, ml, mr);
+                    if matches!(ty, Type::BitInt(..)) {
+                        self.truncate_wide(mark, ty);
+                    }
+                    self.cx_temp_addr(mark);
+                    return mark;
+                }
+                self.align_stack_for_call();
+                let _ml = self.eval_wide_m(l);
+                self.push(); // addr of a (backend consumes this slot)
+                let _mr = self.eval_wide_m(r);
                 self.b.i128_libcall(name, false);
                 // Backend consumed B temp (16B) + addrA slot, pushed result (2 slots).
                 self.sp_off = (self.sp_off as isize + self.b.slot() as isize - 16).max(0) as usize;
@@ -4162,15 +4228,23 @@ impl<'a> CodeGen<'a> {
                 mark
             }
             BinOp::Shl | BinOp::Shr => {
-                self.align_stack_for_call();
-                let ml = self.eval_wide_m(l);
-                self.push(); // addr of a (backend consumes this slot)
-                self.eval(r);
                 let name = match (op, signed) {
                     (BinOp::Shl, _) => "__ashlti3",
                     (BinOp::Shr, true) => "__ashrti3",
                     _ => "__lshrti3",
                 };
+                if self.target == Target::X86_64 {
+                    let mark = self.wide_shift_regs(name, l, r);
+                    if matches!(ty, Type::BitInt(..)) {
+                        self.truncate_wide(mark, ty);
+                    }
+                    self.cx_temp_addr(mark);
+                    return mark;
+                }
+                self.align_stack_for_call();
+                let ml = self.eval_wide_m(l);
+                self.push(); // addr of a (backend consumes this slot)
+                self.eval(r);
                 self.b.i128_libcall(name, true);
                 self.sp_off += self.b.slot();
                 let _ = ml;
@@ -4183,6 +4257,51 @@ impl<'a> CodeGen<'a> {
             }
             _ => panic!("wide binary op {:?} not supported", op),
         }
+    }
+
+    /// x86-64 wide libcall with operands passed in registers (SysV TI
+    /// pair rdi:rsi / rdx:rcx): load A and B from their temp addresses,
+    /// call, push the 128-bit result. Operand temps stay on the stack
+    /// (callers drop leaked temps as usual). Returns the result mark.
+    fn wide_libcall_regs(&mut self, name: &str, ml: usize, mr: usize) -> usize {
+        self.align_stack_for_call();
+        self.cx_temp_addr(ml);
+        self.b.emit("movq %rax, %r10".into());
+        self.cx_temp_addr(mr);
+        self.b.emit("movq (%r10), %rdi".into());
+        self.b.emit("movq 8(%r10), %rsi".into());
+        self.b.emit("movq (%rax), %rdx".into());
+        self.b.emit("movq 8(%rax), %rcx".into());
+        self.b.emit(format!("call {}", name));
+        self.b.emit("pushq %rdx".into());
+        self.b.emit("pushq %rax".into());
+        self.b.emit("movq %rsp, %rax".into());
+        self.sp_off += 2 * self.b.slot();
+        self.sp_off
+    }
+
+    /// Shift variant: materialize the count first (it may contain temps
+    /// of its own), then load A into rdi:rsi and the count into rdx.
+    fn wide_shift_regs(&mut self, name: &str, l: &Expr, r: &Expr) -> usize {
+        self.b.imm(0);
+        self.push();
+        let mc = self.sp_off;
+        self.eval(r);
+        self.cx_store_part(mc, 0, &Type::I64);
+        let ml = self.eval_wide_m(l);
+        self.align_stack_for_call();
+        self.cx_temp_addr(mc);
+        self.b.emit("movq (%rax), %rdx".into());
+        self.cx_temp_addr(ml);
+        self.b.emit("movq %rax, %r10".into());
+        self.b.emit("movq (%r10), %rdi".into());
+        self.b.emit("movq 8(%r10), %rsi".into());
+        self.b.emit(format!("call {}", name));
+        self.b.emit("pushq %rdx".into());
+        self.b.emit("pushq %rax".into());
+        self.b.emit("movq %rsp, %rax".into());
+        self.sp_off += 2 * self.b.slot();
+        self.sp_off
     }
 
     fn eval_wide_m(&mut self, e: &Expr) -> usize {
@@ -4293,8 +4412,12 @@ impl<'a> CodeGen<'a> {
         } else {
             pty
         };
-        // Double exchange/CAS operate on the bit pattern as u64.
-        let inty = if matches!(pty, Type::F64) { Type::U64 } else { pty.clone() };
+        // Floating exchange/CAS operate on the bit pattern (u64/u32).
+        let inty = match pty {
+            Type::F64 => Type::U64,
+            Type::F32 => Type::U32,
+            ref t => t.clone(),
+        };
         let is_f32 = matches!(pty, Type::F32);
         match kind {
             AtomicKind::Fence => {
@@ -4325,11 +4448,22 @@ impl<'a> CodeGen<'a> {
             AtomicKind::Exchange => {
                 let v = val.as_ref().expect("atomic exchange needs a value");
                 self.eval(v);
+                if is_f32 {
+                    // Internal float values are doubles: convert to the
+                    // stored 32-bit pattern for the exchange.
+                    self.b.emit("movq %rax, %xmm0".into());
+                    self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                    self.b.emit("movd %xmm0, %eax".into());
+                }
                 self.push();
                 self.eval(ptr);
                 self.pop_second();
-                if is_f32 { panic!("__atomic_exchange on float is not supported"); }
                 self.b.atomic_exchange(&inty);
+                if is_f32 {
+                    self.b.emit("movd %eax, %xmm0".into());
+                    self.b.emit("cvtss2sd %xmm0, %xmm0".into());
+                    self.b.emit("movq %xmm0, %rax".into());
+                }
                 self.truncate_bitint(&pty);
             }
             AtomicKind::Cas => {
@@ -4338,10 +4472,14 @@ impl<'a> CodeGen<'a> {
                 self.eval(x);
                 self.push();
                 self.eval(v);
+                if is_f32 {
+                    self.b.emit("movq %rax, %xmm0".into());
+                    self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                    self.b.emit("movd %xmm0, %eax".into());
+                }
                 self.push();
                 self.eval(ptr);
                 self.pop_second();
-                if is_f32 { panic!("__atomic_compare_exchange on float is not supported"); }
                 self.b.atomic_cas(&inty);
                 self.drop_slots(1);
             }

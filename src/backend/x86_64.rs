@@ -869,8 +869,10 @@ impl Backend for X86_64 {
     }
 
     fn i128_from_double(&mut self, signed: bool) {
+        // acc holds f64 bits: double -> __int128 is __fixdfti (the
+        // __fixtfdi long-double variant silently misread the operand).
         self.e("movq %rax, %xmm0");
-        self.e(format!("call {}", if signed { "__fixtfdi" } else { "__fixunstfdi" }));
+        self.e(format!("call {}", if signed { "__fixdfti" } else { "__fixunsdfti" }));
         self.e("movq %rax, %r10");
         self.e("movq %rdx, %rax");
         self.e("pushq %rax");
