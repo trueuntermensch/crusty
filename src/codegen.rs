@@ -4,6 +4,12 @@ use crate::backend::{i128_helper_label, is_sse, Arg, Backend, Target};
 use crate::parser::Parser;
 use std::collections::{BTreeMap, HashSet};
 
+fn is_scalar_int_or_float_ty(ty: &Type) -> bool {
+    matches!(ty, Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32
+        | Type::I64 | Type::U64 | Type::I128 | Type::U128 | Type::Bool
+        | Type::F32 | Type::F64 | Type::F80)
+}
+
 pub struct CodeGen<'a> {
     pub b: Box<dyn Backend>,
     pub parser: &'a Parser,
@@ -817,28 +823,34 @@ impl<'a> CodeGen<'a> {
         if self.parser.globals.is_empty() && self.parser.aliases.is_empty() && self.parser.weak_externs.is_empty() {
             return;
         }
-        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool, bool, Option<String>, Option<String>)> = self.parser.globals.iter()
+        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool, bool, Option<String>, Option<String>, bool)> = self.parser.globals.iter()
             .map(|g| {
                 let sym = &self.parser.syms[g.sym];
-                (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak, sym.visibility.clone(), sym.section.clone())
+                let is_ro = sym.qnode.quals.is_const && !sym.qnode.quals.is_volatile
+                    && (!self.pic || is_scalar_int_or_float_ty(&sym.ty));
+                (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak, sym.visibility.clone(), sym.section.clone(), is_ro)
             })
             .collect();
         #[derive(PartialEq, Eq)]
-        enum Sec { Data, Tdata, Tbss, Custom(String) }
+        enum Sec { Data, Bss, Rodata, Tdata, Tbss, Custom(String) }
         let mut cur_sec = Sec::Data;
-        for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section) in globals {
+        for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section, is_ro) in globals {
             let target_sec = if let Some(sec_name) = section {
                 Sec::Custom(sec_name)
-            } else if !tls {
-                Sec::Data
-            } else if init.is_some() {
-                Sec::Tdata
+            } else if tls {
+                if init.is_some() { Sec::Tdata } else { Sec::Tbss }
+            } else if init.is_none() {
+                Sec::Bss
+            } else if is_ro {
+                Sec::Rodata
             } else {
-                Sec::Tbss
+                Sec::Data
             };
             if target_sec != cur_sec {
                 match &target_sec {
                     Sec::Data => self.data_lines.push(".section .data".into()),
+                    Sec::Bss => self.data_lines.push(".section .bss".into()),
+                    Sec::Rodata => self.data_lines.push(".section .rodata".into()),
                     Sec::Tdata => self.data_lines.push(".section .tdata,\"awT\",@progbits".into()),
                     Sec::Tbss => self.data_lines.push(".section .tbss,\"awT\",@nobits".into()),
                     Sec::Custom(sec_name) => self.data_lines.push(format!(".section {},\"aw\",@progbits", sec_name)),
@@ -859,6 +871,8 @@ impl<'a> CodeGen<'a> {
                     _ => {}
                 }
             }
+            self.data_lines.push(format!(".type {}, @object", name));
+            let obj_sz = self.type_size(&ty).max(1);
             match init {
                 Some(init) => self.emit_global_init(&name, &ty, &init),
                 None => {
@@ -866,6 +880,7 @@ impl<'a> CodeGen<'a> {
                     self.data_lines.push(format!("{}: .zero {}", name, sz));
                 }
             }
+            self.data_lines.push(format!(".size {}, {}", name, obj_sz));
         }
         for (alias_name, target_name, is_weak) in &self.parser.aliases {
             self.data_lines.push(format!("{} {}", if *is_weak { ".weak" } else { ".globl" }, alias_name));
@@ -1677,15 +1692,20 @@ impl<'a> CodeGen<'a> {
                 collect_decls(s, &mut cands);
             }
             let cap = self.b.nregs();
-            for sym in cands {
-                if nregs >= cap {
-                    break;
-                }
-                if self.reg_candidate(sym, &taken) {
-                    self.reg_of[sym] = Some(nregs);
-                    nregs += 1;
+            let cands: Vec<SymId> = cands.into_iter().filter(|&s| self.reg_candidate(s, &taken)).collect();
+            let intervals = compute_liveness_intervals(&func.body, &func.params, &cands);
+            let mut active: Vec<(usize, usize)> = Vec::new(); // (last_idx, reg)
+            let mut used_regs = 0usize;
+            for (sym, first, last) in intervals {
+                active.retain(|&(l, _)| l >= first);
+                let busy: Vec<bool> = (0..cap).map(|r| active.iter().any(|&(_, ar)| ar == r)).collect();
+                if let Some(r) = (0..cap).find(|&r| !busy[r]) {
+                    self.reg_of[sym] = Some(r);
+                    active.push((last, r));
+                    used_regs = used_regs.max(r + 1);
                 }
             }
+            nregs = used_regs;
         }
         // XMM-allocated `double` locals (x86-64); spilled around calls.
         let mut nfregs = 0;
@@ -3914,7 +3934,7 @@ impl<'a> CodeGen<'a> {
                 self.b.label(&end);
             }
             Stmt::For { init, cond, step, body } => {
-                let unrolled = self.opt_level >= 2 && self.try_unroll_for(init, cond, step, body);
+                let unrolled = self.opt_level >= 2 && self.opt_level != 4 && self.try_unroll_for(init, cond, step, body);
                 if !unrolled {
                 if let Some(init) = init {
                     self.gen_stmt(init);
@@ -4033,6 +4053,9 @@ impl<'a> CodeGen<'a> {
                         }
                     } else {
                         if let Some(e) = e {
+                            if self.try_tail_call(e, &ret_ty) {
+                                return;
+                            }
                             self.eval(e);
                             let from = self.parser.expr_type(e);
                             let to = self.cur_ret.clone();
@@ -6449,6 +6472,52 @@ impl<'a> CodeGen<'a> {
         self.drop_slots(2);
     }
 
+    fn try_tail_call(&mut self, e: &Expr, ret_ty: &Type) -> bool {
+        if self.opt_level < 2 || !self.b.supports_tail_call() || !self.vla_stack.is_empty() || self.cur_sret.is_some() {
+            return false;
+        }
+        if matches!(ret_ty, Type::Struct { .. } | Type::Complex(_) | Type::BitInt(..))
+            || is_wide_type(ret_ty) || self.is_f80(ret_ty) || is_double_ty(ret_ty)
+        {
+            return false;
+        }
+        let Expr::Call { callee, args, ret_buf: None } = e else { return false; };
+        let Expr::Ident(csym) = callee.as_ref() else { return false; };
+        let (varargs, ptypes) = match &self.parser.syms[*csym].ty {
+            Type::Func { varargs, params, .. } => (*varargs, params.clone()),
+            _ => return false,
+        };
+        if varargs || args.len() > 6 || !self.addr_taken.is_empty() {
+            return false;
+        }
+        let name = self.parser.syms[*csym].link_name().to_string();
+        if name.starts_with("__crusty_") || name.starts_with("__builtin_") {
+            return false;
+        }
+        let direct = Some(name);
+        let targets: Vec<Type> = args.iter().enumerate()
+            .map(|(i, a)| ptypes.get(i).map(|t| (**t).clone()).unwrap_or_else(|| self.parser.expr_type(a)))
+            .collect();
+        if !self.direct_call_ok(&direct, &None, args, &targets) {
+            return false;
+        }
+        let name = direct.unwrap();
+        for i in [0usize, 1, 4, 5, 2, 3] {
+            if i >= args.len() { continue; }
+            let arg = &args[i];
+            let from = self.parser.expr_type(arg);
+            self.eval(arg);
+            let to = &targets[i];
+            let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t) || crate::ast::decimal_width(t).is_some();
+            if from != *to && numeric(&from) && numeric(to) {
+                self.cast_conv(&from, to);
+            }
+            self.b.emit(format!("movq %rax, %{}", ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][i]));
+        }
+        self.b.tail_call(&name);
+        true
+    }
+
     fn gen_call(&mut self, callee: &Expr, args: &[Expr], ret_buf: Option<SymId>) {
         // Synthetic trap callees (__builtin_trap/__builtin_unreachable):
         // emit a trapping instruction; execution never returns here.
@@ -7873,4 +7942,80 @@ pub fn is_wide_type(ty: &Type) -> bool {
         Type::Atomic(e) => is_wide_type(e),
         _ => false,
     }
+}
+
+fn stmt_mentions_sym(s: &Stmt, sym: SymId) -> bool {
+    fn expr_has(e: &Expr, sym: SymId) -> bool {
+        match e {
+            Expr::Ident(s) => *s == sym,
+            Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => expr_has(a, sym) || expr_has(b, sym),
+            Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has(a, sym),
+            Expr::IncDec { e, .. } | Expr::VaStart { ap: e, .. } | Expr::VaArg(e, _) | Expr::VaEnd(e) | Expr::ComplexPart { e, .. } => expr_has(e, sym),
+            Expr::Cond(c, a, b) => expr_has(c, sym) || expr_has(a, sym) || expr_has(b, sym),
+            Expr::Call { callee, args, .. } => expr_has(callee, sym) || args.iter().any(|a| expr_has(a, sym)),
+            Expr::Comma(v) => v.iter().any(|x| expr_has(x, sym)),
+            Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => es.iter().any(|en| expr_has(&en.value, sym)),
+            Expr::StmtExpr { stmts, value } => stmts.iter().any(|st| stmt_mentions_sym(st, sym)) || expr_has(value, sym),
+            Expr::ComplexLit { re, im, .. } => expr_has(re, sym) || expr_has(im, sym),
+            _ => false,
+        }
+    }
+    match s {
+        Stmt::Decl(vs) => vs.iter().any(|v| v.sym == sym || v.init.as_ref().map_or(false, |e| expr_has(e, sym))),
+        Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) => expr_has(e, sym),
+        Stmt::Return(e) => e.as_ref().map_or(false, |x| expr_has(x, sym)),
+        Stmt::If { cond, then, els } => expr_has(cond, sym) || stmt_mentions_sym(then, sym) || els.as_ref().map_or(false, |e| stmt_mentions_sym(e, sym)),
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => expr_has(cond, sym) || stmt_mentions_sym(body, sym),
+        Stmt::For { init, cond, step, body } => {
+            init.as_ref().map_or(false, |i| stmt_mentions_sym(i, sym))
+                || cond.as_ref().map_or(false, |c| expr_has(c, sym))
+                || step.as_ref().map_or(false, |st| expr_has(st, sym))
+                || stmt_mentions_sym(body, sym)
+        }
+        Stmt::Switch { tag, cases } => expr_has(tag, sym) || cases.iter().any(|c| stmt_mentions_sym(&c.body, sym)),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(|st| stmt_mentions_sym(st, sym)),
+        Stmt::Label { body, .. } => stmt_mentions_sym(body, sym),
+        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+            outputs.iter().any(|o| expr_has(&o.expr, sym))
+                || inputs.iter().any(|i| expr_has(&i.expr, sym))
+        }
+        Stmt::Vla { sym: vs, size, .. } => *vs == sym || expr_has(size, sym),
+        _ => false,
+    }
+}
+
+fn stmts_have_goto(stmts: &[Stmt]) -> bool {
+    fn has(s: &Stmt) -> bool {
+        match s {
+            Stmt::Goto { .. } => true,
+            Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(has),
+            Stmt::If { then, els, .. } => has(then) || els.as_ref().map_or(false, |e| has(e)),
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => has(body),
+            Stmt::Label { body, .. } => has(body),
+            _ => false,
+        }
+    }
+    stmts.iter().any(has)
+}
+
+fn compute_liveness_intervals(body: &[Stmt], params: &[SymId], cands: &[SymId]) -> Vec<(SymId, usize, usize)> {
+    let has_goto = stmts_have_goto(body);
+    let end_all = body.len();
+    let mut out = Vec::with_capacity(cands.len());
+    for &sym in cands {
+        let mut first = if params.contains(&sym) { Some(0) } else { None };
+        let mut last = if params.contains(&sym) { 0 } else { 0 };
+        for (idx, st) in body.iter().enumerate() {
+            if stmt_mentions_sym(st, sym) {
+                if first.is_none() { first = Some(idx); }
+                last = idx;
+            }
+        }
+        if let Some(f) = first {
+            if has_goto { last = end_all; }
+            out.push((sym, f, last));
+        }
+    }
+    out.sort_by_key(|&(_, f, l)| (f, l));
+    out
 }

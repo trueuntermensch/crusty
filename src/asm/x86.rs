@@ -748,7 +748,7 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
         let _ = field;
         let foff = a.off();
         a.emit(&[0, 0, 0, 0]);
-        let kind = if is_call { Kind::Plt32 } else { Kind::PcRel32 };
+        let kind = if is_call || target.ends_with("@PLT") { Kind::Plt32 } else { Kind::PcRel32 };
         let mut f = a.fix(foff, foff, 0, 32, kind, sym, e.add, 0);
         f.off = foff;
         a.add_fix(f);
@@ -870,12 +870,16 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
         _ => {}
     }
     // ---- cqo / cdq ----
-    if mn == "cqo" || mn == "cdq" {
+    if mn == "cqo" || mn == "cqto" {
         if mode64 {
             a.emit(&[0x48, 0x99]);
         } else {
             a.emit(&[0x99]);
         }
+        return Ok(());
+    }
+    if mn == "cdq" || mn == "cltd" {
+        a.emit(&[0x99]);
         return Ok(());
     }
     if mn == "sahf" {

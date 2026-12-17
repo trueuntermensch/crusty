@@ -2080,6 +2080,37 @@ impl Backend for X86_64 {
     fn nregs(&self) -> usize {
         CREGS.len()
     }
+    fn supports_tail_call(&self) -> bool { true }
+    fn tail_call(&mut self, name: &str) {
+        if self.no_frame {
+            for i in (0..self.nconst_regs).rev() {
+                self.e(format!("movups (%rsp), %xmm{}", 12 + i));
+                self.e("addq $16, %rsp");
+            }
+            for r in CREGS.iter().take(self.nregs).rev() {
+                self.e(format!("popq {}", r));
+            }
+        } else if self.nregs > 0 || self.nconst_regs > 0 {
+            self.e(format!(
+                "leaq -{}(%rbp), %rsp",
+                self.frame + 8 * self.nregs + 16 * self.nconst_regs
+            ));
+            for i in (0..self.nconst_regs).rev() {
+                self.e(format!("movups (%rsp), %xmm{}", 12 + i));
+                self.e("addq $16, %rsp");
+            }
+            for r in CREGS.iter().take(self.nregs).rev() {
+                self.e(format!("popq {}", r));
+            }
+            self.e("movq %rbp, %rsp");
+        } else {
+            self.e("movq %rbp, %rsp");
+        }
+        if !self.no_frame {
+            self.e("popq %rbp");
+        }
+        self.e(format!("jmp {}@PLT", name));
+    }
     fn nfregs(&self) -> usize {
         FREGS.len()
     }

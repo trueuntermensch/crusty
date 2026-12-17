@@ -110,7 +110,7 @@ pub struct StructField {
 
 pub type SymId = usize;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add, Sub, Mul, Div, Mod,
     BitAnd, BitOr, BitXor, Shl, Shr,
@@ -118,7 +118,7 @@ pub enum BinOp {
     LogAnd, LogOr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnOp { Neg, Plus, Not, BitNot, Deref, Addr }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

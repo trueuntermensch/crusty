@@ -8,6 +8,7 @@ pub mod codegen;
 pub mod cpp;
 pub mod dynlink;
 pub mod elf;
+pub mod ir;
 pub mod lexer;
 pub mod link;
 pub mod parser;

@@ -5,6 +5,17 @@ use crate::lexer::Tok;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+fn stmt_has_label(s: &Stmt) -> bool {
+    match s {
+        Stmt::Label { .. } | Stmt::CaseLabel(_) => true,
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_label),
+        Stmt::If { then, els, .. } => stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => stmt_has_label(body),
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(&c.body)),
+        _ => false,
+    }
+}
+
 pub struct Parser {
     pub toks: Vec<Tok>,
     /// Source span per token (parallel to `toks`).
@@ -743,10 +754,10 @@ impl Parser {
                 self.funcs[fidx].is_static = true;
             }
         }
-        self.fold_program();
-        if self.opt_level >= 2 {
-            self.inline_program();
+        if self.opt_level >= 1 {
+            self.fold_program();
         }
+        self.inline_program();
         self.check_program()?;
         Ok(())
     }
@@ -798,15 +809,29 @@ impl Parser {
                     .collect(),
             ),
             Stmt::Expr(e) => Stmt::Expr(self.fold_expr(e)),
-            Stmt::If { cond, then, els } => Stmt::If {
-                cond: self.fold_expr(cond),
-                then: Box::new(self.fold_stmt(*then)),
-                els: els.map(|e| Box::new(self.fold_stmt(*e))),
-            },
-            Stmt::While { cond, body } => Stmt::While {
-                cond: self.fold_expr(cond),
-                body: Box::new(self.fold_stmt(*body)),
-            },
+            Stmt::If { cond, then, els } => {
+                let c = self.fold_expr(cond);
+                let t = self.fold_stmt(*then);
+                let e = els.map(|x| Box::new(self.fold_stmt(*x)));
+                if !stmt_has_label(&t) && !e.as_ref().map_or(false, |x| stmt_has_label(x))
+                    && !matches!(self.expr_type(&c), Type::I128 | Type::U128 | Type::BitInt(..))
+                {
+                    if let Some(v) = self.const_eval_ice(&c) {
+                        return if v != 0 { t } else { e.map(|x| *x).unwrap_or(Stmt::Empty) };
+                    }
+                }
+                Stmt::If { cond: c, then: Box::new(t), els: e }
+            }
+            Stmt::While { cond, body } => {
+                let c = self.fold_expr(cond);
+                let b = self.fold_stmt(*body);
+                if !stmt_has_label(&b) && !matches!(self.expr_type(&c), Type::I128 | Type::U128 | Type::BitInt(..)) {
+                    if let Some(0) = self.const_eval_ice(&c) {
+                        return Stmt::Empty;
+                    }
+                }
+                Stmt::While { cond: c, body: Box::new(b) }
+            }
             Stmt::DoWhile { body, cond } => Stmt::DoWhile {
                 body: Box::new(self.fold_stmt(*body)),
                 cond: self.fold_expr(cond),
@@ -946,10 +971,35 @@ impl Parser {
                 if is_int_ty(&ty) && zero_int_l && self.is_pure_expr(r) {
                     return int0();
                 }
+                if is_int_ty(&ty) {
+                    if let Expr::Int(k) = **r {
+                        if k > 0 && (k as u64).is_power_of_two() {
+                            let shift = k.trailing_zeros() as i64;
+                            return Some(Expr::BinOp(BinOp::Shl, Box::new((**l).clone()), Box::new(Expr::Int(shift))));
+                        }
+                    }
+                }
             }
             BinOp::Div => {
                 if (is_int_ty(&ty) && one_int) || (matches!(ty, Type::F64) && one_f) {
                     return Some((**l).clone());
+                }
+                if !is_signed_ty(&ty) && is_int_ty(&ty) {
+                    if let Expr::Int(k) = **r {
+                        if k > 0 && (k as u64).is_power_of_two() {
+                            let shift = k.trailing_zeros() as i64;
+                            return Some(Expr::BinOp(BinOp::Shr, Box::new((**l).clone()), Box::new(Expr::Int(shift))));
+                        }
+                    }
+                }
+            }
+            BinOp::Mod => {
+                if !is_signed_ty(&ty) && is_int_ty(&ty) {
+                    if let Expr::Int(k) = **r {
+                        if k > 0 && (k as u64).is_power_of_two() {
+                            return Some(Expr::BinOp(BinOp::BitAnd, Box::new((**l).clone()), Box::new(Expr::Int(k - 1))));
+                        }
+                    }
                 }
             }
             BinOp::BitOr | BinOp::BitXor => {
@@ -1079,30 +1129,41 @@ impl Parser {
 
     // ---------- small-function inlining (AST level, -O2) ----------
     fn inline_program(&mut self) {
-        let mut targets: HashMap<SymId, usize> = HashMap::new();
-        for (idx, f) in self.funcs.iter().enumerate() {
-            if self.func_inlinable(f) {
-                targets.insert(f.sym, idx);
+        let passes = match self.opt_level {
+            0 | 4 => 1,
+            1 => 1,
+            2 => 3,
+            _ => 4,
+        };
+        for _ in 0..passes {
+            let mut targets: HashMap<SymId, usize> = HashMap::new();
+            for (idx, f) in self.funcs.iter().enumerate() {
+                if self.func_inlinable(f) {
+                    targets.insert(f.sym, idx);
+                }
             }
-        }
-        if targets.is_empty() {
-            return;
-        }
-        for ci in 0..self.funcs.len() {
-            let caller_sym = self.funcs[ci].sym;
-            let mut frame_next = self.funcs[ci].frame_size;
-            let body = std::mem::take(&mut self.funcs[ci].body);
-            let body: Vec<Stmt> = body
-                .into_iter()
-                .map(|s| self.inline_stmt(s, caller_sym, &targets, &mut frame_next))
-                .collect();
-            self.funcs[ci].body = body;
-            self.funcs[ci].frame_size = frame_next;
+            if targets.is_empty() {
+                break;
+            }
+            for ci in 0..self.funcs.len() {
+                let caller_sym = self.funcs[ci].sym;
+                let mut frame_next = self.funcs[ci].frame_size;
+                let body = std::mem::take(&mut self.funcs[ci].body);
+                let body: Vec<Stmt> = body
+                    .into_iter()
+                    .map(|s| self.inline_stmt(s, caller_sym, &targets, &mut frame_next))
+                    .collect();
+                self.funcs[ci].body = body;
+                self.funcs[ci].frame_size = frame_next;
+            }
         }
     }
 
     fn func_inlinable(&self, f: &FuncDef) -> bool {
         if f.noinline {
+            return false;
+        }
+        if self.opt_level == 0 && !f.always_inline {
             return false;
         }
         let s = &self.syms[f.sym];
@@ -1146,7 +1207,17 @@ impl Parser {
                 _ => return false,
             }
         }
-        let max_nodes = if f.always_inline { 512 } else { 64 };
+        let max_nodes = if f.always_inline {
+            512
+        } else {
+            match self.opt_level {
+                1 => 32,
+                2 => 96,
+                3 => 200,
+                4 => 16,
+                _ => 0,
+            }
+        };
         match f.body.last() {
             Some(Stmt::Return(Some(e))) => !scan_expr_inline(e, f.sym, &mut count) && count <= max_nodes,
             _ => false,

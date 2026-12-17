@@ -180,6 +180,8 @@ pub trait Backend {
     fn nregs(&self) -> usize {
         0
     }
+    fn supports_tail_call(&self) -> bool { false }
+    fn tail_call(&mut self, _name: &str) {}
     fn set_nregs(&mut self, _n: usize) {}
     fn reg_load(&mut self, _i: usize) {}
     fn reg_store(&mut self, _i: usize) {}

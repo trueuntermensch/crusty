@@ -332,7 +332,10 @@ fn run_driver() {
                     opt_level = match v {
                         "0" => 0,
                         "" | "1" => 1,
-                        "2" | "3" | "4" | "s" | "z" | "g" | "fast" => 2,
+                        "2" => 2,
+                        "3" | "fast" => 3,
+                        "s" | "z" => 4,
+                        "g" => 1,
                         _ => {
                             eprintln!("crusty: unknown optimisation level: {}", s);
                             exit(2);
