@@ -1,0 +1,6 @@
+float: 6.25
+va: 19
+atomic: 10 1 99
+tls: 5 19
+struct: 7 10 3.5
+i128: 123

@@ -4701,6 +4701,15 @@ impl<'a> CodeGen<'a> {
     fn wide_binop_marks(&mut self, op: BinOp, ml: usize, mr: usize, dst: usize) {
         let u = Type::U64;
         let i64t = Type::I64;
+        if op == BinOp::Sub {
+            // Compute borrow = (lo_a < lo_b) before overwriting dst (dst may alias mr).
+            self.cx_load_part(ml, 0, &i64t);
+            self.push();
+            self.cx_load_part(mr, 0, &i64t);
+            self.pop_second();
+            self.b.compare(BinOp::Lt, false, &u);
+            self.push();
+        }
         // lo part: load left, push, load right, pop_second (second=left)
         self.cx_load_part(ml, 0, &i64t);
         self.push();
@@ -4708,7 +4717,6 @@ impl<'a> CodeGen<'a> {
         self.pop_second();
         self.b.binop(op, false, &u);
         self.cx_store_part(dst, 0, &i64t);
-        // carry (add) / borrow (sub) from the low halves
         if op == BinOp::Add {
             // carry = (lo_result < lo_a)
             self.cx_load_part(dst, 0, &i64t);
@@ -4716,15 +4724,8 @@ impl<'a> CodeGen<'a> {
             self.cx_load_part(ml, 0, &i64t);
             self.pop_second();
             self.b.compare(BinOp::Lt, false, &u);
-        } else {
-            // borrow = (lo_a < lo_b)
-            self.cx_load_part(ml, 0, &i64t);
-            self.push();
-            self.cx_load_part(mr, 0, &i64t);
-            self.pop_second();
-            self.b.compare(BinOp::Lt, false, &u);
+            self.push(); // save carry
         }
-        self.push(); // save carry/borrow
         // hi partial
         self.cx_load_part(ml, 8, &i64t);
         self.push();
@@ -4738,6 +4739,7 @@ impl<'a> CodeGen<'a> {
         self.b.load_ind(&i64t);
         self.pop_second();
         self.b.binop(op, false, &u);
+        self.drop_slots(1);
         self.cx_store_part(dst, 8, &i64t);
     }
 

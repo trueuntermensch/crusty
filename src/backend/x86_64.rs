@@ -1665,8 +1665,13 @@ impl Backend for X86_64 {
         }
         self.e("movq %rax, %r10"); // address
         if is_double_ty(ty) {
-            self.e("movq (%r10), %rdx");
-            self.e("movq %rdx, %xmm2");
+            if matches!(ty, Type::F32) {
+                self.e("movss (%r10), %xmm2");
+                self.e("cvtss2sd %xmm2, %xmm2");
+            } else {
+                self.e("movq (%r10), %rdx");
+                self.e("movq %rdx, %xmm2");
+            }
             self.e("movq %rcx, %xmm1");
             let ins = match op {
                 AssignOp::Add => "addsd",
@@ -1676,7 +1681,13 @@ impl Backend for X86_64 {
                 _ => "addsd",
             };
             self.e(format!("{} %xmm1, %xmm2", ins));
-            self.e("movq %xmm2, (%r10)");
+            if matches!(ty, Type::F32) {
+                self.e("cvtsd2ss %xmm2, %xmm1");
+                self.e("movss %xmm1, (%r10)");
+                self.e("cvtss2sd %xmm1, %xmm2");
+            } else {
+                self.e("movq %xmm2, (%r10)");
+            }
             self.e("movq %xmm2, %rax");
             return;
         }
