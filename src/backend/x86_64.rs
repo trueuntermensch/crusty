@@ -1495,14 +1495,28 @@ impl Backend for X86_64 {
         if double {
             self.e("movq %rcx, %xmm0");
             self.e("movq %rax, %xmm1");
-            let ins = match op {
-                BinOp::Add => "addsd",
-                BinOp::Sub => "subsd",
-                BinOp::Mul => "mulsd",
-                BinOp::Div | BinOp::Mod => "divsd",
-                _ => "addsd",
-            };
-            self.e(format!("{} %xmm1, %xmm0", ins));
+            if matches!(ty, Type::F32) {
+                self.e("cvtsd2ss %xmm0, %xmm0");
+                self.e("cvtsd2ss %xmm1, %xmm1");
+                let ins = match op {
+                    BinOp::Add => "addss",
+                    BinOp::Sub => "subss",
+                    BinOp::Mul => "mulss",
+                    BinOp::Div | BinOp::Mod => "divss",
+                    _ => "addss",
+                };
+                self.e(format!("{} %xmm1, %xmm0", ins));
+                self.e("cvtss2sd %xmm0, %xmm0");
+            } else {
+                let ins = match op {
+                    BinOp::Add => "addsd",
+                    BinOp::Sub => "subsd",
+                    BinOp::Mul => "mulsd",
+                    BinOp::Div | BinOp::Mod => "divsd",
+                    _ => "addsd",
+                };
+                self.e(format!("{} %xmm1, %xmm0", ins));
+            }
             self.e("movq %xmm0, %rax");
             return;
         }
@@ -1633,6 +1647,19 @@ impl Backend for X86_64 {
     fn incdec(&mut self, inc: bool, pre: bool, ty: &Type) {
         if is_sse(ty) {
             self.e("movq %rax, %r10");
+            if matches!(ty, Type::F32) {
+                self.e("movss (%r10), %xmm0");
+                self.e("cvtss2sd %xmm0, %xmm2");
+                self.e("movq %xmm2, %rcx");
+                self.e("movl $1065353216, %r11d"); // 1.0f
+                self.e("movd %r11d, %xmm1");
+                self.e(format!("{} %xmm1, %xmm0", if inc { "addss" } else { "subss" }));
+                self.e("movss %xmm0, (%r10)");
+                self.e("cvtss2sd %xmm0, %xmm0");
+                self.e("movq %xmm0, %rdx");
+                self.e(format!("movq %{}, %rax", if pre { "rdx" } else { "rcx" }));
+                return;
+            }
             self.e("movq (%r10), %rdx");
             self.e("movq %rdx, %rcx");
             self.e("movq %rdx, %xmm0");
@@ -1684,25 +1711,30 @@ impl Backend for X86_64 {
         if is_double_ty(ty) {
             if matches!(ty, Type::F32) {
                 self.e("movss (%r10), %xmm2");
+                self.e("movq %rcx, %xmm1");
+                self.e("cvtsd2ss %xmm1, %xmm1");
+                let ins = match op {
+                    AssignOp::Add => "addss",
+                    AssignOp::Sub => "subss",
+                    AssignOp::Mul => "mulss",
+                    AssignOp::Div => "divss",
+                    _ => "addss",
+                };
+                self.e(format!("{} %xmm1, %xmm2", ins));
+                self.e("movss %xmm2, (%r10)");
                 self.e("cvtss2sd %xmm2, %xmm2");
             } else {
                 self.e("movq (%r10), %rdx");
                 self.e("movq %rdx, %xmm2");
-            }
-            self.e("movq %rcx, %xmm1");
-            let ins = match op {
-                AssignOp::Add => "addsd",
-                AssignOp::Sub => "subsd",
-                AssignOp::Mul => "mulsd",
-                AssignOp::Div => "divsd",
-                _ => "addsd",
-            };
-            self.e(format!("{} %xmm1, %xmm2", ins));
-            if matches!(ty, Type::F32) {
-                self.e("cvtsd2ss %xmm2, %xmm1");
-                self.e("movss %xmm1, (%r10)");
-                self.e("cvtss2sd %xmm1, %xmm2");
-            } else {
+                self.e("movq %rcx, %xmm1");
+                let ins = match op {
+                    AssignOp::Add => "addsd",
+                    AssignOp::Sub => "subsd",
+                    AssignOp::Mul => "mulsd",
+                    AssignOp::Div => "divsd",
+                    _ => "addsd",
+                };
+                self.e(format!("{} %xmm1, %xmm2", ins));
                 self.e("movq %xmm2, (%r10)");
             }
             self.e("movq %xmm2, %rax");

@@ -676,12 +676,13 @@ pub enum Stmt {
     Seq(Vec<Stmt>),
     /// Basic inline asm (no operands): template text emitted verbatim.
     InlineAsm(String),
-    /// Extended inline asm with operands/clobbers.
+    /// Extended inline asm with operands/clobbers/goto-labels.
     InlineAsmExt {
         template: String,
         outputs: Vec<AsmOperand>,
         inputs: Vec<AsmOperand>,
         clobbers: Vec<String>,
+        labels: Vec<String>,
     },
 }
 
@@ -722,6 +723,12 @@ pub struct Sym {
     pub is_vla: bool,
     /// True when declared with `__attribute__((weak))`.
     pub is_weak: bool,
+    /// Optional `__attribute__((visibility("...")))`.
+    pub visibility: Option<String>,
+    /// Optional `__attribute__((section("...")))`.
+    pub section: Option<String>,
+    /// True when declared with `noreturn` / `_Noreturn`.
+    pub is_noreturn: bool,
 }
 
 impl Sym {
@@ -747,6 +754,14 @@ pub struct FuncDef {
     pub va_area: Option<SymId>,
     /// Internal linkage (`static`): emitted as a local symbol.
     pub is_static: bool,
+    /// `__attribute__((constructor[(prio)]))` -> `.init_array`
+    pub constructor: Option<Option<u32>>,
+    /// `__attribute__((destructor[(prio)]))` -> `.fini_array`
+    pub destructor: Option<Option<u32>>,
+    /// `__attribute__((always_inline))`
+    pub always_inline: bool,
+    /// `__attribute__((noinline))`
+    pub noinline: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -460,6 +460,8 @@ impl Asm {
                         typ = Some(match t {
                             "progbits" => elf::SHT_PROGBITS,
                             "nobits" => elf::SHT_NOBITS,
+                            "init_array" => elf::SHT_INIT_ARRAY,
+                            "fini_array" => elf::SHT_FINI_ARRAY,
                             _ => elf::SHT_PROGBITS,
                         });
                     }
@@ -507,6 +509,12 @@ impl Asm {
             "hidden" => {
                 for n in split_ops(rest) {
                     self.hidden.insert(n.trim().to_string());
+                    self.globals.insert(n.trim().to_string());
+                }
+                Ok(())
+            }
+            "protected" | "internal" => {
+                for n in split_ops(rest) {
                     self.globals.insert(n.trim().to_string());
                 }
                 Ok(())

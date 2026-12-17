@@ -791,7 +791,15 @@ fn expand_has_toks(pp: &mut Cpp, toks: &[Tok], this_file: Option<&Path>) -> Vec<
                             let s = toks_to_string(&probed);
                             if file_probe(pp, &s, this_file) { "1".into() } else { "0".into() }
                         }
-                        "__has_feature" => "0".into(),
+                        "__has_feature" => {
+                            let s = toks_to_string(&inner);
+                            match s.trim() {
+                                "c_alignas" | "c_alignof" | "c_atomic" | "c_generic_selections"
+                                | "c_static_assert" | "c_thread_local" | "c_auto" | "c_constexpr"
+                                | "c_typeof" | "c_attributes" => "1".into(),
+                                _ => "0".into(),
+                            }
+                        }
                         "__has_warning" => "1".into(),
                         _ => "0".into(),
                     };
@@ -871,6 +879,21 @@ pub(crate) fn is_known_builtin(name: &str) -> bool {
         "__builtin_clz", "__builtin_clzl", "__builtin_clzll",
         "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
         "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll",
+        "__builtin_ffs", "__builtin_ffsl", "__builtin_ffsll",
+        "__builtin_parity", "__builtin_parityl", "__builtin_parityll",
+        "__builtin_clrsb", "__builtin_clrsbl", "__builtin_clrsbll",
+        "__builtin_object_size",
+        "__builtin___memcpy_chk", "__builtin___memmove_chk", "__builtin___memset_chk",
+        "__builtin___strcpy_chk", "__builtin___strncpy_chk",
+        "__builtin___strcat_chk", "__builtin___strncat_chk",
+        "__builtin_memcpy", "__builtin_memmove", "__builtin_memset", "__builtin_memcmp",
+        "__builtin_strlen", "__builtin_strcmp", "__builtin_strcpy", "__builtin_strncpy",
+        "__builtin_strcat", "__builtin_strncat", "__builtin_strchr", "__builtin_strrchr",
+        "__builtin_strstr", "__builtin_abort", "__builtin_exit",
+        "__builtin_malloc", "__builtin_calloc", "__builtin_realloc", "__builtin_free",
+        "__builtin_alloca", "__builtin_return_address", "__builtin_frame_address",
+        "__builtin_prefetch", "__builtin_assume",
+        "__builtin_shufflevector", "__builtin_convertvector",
         "__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow",
         "__builtin_uadd_overflow", "__builtin_usub_overflow", "__builtin_umul_overflow",
         "__atomic_load", "__atomic_load_n", "__atomic_store", "__atomic_store_n",
@@ -1619,11 +1642,9 @@ impl Cpp {
                         }
                     }
                     "pragma" => {
-                        if act && matches!(arg.first(), Some(Tok::Ident(s)) if s == "once") {
-                            if let Some(f) = this_file {
-                                let canon = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
-                                self.once_files.insert(canon);
-                            }
+                        if act {
+                            let pt = self.handle_pragma(arg, this_file);
+                            out.extend(pt);
                         }
                     }
                     _ => {}
@@ -1662,8 +1683,75 @@ impl Cpp {
         if !conds.is_empty() {
             return Err("unterminated #if conditional directive".into());
         }
-        // _Pragma operator: remove `_Pragma ( "..." )`
-        Ok(strip_pragma_op(out))
+        // _Pragma operator: un-stringize and dispatch through `handle_pragma`.
+        Ok(self.expand_pragma_ops(out, this_file))
+    }
+
+    fn handle_pragma(&mut self, arg: &[Tok], this_file: Option<&Path>) -> Vec<Tok> {
+        let arg = arg;
+        if matches!(arg.first(), Some(Tok::Ident(s)) if s == "once") {
+            if let Some(f) = this_file {
+                let canon = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
+                self.once_files.insert(canon);
+            }
+            return vec![];
+        }
+        if matches!(arg.first(), Some(Tok::Ident(s)) if s == "pack") {
+            let mut out = vec![Tok::Ident("__crusty_pragma_pack".into())];
+            out.extend(arg[1..].iter().cloned());
+            out.push(Tok::NL);
+            return out;
+        }
+        if matches!(arg.first(), Some(Tok::Ident(s)) if s == "weak") {
+            let mut out = vec![Tok::Ident("__crusty_pragma_weak".into()), Tok::Punct("(".into())];
+            out.extend(arg[1..].iter().cloned());
+            out.push(Tok::Punct(")".into()));
+            out.push(Tok::NL);
+            return out;
+        }
+        if matches!(arg.first(), Some(Tok::Ident(s)) if s == "GCC" || s == "STDC") {
+            let mut out = vec![Tok::Ident("__crusty_pragma_ctrl".into()), Tok::Punct("(".into())];
+            out.extend(arg.iter().cloned());
+            out.push(Tok::Punct(")".into()));
+            out.push(Tok::NL);
+            return out;
+        }
+        vec![]
+    }
+
+    fn expand_pragma_ops(&mut self, toks: Vec<Tok>, this_file: Option<&Path>) -> Vec<Tok> {
+        let mut out = vec![];
+        let mut i = 0;
+        while i < toks.len() {
+            if toks[i].is_ident("_Pragma") && toks.get(i + 1) == Some(&Tok::Punct("(".into())) {
+                let mut j = i + 2;
+                let mut depth = 1;
+                let mut raw = String::new();
+                while j < toks.len() && depth > 0 {
+                    if toks[j] == Tok::Punct("(".into()) { depth += 1; }
+                    else if toks[j] == Tok::Punct(")".into()) {
+                        depth -= 1;
+                        if depth == 0 { j += 1; break; }
+                    } else if depth == 1 {
+                        if let Tok::Str(s) = &toks[j] {
+                            let inner = s.trim_start_matches('L').trim_matches('"');
+                            let unesc = inner.replace("\\\"", "\"").replace("\\\\", "\\");
+                            raw.push_str(&unesc);
+                        }
+                    }
+                    j += 1;
+                }
+                if !raw.is_empty() {
+                    let ptoks = tokenize(&raw);
+                    out.extend(self.handle_pragma(&ptoks, this_file));
+                }
+                i = j;
+                continue;
+            }
+            out.push(toks[i].clone());
+            i += 1;
+        }
+        out
     }
 
     fn do_define(&mut self, arg: &[Tok]) -> Result<(), String> {
@@ -1950,24 +2038,6 @@ fn substitute_builtin(toks: &mut [Tok], line: usize, file: &str) {
 }
 
 fn ident_of(toks: &[Tok]) -> Option<String> { match toks.first() { Some(Tok::Ident(s)) => Some(s.clone()), _ => None } }
-
-fn strip_pragma_op(toks: Vec<Tok>) -> Vec<Tok> {
-    let mut out = vec![];
-    let mut i = 0;
-    while i < toks.len() {
-        if toks[i].is_ident("_Pragma") && toks.get(i + 1) == Some(&Tok::Punct("(".into())) {
-            // skip _Pragma ( string )
-            let mut j = i + 2;
-            let mut depth = 1;
-            while j < toks.len() && depth > 0 { if toks[j] == Tok::Punct("(".into()) { depth += 1; } if toks[j] == Tok::Punct(")".into()) { depth -= 1; } j += 1; }
-            i = j;
-            continue;
-        }
-        out.push(toks[i].clone());
-        i += 1;
-    }
-    out
-}
 
 #[cfg(test)]
 mod tests {

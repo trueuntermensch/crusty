@@ -1044,6 +1044,41 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
             }
             return Err("unsupported xchg form".into());
         }
+        "bswap" => {
+            let op = parse(&ops[0])?;
+            if let Op::Reg(c, rsz) = op {
+                let sz = if size != 0 { size } else { rsz };
+                if sz == 8 { enc.rex_w = true; }
+                if c >= 8 { enc.rex_b = true; }
+                enc.opcode = 0x0f;
+                enc.opcode2 = Some(0xc8 + (c & 7) as u8);
+                enc.rm = None;
+                return finish_and_emit(a, &enc, &[], None, &None);
+            }
+            return Err("bswap requires register".into());
+        }
+        "bsf" | "bsr" | "popcnt" | "lzcnt" | "tzcnt" => {
+            let src = parse(&ops[0])?;
+            let dst = parse(&ops[1])?;
+            let Op::Reg(dreg, rsz) = dst else {
+                return Err(format!("{} destination must be a register", base));
+            };
+            let sz = if size != 0 { size } else { rsz };
+            if sz == 2 { enc.prefixes.push(0x66); }
+            if matches!(base.as_str(), "popcnt" | "lzcnt" | "tzcnt") {
+                enc.prefixes.push(0xf3);
+            }
+            if sz == 8 { enc.rex_w = true; }
+            enc.opcode = 0x0f;
+            enc.opcode2 = Some(match base.as_str() {
+                "bsf" | "tzcnt" => 0xbc,
+                "bsr" | "lzcnt" => 0xbd,
+                _ => 0xb8, // popcnt
+            });
+            set_reg_field(&mut enc, dreg);
+            let (rmb, disp) = build_rm(&mut enc, &src)?;
+            return finish_and_emit(a, &enc, &rmb, disp, &None);
+        }
         "xadd" => {
             let src = parse(&ops[0])?;
             let dst = parse(&ops[1])?;

@@ -101,6 +101,7 @@ struct AsmConstr {
     inout: bool,
     letters: Vec<char>,
     matching: Option<usize>,
+    cc: Option<String>,
 }
 
 #[derive(Clone)]
@@ -121,7 +122,17 @@ fn parse_asm_constr(s: &str) -> AsmConstr {
     let mut inout = false;
     let mut letters = Vec::new();
     let mut digits = String::new();
-    for ch in s.chars() {
+    let mut cc = None;
+    let rest = if let Some(idx) = s.find("@cc") {
+        let cond = s[idx + 3..].trim();
+        if !cond.is_empty() {
+            cc = Some(cond.to_string());
+        }
+        &s[..idx]
+    } else {
+        s
+    };
+    for ch in rest.chars() {
         match ch {
             '&' => early = true,
             '+' => inout = true,
@@ -131,7 +142,7 @@ fn parse_asm_constr(s: &str) -> AsmConstr {
         }
     }
     let matching = if digits.is_empty() { None } else { digits.parse::<usize>().ok() };
-    AsmConstr { early, inout, letters, matching }
+    AsmConstr { early, inout, letters, matching, cc }
 }
 
 fn asm_canonical_reg(target: Target, r: &str) -> String {
@@ -314,6 +325,21 @@ fn asm_choose_opnd(
     let ty = parser.expr_type(&op.expr);
     let ty_size = crate::ast::type_size_for(target, &ty);
     let imm_val = if is_output { None } else { parser.const_eval_ice(&op.expr).map(|v| v as i128) };
+    if c.cc.is_some() {
+        let reg = if target == Target::X86 { "eax" } else { "rax" }.to_string();
+        let text = asm_gp_name(target, &reg, ty_size, None);
+        return AsmOpnd {
+            kind: AsmKind::Reg,
+            reg: Some(reg),
+            text,
+            imm: None,
+            ty,
+            ty_size,
+            early: c.early,
+            inout: false,
+            matching: None,
+        };
+    }
     if c.matching.is_some() {
         panic!("inline asm: matching constraint cannot be used for this operand");
     }
@@ -341,7 +367,7 @@ fn asm_choose_opnd(
     }
     for &ch in &c.letters {
         match ch {
-            'r' | 'l' | 'R' | 'X' | 'q' => {
+            'r' | 'l' | 'R' | 'X' | 'q' | 'p' => {
                 let r = asm_pool_take(gp_pool, used);
                 let text = asm_gp_name(target, &r, ty_size, None);
                 return AsmOpnd {
@@ -390,12 +416,12 @@ fn asm_choose_opnd(
                     matching: None,
                 };
             }
-            't' | 'u' if target == Target::X86_64 => {
-                let r = if ch == 't' { "st(0)" } else { "st(1)" };
+            't' | 'u' | 'f' if target == Target::X86_64 => {
+                let r = if ch == 'u' { "st(1)" } else { "st(0)" };
                 return AsmOpnd {
                     kind: AsmKind::X87,
                     reg: Some(r.to_string()),
-                    text: if ch == 't' { "%st" } else { "%st(1)" }.to_string(),
+                    text: if ch == 'u' { "%st(1)" } else { "%st" }.to_string(),
                     imm: None,
                     ty,
                     ty_size,
@@ -404,15 +430,16 @@ fn asm_choose_opnd(
                     matching: None,
                 };
             }
-            'x' | 'y' | 'Y' => {
+            'x' | 'y' | 'Y' | 'w' | 'v' | 'f' => {
                 if xmm_pool.is_empty() {
-                    panic!("inline asm: SSE register constraint unsupported on this target");
+                    panic!("inline asm: SSE/FP register constraint unsupported on this target");
                 }
                 let r = asm_pool_take(xmm_pool, used);
+                let text = if target == Target::X86_64 { format!("%{}", r) } else { r.clone() };
                 return AsmOpnd {
                     kind: AsmKind::XmmReg,
-                    reg: Some(r.clone()),
-                    text: format!("%{}", r),
+                    reg: Some(r),
+                    text,
                     imm: None,
                     ty,
                     ty_size,
@@ -421,7 +448,7 @@ fn asm_choose_opnd(
                     matching: None,
                 };
             }
-            'm' => {
+            'm' | 'o' | 'V' => {
                 let scr = if !scratch_pool.is_empty() {
                     scratch_pool.remove(0)
                 } else {
@@ -494,8 +521,6 @@ fn asm_choose_opnd(
                     matching: None,
                 };
             }
-            'f' => panic!("inline asm: x87 'f' constraint is not supported"),
-            'w' | 'v' => panic!("inline asm: vector register constraint is not supported on this target"),
             'A' if matches!(target, Target::X86_64 | Target::X86) => {
                 panic!("inline asm: 'A' (register pair) constraint is not supported")
             }
@@ -779,17 +804,19 @@ impl<'a> CodeGen<'a> {
         if self.parser.globals.is_empty() && self.parser.aliases.is_empty() && self.parser.weak_externs.is_empty() {
             return;
         }
-        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool, bool)> = self.parser.globals.iter()
+        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool, bool, Option<String>, Option<String>)> = self.parser.globals.iter()
             .map(|g| {
                 let sym = &self.parser.syms[g.sym];
-                (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak)
+                (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak, sym.visibility.clone(), sym.section.clone())
             })
             .collect();
         #[derive(PartialEq, Eq)]
-        enum Sec { Data, Tdata, Tbss }
+        enum Sec { Data, Tdata, Tbss, Custom(String) }
         let mut cur_sec = Sec::Data;
-        for (name, ty, init, explicit_align, is_static, tls, is_weak) in globals {
-            let target_sec = if !tls {
+        for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section) in globals {
+            let target_sec = if let Some(sec_name) = section {
+                Sec::Custom(sec_name)
+            } else if !tls {
                 Sec::Data
             } else if init.is_some() {
                 Sec::Tdata
@@ -797,10 +824,11 @@ impl<'a> CodeGen<'a> {
                 Sec::Tbss
             };
             if target_sec != cur_sec {
-                match target_sec {
+                match &target_sec {
                     Sec::Data => self.data_lines.push(".section .data".into()),
                     Sec::Tdata => self.data_lines.push(".section .tdata,\"awT\",@progbits".into()),
                     Sec::Tbss => self.data_lines.push(".section .tbss,\"awT\",@nobits".into()),
+                    Sec::Custom(sec_name) => self.data_lines.push(format!(".section {},\"aw\",@progbits", sec_name)),
                 }
                 cur_sec = target_sec;
             }
@@ -809,6 +837,14 @@ impl<'a> CodeGen<'a> {
             if !is_static {
                 let dir = if is_weak { ".weak" } else { ".globl" };
                 self.data_lines.push(format!("{} {}", dir, name));
+            }
+            if let Some(vis) = visibility {
+                match vis.as_str() {
+                    "hidden" => self.data_lines.push(format!(".hidden {}", name)),
+                    "protected" => self.data_lines.push(format!(".protected {}", name)),
+                    "internal" => self.data_lines.push(format!(".internal {}", name)),
+                    _ => {}
+                }
             }
             match init {
                 Some(init) => self.emit_global_init(&name, &ty, &init),
@@ -1708,9 +1744,21 @@ impl<'a> CodeGen<'a> {
             0
         };
         let frame = if frameless { 0 } else { align_up(func.frame_size, self.b.frame_align()) };
+        let custom_sec = self.parser.syms[func.sym].section.clone();
+        if let Some(ref sec) = custom_sec {
+            self.b.emit(format!(".section {},\"ax\",@progbits", sec));
+        }
         self.b.func_begin(&func.name, frame, func.is_static);
         if !func.is_static && self.parser.syms[func.sym].is_weak {
             self.b.emit(format!(".weak {}", func.name));
+        }
+        if let Some(ref vis) = self.parser.syms[func.sym].visibility {
+            match vis.as_str() {
+                "hidden" => self.b.emit(format!(".hidden {}", func.name)),
+                "protected" => self.b.emit(format!(".protected {}", func.name)),
+                "internal" => self.b.emit(format!(".internal {}", func.name)),
+                _ => {}
+            }
         }
         let mut params: Vec<(usize, Type)> = func
             .params
@@ -1847,6 +1895,31 @@ impl<'a> CodeGen<'a> {
             self.b.ret(&func.ret);
         }
         self.b.func_end(&func.name);
+        if self.parser.syms[func.sym].section.is_some() {
+            self.b.emit(".text".into());
+        }
+        let ptr_dir = if matches!(self.target, Target::Arm | Target::X86) { ".long" } else { ".quad" };
+        let ptr_align = if matches!(self.target, Target::Arm | Target::X86) { 4 } else { 8 };
+        if let Some(prio) = func.constructor {
+            let sec = match prio {
+                Some(p) => format!(".init_array.{:05}", p),
+                None => ".init_array".into(),
+            };
+            self.data_lines.push(format!(".section {},\"aw\",@init_array", sec));
+            self.data_lines.push(format!(".balign {}", ptr_align));
+            self.data_lines.push(format!("{} {}", ptr_dir, func.name));
+            self.data_lines.push(".section .data".into());
+        }
+        if let Some(prio) = func.destructor {
+            let sec = match prio {
+                Some(p) => format!(".fini_array.{:05}", p),
+                None => ".fini_array".into(),
+            };
+            self.data_lines.push(format!(".section {},\"aw\",@fini_array", sec));
+            self.data_lines.push(format!(".balign {}", ptr_align));
+            self.data_lines.push(format!("{} {}", ptr_dir, func.name));
+            self.data_lines.push(".section .data".into());
+        }
     }
 
     fn freg_candidate(&self, sym: SymId, taken: &HashSet<SymId>) -> bool {
@@ -3087,6 +3160,11 @@ impl<'a> CodeGen<'a> {
             self.b.tls_addr(&name);
             self.pop_second();
             self.b.store_ind(&ty);
+        } else if self.type_size(&ty) < 8 {
+            self.push();
+            self.b.global_addr(&name);
+            self.pop_second();
+            self.b.store_ind(&ty);
         } else {
             self.b.global_store(&name);
         }
@@ -3141,7 +3219,7 @@ impl<'a> CodeGen<'a> {
     /// Extended inline asm: allocate registers/memory/immediates for
     /// operands per their constraints, emit the template with operand
     /// substitution, store register outputs back to their lvalues.
-    fn gen_inline_asm_ext(&mut self, template: &str, outputs: &[AsmOperand], inputs: &[AsmOperand], clobbers: &[String]) {
+    fn gen_inline_asm_ext(&mut self, template: &str, outputs: &[AsmOperand], inputs: &[AsmOperand], clobbers: &[String], labels: &[String]) {
         let sp_before = self.sp_off;
         let (gp_pool_all, xmm_pool_all, scratch_all): (Vec<&str>, Vec<&str>, Vec<&str>) = match self.target {
             Target::X86_64 => (
@@ -3151,13 +3229,21 @@ impl<'a> CodeGen<'a> {
             ),
             Target::Aarch64 => (
                 vec!["x1", "x2", "x3", "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15"],
-                vec![],
+                vec!["v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"],
                 vec!["x16", "x17"],
             ),
             Target::X86 => (vec!["ecx", "edx", "esi", "edi"], vec![], vec!["esi", "edi"]),
             Target::Arm => (vec!["r1", "r2", "r3"], vec![], vec!["r12"]),
-            Target::RiscV64 => (vec!["a1", "a2", "a3", "a4", "a5", "t0", "t2"], vec![], vec!["t1"]),
-            Target::LoongArch64 => (vec!["$a1", "$a2", "$a3", "$a4", "$a5", "$t0", "$t2"], vec![], vec!["$t1"]),
+            Target::RiscV64 => (
+                vec!["a1", "a2", "a3", "a4", "a5", "t0", "t2"],
+                vec!["fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7"],
+                vec!["t1"],
+            ),
+            Target::LoongArch64 => (
+                vec!["$a1", "$a2", "$a3", "$a4", "$a5", "$t0", "$t2"],
+                vec!["$fa0", "$fa1", "$fa2", "$fa3", "$fa4", "$fa5", "$fa6", "$fa7"],
+                vec!["$t1"],
+            ),
         };
         let clobber_set: HashSet<String> = clobbers.iter()
             .map(|c| asm_canonical_reg(self.target, c))
@@ -3258,6 +3344,24 @@ impl<'a> CodeGen<'a> {
                     self.sp_off += 16;
                     self.b.emit(format!("movups %{}, (%rsp)", reg));
                     saves.push(SaveAct::Xmm(reg, self.sp_off));
+                }
+            }
+        } else {
+            let callee_regs: &[&str] = match self.target {
+                Target::X86 => &["ebx", "esi", "edi"],
+                Target::Aarch64 => &["x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"],
+                Target::Arm => &["r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"],
+                Target::RiscV64 => &["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"],
+                Target::LoongArch64 => &["$s0", "$s1", "$s2", "$s3", "$s4", "$s5", "$s6", "$s7", "$s8"],
+                Target::X86_64 => &[],
+            };
+            for &r in callee_regs {
+                let canon = asm_canonical_reg(self.target, r);
+                if clobber_set.contains(&canon) || used_regs.contains(&canon) {
+                    let ins = asm_move_reg_to_acc(self.target, r);
+                    self.b.emit(ins);
+                    self.push();
+                    saves.push(SaveAct::Gp(r.to_string(), self.sp_off));
                 }
             }
         }
@@ -3420,9 +3524,17 @@ impl<'a> CodeGen<'a> {
                     j += 1;
                 }
                 if j < chars.len() {
-                    match find_index(&name) {
-                        Some(idx) => rendered.push_str(&asm_render_operand(self.target, all[idx], modc)),
-                        None => panic!("inline asm: unknown operand name [{}]", name),
+                    if modc == Some('l') {
+                        if let Some(lbl) = labels.iter().find(|l| l.as_str() == name || l.ends_with(&format!("_{}", name))) {
+                            rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, lbl));
+                        } else {
+                            rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, name));
+                        }
+                    } else {
+                        match find_index(&name) {
+                            Some(idx) => rendered.push_str(&asm_render_operand(self.target, all[idx], modc)),
+                            None => panic!("inline asm: unknown operand name [{}]", name),
+                        }
                     }
                     bi = j + 1;
                     continue;
@@ -3433,6 +3545,11 @@ impl<'a> CodeGen<'a> {
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     num = num * 10 + (chars[j] as usize - '0' as usize);
                     j += 1;
+                }
+                if modc == Some('l') && num >= all.len() && (num - all.len()) < labels.len() {
+                    rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, labels[num - all.len()]));
+                    bi = j;
+                    continue;
                 }
                 if num < all.len() {
                     rendered.push_str(&asm_render_operand(self.target, all[num], modc));
@@ -3451,6 +3568,14 @@ impl<'a> CodeGen<'a> {
             for part in line.split(';') {
                 let part = part.trim();
                 if !part.is_empty() { self.b.emit(part.to_string()); }
+            }
+        }
+        for c in &out_constrs {
+            if let Some(ref cc) = c.cc {
+                if matches!(self.target, Target::X86_64 | Target::X86) {
+                    self.b.emit(format!("set{} %al", cc));
+                    self.b.emit("movzbl %al, %eax".into());
+                }
             }
         }
 
@@ -3534,6 +3659,10 @@ impl<'a> CodeGen<'a> {
                     self.cx_load_part(*mark, 0, &Type::I64);
                     if self.target == Target::X86_64 && reg != "rax" {
                         self.b.emit(format!("movq %rax, %{}", reg));
+                    } else if self.target != Target::X86_64 {
+                        if let Some(ins) = asm_move_acc_to_reg(self.target, reg) {
+                            self.b.emit(ins);
+                        }
                     }
                 }
                 SaveAct::Xmm(reg, mark) => {
@@ -3640,8 +3769,8 @@ impl<'a> CodeGen<'a> {
                     if !line.is_empty() { self.b.emit(line.to_string()); }
                 }
             }
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => {
-                self.gen_inline_asm_ext(template, outputs, inputs, clobbers);
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => {
+                self.gen_inline_asm_ext(template, outputs, inputs, clobbers, labels);
             }
             Stmt::Block(stmts) | Stmt::Seq(stmts) => self.gen_stmts(stmts),
             Stmt::VlaScope { sp_save, stmts } => {
@@ -6308,6 +6437,19 @@ impl<'a> CodeGen<'a> {
                 self.b.imm(0);
                 return;
             }
+            if self.target == Target::X86_64 && !args.is_empty() {
+                match nm.as_str() {
+                    "__crusty_bswap32" => { self.eval(&args[0]); self.b.emit("bswapl %eax".into()); return; }
+                    "__crusty_bswap64" => { self.eval(&args[0]); self.b.emit("bswapq %rax".into()); return; }
+                    "__crusty_ctz32" => { self.eval(&args[0]); self.b.emit("bsfl %eax, %eax".into()); return; }
+                    "__crusty_ctz64" => { self.eval(&args[0]); self.b.emit("bsfq %rax, %rax".into()); return; }
+                    "__crusty_clz32" => { self.eval(&args[0]); self.b.emit("bsrl %eax, %eax".into()); self.b.emit("xorl $31, %eax".into()); return; }
+                    "__crusty_clz64" => { self.eval(&args[0]); self.b.emit("bsrq %rax, %rax".into()); self.b.emit("xorq $63, %rax".into()); return; }
+                    "__crusty_popcnt32" => { self.eval(&args[0]); self.b.emit("popcntl %eax, %eax".into()); return; }
+                    "__crusty_popcnt64" => { self.eval(&args[0]); self.b.emit("popcntq %rax, %rax".into()); return; }
+                    _ => {}
+                }
+            }
             if let Some(canon) = nm.strip_prefix("__crusty_ia32_") {
                 let canon = canon.to_string();
                 self.gen_ia32_call(&canon, args);
@@ -7360,13 +7502,13 @@ fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
         Stmt::InlineAsmExt { outputs, inputs, .. } => {
             for op in outputs.iter() {
                 addr_taken_expr(&op.expr, out);
-                if op.constraint.contains('m') {
+                if op.constraint.contains('m') || op.constraint.contains('o') || op.constraint.contains('V') {
                     mark_mem_idents(&op.expr, out);
                 }
             }
             for op in inputs.iter() {
                 addr_taken_expr(&op.expr, out);
-                if op.constraint.contains('m') {
+                if op.constraint.contains('m') || op.constraint.contains('o') || op.constraint.contains('V') {
                     mark_mem_idents(&op.expr, out);
                 }
             }

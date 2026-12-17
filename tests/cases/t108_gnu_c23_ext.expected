@@ -1,0 +1,12 @@
+cleanup=3 21 3421
+mode=1 2 4
+tu=1 1
+ctor=42 vis=5 inl=10
+pack=7 6 12
+kr=42 syn=152
+bits=4 1 3 3 2018915346
+has=1 0
+ovf=1 1
+chk=AAAA 16
+asm=11 2
+f32=0x1.000002p+0

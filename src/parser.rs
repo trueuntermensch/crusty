@@ -67,6 +67,20 @@ pub struct Parser {
     pub deps: Vec<(std::path::PathBuf, bool)>,
     /// Current recursive-descent nesting depth (expressions/statements).
     depth: usize,
+    /// `[[gnu::...]]` and `__attribute__((...))` parsed on the current declaration specifiers.
+    last_attrs: GnuAttrs,
+    /// Union tags/names marked `__attribute__((transparent_union))`.
+    transparent_unions: HashSet<String>,
+    /// Active `__attribute__((cleanup(fn)))` scopes: `(var_sym, fn_sym)`.
+    cleanup_scopes: Vec<Vec<(SymId, SymId)>>,
+    /// `cleanup_scopes` depths for `break` and `continue` targets.
+    break_depths: Vec<usize>,
+    continue_depths: Vec<usize>,
+    /// Current `#pragma pack(N)` alignment and stack.
+    pack_current: Option<usize>,
+    pack_stack: Vec<Option<usize>>,
+    /// Active GNU `__label__` local label scopes (`orig_name -> mangled_name`).
+    local_label_scopes: Vec<HashMap<String, String>>,
     /// Standard dialect from `-std` (drives feature gating).
     pub std_mode: crate::cpp::StdMode,
     /// Top-level `asm("...")` template strings, emitted verbatim.
@@ -96,6 +110,21 @@ struct GnuAttrs {
     pub gnu_inline: bool,
     pub weak: bool,
     pub alias: Option<String>,
+    pub visibility: Option<String>,
+    pub section: Option<String>,
+    pub constructor: Option<Option<u32>>,
+    pub destructor: Option<Option<u32>>,
+    pub always_inline: bool,
+    pub noinline: bool,
+    pub noreturn: bool,
+    pub used: bool,
+    pub unused: bool,
+    pub deprecated: bool,
+    pub warn_unused_result: bool,
+    pub transparent_union: bool,
+    pub may_alias: bool,
+    pub mode: Option<String>,
+    pub cleanup: Option<String>,
 }
 
 impl GnuAttrs {
@@ -104,7 +133,22 @@ impl GnuAttrs {
         self.packed |= other.packed;
         self.gnu_inline |= other.gnu_inline;
         self.weak |= other.weak;
+        self.always_inline |= other.always_inline;
+        self.noinline |= other.noinline;
+        self.noreturn |= other.noreturn;
+        self.used |= other.used;
+        self.unused |= other.unused;
+        self.deprecated |= other.deprecated;
+        self.warn_unused_result |= other.warn_unused_result;
+        self.transparent_union |= other.transparent_union;
+        self.may_alias |= other.may_alias;
         if let Some(a) = other.alias { self.alias = Some(a); }
+        if let Some(v) = other.visibility { self.visibility = Some(v); }
+        if let Some(s) = other.section { self.section = Some(s); }
+        if let Some(c) = other.constructor { self.constructor = Some(c); }
+        if let Some(d) = other.destructor { self.destructor = Some(d); }
+        if let Some(m) = other.mode { self.mode = Some(m); }
+        if let Some(c) = other.cleanup { self.cleanup = Some(c); }
         if let Some(a) = other.aligned {
             self.aligned = Some(self.aligned.map_or(a, |x| x.max(a)));
         }
@@ -290,6 +334,14 @@ impl Parser {
             pending_vla: Vec::new(),
             deps,
             depth: 0,
+            last_attrs: GnuAttrs::default(),
+            transparent_unions: HashSet::new(),
+            cleanup_scopes: Vec::new(),
+            break_depths: Vec::new(),
+            continue_depths: Vec::new(),
+            pack_current: None,
+            pack_stack: Vec::new(),
+            local_label_scopes: Vec::new(),
             std_mode,
             top_asm: vec![],
             opt_level: 2,
@@ -388,6 +440,9 @@ impl Parser {
             asm_name: None,
             is_vla: false,
             is_weak: false,
+            visibility: None,
+            section: None,
+            is_noreturn: false,
         });
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
         id
@@ -494,6 +549,9 @@ impl Parser {
             asm_name: None,
             is_vla: false,
             is_weak: false,
+            visibility: None,
+            section: None,
+            is_noreturn: false,
         });
         let idx = self.scopes.len().saturating_sub(2);
         self.scopes[idx].insert(name.to_string(), id);
@@ -565,8 +623,87 @@ impl Parser {
         }
     }
 
+    fn consume_pragmas(&mut self) {
+        while let Some(Tok::Ident(kw)) = self.cur().cloned() {
+            match kw.as_str() {
+                "__crusty_pragma_pack" => {
+                    self.advance();
+                    if self.is_punct("(") {
+                        self.advance();
+                        let mut toks = Vec::new();
+                        let mut depth = 1i32;
+                        while !self.at_end() && depth > 0 {
+                            if self.is_punct("(") { depth += 1; }
+                            else if self.is_punct(")") {
+                                depth -= 1;
+                                if depth == 0 { self.advance(); break; }
+                            }
+                            if let Some(t) = self.cur().cloned() { toks.push(t); }
+                            self.advance();
+                        }
+                        if toks.is_empty() {
+                            self.pack_current = None;
+                        } else {
+                            let is_push = matches!(toks.first(), Some(Tok::Ident(s)) if s == "push");
+                            let is_pop = matches!(toks.first(), Some(Tok::Ident(s)) if s == "pop");
+                            let num = toks.iter().rev().find_map(|t| match t {
+                                Tok::Int(v) if *v > 0 && (*v as usize).is_power_of_two() => Some(*v as usize),
+                                Tok::UInt(v) if *v > 0 && (*v as usize).is_power_of_two() => Some(*v as usize),
+                                _ => None,
+                            });
+                            if is_push {
+                                self.pack_stack.push(self.pack_current);
+                                if let Some(n) = num {
+                                    self.pack_current = Some(n);
+                                }
+                            } else if is_pop {
+                                self.pack_current = self.pack_stack.pop().flatten();
+                            } else if let Some(n) = num {
+                                self.pack_current = Some(n);
+                            }
+                        }
+                    }
+                }
+                "__crusty_pragma_weak" => {
+                    self.advance();
+                    if self.is_punct("(") {
+                        self.advance();
+                        let mut toks = Vec::new();
+                        let mut depth = 1i32;
+                        while !self.at_end() && depth > 0 {
+                            if self.is_punct("(") { depth += 1; }
+                            else if self.is_punct(")") {
+                                depth -= 1;
+                                if depth == 0 { self.advance(); break; }
+                            }
+                            if let Some(t) = self.cur().cloned() { toks.push(t); }
+                            self.advance();
+                        }
+                        if toks.len() == 3 && toks[1] == Tok::Punct("=".into()) {
+                            if let (Tok::Ident(a), Tok::Ident(b)) = (&toks[0], &toks[2]) {
+                                self.aliases.push((a.clone(), b.clone(), true));
+                            }
+                        } else if let Some(Tok::Ident(s)) = toks.first() {
+                            self.weak_externs.push(s.clone());
+                            if let Some(&id) = self.scopes[0].get(s) {
+                                self.syms[id].is_weak = true;
+                            }
+                        }
+                    }
+                }
+                "__crusty_pragma_ctrl" => {
+                    self.advance();
+                    self.skip_attr_parens();
+                }
+                _ => break,
+            }
+        }
+    }
+
     fn parse_program_inner(&mut self) -> Result<(), String> {
         while !self.at_end() {
+            self.consume_pragmas();
+            if self.at_end() { break; }
             if self.is_punct(";") { self.advance(); continue; }
             self.parse_item()?;
         }
@@ -675,11 +812,12 @@ impl Parser {
                 size: self.fold_expr(size),
                 elem_size,
             },
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => Stmt::InlineAsmExt {
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => Stmt::InlineAsmExt {
                 template,
                 outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.fold_expr(*o.expr)); o }).collect(),
                 inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.fold_expr(*o.expr)); o }).collect(),
                 clobbers,
+                labels,
             },
             other => other,
         }
@@ -939,6 +1077,9 @@ impl Parser {
     }
 
     fn func_inlinable(&self, f: &FuncDef) -> bool {
+        if f.noinline {
+            return false;
+        }
         let s = &self.syms[f.sym];
         if !s.defined {
             return false;
@@ -980,8 +1121,9 @@ impl Parser {
                 _ => return false,
             }
         }
+        let max_nodes = if f.always_inline { 512 } else { 64 };
         match f.body.last() {
-            Some(Stmt::Return(Some(e))) => !scan_expr_inline(e, f.sym, &mut count) && count <= 64,
+            Some(Stmt::Return(Some(e))) => !scan_expr_inline(e, f.sym, &mut count) && count <= max_nodes,
             _ => false,
         }
     }
@@ -1150,11 +1292,12 @@ impl Parser {
                 stmts: stmts.into_iter().map(|x| self.remap_stmt(x, map)).collect(),
             },
             Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| self.remap_stmt(x, map)).collect()),
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => Stmt::InlineAsmExt {
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => Stmt::InlineAsmExt {
                 template,
                 outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.remap_expr(*o.expr, map)); o }).collect(),
                 inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.remap_expr(*o.expr, map)); o }).collect(),
                 clobbers,
+                labels,
             },
             other => other,
         }
@@ -1238,11 +1381,12 @@ impl Parser {
                 size: self.inline_expr(size, caller, targets, frame_next),
                 elem_size,
             },
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers } => Stmt::InlineAsmExt {
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => Stmt::InlineAsmExt {
                 template,
                 outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next)); o }).collect(),
                 inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next)); o }).collect(),
                 clobbers,
+                labels,
             },
             other => other,
         }
@@ -1642,6 +1786,14 @@ impl Parser {
                 if let Some(Type::Func { params, .. }) = fty {
                     for (a, p) in args.iter().zip(params.iter()) {
                         let at = self.resolve_ty(&self.expr_type(a));
+                        let rp = self.resolve_ty(p);
+                        if let Type::Struct { name: Some(un), is_union: true, fields: Some(fl), .. } = &rp {
+                            if self.transparent_unions.contains(un)
+                                && fl.iter().any(|f| self.check_assign_types(&f.ty, &at, a).is_ok())
+                            {
+                                continue;
+                            }
+                        }
                         self.check_assign_types(p, &at, a)?;
                     }
                 }
@@ -1834,12 +1986,17 @@ impl Parser {
                 let (name, ty, q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
                 let name = name.ok_or("typedef without name")?;
                 let id = self.define(&name, ty, false);
-                self.syms[id].is_typedef = true;
-                self.syms[id].qnode = q;
-                self.syms[id].align = match (spec_align, d_attrs.aligned) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
+            self.syms[id].is_typedef = true;
+            self.syms[id].qnode = q;
+            self.syms[id].align = match (spec_align, d_attrs.aligned) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if d_attrs.transparent_union || self.last_attrs.transparent_union {
+                if let Type::Struct { name: Some(un), is_union: true, .. } = &self.syms[id].ty {
+                    self.transparent_unions.insert(un.clone());
+                }
+            }
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
             }
@@ -1860,6 +2017,7 @@ impl Parser {
         let is_weak_decl = self.last_weak;
         let spec_alias = self.last_alias.clone();
         let spec_asm_name = self.last_asm_name.clone();
+        let spec_attrs = self.last_attrs.clone();
         if self.last_auto {
             // C23 deduced declaration at file scope: plain identifier,
             // single declarator, initializer required.
@@ -1893,6 +2051,9 @@ impl Parser {
             self.syms[sym].qnode = QNode::from_quals(base_q.quals);
             self.syms[sym].asm_name = d_attrs.asm_name.or(spec_asm_name);
             self.syms[sym].is_weak = is_weak_decl || d_attrs.weak;
+            self.syms[sym].visibility = d_attrs.visibility.or_else(|| spec_attrs.visibility.clone());
+            self.syms[sym].section = d_attrs.section.or_else(|| spec_attrs.section.clone());
+            self.syms[sym].is_noreturn = d_attrs.noreturn || spec_attrs.noreturn;
             if is_constexpr {
                 self.check_constexpr_init(&ty, &init)?;
                 self.constexpr_syms.insert(sym);
@@ -1971,6 +2132,9 @@ impl Parser {
                         self.syms[fsym].defined = true;
                         self.syms[fsym].asm_name = asm_name;
                         self.syms[fsym].is_weak = is_weak_decl || trial_attrs.weak;
+                        self.syms[fsym].visibility = trial_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone());
+                        self.syms[fsym].section = trial_attrs.section.clone().or_else(|| spec_attrs.section.clone());
+                        self.syms[fsym].is_noreturn = trial_attrs.noreturn || spec_attrs.noreturn;
                         let sret = if self.struct_return_mem(&ret) {
                             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
                         } else {
@@ -2012,6 +2176,10 @@ impl Parser {
                             sret,
                             va_area,
                             is_static: is_static_decl,
+                            constructor: trial_attrs.constructor.or(spec_attrs.constructor),
+                            destructor: trial_attrs.destructor.or(spec_attrs.destructor),
+                            always_inline: trial_attrs.always_inline || spec_attrs.always_inline,
+                            noinline: trial_attrs.noinline || spec_attrs.noinline,
                         });
                         self.scopes.pop();
                         self.in_func = false;
@@ -2067,7 +2235,7 @@ impl Parser {
                     return Err("'constexpr' cannot be used on a function declaration".into());
                 }
                 self.parse_func_def_full(
-                    ret, fname, is_static_decl, is_extern, is_inline_decl, is_gnu_inline_decl, ret_q, spec_asm_name.clone(),
+                    ret, fname, is_static_decl, is_extern, is_inline_decl, is_gnu_inline_decl, ret_q, spec_asm_name.clone(), spec_attrs.clone(),
                 )?;
                 if self.is_punct(",") {
                     self.advance();
@@ -2108,6 +2276,12 @@ impl Parser {
             self.syms[sym].tls = eff_tls;
             self.syms[sym].asm_name = asm_name;
             self.syms[sym].is_weak = is_weak_decl || d_attrs.weak || prior.map_or(false, |pid| self.syms[pid].is_weak);
+            self.syms[sym].visibility = d_attrs.visibility.or_else(|| spec_attrs.visibility.clone())
+                .or_else(|| prior.and_then(|pid| self.syms[pid].visibility.clone()));
+            self.syms[sym].section = d_attrs.section.or_else(|| spec_attrs.section.clone())
+                .or_else(|| prior.and_then(|pid| self.syms[pid].section.clone()));
+            self.syms[sym].is_noreturn = d_attrs.noreturn || spec_attrs.noreturn
+                || prior.map_or(false, |pid| self.syms[pid].is_noreturn);
             if matches!(ty, Type::Func { .. }) {
                 self.syms[sym].is_func = true;
                 if let Some(pid) = prior {
@@ -2160,6 +2334,7 @@ impl Parser {
         gnu_inline: bool,
         _ret_q: QNode,
         spec_asm_name: Option<String>,
+        spec_attrs: GnuAttrs,
     ) -> Result<(), String> {
         self.expect_punct("(")?;
         self.in_func = true;
@@ -2169,37 +2344,84 @@ impl Parser {
         self.scopes.push(HashMap::new());
         let mut params = vec![];
         let mut varargs = false;
-        loop {
-            if self.is_punct(")") { break; }
-            if self.is_punct("...") { self.advance(); varargs = true; break; }
-            if self.is_punct(",") { self.advance(); continue; }
-            let (ty, pq) = self.parse_type_spec_q()?;
-            let spec_align = self.pending_align;
-            if self.last_auto {
-                return Err("storage class specified for parameter (C23 'auto' deduction is not allowed on parameters)".into());
+        let is_kr = !self.is_punct(")")
+            && !self.is_punct("...")
+            && !self.peek_decl()
+            && matches!(self.cur(), Some(Tok::Ident(_)));
+        let tail_attrs = if is_kr {
+            let mut kr_names = Vec::new();
+            loop {
+                if self.is_punct(")") { break; }
+                kr_names.push(self.expect_ident()?);
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
             }
-            if self.last_constexpr {
-                return Err("'constexpr' is not allowed on parameters".into());
+            self.expect_punct(")")?;
+            let ta = self.parse_gnu_attrs()?;
+            let mut kr_types: HashMap<String, (Type, QNode, Option<usize>)> = HashMap::new();
+            while !self.is_punct("{") && !self.is_punct(";") && !self.is_punct(",") && !self.at_end() {
+                let (kbase, kbase_q) = self.parse_type_spec_q()?;
+                let kspec_align = self.pending_align;
+                loop {
+                    let (kname, kty, kq, kd_attrs) = self.parse_declarator_q(kbase.clone(), kbase_q.clone())?;
+                    let (kty, kq) = match kty {
+                        Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(Quals::default(), kq.child())),
+                        Type::Func { .. } => (Type::Ptr(Rc::new(kty)), QNode::wrap(Quals::default(), kq)),
+                        other => (other, kq),
+                    };
+                    let kalign = match (kspec_align, kd_attrs.aligned) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if let Some(kn) = kname {
+                        kr_types.insert(kn, (kty, kq, kalign));
+                    }
+                    if self.is_punct(",") { self.advance(); continue; }
+                    break;
+                }
+                self.expect_punct(";")?;
             }
-            let (_n, ty, pq, d_attrs) = self.parse_declarator_q(ty, pq)?;
-            // Array and function parameters adjust to pointers.
-            let (ty, pq) = match ty {
-                Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(Quals::default(), pq.child())),
-                Type::Func { .. } => (Type::Ptr(Rc::new(ty)), QNode::wrap(Quals::default(), pq)),
-                other => (other, pq),
-            };
-            let palign = match (spec_align, d_attrs.aligned) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            let sym = self.alloc_local_aligned(_n.as_deref().unwrap_or(""), ty, palign);
-            self.syms[sym].qnode = pq;
-            params.push(sym);
-            if self.is_punct(",") { self.advance(); continue; }
-            break;
-        }
-        self.expect_punct(")")?;
-        let tail_attrs = self.parse_gnu_attrs()?;
+            for kn in kr_names {
+                let (kty, kq, kalign) = kr_types.remove(&kn)
+                    .unwrap_or((Type::I32, QNode::default(), None));
+                let sym = self.alloc_local_aligned(&kn, kty, kalign);
+                self.syms[sym].qnode = kq;
+                params.push(sym);
+            }
+            ta
+        } else {
+            loop {
+                if self.is_punct(")") { break; }
+                if self.is_punct("...") { self.advance(); varargs = true; break; }
+                if self.is_punct(",") { self.advance(); continue; }
+                let (ty, pq) = self.parse_type_spec_q()?;
+                let spec_align = self.pending_align;
+                if self.last_auto {
+                    return Err("storage class specified for parameter (C23 'auto' deduction is not allowed on parameters)".into());
+                }
+                if self.last_constexpr {
+                    return Err("'constexpr' is not allowed on parameters".into());
+                }
+                let (_n, ty, pq, d_attrs) = self.parse_declarator_q(ty, pq)?;
+                // Array and function parameters adjust to pointers.
+                let (ty, pq) = match ty {
+                    Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(Quals::default(), pq.child())),
+                    Type::Func { .. } => (Type::Ptr(Rc::new(ty)), QNode::wrap(Quals::default(), pq)),
+                    other => (other, pq),
+                };
+                let palign = match (spec_align, d_attrs.aligned) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                let sym = self.alloc_local_aligned(_n.as_deref().unwrap_or(""), ty, palign);
+                self.syms[sym].qnode = pq;
+                params.push(sym);
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
+            }
+            self.expect_punct(")")?;
+            self.parse_gnu_attrs()?
+        };
         let gnu_inline = gnu_inline || tail_attrs.gnu_inline;
         let is_weak = self.last_weak || tail_attrs.weak
             || self.scopes[0].get(&name).map_or(false, |&id| self.syms[id].is_weak);
@@ -2227,6 +2449,9 @@ impl Parser {
             self.syms[fsym].defined = false;
             self.syms[fsym].asm_name = asm_name;
             self.syms[fsym].is_weak = is_weak;
+            self.syms[fsym].visibility = tail_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone());
+            self.syms[fsym].section = tail_attrs.section.clone().or_else(|| spec_attrs.section.clone());
+            self.syms[fsym].is_noreturn = tail_attrs.noreturn || spec_attrs.noreturn;
             if is_weak {
                 self.weak_externs.push(link_name.clone());
             }
@@ -2243,6 +2468,10 @@ impl Parser {
                 sret: None,
                 va_area: None,
                 is_static,
+                constructor: None,
+                destructor: None,
+                always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
+                noinline: tail_attrs.noinline || spec_attrs.noinline,
             });
             self.scopes.pop();
             self.in_func = false;
@@ -2256,6 +2485,9 @@ impl Parser {
         self.syms[fsym].defined = true;
         self.syms[fsym].asm_name = asm_name;
         self.syms[fsym].is_weak = is_weak;
+        self.syms[fsym].visibility = tail_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone());
+        self.syms[fsym].section = tail_attrs.section.clone().or_else(|| spec_attrs.section.clone());
+        self.syms[fsym].is_noreturn = tail_attrs.noreturn || spec_attrs.noreturn;
         let sret = if self.struct_return_mem(&ret) {
             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
         } else {
@@ -2297,6 +2529,10 @@ impl Parser {
             sret,
             va_area,
             is_static,
+            constructor: tail_attrs.constructor.or(spec_attrs.constructor),
+            destructor: tail_attrs.destructor.or(spec_attrs.destructor),
+            always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
+            noinline: tail_attrs.noinline || spec_attrs.noinline,
         });
         self.scopes.pop();
         self.in_func = false;
@@ -2321,7 +2557,10 @@ impl Parser {
         self.last_alias = None;
         self.last_asm_name = None;
         self.pending_packed = false;
-        while self.skip_c23_attr()? {}
+        self.last_attrs = GnuAttrs::default();
+        let mut c23_attrs = GnuAttrs::default();
+        while self.parse_c23_attr_into(&mut c23_attrs)? {}
+        self.last_attrs.merge(c23_attrs);
         let mut ty: Option<Type> = None;
         let mut typedef_q: Option<QNode> = None;
         let mut quals = Quals::default();
@@ -2492,7 +2731,7 @@ impl Parser {
                 "__int128" | "__int128_t" => { ty = Some(Type::I128); saw = true; self.advance(); }
                 "__uint128_t" | "__unsigned_int128" => { ty = Some(Type::U128); saw = true; self.advance(); }
                 "__float128" | "_Float128" | "_Float64" | "_Float64x" => { ty = Some(Type::F64); saw = true; self.advance(); }
-                "_Float32" | "_Float32x" | "_Float16" => { ty = Some(Type::F32); saw = true; self.advance(); }
+                "_Float32" | "_Float32x" | "_Float16" | "__fp16" | "__bf16" => { ty = Some(Type::F32); saw = true; self.advance(); }
                 "static" => { self.last_static = true; saw_storage = true; self.advance(); }
                 "extern" => { self.last_extern = true; saw_storage = true; self.advance(); }
                 "auto" => {
@@ -2563,9 +2802,10 @@ impl Parser {
                     if attrs.packed { self.pending_packed = true; }
                     if attrs.gnu_inline { self.last_gnu_inline = true; }
                     if attrs.weak { self.last_weak = true; }
-                    if let Some(al) = attrs.alias { self.last_alias = Some(al); }
+                    if let Some(al) = attrs.alias.clone() { self.last_alias = Some(al); }
                     if let Some(v) = attrs.vector_size { self.pending_vector = Some(v); }
-                    if let Some(nm) = attrs.asm_name { self.last_asm_name = Some(nm); }
+                    if let Some(nm) = attrs.asm_name.clone() { self.last_asm_name = Some(nm); }
+                    self.last_attrs.merge(attrs);
                 }
                 "__nonnull"
                 | "__attribute_malloc__" | "__attribute_pure__" | "__attribute_const__"
@@ -2681,7 +2921,7 @@ impl Parser {
                 struct_align = Some(struct_align.map_or(a, |x| x.max(a)));
             }
         }
-        let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
+        let mut name = if matches!(self.cur(), Some(Tok::Ident(_))) {
             Some(self.expect_ident()?)
         } else { None };
         let mid_attrs = self.parse_gnu_attrs()?;
@@ -2694,6 +2934,8 @@ impl Parser {
             self.expect_punct("{")?;
             let mut fl = vec![];
             while !self.is_punct("}") && !self.at_end() {
+            self.consume_pragmas();
+            if self.is_punct("}") || self.at_end() { break; }
                 // C11 `_Static_assert` is a member declaration too.
                 if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
                     if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
@@ -2723,10 +2965,18 @@ impl Parser {
                         let w = self.parse_cond()?;
                         bit_width = self.const_eval_ice(&w).map(|v| v.max(0) as usize);
                     }
-                    let falign = match (falign_spec, f_attrs.aligned) {
+                    let mut falign = match (falign_spec, f_attrs.aligned) {
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     };
+                    if falign.is_none() {
+                        if let Some(p) = self.pack_current {
+                            let na = self.type_align(&fty);
+                            if na > p {
+                                falign = Some(p);
+                            }
+                        }
+                    }
                     let fpacked = fpacked_spec || f_attrs.packed;
                     if let Some(n) = fname {
                         fl.push(StructField {
@@ -2774,6 +3024,15 @@ impl Parser {
             if tail_attrs.packed { struct_packed = true; }
             if let Some(a) = tail_attrs.aligned {
                 struct_align = Some(struct_align.map_or(a, |x| x.max(a)));
+            }
+            if is_union && (tail_attrs.transparent_union || head_attrs.transparent_union || mid_attrs.transparent_union) {
+                if name.is_none() {
+                    self.static_counter += 1;
+                    name = Some(format!("__anon_tu_{}", self.static_counter));
+                }
+                if let Some(n) = &name {
+                    self.transparent_unions.insert(n.clone());
+                }
             }
             fields = Some(fl);
         }
@@ -2843,6 +3102,8 @@ impl Parser {
             self.expect_punct("{")?;
             let mut val: i64 = 0;
             while !self.is_punct("}") && !self.at_end() {
+            self.consume_pragmas();
+            if self.is_punct("}") || self.at_end() { break; }
                 let id = self.expect_ident()?;
                 if self.is_punct("=") {
                     self.advance();
@@ -2876,7 +3137,7 @@ impl Parser {
     /// [: outputs] [: inputs] [: clobbers])`. Returns
     /// (template, outputs, inputs, clobbers).
     /// Assumes the current token is `__asm__`/`__asm`/`asm`.
-    fn parse_asm_body_full(&mut self) -> Result<(String, Vec<AsmOperand>, Vec<AsmOperand>, Vec<String>), String> {
+    fn parse_asm_body_full(&mut self) -> Result<(String, Vec<AsmOperand>, Vec<AsmOperand>, Vec<String>, Vec<String>), String> {
         self.advance(); // __asm__/__asm/asm
         let mut is_goto = false;
         while self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") {
@@ -2888,23 +3149,28 @@ impl Parser {
             Some(Tok::Str(s)) => String::from_utf8_lossy(&s).into_owned(),
             other => return Err(format!("inline asm: expected string literal template, found {:?}", other)),
         };
-        if is_goto {
-            return Err("inline asm: asm goto is not supported".into());
-        }
         let mut outputs: Vec<AsmOperand> = vec![];
         let mut inputs: Vec<AsmOperand> = vec![];
         let mut clobbers: Vec<String> = vec![];
+        let mut labels: Vec<String> = vec![];
         let mut section = 0usize;
         while self.is_punct(":") {
             self.advance();
             section += 1;
-            if section > 3 {
-                if is_goto {
-                    return Err("inline asm: asm goto is not supported".into());
-                }
+            let max_sec = if is_goto { 4 } else { 3 };
+            if section > max_sec {
                 return Err("inline asm: too many ':' sections".into());
             }
-            if section == 3 {
+            if section == 4 {
+                if !self.is_punct(")") {
+                    loop {
+                        let raw = self.expect_ident()?;
+                        labels.push(self.resolve_label(&raw));
+                        if self.is_punct(",") { self.advance(); continue; }
+                        break;
+                    }
+                }
+            } else if section == 3 {
                 // clobber list: string literals separated by commas
                 loop {
                     match self.advance() {
@@ -2942,15 +3208,12 @@ impl Parser {
             }
         }
         self.expect_punct(")")?;
-        if is_goto {
-            return Err("inline asm: asm goto is not supported".into());
-        }
-        Ok((template, outputs, inputs, clobbers))
+        Ok((template, outputs, inputs, clobbers, labels))
     }
 
     fn parse_asm_body(&mut self) -> Result<String, String> {
-        let (template, outputs, inputs, clobbers) = self.parse_asm_body_full()?;
-        if !outputs.is_empty() || !inputs.is_empty() || !clobbers.is_empty() {
+        let (template, outputs, inputs, clobbers, labels) = self.parse_asm_body_full()?;
+        if !outputs.is_empty() || !inputs.is_empty() || !clobbers.is_empty() || !labels.is_empty() {
             return Err("inline asm with operands is only allowed inside function bodies".into());
         }
         Ok(template)
@@ -2977,6 +3240,163 @@ impl Parser {
         matches!(self.toks.get(i), Some(Tok::Punct(p)) if p == "(")
     }
 
+    fn parse_attr_str_arg(&mut self) -> Option<String> {
+        if !self.is_punct("(") { return None; }
+        self.advance();
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(Tok::Str(b)) = self.cur().cloned() {
+            bytes.extend_from_slice(&b);
+            self.advance();
+        }
+        let mut d2 = 1i32;
+        while !self.at_end() && d2 > 0 {
+            if self.is_punct("(") { d2 += 1; }
+            if self.is_punct(")") { d2 -= 1; }
+            self.advance();
+        }
+        let s = String::from_utf8_lossy(&bytes).into_owned();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    fn parse_attr_int_arg(&mut self) -> Option<i64> {
+        if !self.is_punct("(") { return None; }
+        self.advance();
+        let val = if !self.is_punct(")") {
+            self.parse_assign().ok().and_then(|e| self.const_eval_ice(&e))
+        } else {
+            None
+        };
+        let mut d2 = 1i32;
+        while !self.at_end() && d2 > 0 {
+            if self.is_punct("(") { d2 += 1; }
+            if self.is_punct(")") { d2 -= 1; }
+            self.advance();
+        }
+        val
+    }
+
+    fn skip_attr_parens(&mut self) {
+        if !self.is_punct("(") { return; }
+        self.advance();
+        let mut d2 = 1i32;
+        while !self.at_end() && d2 > 0 {
+            if self.is_punct("(") { d2 += 1; }
+            if self.is_punct(")") { d2 -= 1; }
+            self.advance();
+        }
+    }
+
+    fn parse_single_attr_item(&mut self, cname: &str, out: &mut GnuAttrs) -> bool {
+        match cname {
+            "packed" => { out.packed = true; self.advance(); true }
+            "gnu_inline" => { out.gnu_inline = true; self.advance(); true }
+            "weak" => { out.weak = true; self.advance(); true }
+            "always_inline" => { out.always_inline = true; self.advance(); true }
+            "noinline" => { out.noinline = true; self.advance(); true }
+            "noreturn" | "Noreturn" => { out.noreturn = true; self.advance(); true }
+            "used" => { out.used = true; self.advance(); true }
+            "unused" | "maybe_unused" => { out.unused = true; self.advance(); true }
+            "deprecated" => { out.deprecated = true; self.advance(); self.skip_attr_parens(); true }
+            "warn_unused_result" | "nodiscard" => { out.warn_unused_result = true; self.advance(); self.skip_attr_parens(); true }
+            "transparent_union" => { out.transparent_union = true; self.advance(); true }
+            "may_alias" => { out.may_alias = true; self.advance(); true }
+            "fallthrough" => { self.advance(); true }
+            "alias" => {
+                self.advance();
+                if let Some(s) = self.parse_attr_str_arg() { out.alias = Some(s); }
+                true
+            }
+            "visibility" => {
+                self.advance();
+                if let Some(s) = self.parse_attr_str_arg() { out.visibility = Some(s); }
+                true
+            }
+            "section" => {
+                self.advance();
+                if let Some(s) = self.parse_attr_str_arg() { out.section = Some(s); }
+                true
+            }
+            "constructor" => {
+                self.advance();
+                let prio = if self.is_punct("(") {
+                    self.parse_attr_int_arg().map(|v| v.max(0) as u32)
+                } else { None };
+                out.constructor = Some(prio);
+                true
+            }
+            "destructor" => {
+                self.advance();
+                let prio = if self.is_punct("(") {
+                    self.parse_attr_int_arg().map(|v| v.max(0) as u32)
+                } else { None };
+                out.destructor = Some(prio);
+                true
+            }
+            "mode" => {
+                self.advance();
+                if self.is_punct("(") {
+                    self.advance();
+                    if let Some(Tok::Ident(m)) = self.cur().cloned() {
+                        out.mode = Some(m.trim_matches('_').to_string());
+                    }
+                    let mut d2 = 1i32;
+                    while !self.at_end() && d2 > 0 {
+                        if self.is_punct("(") { d2 += 1; }
+                        if self.is_punct(")") { d2 -= 1; }
+                        self.advance();
+                    }
+                }
+                true
+            }
+            "cleanup" => {
+                self.advance();
+                if self.is_punct("(") {
+                    self.advance();
+                    if let Some(Tok::Ident(f)) = self.cur().cloned() {
+                        out.cleanup = Some(f);
+                    }
+                    let mut d2 = 1i32;
+                    while !self.at_end() && d2 > 0 {
+                        if self.is_punct("(") { d2 += 1; }
+                        if self.is_punct(")") { d2 -= 1; }
+                        self.advance();
+                    }
+                }
+                true
+            }
+            "aligned" => {
+                self.advance();
+                if self.is_punct("(") {
+                    if let Some(v) = self.parse_attr_int_arg() {
+                        let a = v.max(0) as usize;
+                        if a.is_power_of_two() && a > 0 {
+                            out.aligned = Some(out.aligned.map_or(a, |x| x.max(a)));
+                        }
+                    }
+                } else {
+                    out.aligned = Some(out.aligned.map_or(16, |x| x.max(16)));
+                }
+                true
+            }
+            "vector_size" => {
+                self.advance();
+                if let Some(v) = self.parse_attr_int_arg() {
+                    out.vector_size = Some(v.max(0) as usize);
+                    self.pending_vector = out.vector_size;
+                }
+                true
+            }
+            "format" | "nonnull" | "malloc" | "pure" | "const" | "cold" | "hot"
+            | "returns_twice" | "nothrow" | "leaf" | "artificial" | "format_arg"
+            | "alloc_size" | "sentinel" | "flatten" => {
+                self.advance();
+                self.skip_attr_parens();
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn parse_gnu_attrs(&mut self) -> Result<GnuAttrs, String> {
         let mut out = GnuAttrs::default();
         loop {
@@ -2988,89 +3408,7 @@ impl Parser {
                         if depth == 2 {
                             if let Some(Tok::Ident(id)) = self.cur().cloned() {
                                 let cname = id.trim_matches('_');
-                                if cname == "packed" {
-                                    out.packed = true;
-                                    self.advance();
-                                    continue;
-                                }
-                                if cname == "gnu_inline" {
-                                    out.gnu_inline = true;
-                                    self.advance();
-                                    continue;
-                                }
-                                if cname == "weak" {
-                                    out.weak = true;
-                                    self.advance();
-                                    continue;
-                                }
-                                if cname == "alias" {
-                                    self.advance();
-                                    if self.is_punct("(") {
-                                        self.advance();
-                                        let mut bytes: Vec<u8> = Vec::new();
-                                        while let Some(Tok::Str(b)) = self.cur().cloned() {
-                                            bytes.extend_from_slice(&b);
-                                            self.advance();
-                                        }
-                                        let mut d2 = 1i32;
-                                        while !self.at_end() && d2 > 0 {
-                                            if self.is_punct("(") { d2 += 1; }
-                                            if self.is_punct(")") { d2 -= 1; }
-                                            self.advance();
-                                        }
-                                        let s = String::from_utf8_lossy(&bytes).into_owned();
-                                        if !s.is_empty() {
-                                            out.alias = Some(s);
-                                        }
-                                    }
-                                    continue;
-                                }
-                                if cname == "aligned" {
-                                    self.advance();
-                                    if self.is_punct("(") {
-                                        self.advance();
-                                        let val = if !self.is_punct(")") {
-                                            self.parse_assign().ok().and_then(|e| self.const_eval_ice(&e))
-                                        } else {
-                                            None
-                                        };
-                                        let mut d2 = 1i32;
-                                        while !self.at_end() && d2 > 0 {
-                                            if self.is_punct("(") { d2 += 1; }
-                                            if self.is_punct(")") { d2 -= 1; }
-                                            self.advance();
-                                        }
-                                        if let Some(v) = val {
-                                            let a = v.max(0) as usize;
-                                            if a.is_power_of_two() && a > 0 {
-                                                out.aligned = Some(out.aligned.map_or(a, |x| x.max(a)));
-                                            }
-                                        }
-                                    } else {
-                                        out.aligned = Some(out.aligned.map_or(16, |x| x.max(16)));
-                                    }
-                                    continue;
-                                }
-                                if cname == "vector_size" {
-                                    self.advance();
-                                    if self.is_punct("(") {
-                                        self.advance();
-                                        let val = if !self.is_punct(")") {
-                                            self.parse_assign().ok().and_then(|e| self.const_eval_ice(&e))
-                                        } else {
-                                            None
-                                        };
-                                        let mut d2 = 1i32;
-                                        while !self.at_end() && d2 > 0 {
-                                            if self.is_punct("(") { d2 += 1; }
-                                            if self.is_punct(")") { d2 -= 1; }
-                                            self.advance();
-                                        }
-                                        if let Some(v) = val {
-                                            out.vector_size = Some(v.max(0) as usize);
-                                            self.pending_vector = out.vector_size;
-                                        }
-                                    }
+                                if self.parse_single_attr_item(cname, &mut out) {
                                     continue;
                                 }
                             }
@@ -3087,6 +3425,8 @@ impl Parser {
                 } else {
                     self.skip_parens()?;
                 }
+            } else if self.parse_c23_attr_into(&mut out)? {
+                continue;
             } else if self.is_kw("__asm__") || self.is_kw("__asm") || self.is_kw("asm") {
                 self.advance();
                 if self.is_punct("(") {
@@ -3189,7 +3529,32 @@ impl Parser {
         let tail_attrs = self.parse_gnu_attrs()?;
         attrs.merge(tail_attrs);
         let ty = self.wrap_vector(ty)?;
+        let mode_str = attrs.mode.as_deref().or(self.last_attrs.mode.as_deref());
+        let ty = self.apply_mode_attr(ty, mode_str);
         Ok((name, ty, q, attrs))
+    }
+
+    fn apply_mode_attr(&self, ty: Type, mode: Option<&str>) -> Type {
+        let Some(m) = mode else { return ty; };
+        let unsigned = matches!(ty, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 | Type::Bool);
+        match m {
+            "QI" | "byte" => if unsigned { Type::U8 } else { Type::I8 },
+            "HI" => if unsigned { Type::U16 } else { Type::I16 },
+            "SI" => if unsigned { Type::U32 } else { Type::I32 },
+            "DI" => if unsigned { Type::U64 } else { Type::I64 },
+            "TI" => if unsigned { Type::U128 } else { Type::I128 },
+            "word" | "pointer" => {
+                if self.long_size == 4 {
+                    if unsigned { Type::U32 } else { Type::I32 }
+                } else {
+                    if unsigned { Type::U64 } else { Type::I64 }
+                }
+            }
+            "SF" => Type::F32,
+            "DF" => Type::F64,
+            "XF" => Type::F80,
+            _ => ty,
+        }
     }
 
     fn parse_suffixes_q(&mut self, ty: Type, q: QNode) -> Result<(Type, QNode), String> {
@@ -3301,11 +3666,48 @@ impl Parser {
     }
 
     // ---------- statements ----------
+    fn emit_cleanup_calls(&self, pairs: &[(SymId, SymId)]) -> Vec<Stmt> {
+        pairs.iter().rev().map(|&(var_sym, fn_sym)| {
+            Stmt::Expr(Expr::Call {
+                callee: Box::new(Expr::Ident(fn_sym)),
+                args: vec![Expr::UnaryOp(UnOp::Addr, Box::new(Expr::Ident(var_sym)))],
+                ret_buf: None,
+            })
+        }).collect()
+    }
+
+    fn resolve_label(&self, name: &str) -> String {
+        for m in self.local_label_scopes.iter().rev() {
+            if let Some(mangled) = m.get(name) {
+                return mangled.clone();
+            }
+        }
+        name.to_string()
+    }
+
     fn parse_block(&mut self) -> Result<Stmt, String> {
         self.expect_punct("{")?;
         let mut stmts = vec![];
         self.scopes.push(HashMap::new());
+        self.cleanup_scopes.push(Vec::new());
+        self.local_label_scopes.push(HashMap::new());
+        while self.is_kw("__label__") {
+            self.advance();
+            loop {
+                let lname = self.expect_ident()?;
+                self.static_counter += 1;
+                let mangled = format!("__ll_{}_{}", self.static_counter, lname);
+                if let Some(top) = self.local_label_scopes.last_mut() {
+                    top.insert(lname, mangled);
+                }
+                if self.is_punct(",") { self.advance(); continue; }
+                break;
+            }
+            self.expect_punct(";")?;
+        }
         while !self.is_punct("}") && !self.at_end() {
+            self.consume_pragmas();
+            if self.is_punct("}") || self.at_end() { break; }
             match self.parse_stmt()? {
                 Stmt::Seq(v) => stmts.extend(v),
                 s => stmts.push(s),
@@ -3313,6 +3715,13 @@ impl Parser {
         }
         self.expect_punct("}")?;
         self.scopes.pop();
+        self.local_label_scopes.pop();
+        let cleanups = self.cleanup_scopes.pop().unwrap_or_default();
+        if !cleanups.is_empty()
+            && !matches!(stmts.last(), Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. }))
+        {
+            stmts.extend(self.emit_cleanup_calls(&cleanups));
+        }
         if stmts.iter().any(|s| matches!(s, Stmt::Vla { .. })) {
             let sp_save = self.alloc_local("", Type::I64);
             Ok(Stmt::VlaScope { sp_save, stmts })
@@ -3321,20 +3730,56 @@ impl Parser {
         }
     }
 
-    // C23 `[[...]]` attribute: skip it (no semantics). `[` `[` ... `]` `]`.
+    // C23 `[[...]]` attribute: parse standard and `gnu::...` attributes.
     fn skip_c23_attr(&mut self) -> Result<bool, String> {
+        let mut dummy = GnuAttrs::default();
+        self.parse_c23_attr_into(&mut dummy)
+    }
+
+    fn parse_c23_attr_into(&mut self, out: &mut GnuAttrs) -> Result<bool, String> {
         if self.is_punct("[") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[") {
             self.require_std(5, "[[...]] attributes")?;
             self.advance();
             self.advance();
-            let mut depth = 1;
-            while depth > 0 && !self.at_end() {
-                if self.is_punct("[") { depth += 1; self.advance(); continue; }
-                if self.is_punct("]") {
-                    // need `]]` to close
-                    if matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]") {
-                        depth -= 1; self.advance(); self.advance(); continue;
+            while !self.at_end() {
+                if self.is_punct("]") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]") {
+                    self.advance();
+                    self.advance();
+                    break;
+                }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
+                if let Some(Tok::Ident(id)) = self.cur().cloned() {
+                    if self.toks.get(self.pos + 1) == Some(&Tok::Punct("::".into())) {
+                        let ns = id.trim_matches('_');
+                        self.advance(); // ns
+                        self.advance(); // ::
+                        if let Some(Tok::Ident(attr)) = self.cur().cloned() {
+                            if ns == "gnu" {
+                                let cname = attr.trim_matches('_');
+                                if !self.parse_single_attr_item(cname, out) {
+                                    self.advance();
+                                    self.skip_attr_parens();
+                                }
+                            } else {
+                                self.advance();
+                                self.skip_attr_parens();
+                            }
+                        }
+                        continue;
                     }
+                    let cname = id.trim_matches('_');
+                    if !self.parse_single_attr_item(cname, out) {
+                        self.advance();
+                        self.skip_attr_parens();
+                    }
+                    continue;
+                }
+                if self.is_punct("[") {
+                    self.advance();
+                    continue;
                 }
                 self.advance();
             }
@@ -4093,6 +4538,7 @@ impl Parser {
     }
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
+        self.consume_pragmas();
         // GNU attributes may prefix a statement (notably the null
         // statement `__attribute__((fallthrough));`), as may C23
         // attribute specifiers (`[[fallthrough]];` before a case label).
@@ -4153,12 +4599,12 @@ impl Parser {
         if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
         if self.is_kw("__extension__") { self.advance(); return self.parse_stmt(); }
         if self.at_asm_keyword() {
-            let (template, outputs, inputs, clobbers) = self.parse_asm_body_full()?;
+            let (template, outputs, inputs, clobbers, labels) = self.parse_asm_body_full()?;
             self.expect_punct(";")?;
-            if outputs.is_empty() && inputs.is_empty() && clobbers.is_empty() {
+            if outputs.is_empty() && inputs.is_empty() && clobbers.is_empty() && labels.is_empty() {
                 return Ok(Stmt::InlineAsm(template));
             }
-            return Ok(Stmt::InlineAsmExt { template, outputs, inputs, clobbers });
+            return Ok(Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels });
         }
         // C11 `_Static_assert` / C23 `static_assert` (verified).
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
@@ -4180,12 +4626,22 @@ impl Parser {
             self.expect_punct("(")?;
             let cond = self.parse_expr()?;
             self.expect_punct(")")?;
+            let d = self.cleanup_scopes.len();
+            self.break_depths.push(d);
+            self.continue_depths.push(d);
             let body = Box::new(self.parse_stmt()?);
+            self.break_depths.pop();
+            self.continue_depths.pop();
             return Ok(Stmt::While { cond, body });
         }
         if self.is_kw("do") {
             self.advance();
+            let d = self.cleanup_scopes.len();
+            self.break_depths.push(d);
+            self.continue_depths.push(d);
             let body = Box::new(self.parse_stmt()?);
+            self.break_depths.pop();
+            self.continue_depths.pop();
             self.expect_kw("while")?;
             self.expect_punct("(")?;
             let cond = self.parse_expr()?;
@@ -4199,6 +4655,7 @@ impl Parser {
             // C99: declarations in the for-init are scoped to the loop.
             self.scopes.push(HashMap::new());
             self.struct_scopes.push(HashMap::new());
+            self.cleanup_scopes.push(Vec::new());
             let init = if self.is_punct(";") {
                 self.advance();
                 None
@@ -4209,22 +4666,47 @@ impl Parser {
             self.expect_punct(";")?;
             let step = if self.is_punct(")") { None } else { Some(self.parse_expr()?) };
             self.expect_punct(")")?;
+            let d = self.cleanup_scopes.len();
+            self.break_depths.push(d);
+            self.continue_depths.push(d);
             let body = Box::new(self.parse_stmt()?);
+            self.break_depths.pop();
+            self.continue_depths.pop();
+            let for_cleanups = self.cleanup_scopes.pop().unwrap_or_default();
             self.scopes.pop();
             self.struct_scopes.pop();
-            return Ok(Stmt::For { init, cond, step, body });
+            if for_cleanups.is_empty() {
+                return Ok(Stmt::For { init, cond, step, body });
+            }
+            let mut seq = vec![Stmt::For { init, cond, step, body }];
+            seq.extend(self.emit_cleanup_calls(&for_cleanups));
+            return Ok(Stmt::Block(seq));
         }
         if self.is_kw("switch") {
             self.advance();
             self.expect_punct("(")?;
             let tag = self.parse_expr()?;
             self.expect_punct(")")?;
+            let d = self.cleanup_scopes.len();
+            self.break_depths.push(d);
             let cases = self.parse_switch_body()?;
+            self.break_depths.pop();
             return Ok(Stmt::Switch { tag, cases });
         }
         if self.is_kw("case") {
             self.advance();
             let e = self.parse_expr()?;
+            if self.is_punct("...") {
+                self.advance();
+                let hi_e = self.parse_expr()?;
+                self.expect_punct(":")?;
+                let lo = self.const_eval_ice(&e).ok_or("case range lower bound must be constant")?;
+                let hi = self.const_eval_ice(&hi_e).ok_or("case range upper bound must be constant")?;
+                if lo > hi { return Ok(Stmt::Empty); }
+                if hi - lo > 8192 { return Err("case range too large".into()); }
+                let seq = (lo..=hi).map(|v| Stmt::CaseLabel(Some(Expr::Int(v)))).collect();
+                return Ok(Stmt::Seq(seq));
+            }
             self.expect_punct(":")?;
             return Ok(Stmt::CaseLabel(Some(e)));
         }
@@ -4235,7 +4717,8 @@ impl Parser {
         }
         if self.is_kw("goto") {
             self.advance();
-            let label = self.expect_ident()?;
+            let raw = self.expect_ident()?;
+            let label = self.resolve_label(&raw);
             self.expect_punct(";")?;
             return Ok(Stmt::Goto { label });
         }
@@ -4243,18 +4726,64 @@ impl Parser {
         if matches!(self.cur(), Some(Tok::Ident(_)))
             && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":")
         {
-            let name = self.expect_ident()?;
+            let raw = self.expect_ident()?;
+            let name = self.resolve_label(&raw);
             self.advance(); // ':'
             let body = self.parse_stmt()?;
             return Ok(Stmt::Label { name, body: Box::new(body) });
         }
-        if self.is_kw("break") { self.advance(); self.expect_punct(";")?; return Ok(Stmt::Break); }
-        if self.is_kw("continue") { self.advance(); self.expect_punct(";")?; return Ok(Stmt::Continue); }
+        if self.is_kw("break") {
+            self.advance();
+            self.expect_punct(";")?;
+            let depth = self.break_depths.last().copied().unwrap_or(self.cleanup_scopes.len());
+            let mut cs = Vec::new();
+            for scope in self.cleanup_scopes[depth..].iter().rev() {
+                cs.extend(self.emit_cleanup_calls(scope));
+            }
+            if cs.is_empty() { return Ok(Stmt::Break); }
+            cs.push(Stmt::Break);
+            return Ok(Stmt::Seq(cs));
+        }
+        if self.is_kw("continue") {
+            self.advance();
+            self.expect_punct(";")?;
+            let depth = self.continue_depths.last().copied().unwrap_or(self.cleanup_scopes.len());
+            let mut cs = Vec::new();
+            for scope in self.cleanup_scopes[depth..].iter().rev() {
+                cs.extend(self.emit_cleanup_calls(scope));
+            }
+            if cs.is_empty() { return Ok(Stmt::Continue); }
+            cs.push(Stmt::Continue);
+            return Ok(Stmt::Seq(cs));
+        }
         if self.is_kw("return") {
             self.advance();
             let e = if self.is_punct(";") || self.at_end() { None } else { Some(self.parse_expr()?) };
             self.expect_punct(";")?;
-            return Ok(Stmt::Return(e));
+            let mut cs = Vec::new();
+            for scope in self.cleanup_scopes.iter().rev() {
+                cs.extend(self.emit_cleanup_calls(scope));
+            }
+            if cs.is_empty() {
+                return Ok(Stmt::Return(e));
+            }
+            let mut seq = Vec::new();
+            let ret_expr = if let Some(val) = e {
+                let rty = self.expr_type(&val);
+                if matches!(rty, Type::Void) {
+                    seq.push(Stmt::Expr(val));
+                    None
+                } else {
+                    let tmp = self.alloc_local("", rty);
+                    seq.push(Stmt::Decl(vec![VarDef { sym: tmp, init: Some(val) }]));
+                    Some(Expr::Ident(tmp))
+                }
+            } else {
+                None
+            };
+            seq.extend(cs);
+            seq.push(Stmt::Return(ret_expr));
+            return Ok(Stmt::Seq(seq));
         }
         // local declaration?
         if self.peek_decl() {
@@ -4297,6 +4826,7 @@ impl Parser {
                 break;
             }
             let mut designator: Vec<DesignatorStep> = vec![];
+            let mut range_bounds: Option<(usize, usize)> = None;
             loop {
                 if self.is_punct(".") {
                     self.advance();
@@ -4305,10 +4835,22 @@ impl Parser {
                 } else if self.is_punct("[") {
                     self.advance();
                     let e = self.parse_cond()?;
-                    self.expect_punct("]")?;
-                    let idx = self.const_eval_ice(&e)
-                        .ok_or_else(|| "array designator must be constant".to_string())?;
-                    designator.push(DesignatorStep::Index(idx.max(0) as usize));
+                    if self.is_punct("...") {
+                        self.advance();
+                        let hi_e = self.parse_cond()?;
+                        self.expect_punct("]")?;
+                        let lo = self.const_eval_ice(&e)
+                            .ok_or_else(|| "array designator must be constant".to_string())?;
+                        let hi = self.const_eval_ice(&hi_e)
+                            .ok_or_else(|| "array designator must be constant".to_string())?;
+                        range_bounds = Some((lo.max(0) as usize, hi.max(0) as usize));
+                        designator.push(DesignatorStep::Index(lo.max(0) as usize));
+                    } else {
+                        self.expect_punct("]")?;
+                        let idx = self.const_eval_ice(&e)
+                            .ok_or_else(|| "array designator must be constant".to_string())?;
+                        designator.push(DesignatorStep::Index(idx.max(0) as usize));
+                    }
                 } else {
                     break;
                 }
@@ -4317,7 +4859,19 @@ impl Parser {
                 self.expect_punct("=")?;
             }
             let value = self.parse_initializer()?;
-            entries.push(InitEntry { designator, value });
+            if let Some((lo, hi)) = range_bounds {
+                if lo <= hi && hi - lo <= 8192 {
+                    for idx in lo..=hi {
+                        let mut d = designator.clone();
+                        if let Some(DesignatorStep::Index(slot)) = d.last_mut() {
+                            *slot = idx;
+                        }
+                        entries.push(InitEntry { designator: d, value: value.clone() });
+                    }
+                }
+            } else {
+                entries.push(InitEntry { designator, value });
+            }
             if self.is_punct(",") {
                 self.advance();
                 continue;
@@ -4347,12 +4901,17 @@ impl Parser {
                 }
                 let name = name.ok_or("typedef without name")?;
                 let id = self.define(&name, ty, false);
-                self.syms[id].is_typedef = true;
-                self.syms[id].qnode = q;
-                self.syms[id].align = match (spec_align, d_attrs.aligned) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
+            self.syms[id].is_typedef = true;
+            self.syms[id].qnode = q;
+            self.syms[id].align = match (spec_align, d_attrs.aligned) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if d_attrs.transparent_union || self.last_attrs.transparent_union {
+                if let Type::Struct { name: Some(un), is_union: true, .. } = &self.syms[id].ty {
+                    self.transparent_unions.insert(un.clone());
+                }
+            }
                 if self.is_punct(",") { self.advance(); continue; }
                 break;
             }
@@ -4372,9 +4931,11 @@ impl Parser {
         let is_auto = self.last_auto;
         let align = self.pending_align;
         let spec_asm_name = self.last_asm_name.clone();
+        let spec_cleanup = self.last_attrs.cleanup.clone();
         let mut vars = vec![];
         let mut extra_stmts = vec![];
         loop {
+            let decl_start = self.pos;
             let (name, ty, mut q, d_attrs) = if is_auto {
                 // C23: `auto` requires a plain identifier declarator.
                 let _ = self.parse_gnu_attrs()?;
@@ -4404,6 +4965,68 @@ impl Parser {
             if is_extern || is_func_decl {
                 if is_extern && self.is_punct("=") {
                     return Err("extern block-scope declaration cannot have an initializer".into());
+                }
+                if is_func_decl && self.is_punct("{") {
+                    if let (Some(fname), Type::Func { ret, .. }) = (&name, &ty) {
+                        self.static_counter += 1;
+                        let mangled = format!("__nested_{}_{}", self.static_counter, fname);
+                        let nsym = self.define(fname, ty.clone(), true);
+                        self.syms[nsym].is_func = true;
+                        self.syms[nsym].defined = true;
+                        self.syms[nsym].asm_name = Some(mangled.clone());
+                        let saved_frame = self.frame_size;
+                        let saved_cur = std::mem::replace(&mut self.cur_func, mangled.clone());
+                        let saved_cs = std::mem::take(&mut self.cleanup_scopes);
+                        let saved_bd = std::mem::take(&mut self.break_depths);
+                        let saved_cd = std::mem::take(&mut self.continue_depths);
+                        let saved_ll = std::mem::take(&mut self.local_label_scopes);
+                        let body_pos = self.pos;
+                        let mut p_open = decl_start;
+                        while p_open < body_pos && !matches!(self.toks.get(p_open), Some(Tok::Punct(p)) if p == "(") {
+                            p_open += 1;
+                        }
+                        self.frame_size = 0;
+                        self.scopes.push(HashMap::new());
+                        self.def_params.clear();
+                        self.pos = decl_start;
+                        self.collect_params_at = Some(p_open);
+                        let _ = self.parse_declarator_q(base.clone(), base_q.clone())?;
+                        self.collect_params_at = None;
+                        self.pos = body_pos;
+                        let nparams: Vec<SymId> = self.def_params.iter().cloned()
+                            .filter(|p| !matches!(self.syms[*p].ty, Type::Void))
+                            .collect();
+                        let sret = if self.struct_return_mem(ret) {
+                            Some(self.alloc_local("", Type::Ptr(ret.clone())))
+                        } else { None };
+                        let nbody = match self.parse_block()? {
+                            Stmt::Block(v) => v,
+                            other => vec![other],
+                        };
+                        self.funcs.push(FuncDef {
+                            name: mangled,
+                            sym: nsym,
+                            ret: (**ret).clone(),
+                            params: nparams,
+                            body: nbody,
+                            frame_size: self.frame_size,
+                            sret,
+                            va_area: None,
+                            is_static: true,
+                            constructor: None,
+                            destructor: None,
+                            always_inline: d_attrs.always_inline,
+                            noinline: d_attrs.noinline,
+                        });
+                        self.scopes.pop();
+                        self.frame_size = saved_frame;
+                        self.cur_func = saved_cur;
+                        self.cleanup_scopes = saved_cs;
+                        self.break_depths = saved_bd;
+                        self.continue_depths = saved_cd;
+                        self.local_label_scopes = saved_ll;
+                        return Ok(Stmt::Empty);
+                    }
                 }
                 if let Some(n) = &name {
                     let prior = self.scopes.first().and_then(|m| m.get(n)).copied();
@@ -4511,6 +5134,13 @@ impl Parser {
                     q.quals.is_const = true;
                 }
                 self.syms[sym].qnode = q;
+                if let Some(cfn) = d_attrs.cleanup.or_else(|| spec_cleanup.clone()) {
+                    let fsym = self.lookup(&cfn)
+                        .ok_or_else(|| format!("cleanup function '{}' not declared", cfn))?;
+                    if let Some(top) = self.cleanup_scopes.last_mut() {
+                        top.push((sym, fsym));
+                    }
+                }
                 vars.push(VarDef { sym, init });
             }
             if self.is_punct(",") { self.advance(); continue; }
@@ -4581,13 +5211,26 @@ impl Parser {
             if self.is_kw("case") {
                 self.advance();
                 let e = self.parse_expr()?;
+                let range_hi = if self.is_punct("...") {
+                    self.advance();
+                    Some(self.parse_expr()?)
+                } else { None };
                 self.expect_punct(":")?;
                 if !cur_stmts.is_empty() {
                     let is_def = matches!(&cur_exprs, Some(v) if v.is_empty()); cases.push(CaseDef { exprs: cur_exprs.take().unwrap_or_default(), is_default: is_def, body: Stmt::Block(std::mem::take(&mut cur_stmts)) });
                 }
-                match &mut cur_exprs {
-                    Some(v) => v.push(e),
-                    None => cur_exprs = Some(vec![e]),
+                if let Some(hi_e) = range_hi {
+                    let lo = self.const_eval_ice(&e).ok_or("case range lower bound must be constant")?;
+                    let hi = self.const_eval_ice(&hi_e).ok_or("case range upper bound must be constant")?;
+                    let v = cur_exprs.get_or_insert_with(Vec::new);
+                    if lo <= hi && hi - lo <= 8192 {
+                        for val in lo..=hi { v.push(Expr::Int(val)); }
+                    }
+                } else {
+                    match &mut cur_exprs {
+                        Some(v) => v.push(e),
+                        None => cur_exprs = Some(vec![e]),
+                    }
                 }
             } else if self.is_kw("default") {
                 self.advance();
@@ -5589,6 +6232,19 @@ impl Parser {
         Ok(args)
     }
 
+    fn ensure_synthetic_fn(&mut self, name: &str, ret: Type, params: Vec<Type>) -> SymId {
+        if let Some(id) = self.lookup(name) {
+            return id;
+        }
+        let id = self.define(name, Type::Func {
+            ret: Rc::new(ret),
+            params: params.into_iter().map(Rc::new).collect(),
+            varargs: false,
+        }, true);
+        self.syms[id].is_func = true;
+        id
+    }
+
     /// Handle the handful of `__builtin_*` calls that real code relies on.
     /// Returns `None` for unknown builtins so normal lookup can report them.
     fn parse_builtin(&mut self, name: &str) -> Result<Option<Expr>, String> {
@@ -5829,6 +6485,27 @@ impl Parser {
                 self.advance();
                 let mut it = self.parse_call_args()?.into_iter();
                 let arg = match it.next() { Some(a) => a, None => return Ok(None) };
+                if let Some(v) = self.const_eval_ice(&arg) {
+                    let res = match name {
+                        "__builtin_bswap16" => (v as u16).swap_bytes() as u64,
+                        "__builtin_bswap32" => (v as u32).swap_bytes() as u64,
+                        _ => (v as u64).swap_bytes(),
+                    };
+                    return Ok(Some(match name {
+                        "__builtin_bswap16" => Expr::Cast(Type::U16, Box::new(Expr::UInt(res))),
+                        "__builtin_bswap32" => Expr::Cast(Type::U32, Box::new(Expr::UInt(res))),
+                        _ => Expr::UInt(res),
+                    }));
+                }
+                if self.target == Target::X86_64 && name != "__builtin_bswap16" {
+                    let (sname, rty) = if name == "__builtin_bswap32" {
+                        ("__crusty_bswap32", Type::U32)
+                    } else {
+                        ("__crusty_bswap64", Type::U64)
+                    };
+                    let id = self.ensure_synthetic_fn(sname, rty.clone(), vec![rty]);
+                    return Ok(Some(Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![arg], ret_buf: None }));
+                }
                 let (nbytes, work_ty, result_ty): (usize, Type, Type) = match name {
                     "__builtin_bswap16" => (2, Type::U32, Type::U16),
                     "__builtin_bswap32" => (4, Type::U32, Type::U32),
@@ -5991,12 +6668,39 @@ impl Parser {
                     Some(x) => x,
                     None => return Ok(None),
                 };
-                let wide = !name.ends_with("popcount") && !name.ends_with("clz") && !name.ends_with("ctz");
+                let wide = if name.ends_with("ll") {
+                    true
+                } else if name.ends_with('l') {
+                    self.long_size == 8
+                } else {
+                    false
+                };
+                if let Some(v) = self.const_eval_ice(&arg) {
+                    let ans = if name.contains("popcount") {
+                        if wide { (v as u64).count_ones() } else { (v as u32).count_ones() }
+                    } else if name.contains("ctz") {
+                        if wide { (v as u64).trailing_zeros() } else { (v as u32).trailing_zeros() }
+                    } else {
+                        if wide { (v as u64).leading_zeros() } else { (v as u32).leading_zeros() }
+                    };
+                    return Ok(Some(Expr::Int(ans as i64)));
+                }
                 let (tt, width): (Type, i64) = if wide {
                     (Type::U64, 64)
                 } else {
                     (Type::U32, 32)
                 };
+                if self.target == Target::X86_64 {
+                    let sname = if name.contains("popcount") {
+                        if wide { "__crusty_popcnt64" } else { "__crusty_popcnt32" }
+                    } else if name.contains("ctz") {
+                        if wide { "__crusty_ctz64" } else { "__crusty_ctz32" }
+                    } else {
+                        if wide { "__crusty_clz64" } else { "__crusty_clz32" }
+                    };
+                    let id = self.ensure_synthetic_fn(sname, Type::I32, vec![tt]);
+                    return Ok(Some(Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![arg], ret_buf: None }));
+                }
                 let t = self.alloc_local("", tt.clone());
                 let n = self.alloc_local("", Type::I32);
                 let id = |s: SymId| Expr::Ident(s);
@@ -6063,9 +6767,6 @@ impl Parser {
                     Type::Ptr(el) => (*el).clone(),
                     _ => return Ok(None),
                 };
-                if matches!(elem, Type::BitInt(..)) {
-                    return Ok(None);
-                }
                 let op = if name.contains("add") {
                     BinOp::Add
                 } else if name.contains("sub") {
@@ -6073,6 +6774,47 @@ impl Parser {
                 } else {
                     BinOp::Mul
                 };
+                let is_wide_128 = matches!(elem, Type::I128 | Type::U128)
+                    || matches!(elem, Type::BitInt(b, _) if b > 64);
+                if is_wide_128 {
+                    let signed = matches!(elem, Type::I128 | Type::BitInt(_, true));
+                    let wty = if signed { Type::I128 } else { Type::U128 };
+                    let va = self.alloc_local("", wty.clone());
+                    let vb = self.alloc_local("", wty.clone());
+                    let vr = self.alloc_local("", wty.clone());
+                    let id = |s: SymId| Expr::Ident(s);
+                    let sum_e = Expr::BinOp(op.clone(), Box::new(id(va)), Box::new(id(vb)));
+                    let cond = match (&op, signed) {
+                        (BinOp::Add, false) => Expr::BinOp(BinOp::Lt, Box::new(id(vr)), Box::new(id(va))),
+                        (BinOp::Sub, false) => Expr::BinOp(BinOp::Lt, Box::new(id(va)), Box::new(id(vb))),
+                        (BinOp::Add, true) => {
+                            let x1 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vr)));
+                            let x2 = Expr::BinOp(BinOp::BitXor, Box::new(id(vb)), Box::new(id(vr)));
+                            let both = Expr::BinOp(BinOp::BitAnd, Box::new(x1), Box::new(x2));
+                            Expr::BinOp(BinOp::Lt, Box::new(both), Box::new(Expr::Cast(wty.clone(), Box::new(Expr::Int(0)))))
+                        }
+                        (BinOp::Sub, true) => {
+                            let x1 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vb)));
+                            let x2 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vr)));
+                            let both = Expr::BinOp(BinOp::BitAnd, Box::new(x1), Box::new(x2));
+                            Expr::BinOp(BinOp::Lt, Box::new(both), Box::new(Expr::Cast(wty.clone(), Box::new(Expr::Int(0)))))
+                        }
+                        _ => {
+                            // mul: b != 0 && (res / b != a)
+                            let nz = Expr::BinOp(BinOp::Ne, Box::new(id(vb)), Box::new(Expr::Cast(wty.clone(), Box::new(Expr::Int(0)))));
+                            let div = Expr::BinOp(BinOp::Div, Box::new(id(vr)), Box::new(id(vb)));
+                            let neq = Expr::BinOp(BinOp::Ne, Box::new(div), Box::new(id(va)));
+                            Expr::BinOp(BinOp::LogAnd, Box::new(nz), Box::new(neq))
+                        }
+                    };
+                    return Ok(Some(Expr::Comma(vec![
+                        Expr::Assign(AssignOp::Set, Box::new(id(va)), Box::new(Expr::Cast(wty.clone(), Box::new(a)))),
+                        Expr::Assign(AssignOp::Set, Box::new(id(vb)), Box::new(Expr::Cast(wty.clone(), Box::new(b)))),
+                        Expr::Assign(AssignOp::Set, Box::new(id(vr)), Box::new(sum_e)),
+                        Expr::Assign(AssignOp::Set, Box::new(Expr::UnaryOp(UnOp::Deref, Box::new(res))), Box::new(Expr::Cast(elem, Box::new(id(vr))))),
+                        cond,
+                    ])));
+                }
                 let wide = self.alloc_local("", Type::I128);
                 let tmp = self.alloc_local("", elem.clone());
                 let wide_expr = Expr::BinOp(
@@ -6080,8 +6822,10 @@ impl Parser {
                     Box::new(Expr::Cast(Type::I128, Box::new(a))),
                     Box::new(Expr::Cast(Type::I128, Box::new(b))),
                 );
-                let bits = (type_size(&elem) * 8).min(64) as u32;
-                let signed = matches!(elem, Type::I8 | Type::I16 | Type::I32 | Type::I64);
+                let (bits, signed) = match &elem {
+                    Type::BitInt(b, s) => ((*b as u32).min(64).max(1), *s),
+                    _ => ((type_size(&elem) * 8).min(64) as u32, matches!(elem, Type::I8 | Type::I16 | Type::I32 | Type::I64)),
+                };
                 let cond = if signed {
                     let maxv = ((1i128 << (bits - 1)) - 1) as i64;
                     let minv = (-(1i128 << (bits - 1))) as i64;
@@ -6170,6 +6914,326 @@ impl Parser {
                     }
                 };
                 Ok(Some(out))
+            }
+            "__builtin_ffs" | "__builtin_ffsl" | "__builtin_ffsll" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let arg = match it.next() { Some(x) => x, None => return Ok(None) };
+                let wide = if name.ends_with("ll") { true } else if name.ends_with('l') { self.long_size == 8 } else { false };
+                if let Some(v) = self.const_eval_ice(&arg) {
+                    let ans = if wide {
+                        if v == 0 { 0 } else { (v as u64).trailing_zeros() as i64 + 1 }
+                    } else {
+                        let v32 = v as u32;
+                        if v32 == 0 { 0 } else { v32.trailing_zeros() as i64 + 1 }
+                    };
+                    return Ok(Some(Expr::Int(ans)));
+                }
+                let tt = if wide { Type::U64 } else { Type::U32 };
+                let t = self.alloc_local("", tt.clone());
+                let ctz_fn = if wide { "__crusty_ctz64" } else { "__crusty_ctz32" };
+                let ctz_expr = if self.target == Target::X86_64 {
+                    let id = self.ensure_synthetic_fn(ctz_fn, Type::I32, vec![tt.clone()]);
+                    Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![Expr::Ident(t)], ret_buf: None }
+                } else {
+                    let n = self.alloc_local("", Type::I32);
+                    let shift1 = Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)),
+                        Box::new(Expr::BinOp(BinOp::Shr, Box::new(Expr::Ident(t)), Box::new(Expr::Int(1)))));
+                    let incn = Expr::IncDec { inc: true, pre: false, e: Box::new(Expr::Ident(n)) };
+                    let cond = Expr::BinOp(BinOp::Eq,
+                        Box::new(Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Ident(t)), Box::new(Expr::Int(1)))),
+                        Box::new(Expr::Int(0)));
+                    Expr::StmtExpr {
+                        stmts: vec![
+                            Stmt::Decl(vec![VarDef { sym: n, init: Some(Expr::Int(0)) }]),
+                            Stmt::While { cond, body: Box::new(Stmt::Block(vec![Stmt::Expr(shift1), Stmt::Expr(incn)])) },
+                        ],
+                        value: Box::new(Expr::Ident(n)),
+                    }
+                };
+                let cond_zero = Expr::BinOp(BinOp::Eq, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
+                let plus1 = Expr::BinOp(BinOp::Add, Box::new(ctz_expr), Box::new(Expr::Int(1)));
+                Ok(Some(Expr::StmtExpr {
+                    stmts: vec![Stmt::Decl(vec![VarDef { sym: t, init: Some(Expr::Cast(tt, Box::new(arg))) }])],
+                    value: Box::new(Expr::Cond(Box::new(cond_zero), Box::new(Expr::Int(0)), Box::new(plus1))),
+                }))
+            }
+            "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let arg = match it.next() { Some(x) => x, None => return Ok(None) };
+                let wide = if name.ends_with("ll") { true } else if name.ends_with('l') { self.long_size == 8 } else { false };
+                if let Some(v) = self.const_eval_ice(&arg) {
+                    let ones = if wide { (v as u64).count_ones() } else { (v as u32).count_ones() };
+                    return Ok(Some(Expr::Int((ones & 1) as i64)));
+                }
+                let tt = if wide { Type::U64 } else { Type::U32 };
+                let pop_expr = if self.target == Target::X86_64 {
+                    let sname = if wide { "__crusty_popcnt64" } else { "__crusty_popcnt32" };
+                    let id = self.ensure_synthetic_fn(sname, Type::I32, vec![tt.clone()]);
+                    Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![Expr::Cast(tt, Box::new(arg))], ret_buf: None }
+                } else {
+                    let t = self.alloc_local("", tt.clone());
+                    let n = self.alloc_local("", Type::I32);
+                    let shift1 = Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)),
+                        Box::new(Expr::BinOp(BinOp::Shr, Box::new(Expr::Ident(t)), Box::new(Expr::Int(1)))));
+                    let cond = Expr::BinOp(BinOp::Ne, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
+                    let body = vec![
+                        Stmt::Expr(Expr::Assign(AssignOp::Add, Box::new(Expr::Ident(n)),
+                            Box::new(Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Ident(t)), Box::new(Expr::Int(1)))))),
+                        Stmt::Expr(shift1),
+                    ];
+                    Expr::StmtExpr {
+                        stmts: vec![
+                            Stmt::Decl(vec![VarDef { sym: t, init: Some(Expr::Cast(tt, Box::new(arg))) }]),
+                            Stmt::Decl(vec![VarDef { sym: n, init: Some(Expr::Int(0)) }]),
+                            Stmt::While { cond, body: Box::new(Stmt::Block(body)) },
+                        ],
+                        value: Box::new(Expr::Ident(n)),
+                    }
+                };
+                Ok(Some(Expr::BinOp(BinOp::BitAnd, Box::new(pop_expr), Box::new(Expr::Int(1)))))
+            }
+            "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let arg = match it.next() { Some(x) => x, None => return Ok(None) };
+                let wide = if name.ends_with("ll") { true } else if name.ends_with('l') { self.long_size == 8 } else { false };
+                let width = if wide { 64i64 } else { 32i64 };
+                if let Some(v) = self.const_eval_ice(&arg) {
+                    let ans = if wide {
+                        let u = if v < 0 { !(v as u64) } else { v as u64 };
+                        if u == 0 { 63 } else { u.leading_zeros() as i64 - 1 }
+                    } else {
+                        let v32 = v as i32;
+                        let u = if v32 < 0 { !(v32 as u32) } else { v32 as u32 };
+                        if u == 0 { 31 } else { u.leading_zeros() as i64 - 1 }
+                    };
+                    return Ok(Some(Expr::Int(ans)));
+                }
+                let stype = if wide { Type::I64 } else { Type::I32 };
+                let utype = if wide { Type::U64 } else { Type::U32 };
+                let s = self.alloc_local("", stype.clone());
+                let u = self.alloc_local("", utype.clone());
+                let cond_neg = Expr::BinOp(BinOp::Lt, Box::new(Expr::Ident(s)), Box::new(Expr::Int(0)));
+                let inv = Expr::UnaryOp(UnOp::BitNot, Box::new(Expr::Ident(s)));
+                let abs_u = Expr::Cast(utype.clone(), Box::new(Expr::Cond(Box::new(cond_neg), Box::new(inv), Box::new(Expr::Ident(s)))));
+                let clz_e = if self.target == Target::X86_64 {
+                    let id = self.ensure_synthetic_fn(if wide { "__crusty_clz64" } else { "__crusty_clz32" }, Type::I32, vec![utype.clone()]);
+                    Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![Expr::Ident(u)], ret_buf: None }
+                } else {
+                    let n = self.alloc_local("", Type::I32);
+                    let t = self.alloc_local("", utype.clone());
+                    let shift1 = Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)),
+                        Box::new(Expr::BinOp(BinOp::Shr, Box::new(Expr::Ident(t)), Box::new(Expr::Int(1)))));
+                    let incn = Expr::IncDec { inc: true, pre: false, e: Box::new(Expr::Ident(n)) };
+                    let cond = Expr::BinOp(BinOp::Ne, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
+                    Expr::StmtExpr {
+                        stmts: vec![
+                            Stmt::Decl(vec![VarDef { sym: t, init: Some(Expr::Ident(u)) }]),
+                            Stmt::Decl(vec![VarDef { sym: n, init: Some(Expr::Int(0)) }]),
+                            Stmt::While { cond, body: Box::new(Stmt::Block(vec![Stmt::Expr(shift1), Stmt::Expr(incn)])) },
+                        ],
+                        value: Box::new(Expr::BinOp(BinOp::Sub, Box::new(Expr::Int(width)), Box::new(Expr::Ident(n)))),
+                    }
+                };
+                let is_z = Expr::BinOp(BinOp::Eq, Box::new(Expr::Ident(u)), Box::new(Expr::Int(0)));
+                let res = Expr::Cond(
+                    Box::new(is_z),
+                    Box::new(Expr::Int(width - 1)),
+                    Box::new(Expr::BinOp(BinOp::Sub, Box::new(clz_e), Box::new(Expr::Int(1)))),
+                );
+                Ok(Some(Expr::StmtExpr {
+                    stmts: vec![
+                        Stmt::Decl(vec![VarDef { sym: s, init: Some(Expr::Cast(stype, Box::new(arg))) }]),
+                        Stmt::Decl(vec![VarDef { sym: u, init: Some(abs_u) }]),
+                    ],
+                    value: Box::new(res),
+                }))
+            }
+            "__builtin_object_size" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let ptr = it.next();
+                let kind = it.next().and_then(|e| self.const_eval_ice(&e)).unwrap_or(0);
+                let sz_ty = if self.long_size == 4 { Type::U32 } else { Type::U64 };
+                let known = ptr.and_then(|p| match &p {
+                    Expr::Ident(s) => {
+                        let t = self.resolve_ty(&self.syms[*s].ty);
+                        if matches!(t, Type::Array(_, Some(_))) { Some(self.type_size(&t)) } else { None }
+                    }
+                    Expr::UnaryOp(UnOp::Addr, inner) => match inner.as_ref() {
+                        Expr::Ident(s) => {
+                            let t = self.resolve_ty(&self.syms[*s].ty);
+                            if !crate::ast::type_has_vla(&t) { Some(self.type_size(&t)) } else { None }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let val = if let Some(sz) = known {
+                    sz as u64
+                } else if (kind & 2) != 0 {
+                    0
+                } else if self.long_size == 4 {
+                    u32::MAX as u64
+                } else {
+                    u64::MAX
+                };
+                Ok(Some(Expr::Cast(sz_ty, Box::new(Expr::UInt(val)))))
+            }
+            "__builtin___memcpy_chk" | "__builtin___memmove_chk" | "__builtin___memset_chk"
+            | "__builtin___strcpy_chk" | "__builtin___strncpy_chk"
+            | "__builtin___strcat_chk" | "__builtin___strncat_chk" => {
+                self.advance();
+                let mut args = self.parse_call_args()?;
+                if args.len() >= 2 { args.pop(); } // drop object_size arg
+                let real = name.trim_start_matches("__builtin___").trim_end_matches("_chk");
+                let vp = Type::Ptr(Rc::new(Type::Void));
+                let cp = Type::Ptr(Rc::new(Type::I8));
+                let sz = if self.long_size == 4 { Type::U32 } else { Type::U64 };
+                let (ret, params) = match real {
+                    "memcpy" | "memmove" => (vp.clone(), vec![vp.clone(), vp, sz]),
+                    "memset" => (vp.clone(), vec![vp, Type::I32, sz]),
+                    "strcpy" | "strcat" => (cp.clone(), vec![cp.clone(), cp]),
+                    _ => (cp.clone(), vec![cp.clone(), cp, sz]),
+                };
+                let id = self.ensure_synthetic_fn(real, ret, params);
+                Ok(Some(Expr::Call { callee: Box::new(Expr::Ident(id)), args, ret_buf: None }))
+            }
+            "__builtin_memcpy" | "__builtin_memmove" | "__builtin_memset" | "__builtin_memcmp"
+            | "__builtin_strlen" | "__builtin_strcmp" | "__builtin_strcpy" | "__builtin_strncpy"
+            | "__builtin_strcat" | "__builtin_strncat" | "__builtin_strchr" | "__builtin_strrchr"
+            | "__builtin_strstr" | "__builtin_abort" | "__builtin_exit"
+            | "__builtin_malloc" | "__builtin_calloc" | "__builtin_realloc" | "__builtin_free"
+            | "__builtin_alloca" => {
+                self.advance();
+                let args = self.parse_call_args()?;
+                let real = if name == "__builtin_alloca" { "alloca" } else { name.trim_start_matches("__builtin_") };
+                let vp = Type::Ptr(Rc::new(Type::Void));
+                let cp = Type::Ptr(Rc::new(Type::I8));
+                let sz = if self.long_size == 4 { Type::U32 } else { Type::U64 };
+                let (ret, params) = match real {
+                    "memcpy" | "memmove" => (vp.clone(), vec![vp.clone(), vp, sz]),
+                    "memset" => (vp.clone(), vec![vp, Type::I32, sz]),
+                    "memcmp" => (Type::I32, vec![vp.clone(), vp, sz]),
+                    "strlen" => (sz, vec![cp]),
+                    "strcmp" => (Type::I32, vec![cp.clone(), cp]),
+                    "strcpy" | "strcat" | "strstr" => (cp.clone(), vec![cp.clone(), cp]),
+                    "strncpy" | "strncat" => (cp.clone(), vec![cp.clone(), cp, sz]),
+                    "strchr" | "strrchr" => (cp.clone(), vec![cp, Type::I32]),
+                    "abort" => (Type::Void, vec![]),
+                    "exit" => (Type::Void, vec![Type::I32]),
+                    "malloc" | "alloca" => (vp, vec![sz]),
+                    "calloc" => (vp, vec![sz.clone(), sz]),
+                    "realloc" => (vp.clone(), vec![vp, sz]),
+                    "free" => (Type::Void, vec![vp]),
+                    _ => (Type::I32, vec![]),
+                };
+                let id = self.ensure_synthetic_fn(real, ret, params);
+                Ok(Some(Expr::Call { callee: Box::new(Expr::Ident(id)), args, ret_buf: None }))
+            }
+            "__builtin_return_address" | "__builtin_frame_address" => {
+                self.advance();
+                let mut it = self.parse_call_args()?.into_iter();
+                let lvl = it.next().and_then(|e| self.const_eval_ice(&e)).unwrap_or(0);
+                let vp = Type::Ptr(Rc::new(Type::Void));
+                if lvl != 0 {
+                    return Ok(Some(Expr::Cast(vp, Box::new(Expr::Int(0)))));
+                }
+                let out = self.alloc_local("", vp.clone());
+                let asm_tmpl = match (name, self.target) {
+                    ("__builtin_frame_address", Target::X86_64) => "movq %%rbp, %0",
+                    ("__builtin_return_address", Target::X86_64) => "movq 8(%%rbp), %0",
+                    ("__builtin_frame_address", Target::Aarch64) => "mov %0, x29",
+                    ("__builtin_return_address", Target::Aarch64) => "ldr %0, [x29, #8]",
+                    ("__builtin_frame_address", Target::RiscV64) => "mv %0, s0",
+                    ("__builtin_return_address", Target::RiscV64) => "ld %0, -8(s0)",
+                    ("__builtin_frame_address", Target::LoongArch64) => "move %0, $fp",
+                    ("__builtin_return_address", Target::LoongArch64) => "ld.d %0, $fp, -8",
+                    _ => return Ok(Some(Expr::Cast(vp, Box::new(Expr::Int(0))))),
+                };
+                let asm_stmt = Stmt::InlineAsmExt {
+                    template: asm_tmpl.into(),
+                    outputs: vec![AsmOperand { constraint: "=r".into(), name: None, expr: Box::new(Expr::Ident(out)) }],
+                    inputs: vec![],
+                    clobbers: vec![],
+                    labels: vec![],
+                };
+                Ok(Some(Expr::StmtExpr {
+                    stmts: vec![asm_stmt],
+                    value: Box::new(Expr::Ident(out)),
+                }))
+            }
+            "__builtin_prefetch" | "__builtin_assume" => {
+                self.advance();
+                let args = self.parse_call_args()?;
+                let mut seq: Vec<Expr> = args;
+                seq.push(Expr::Cast(Type::Void, Box::new(Expr::Int(0))));
+                Ok(Some(Expr::Comma(seq)))
+            }
+            "__builtin_convertvector" => {
+                self.advance();
+                self.expect_punct("(")?;
+                let src = self.parse_assign()?;
+                self.expect_punct(",")?;
+                let dst_ty = self.parse_type_name()?;
+                self.expect_punct(")")?;
+                let (dst_elem, dst_len) = match self.resolve_ty(&dst_ty) {
+                    Type::Vector(el, n) => ((*el).clone(), n),
+                    _ => return Err("__builtin_convertvector requires a vector target type".into()),
+                };
+                let src_ty = self.resolve_ty(&self.expr_type(&src));
+                let tmp = self.alloc_local("", src_ty);
+                let mut entries = Vec::with_capacity(dst_len);
+                for i in 0..dst_len {
+                    let elem_e = Expr::Index(Box::new(Expr::Ident(tmp)), Box::new(Expr::Int(i as i64)));
+                    entries.push(InitEntry {
+                        designator: vec![],
+                        value: Expr::Cast(dst_elem.clone(), Box::new(elem_e)),
+                    });
+                }
+                Ok(Some(Expr::StmtExpr {
+                    stmts: vec![Stmt::Decl(vec![VarDef { sym: tmp, init: Some(src) }])],
+                    value: Box::new({ let csym = self.alloc_local("", dst_ty); Expr::CompoundLit { sym: csym, entries } }),
+                }))
+            }
+            "__builtin_shufflevector" => {
+                self.advance();
+                let mut args = self.parse_call_args()?;
+                if args.len() < 3 {
+                    return Err("__builtin_shufflevector requires at least 3 arguments".into());
+                }
+                let v1 = args.remove(0);
+                let v2 = args.remove(0);
+                let v1_ty = self.resolve_ty(&self.expr_type(&v1));
+                let v2_ty = self.resolve_ty(&self.expr_type(&v2));
+                let (elem_ty, n1) = match &v1_ty {
+                    Type::Vector(el, n) => ((**el).clone(), *n),
+                    _ => return Err("__builtin_shufflevector requires vector operands".into()),
+                };
+                let t1 = self.alloc_local("", v1_ty);
+                let t2 = self.alloc_local("", v2_ty);
+                let mut entries = Vec::with_capacity(args.len());
+                for idx_e in &args {
+                    let idx = self.const_eval_ice(idx_e).unwrap_or(0);
+                    let val = if idx < 0 {
+                        Expr::Cast(elem_ty.clone(), Box::new(Expr::Int(0)))
+                    } else if (idx as usize) < n1 {
+                        Expr::Index(Box::new(Expr::Ident(t1)), Box::new(Expr::Int(idx)))
+                    } else {
+                        Expr::Index(Box::new(Expr::Ident(t2)), Box::new(Expr::Int(idx - n1 as i64)))
+                    };
+                    entries.push(InitEntry { designator: vec![], value: val });
+                }
+                let res_ty = Type::Vector(Rc::new(elem_ty), entries.len());
+                Ok(Some(Expr::StmtExpr {
+                    stmts: vec![Stmt::Decl(vec![
+                        VarDef { sym: t1, init: Some(v1) },
+                        VarDef { sym: t2, init: Some(v2) },
+                    ])],
+                    value: Box::new({ let csym = self.alloc_local("", res_ty); Expr::CompoundLit { sym: csym, entries } }),
+                }))
             }
             _ => Ok(None),
         }
