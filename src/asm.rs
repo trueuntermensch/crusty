@@ -110,7 +110,9 @@ pub struct Asm {
     pub labels: HashMap<String, (usize, u64)>,
     pub num_labels: Vec<(u32, usize, u64)>,
     pub globals: HashSet<String>,
+    pub weaks: HashSet<String>,
     pub hidden: HashSet<String>,
+    pub aliases: Vec<(String, String)>,
     pub sym_types: HashMap<String, u8>,
     pub sym_sizes: HashMap<String, u64>,
     pub fixups: Vec<Fix>,
@@ -248,7 +250,7 @@ pub fn split_ops(s: &str) -> Vec<String> {
 
 fn sec_defaults(name: &str) -> (u32, u64) {
     match name {
-        ".text" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_EXECINSTR),
+        ".text" | ".init" | ".fini" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_EXECINSTR),
         ".data" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_WRITE),
         ".bss" => (elf::SHT_NOBITS, elf::SHF_ALLOC | elf::SHF_WRITE),
         ".rodata" => (elf::SHT_PROGBITS, elf::SHF_ALLOC),
@@ -268,7 +270,9 @@ impl Asm {
             labels: HashMap::new(),
             num_labels: Vec::new(),
             globals: HashSet::new(),
+            weaks: HashSet::new(),
             hidden: HashSet::new(),
+            aliases: Vec::new(),
             sym_types: HashMap::new(),
             sym_sizes: HashMap::new(),
             fixups: Vec::new(),
@@ -482,6 +486,21 @@ impl Asm {
             "globl" | "global" => {
                 for n in split_ops(rest) {
                     self.globals.insert(n.trim().to_string());
+                }
+                Ok(())
+            }
+            "weak" => {
+                for n in split_ops(rest) {
+                    let s = n.trim().to_string();
+                    self.weaks.insert(s.clone());
+                    self.globals.insert(s);
+                }
+                Ok(())
+            }
+            "set" | "equ" => {
+                let parts = split_ops(rest);
+                if parts.len() >= 2 {
+                    self.aliases.push((parts[0].trim().to_string(), parts[1].trim().to_string()));
                 }
                 Ok(())
             }
@@ -1056,6 +1075,23 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         });
     }
 
+    // Resolve `.set` / `.equ` symbol aliases before building symtab.
+    for (alias, target) in &a.aliases {
+        if let Some(&loc) = a.labels.get(target) {
+            a.labels.insert(alias.clone(), loc);
+            if !a.sym_types.contains_key(alias) {
+                if let Some(&t) = a.sym_types.get(target) {
+                    a.sym_types.insert(alias.clone(), t);
+                }
+            }
+            if !a.sym_sizes.contains_key(alias) {
+                if let Some(&sz) = a.sym_sizes.get(target) {
+                    a.sym_sizes.insert(alias.clone(), sz);
+                }
+            }
+        }
+    }
+
     // Defined globals become symbols; undefined ones referenced by fixups
     // were added above (in first-reference order, matching SymRef indices).
     let mut syms: Vec<elf::Symbol> = Vec::new();
@@ -1069,6 +1105,9 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         let i = i0 + nlocals;
         syms[i].typ = *a.sym_types.get(name).unwrap_or(&elf::STT_NOTYPE);
         syms[i].other = if a.hidden.contains(name) { 2 } else { 0 };
+        if a.weaks.contains(name) {
+            syms[i].bind = elf::STB_WEAK;
+        }
         if let Some(&(sec, off)) = a.labels.get(name) {
             if a.globals.contains(name) {
                 syms[i].sec = Some(sec);
@@ -1087,7 +1126,7 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         if let Some(&(sec, off)) = a.labels.get(g) {
             syms.push(elf::Symbol {
                 name: g.clone(),
-                bind: elf::STB_GLOBAL,
+                bind: if a.weaks.contains(g) { elf::STB_WEAK } else { elf::STB_GLOBAL },
                 typ: *a.sym_types.get(g).unwrap_or(&elf::STT_NOTYPE),
                 other: if a.hidden.contains(g) { 2 } else { 0 },
                 sec: Some(sec),

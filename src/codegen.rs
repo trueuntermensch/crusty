@@ -90,6 +90,7 @@ pub fn catch_panics<R>(f: impl FnOnce() -> R) -> Result<R, String> {
 enum AsmKind {
     Reg,
     XmmReg,
+    X87,
     Mem,
     Imm,
 }
@@ -316,6 +317,28 @@ fn asm_choose_opnd(
     if c.matching.is_some() {
         panic!("inline asm: matching constraint cannot be used for this operand");
     }
+    if let Expr::Ident(sym) = op.expr.as_ref() {
+        if let Some(reg_name) = parser.syms[*sym].asm_name.as_deref() {
+            if c.letters.iter().any(|ch| matches!(ch, 'r' | 'q' | 'l' | 'g')) {
+                let root = asm_canonical_reg(target, reg_name);
+                gp_pool.retain(|r| asm_canonical_reg(target, r) != root);
+                scratch_pool.retain(|r| asm_canonical_reg(target, r) != root);
+                used.insert(root.clone());
+                let text = asm_gp_name(target, &root, ty_size, None);
+                return AsmOpnd {
+                    kind: AsmKind::Reg,
+                    reg: Some(root),
+                    text,
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
+            }
+        }
+    }
     for &ch in &c.letters {
         match ch {
             'r' | 'l' | 'R' | 'X' | 'q' => {
@@ -349,7 +372,7 @@ fn asm_choose_opnd(
                     (Target::X86, 'D') => "edi",
                     _ => unreachable!(),
                 }.to_string();
-                if used.contains(&root) {
+                if is_output && used.contains(&root) {
                     panic!("inline asm: register constraint \"{}\" conflicts with another operand", ch);
                 }
                 gp_pool.retain(|r| asm_canonical_reg(target, r) != root);
@@ -359,6 +382,20 @@ fn asm_choose_opnd(
                     kind: AsmKind::Reg,
                     reg: Some(root),
                     text,
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
+            }
+            't' | 'u' if target == Target::X86_64 => {
+                let r = if ch == 't' { "st(0)" } else { "st(1)" };
+                return AsmOpnd {
+                    kind: AsmKind::X87,
+                    reg: Some(r.to_string()),
+                    text: if ch == 't' { "%st" } else { "%st(1)" }.to_string(),
                     imm: None,
                     ty,
                     ty_size,
@@ -739,19 +776,19 @@ impl<'a> CodeGen<'a> {
 
     // ---------- globals ----------
     fn gen_globals(&mut self) {
-        if self.parser.globals.is_empty() {
+        if self.parser.globals.is_empty() && self.parser.aliases.is_empty() && self.parser.weak_externs.is_empty() {
             return;
         }
-        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool)> = self.parser.globals.iter()
+        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool, bool)> = self.parser.globals.iter()
             .map(|g| {
                 let sym = &self.parser.syms[g.sym];
-                (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls)
+                (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak)
             })
             .collect();
         #[derive(PartialEq, Eq)]
         enum Sec { Data, Tdata, Tbss }
         let mut cur_sec = Sec::Data;
-        for (name, ty, init, explicit_align, is_static, tls) in globals {
+        for (name, ty, init, explicit_align, is_static, tls, is_weak) in globals {
             let target_sec = if !tls {
                 Sec::Data
             } else if init.is_some() {
@@ -770,7 +807,8 @@ impl<'a> CodeGen<'a> {
             let align = explicit_align.unwrap_or_else(|| self.type_align(&ty)).max(1);
             self.data_lines.push(format!(".balign {}", align));
             if !is_static {
-                self.data_lines.push(format!(".globl {}", name));
+                let dir = if is_weak { ".weak" } else { ".globl" };
+                self.data_lines.push(format!("{} {}", dir, name));
             }
             match init {
                 Some(init) => self.emit_global_init(&name, &ty, &init),
@@ -779,6 +817,13 @@ impl<'a> CodeGen<'a> {
                     self.data_lines.push(format!("{}: .zero {}", name, sz));
                 }
             }
+        }
+        for (alias_name, target_name, is_weak) in &self.parser.aliases {
+            self.data_lines.push(format!("{} {}", if *is_weak { ".weak" } else { ".globl" }, alias_name));
+            self.data_lines.push(format!(".set {}, {}", alias_name, target_name));
+        }
+        for w in &self.parser.weak_externs {
+            self.data_lines.push(format!(".weak {}", w));
         }
         if cur_sec != Sec::Data {
             self.data_lines.push(".section .data".into());
@@ -1664,6 +1709,9 @@ impl<'a> CodeGen<'a> {
         };
         let frame = if frameless { 0 } else { align_up(func.frame_size, self.b.frame_align()) };
         self.b.func_begin(&func.name, frame, func.is_static);
+        if !func.is_static && self.parser.syms[func.sym].is_weak {
+            self.b.emit(format!(".weak {}", func.name));
+        }
         let mut params: Vec<(usize, Type)> = func
             .params
             .iter()
@@ -3054,7 +3102,7 @@ impl<'a> CodeGen<'a> {
                 self.push();
                 self.sp_off
             }
-            AsmKind::Reg => {
+            AsmKind::Reg | AsmKind::X87 => {
                 self.eval(e);
                 self.push();
                 self.sp_off
@@ -3097,7 +3145,7 @@ impl<'a> CodeGen<'a> {
         let sp_before = self.sp_off;
         let (gp_pool_all, xmm_pool_all, scratch_all): (Vec<&str>, Vec<&str>, Vec<&str>) = match self.target {
             Target::X86_64 => (
-                vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r11"],
+                vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
                 vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"],
                 vec!["r10"],
             ),
@@ -3175,7 +3223,8 @@ impl<'a> CodeGen<'a> {
         let mut in_temps: Vec<Option<usize>> = vec![None; inputs.len()];
         for (i, (op, o)) in outputs.iter().zip(out_opnds.iter()).enumerate() {
             if o.inout || o.kind == AsmKind::Mem {
-                out_temps[i] = Some(self.gen_asm_temp(o.kind, &op.expr, &o.ty));
+                let k = if o.kind == AsmKind::X87 { AsmKind::Reg } else { o.kind };
+                out_temps[i] = Some(self.gen_asm_temp(k, &op.expr, &o.ty));
             }
         }
         for (j, (op, o)) in inputs.iter().zip(in_opnds.iter()).enumerate() {
@@ -3185,7 +3234,8 @@ impl<'a> CodeGen<'a> {
             if o.kind == AsmKind::Mem && o.matching.is_some() {
                 continue;
             }
-            in_temps[j] = Some(self.gen_asm_temp(o.kind, &op.expr, &o.ty));
+            let k = if o.kind == AsmKind::X87 { AsmKind::Reg } else { o.kind };
+            in_temps[j] = Some(self.gen_asm_temp(k, &op.expr, &o.ty));
         }
 
         // Save ABI callee-saved registers that the asm may clobber or use
@@ -3215,6 +3265,7 @@ impl<'a> CodeGen<'a> {
         enum LoadAct {
             Gp(String, usize),
             Xmm(String, usize, Type),
+            X87(String, usize, Type),
             Vec(String, usize),
             Mem(String, usize),
         }
@@ -3231,6 +3282,7 @@ impl<'a> CodeGen<'a> {
                         loads.push(LoadAct::Vec(o.reg.clone().unwrap(), mark));
                     }
                     AsmKind::XmmReg => loads.push(LoadAct::Xmm(o.reg.clone().unwrap(), mark, o.ty.clone())),
+                    AsmKind::X87 => loads.push(LoadAct::X87(o.reg.clone().unwrap(), mark, o.ty.clone())),
                     _ => {}
                 }
             }
@@ -3255,23 +3307,31 @@ impl<'a> CodeGen<'a> {
                     let mark = in_temps[j].expect("xmm input temp");
                     loads.push(LoadAct::Xmm(o.reg.clone().unwrap(), mark, o.ty.clone()));
                 }
+                AsmKind::X87 => {
+                    let mark = in_temps[j].expect("x87 input temp");
+                    loads.push(LoadAct::X87(o.reg.clone().unwrap(), mark, o.ty.clone()));
+                }
                 AsmKind::Imm => {}
             }
         }
         // Loading through the accumulator clobbers it, so fixed-rax
         // operands (x86-64 "a") must be loaded last.
+        let mut x87_u: Vec<LoadAct> = Vec::new();
+        let mut x87_t: Vec<LoadAct> = Vec::new();
         let mut late_loads: Vec<LoadAct> = Vec::new();
         let mut early_loads: Vec<LoadAct> = Vec::new();
         for act in loads {
-            if let LoadAct::Gp(ref dest, _) = act {
-                if self.target == Target::X86_64 && dest == "rax" {
+            match act {
+                LoadAct::X87(ref r, _, _) if r == "st(1)" => { x87_u.push(act); continue; }
+                LoadAct::X87(..) => { x87_t.push(act); continue; }
+                LoadAct::Gp(ref dest, _) if self.target == Target::X86_64 && dest == "rax" => {
                     late_loads.push(act);
                     continue;
                 }
+                _ => early_loads.push(act),
             }
-            early_loads.push(act);
         }
-        for act in early_loads.into_iter().chain(late_loads.into_iter()) {
+        for act in early_loads.into_iter().chain(x87_u).chain(x87_t).chain(late_loads) {
             match act {
                 LoadAct::Gp(dest, mark) => {
                     self.cx_load_part(mark, 0, &Type::I64);
@@ -3284,6 +3344,23 @@ impl<'a> CodeGen<'a> {
                     self.b.emit(format!("movq %rax, %{}", dest));
                     if matches!(ty, Type::F32) {
                         self.b.emit(format!("cvtsd2ss %{}, %{}", dest, dest));
+                    }
+                }
+                LoadAct::X87(_, mark, ty) => {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    if self.is_f80(&ty) {
+                        self.b.emit("fldt (%rax)".into());
+                    } else if matches!(ty, Type::F32) {
+                        self.b.emit("movq %rax, %xmm0".into());
+                        self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                        self.b.emit("subq $8, %rsp".into());
+                        self.b.emit("movss %xmm0, (%rsp)".into());
+                        self.b.emit("flds (%rsp)".into());
+                        self.b.emit("addq $8, %rsp".into());
+                    } else {
+                        self.b.emit("pushq %rax".into());
+                        self.b.emit("fldl (%rsp)".into());
+                        self.b.emit("addq $8, %rsp".into());
                     }
                 }
                 LoadAct::Vec(dest, mark) => {
@@ -3396,6 +3473,20 @@ impl<'a> CodeGen<'a> {
             }
         }
         for (i, o) in out_opnds.iter().enumerate() {
+            if o.kind != AsmKind::X87 { continue; }
+            if self.is_f80(&o.ty) {
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("fstpt (%rsp)".into());
+                out_save[i] = Some(self.sp_off);
+            } else {
+                self.b.emit("subq $8, %rsp".into());
+                self.sp_off += 8;
+                self.b.emit("fstpl (%rsp)".into());
+                out_save[i] = Some(self.sp_off);
+            }
+        }
+        for (i, o) in out_opnds.iter().enumerate() {
             if o.kind != AsmKind::XmmReg { continue; }
             let reg = o.reg.as_ref().unwrap();
             if matches!(o.ty, Type::Vector(..)) {
@@ -3416,6 +3507,20 @@ impl<'a> CodeGen<'a> {
                 let ins = asm_move_reg_to_acc(self.target, reg);
                 self.b.emit(ins);
                 self.push();
+                out_save[i] = Some(self.sp_off);
+            }
+        }
+        for (i, o) in out_opnds.iter().enumerate() {
+            if o.kind != AsmKind::X87 { continue; }
+            if self.is_f80(&o.ty) {
+                self.b.emit("subq $16, %rsp".into());
+                self.sp_off += 16;
+                self.b.emit("fstpt (%rsp)".into());
+                out_save[i] = Some(self.sp_off);
+            } else {
+                self.b.emit("subq $8, %rsp".into());
+                self.sp_off += 8;
+                self.b.emit("fstpl (%rsp)".into());
                 out_save[i] = Some(self.sp_off);
             }
         }
@@ -3462,6 +3567,22 @@ impl<'a> CodeGen<'a> {
                         self.b.emit("cvtss2sd %xmm0, %xmm0".into());
                         self.b.emit("movq %xmm0, %rax".into());
                     }
+                    self.gen_asm_store_output(op, &ety);
+                }
+            } else if o.kind == AsmKind::X87 {
+                let mark = out_save[i].expect("x87 output temp");
+                if self.is_f80(&ety) {
+                    self.cx_temp_addr(mark);
+                    if let Expr::Ident(sym) = op.expr.as_ref() {
+                        self.store_var(*sym, &ety);
+                    } else {
+                        self.push();
+                        self.eval_lvalue(&op.expr);
+                        self.pop_second();
+                        self.b.f80_store_ind();
+                    }
+                } else {
+                    self.cx_load_part(mark, 0, &Type::I64);
                     self.gen_asm_store_output(op, &ety);
                 }
             }

@@ -319,57 +319,73 @@ fn clean(toks: Vec<Tok>) -> Vec<Tok> {
 }
 
 // ---------- hide-set expansion ----------
+#[derive(Clone)]
+struct HTok {
+    tok: Tok,
+    hide: Vec<String>,
+}
+
 fn expand(pp: &mut Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
-    let mut out: Vec<Tok> = vec![];
+    let htoks: Vec<HTok> = toks.iter().cloned().map(|tok| HTok { tok, hide: hidden.to_vec() }).collect();
+    expand_h(pp, &htoks).into_iter().map(|h| h.tok).collect()
+}
+
+fn with_hide(mut v: Vec<HTok>, add: &str) -> Vec<HTok> {
+    for h in &mut v {
+        if !h.hide.iter().any(|s| s == add) {
+            h.hide.push(add.to_string());
+        }
+    }
+    v
+}
+
+fn expand_h(pp: &mut Cpp, toks: &[HTok]) -> Vec<HTok> {
+    let mut out: Vec<HTok> = vec![];
     let mut i = 0;
     let n = toks.len();
     while i < n {
-        let t = toks[i].clone();
-        if let Tok::Ident(name) = &t {
-            // not hidden and is a macro?
-            if !hidden.iter().any(|h| h == name) && !is_active_hidden(pp, &out, name) {
+        let ht = toks[i].clone();
+        if let Tok::Ident(name) = &ht.tok {
+            if !ht.hide.iter().any(|h| h == name) {
                 if name == "__COUNTER__" && !pp.macros.contains_key("__COUNTER__") {
                     let c = pp.counter;
                     pp.counter += 1;
-                    out.push(Tok::Num(c.to_string()));
+                    out.push(HTok { tok: Tok::Num(c.to_string()), hide: ht.hide });
                     i += 1;
                     continue;
                 }
                 if let Some(m) = pp.macros.get(name).cloned() {
                     if m.func {
-                        // find '(' allowing nothing between
                         let j = i + 1;
-                        // skip no whitespace (already removed)
-                        if j < n && toks[j] == Tok::Punct("(".into()) {
-                            if let Some((args, end)) = collect_args(toks, j) {
-                                let mut h2 = hidden.to_vec();
+                        if j < n && toks[j].tok == Tok::Punct("(".into()) {
+                            if let Some((args, end)) = collect_args_h(toks, j) {
+                                let mut h2 = ht.hide.clone();
                                 h2.push(name.clone());
-                                // prescan args (before substitution); hide-set NOT including this macro
-                                let pargs: Vec<Vec<Tok>> = args.iter().map(|a| expand(pp, a, hidden)).collect();
-                                let repl = substitute(pp, &m, &args, &pargs, &h2);
-                                let mut repl = expand(pp, &repl, &h2);
+                                let raw_args: Vec<Vec<Tok>> = args.iter().map(|a| a.iter().map(|x| x.tok.clone()).collect()).collect();
+                                let pargs: Vec<Vec<HTok>> = args.iter().map(|a| expand_h(pp, a)).collect();
+                                let repl = substitute_h(pp, &m, &raw_args, &pargs, &h2, name);
+                                let mut repl = expand_h(pp, &repl);
                                 let mut next_i = end;
-                                // The expansion may end with a function-like
-                                // macro name whose `(` comes from the
-                                // surrounding token stream (this happens when
-                                // `##` builds a macro name, e.g. FFmpeg's
-                                // SWS_GLUE3(SWS_FOR, TYPE, UOP)(...)).
                                 loop {
                                     let mut merged = false;
-                                    if let Some(Tok::Ident(last)) = repl.last() {
-                                        if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
-                                            if next_i < n && toks[next_i] == Tok::Punct("(".into()) {
-                                                if let Some((args2, end2)) = collect_args(toks, next_i) {
-                                                    let mut h3 = h2.clone();
-                                                    h3.push(last.clone());
-                                                    let pargs2: Vec<Vec<Tok>> =
-                                                        args2.iter().map(|a| expand(pp, a, &h2)).collect();
-                                                    let sub = substitute(pp, &m2, &args2, &pargs2, &h3);
-                                                    let mut combined = repl[..repl.len() - 1].to_vec();
-                                                    combined.extend(expand(pp, &sub, &h3));
-                                                    repl = combined;
-                                                    next_i = end2;
-                                                    merged = true;
+                                    if let Some(last_ht) = repl.last().cloned() {
+                                        if let Tok::Ident(last) = &last_ht.tok {
+                                            if !last_ht.hide.iter().any(|h| h == last) {
+                                                if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
+                                                    if next_i < n && toks[next_i].tok == Tok::Punct("(".into()) {
+                                                        if let Some((args2, end2)) = collect_args_h(toks, next_i) {
+                                                            let mut h3 = last_ht.hide.clone();
+                                                            h3.push(last.clone());
+                                                            let raw2: Vec<Vec<Tok>> = args2.iter().map(|a| a.iter().map(|x| x.tok.clone()).collect()).collect();
+                                                            let pargs2: Vec<Vec<HTok>> = args2.iter().map(|a| expand_h(pp, a)).collect();
+                                                            let sub = substitute_h(pp, &m2, &raw2, &pargs2, &h3, last);
+                                                            let mut combined = repl[..repl.len() - 1].to_vec();
+                                                            combined.extend(expand_h(pp, &sub));
+                                                            repl = combined;
+                                                            next_i = end2;
+                                                            merged = true;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -381,36 +397,35 @@ fn expand(pp: &mut Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
                                 continue;
                             }
                         }
-                        // not followed by '(' -> output name
-                        out.push(t);
+                        out.push(ht);
                         i += 1;
                         continue;
                     } else {
-                        let mut h2 = hidden.to_vec();
+                        let mut h2 = ht.hide.clone();
                         h2.push(name.clone());
-                        let mut repl = substitute(pp, &m, &[], &[], &h2);
+                        let mut repl = substitute_h(pp, &m, &[], &[], &h2, name);
                         let mut next_i = i + 1;
                         loop {
-                            let r = expand(pp, &repl, &h2);
-                            // An object-like macro can end with the name of a
-                            // function-like macro whose `(` lives in the
-                            // surrounding stream (`#define A F`, then `A(x)`).
-                            // Rescan the two parts together.
+                            let r = expand_h(pp, &repl);
                             let mut merged = false;
-                            if let Some(Tok::Ident(last)) = r.last() {
-                                if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
-                                    if next_i < n && toks[next_i] == Tok::Punct("(".into()) {
-                                        if let Some((args, end)) = collect_args(toks, next_i) {
-                                            let mut h3 = h2.clone();
-                                            h3.push(last.clone());
-                                            let pargs: Vec<Vec<Tok>> =
-                                                args.iter().map(|a| expand(pp, a, &h2)).collect();
-                                            let sub = substitute(pp, &m2, &args, &pargs, &h3);
-                                            let mut combined = r[..r.len() - 1].to_vec();
-                                            combined.extend(expand(pp, &sub, &h3));
-                                            repl = combined;
-                                            next_i = end;
-                                            merged = true;
+                            if let Some(last_ht) = r.last().cloned() {
+                                if let Tok::Ident(last) = &last_ht.tok {
+                                    if !last_ht.hide.iter().any(|h| h == last) {
+                                        if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
+                                            if next_i < n && toks[next_i].tok == Tok::Punct("(".into()) {
+                                                if let Some((args, end)) = collect_args_h(toks, next_i) {
+                                                    let mut h3 = last_ht.hide.clone();
+                                                    h3.push(last.clone());
+                                                    let raw_args: Vec<Vec<Tok>> = args.iter().map(|a| a.iter().map(|x| x.tok.clone()).collect()).collect();
+                                                    let pargs: Vec<Vec<HTok>> = args.iter().map(|a| expand_h(pp, a)).collect();
+                                                    let sub = substitute_h(pp, &m2, &raw_args, &pargs, &h3, last);
+                                                    let mut combined = r[..r.len() - 1].to_vec();
+                                                    combined.extend(expand_h(pp, &sub));
+                                                    repl = combined;
+                                                    next_i = end;
+                                                    merged = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -426,13 +441,11 @@ fn expand(pp: &mut Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
                 }
             }
         }
-        out.push(t);
+        out.push(ht);
         i += 1;
     }
     out
 }
-
-fn is_active_hidden(_pp: &Cpp, _out: &[Tok], _name: &str) -> bool { false }
 
 fn collect_args(toks: &[Tok], open: usize) -> Option<(Vec<Vec<Tok>>, usize)> {
     let mut depth = 0i32;
@@ -446,34 +459,68 @@ fn collect_args(toks: &[Tok], open: usize) -> Option<(Vec<Vec<Tok>>, usize)> {
             Tok::Punct(p) if p == ")" => {
                 depth -= 1;
                 if depth == 0 {
-                    // trailing empty arg for `()`
                     if args.len() == 1 && args[0].is_empty() { args.clear(); }
                     return Some((args, i + 1));
                 }
                 args.last_mut().unwrap().push(toks[i].clone());
             }
             Tok::Punct(p) if p == "," && depth == 1 => { args.push(vec![]); }
-            other => args.last_mut().unwrap().push(other.clone()),
+            _ => args.last_mut().unwrap().push(toks[i].clone()),
         }
         i += 1;
     }
     None
 }
 
-// substitute params, `#`, `##`, __VA_ARGS__/__VA_OPT__
-fn substitute(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<Tok>], hidden: &[String]) -> Vec<Tok> {
-    let mut map: HashMap<String, Vec<Tok>> = HashMap::new();
+fn collect_args_h(toks: &[HTok], open: usize) -> Option<(Vec<Vec<HTok>>, usize)> {
+    let mut depth = 0i32;
+    let mut args: Vec<Vec<HTok>> = vec![vec![]];
+    let mut i = open;
+    let n = toks.len();
+    while i < n {
+        match &toks[i].tok {
+            Tok::EOF => return None,
+            Tok::Punct(p) if p == "(" => { depth += 1; if depth > 1 { args.last_mut().unwrap().push(toks[i].clone()); } }
+            Tok::Punct(p) if p == ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    if args.len() == 1 && args[0].is_empty() { args.clear(); }
+                    return Some((args, i + 1));
+                }
+                args.last_mut().unwrap().push(toks[i].clone());
+            }
+            Tok::Punct(p) if p == "," && depth == 1 => { args.push(vec![]); }
+            _ => args.last_mut().unwrap().push(toks[i].clone()),
+        }
+        i += 1;
+    }
+    None
+}
+
+fn join_commas_h(parts: &[Vec<HTok>], hide: &[String]) -> Vec<HTok> {
+    let mut out = vec![];
+    for (i, p) in parts.iter().enumerate() {
+        if i > 0 { out.push(HTok { tok: Tok::Punct(",".into()), hide: hide.to_vec() }); }
+        out.extend(p.clone());
+    }
+    out
+}
+
+fn substitute_h(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<HTok>], hidden: &[String], macro_name: &str) -> Vec<HTok> {
+    let mut map: HashMap<String, Vec<HTok>> = HashMap::new();
     let mut rawmap: HashMap<String, Vec<Tok>> = HashMap::new();
     for (k, name) in m.params.iter().enumerate() {
         let raw = raw_args.get(k).cloned().unwrap_or_default();
-        let exp = pargs.get(k).cloned().unwrap_or_default();
+        let exp = with_hide(pargs.get(k).cloned().unwrap_or_default(), macro_name);
         map.insert(name.clone(), exp);
         rawmap.insert(name.clone(), raw);
     }
-    // varargs
     let extra_raw = if m.varargs && raw_args.len() > m.params.len() { raw_args[m.params.len()..].to_vec() } else { vec![] };
     let va_raw: Vec<Tok> = join_commas(&extra_raw);
-    let va_exp: Vec<Tok> = join_commas(&if pargs.len() > m.params.len() { pargs[m.params.len()..].to_vec() } else { vec![] });
+    let va_exp: Vec<HTok> = with_hide(
+        join_commas_h(&if pargs.len() > m.params.len() { pargs[m.params.len()..].to_vec() } else { vec![] }, hidden),
+        macro_name,
+    );
     map.insert("__VA_ARGS__".into(), va_exp.clone());
     rawmap.insert("__VA_ARGS__".into(), va_raw.clone());
     if let Some(vn) = &m.vararg_name {
@@ -483,28 +530,23 @@ fn substitute(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<Tok>]
     let va_empty = va_raw.is_empty();
 
     let body = process_va_opt(pp, &m.body, va_empty);
-    // `##` paste + `#` stringize operate on raw replacement + raw args
     let body = paste(pp, &body, &rawmap);
     let body = stringize(&body, &rawmap);
 
-    // param substitution (expanded form unless adjacent to ## / # handled already)
-    let mut out: Vec<Tok> = vec![];
-    let mut i = 0;
-    while i < body.len() {
-        match &body[i] {
+    let mut out: Vec<HTok> = vec![];
+    for t in body {
+        match &t {
             Tok::Ident(name) if map.contains_key(name) => {
                 out.extend(map.get(name).cloned().unwrap_or_default());
             }
             Tok::Ident(name) if name == "__COUNTER__" => {
                 let c = pp.counter;
                 pp.counter += 1;
-                out.push(Tok::Num(c.to_string()));
+                out.push(HTok { tok: Tok::Num(c.to_string()), hide: hidden.to_vec() });
             }
-            other => out.push(other.clone()),
+            _ => out.push(HTok { tok: t, hide: hidden.to_vec() }),
         }
-        i += 1;
     }
-    let _ = hidden;
     out
 }
 

@@ -295,10 +295,9 @@ The compiler binary is Rust and does not require a GNU C compiler. Its output
 is standard System V / AAPCS32 / LP64D assembly: the freestanding test links it with
 plain `as`+`ld`, or with clang's integrated assembler + `ld.lld`, and runs
 without any libc. For hosted programs it still needs a C library and an
-assembler/linker. musl was not installed and could not be downloaded in this
-environment, so a musl build was not verified empirically; the intended route
-is `-I /path/to/musl/include` plus linking against musl (e.g. `musl-gcc`, or
-`ld` with musl's `crt1.o`/`libc.a`).
+assembler/linker. `musl-1.2.5` builds cleanly with `crusty` (`crt1.o`/`libc.a`),
+and hosted C programs compiled with `crusty` link against `musl` via `ld.lld`
+and run without any GNU tools or libraries.
 
 ## License
 

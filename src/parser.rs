@@ -43,8 +43,12 @@ pub struct Parser {
     last_inline: bool,
     /// `__attribute__((gnu_inline))` seen on the current declaration.
     last_gnu_inline: bool,
+    last_weak: bool,
+    last_alias: Option<String>,
     /// `__asm__("sym")` seen on declaration specifiers.
     last_asm_name: Option<String>,
+    pub aliases: Vec<(String, String, bool)>,
+    pub weak_externs: Vec<String>,
     /// `__attribute__((packed))` seen on declaration specifiers.
     pending_packed: bool,
     /// Inline function definitions `(func_idx, is_gnu_inline)` for C99 linkage.
@@ -87,7 +91,9 @@ struct GnuAttrs {
     packed: bool,
     aligned: Option<usize>,
     asm_name: Option<String>,
-    gnu_inline: bool,
+    pub gnu_inline: bool,
+    pub weak: bool,
+    pub alias: Option<String>,
 }
 
 impl GnuAttrs {
@@ -95,6 +101,8 @@ impl GnuAttrs {
         if let Some(v) = other.vector_size { self.vector_size = Some(v); }
         self.packed |= other.packed;
         self.gnu_inline |= other.gnu_inline;
+        self.weak |= other.weak;
+        if let Some(a) = other.alias { self.alias = Some(a); }
         if let Some(a) = other.aligned {
             self.aligned = Some(self.aligned.map_or(a, |x| x.max(a)));
         }
@@ -265,7 +273,11 @@ impl Parser {
             last_constexpr: false,
             last_inline: false,
             last_gnu_inline: false,
+            last_weak: false,
+            last_alias: None,
             last_asm_name: None,
+            aliases: Vec::new(),
+            weak_externs: Vec::new(),
             pending_packed: false,
             inline_defs: vec![],
             non_inline_decls: std::collections::HashSet::new(),
@@ -372,6 +384,7 @@ impl Parser {
             qnode: QNode::default(),
             asm_name: None,
             is_vla: false,
+            is_weak: false,
         });
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
         id
@@ -477,6 +490,7 @@ impl Parser {
             qnode: QNode::default(),
             asm_name: None,
             is_vla: false,
+            is_weak: false,
         });
         let idx = self.scopes.len().saturating_sub(2);
         self.scopes[idx].insert(name.to_string(), id);
@@ -1534,6 +1548,8 @@ impl Parser {
         let is_constexpr = self.last_constexpr;
         let is_inline_decl = self.last_inline;
         let is_gnu_inline_decl = self.last_gnu_inline;
+        let is_weak_decl = self.last_weak;
+        let spec_alias = self.last_alias.clone();
         let spec_asm_name = self.last_asm_name.clone();
         if self.last_auto {
             // C23 deduced declaration at file scope: plain identifier,
@@ -1564,6 +1580,7 @@ impl Parser {
             self.syms[sym].tls = is_tls_decl;
             self.syms[sym].qnode = QNode::from_quals(base_q.quals);
             self.syms[sym].asm_name = d_attrs.asm_name.or(spec_asm_name);
+            self.syms[sym].is_weak = is_weak_decl || d_attrs.weak;
             if is_constexpr {
                 self.check_constexpr_init(&ty, &init)?;
                 self.constexpr_syms.insert(sym);
@@ -1641,6 +1658,7 @@ impl Parser {
                         self.syms[fsym].is_func = true;
                         self.syms[fsym].defined = true;
                         self.syms[fsym].asm_name = asm_name;
+                        self.syms[fsym].is_weak = is_weak_decl || trial_attrs.weak;
                         let sret = if self.struct_return_mem(&ret) {
                             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
                         } else {
@@ -1736,12 +1754,19 @@ impl Parser {
                 if is_constexpr {
                     return Err("'constexpr' cannot be used on a function declaration".into());
                 }
-                return self.parse_func_def_full(
-                    ret, fname, is_static_decl, is_extern, is_inline_decl, is_gnu_inline_decl, ret_q, spec_asm_name,
-                );
+                self.parse_func_def_full(
+                    ret, fname, is_static_decl, is_extern, is_inline_decl, is_gnu_inline_decl, ret_q, spec_asm_name.clone(),
+                )?;
+                if self.is_punct(",") {
+                    self.advance();
+                } else {
+                    return Ok(());
+                }
             }
         }
-        self.pos = save_fn;
+        if !self.is_punct(",") {
+            self.pos = save_fn;
+        }
         // global var decl list
         let align = self.pending_align;
         loop {
@@ -1767,6 +1792,7 @@ impl Parser {
             self.syms[sym].align = eff_align;
             self.syms[sym].tls = eff_tls;
             self.syms[sym].asm_name = asm_name;
+            self.syms[sym].is_weak = is_weak_decl || d_attrs.weak || prior.map_or(false, |pid| self.syms[pid].is_weak);
             if matches!(ty, Type::Func { .. }) {
                 self.syms[sym].is_func = true;
                 if let Some(pid) = prior {
@@ -1793,7 +1819,12 @@ impl Parser {
                 return Err("'constexpr' requires an initialized declaration".into());
             } else {
                 self.syms[sym].qnode = q;
-                if !is_extern && !matches!(self.syms[sym].ty, Type::Func { .. }) {
+                let is_w = self.syms[sym].is_weak;
+                if let Some(target) = d_attrs.alias.or_else(|| spec_alias.clone()) {
+                    self.aliases.push((self.syms[sym].link_name().to_string(), target, is_w));
+                } else if is_w && (is_extern || matches!(self.syms[sym].ty, Type::Func { .. })) {
+                    self.weak_externs.push(self.syms[sym].link_name().to_string());
+                } else if !is_extern && !matches!(self.syms[sym].ty, Type::Func { .. }) {
                     self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: eff_tls });
                 }
             }
@@ -1855,6 +1886,8 @@ impl Parser {
         self.expect_punct(")")?;
         let tail_attrs = self.parse_gnu_attrs()?;
         let gnu_inline = gnu_inline || tail_attrs.gnu_inline;
+        let is_weak = self.last_weak || tail_attrs.weak
+            || self.scopes[0].get(&name).map_or(false, |&id| self.syms[id].is_weak);
         let prior_asm = self.scopes[0].get(&name).and_then(|&id| self.syms[id].asm_name.clone());
         let asm_name = tail_attrs.asm_name.or(spec_asm_name).or(prior_asm);
         let link_name = asm_name.clone().unwrap_or_else(|| name.clone());
@@ -1868,13 +1901,19 @@ impl Parser {
             .iter()
             .map(|p| Rc::new(self.syms[*p].ty.clone()))
             .collect();
-        if self.is_punct(";") {
-            // function prototype
-            self.advance();
+        if self.is_punct(";") || self.is_punct(",") {
+            // function prototype (or comma-separated list of prototypes)
+            if self.is_punct(";") {
+                self.advance();
+            }
             let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
             self.syms[fsym].is_func = true;
             self.syms[fsym].defined = false;
             self.syms[fsym].asm_name = asm_name;
+            self.syms[fsym].is_weak = is_weak;
+            if is_weak {
+                self.weak_externs.push(link_name.clone());
+            }
             if !is_static && (!is_inline || (is_extern && !gnu_inline)) {
                 self.non_inline_decls.insert(link_name.clone());
             }
@@ -1899,6 +1938,7 @@ impl Parser {
         self.syms[fsym].is_func = true;
         self.syms[fsym].defined = true;
         self.syms[fsym].asm_name = asm_name;
+        self.syms[fsym].is_weak = is_weak;
         let sret = if self.struct_return_mem(&ret) {
             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
         } else {
@@ -1960,6 +2000,8 @@ impl Parser {
         self.last_constexpr = false;
         self.last_inline = false;
         self.last_gnu_inline = false;
+        self.last_weak = false;
+        self.last_alias = None;
         self.last_asm_name = None;
         self.pending_packed = false;
         while self.skip_c23_attr()? {}
@@ -2203,6 +2245,8 @@ impl Parser {
                     }
                     if attrs.packed { self.pending_packed = true; }
                     if attrs.gnu_inline { self.last_gnu_inline = true; }
+                    if attrs.weak { self.last_weak = true; }
+                    if let Some(al) = attrs.alias { self.last_alias = Some(al); }
                     if let Some(v) = attrs.vector_size { self.pending_vector = Some(v); }
                     if let Some(nm) = attrs.asm_name { self.last_asm_name = Some(nm); }
                 }
@@ -2501,7 +2545,7 @@ impl Parser {
     fn parse_asm_body_full(&mut self) -> Result<(String, Vec<AsmOperand>, Vec<AsmOperand>, Vec<String>), String> {
         self.advance(); // __asm__/__asm/asm
         let mut is_goto = false;
-        while self.is_kw("volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") {
+        while self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") {
             if self.is_kw("goto") { is_goto = true; }
             self.advance();
         }
@@ -2618,6 +2662,33 @@ impl Parser {
                                 if cname == "gnu_inline" {
                                     out.gnu_inline = true;
                                     self.advance();
+                                    continue;
+                                }
+                                if cname == "weak" {
+                                    out.weak = true;
+                                    self.advance();
+                                    continue;
+                                }
+                                if cname == "alias" {
+                                    self.advance();
+                                    if self.is_punct("(") {
+                                        self.advance();
+                                        let mut bytes: Vec<u8> = Vec::new();
+                                        while let Some(Tok::Str(b)) = self.cur().cloned() {
+                                            bytes.extend_from_slice(&b);
+                                            self.advance();
+                                        }
+                                        let mut d2 = 1i32;
+                                        while !self.at_end() && d2 > 0 {
+                                            if self.is_punct("(") { d2 += 1; }
+                                            if self.is_punct(")") { d2 -= 1; }
+                                            self.advance();
+                                        }
+                                        let s = String::from_utf8_lossy(&bytes).into_owned();
+                                        if !s.is_empty() {
+                                            out.alias = Some(s);
+                                        }
+                                    }
                                     continue;
                                 }
                                 if cname == "aligned" {
@@ -4091,6 +4162,7 @@ impl Parser {
                     Some(sym) => { self.place_local(sym, ty, eff_align); sym }
                     None => self.alloc_local_aligned(name.as_deref().unwrap_or(""), ty, eff_align),
                 };
+                self.syms[sym].asm_name = asm_name;
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
                     if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
@@ -4127,13 +4199,38 @@ impl Parser {
         fn stmt_has_case_label(s: &Stmt) -> bool {
             match s {
                 Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_case_label),
+                Stmt::If { then, els, .. } => {
+                    stmt_has_case_label(then) || els.as_ref().map_or(false, |e| stmt_has_case_label(e))
+                }
                 Stmt::CaseLabel(_) => true,
                 _ => false,
             }
         }
-        fn flatten_block_labels(s: Stmt, out: &mut Vec<Stmt>) {
+        fn flatten_block_labels(p: &mut Parser, s: Stmt, out: &mut Vec<Stmt>) {
             match s {
-                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => for x in v { flatten_block_labels(x, out); },
+                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                    for x in v { flatten_block_labels(p, x, out); }
+                }
+                Stmt::If { cond, then, els } if stmt_has_case_label(&then) || els.as_ref().map_or(false, |e| stmt_has_case_label(e)) => {
+                    p.static_counter += 1;
+                    let skip_lbl = format!("__sw_if_skip_{}", p.static_counter);
+                    out.push(Stmt::If {
+                        cond: Expr::UnaryOp(UnOp::Not, Box::new(cond)),
+                        then: Box::new(Stmt::Goto { label: skip_lbl.clone() }),
+                        els: None,
+                    });
+                    flatten_block_labels(p, *then, out);
+                    if let Some(e) = els {
+                        p.static_counter += 1;
+                        let end_lbl = format!("__sw_if_end_{}", p.static_counter);
+                        out.push(Stmt::Goto { label: end_lbl.clone() });
+                        out.push(Stmt::Label { name: skip_lbl, body: Box::new(Stmt::Block(vec![])) });
+                        flatten_block_labels(p, *e, out);
+                        out.push(Stmt::Label { name: end_lbl, body: Box::new(Stmt::Block(vec![])) });
+                    } else {
+                        out.push(Stmt::Label { name: skip_lbl, body: Box::new(Stmt::Block(vec![])) });
+                    }
+                }
                 other => out.push(other),
             }
         }
@@ -4161,7 +4258,7 @@ impl Parser {
                 let stmt = self.parse_stmt()?;
                 if stmt_has_case_label(&stmt) {
                     let mut flat = vec![];
-                    flatten_block_labels(stmt, &mut flat);
+                    flatten_block_labels(self, stmt, &mut flat);
                     for s in flat {
                         match s {
                             Stmt::CaseLabel(Some(e)) => {

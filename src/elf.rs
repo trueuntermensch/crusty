@@ -222,10 +222,10 @@ pub fn write(
     for i in 0..nuser {
         emit_sym(0, (STB_LOCAL << 4) | STT_SECTION, 0, (i + 1) as u16, 0, 0, &mut symtab);
     }
-    // Locals (bind != GLOBAL at the head of `syms`) precede globals.
+    // Locals (bind == STB_LOCAL at the head of `syms`) precede globals/weaks.
     let mut first_global = (1 + nuser) as u32;
     for s in syms {
-        if s.bind != STB_GLOBAL {
+        if s.bind == STB_LOCAL {
             first_global += 1;
         } else {
             break;

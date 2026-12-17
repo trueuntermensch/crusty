@@ -658,9 +658,7 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
                     None => {
                         defs.insert(s.name.clone(), (oi, si));
                     }
-                    Some(&(_, ei)) => {
-                        let existing = &objs[oi].syms[ei];
-                        let _ = existing;
+                    Some(_) => {
                         if s.bind == STB_GLOBAL {
                             let prev_bind = objs[defs[&s.name].0].syms[defs[&s.name].1].bind;
                             if prev_bind == STB_GLOBAL {

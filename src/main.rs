@@ -406,42 +406,58 @@ fn run_driver() {
             Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
         };
 
-        let mut parser = match Parser::new_with_options(
-            src,
-            Some(std::path::PathBuf::from(input)),
-            include_dirs.clone(),
-            defines.clone(),
-            undefs.clone(),
-            target,
-            forced_includes.clone(),
-            std_mode,
-        ) {
-            Ok(p) => p,
-            Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
-        };
-        parser.opt_level = opt_level;
-        match codegen::catch_panics(|| parser.parse_program()) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                eprintln!("crusty: parse error: {}", e);
-                exit(1);
+        let (asm_text, dep_list): (String, Vec<(std::path::PathBuf, bool)>) = if ext == "s" || ext == "S" {
+            if ext == "S" {
+                let mut pp = cpp::Cpp::with_target_and_std(include_dirs.clone(), target, std_mode);
+                pp.set_forced_includes(forced_includes.clone());
+                for (n, v) in &defines { pp.define(n, v); }
+                for n in &undefs { pp.undef(n); }
+                let text = match pp.run(&src, Some(Path::new(input))) {
+                    Ok(t) => t,
+                    Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
+                };
+                (text, pp.deps().to_vec())
+            } else {
+                (src, Vec::new())
             }
-            Err(msg) => {
-                eprintln!("crusty: parse error: {}: {}", input, msg);
-                exit(1);
+        } else {
+            let mut parser = match Parser::new_with_options(
+                src,
+                Some(std::path::PathBuf::from(input)),
+                include_dirs.clone(),
+                defines.clone(),
+                undefs.clone(),
+                target,
+                forced_includes.clone(),
+                std_mode,
+            ) {
+                Ok(p) => p,
+                Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
+            };
+            parser.opt_level = opt_level;
+            match codegen::catch_panics(|| parser.parse_program()) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("crusty: parse error: {}", e);
+                    exit(1);
+                }
+                Err(msg) => {
+                    eprintln!("crusty: parse error: {}: {}", input, msg);
+                    exit(1);
+                }
             }
-        }
-        if parse_only {
-            eprintln!("crusty: parse ok ({} functions, {} globals)", parser.funcs.len(), parser.globals.len());
-            continue;
-        }
+            if parse_only {
+                eprintln!("crusty: parse ok ({} functions, {} globals)", parser.funcs.len(), parser.globals.len());
+                continue;
+            }
 
-        let cg = codegen::CodeGen::gen_program_opt(&parser, target, shared || pic, opt_level);
-        if let Some(e) = &cg.error {
-            eprintln!("crusty: error: {}: {}", input, e);
-            exit(1);
-        }
-        let asm_text = cg.finish();
+            let cg = codegen::CodeGen::gen_program_opt(&parser, target, shared || pic, opt_level);
+            if let Some(e) = &cg.error {
+                eprintln!("crusty: error: {}: {}", input, e);
+                exit(1);
+            }
+            (cg.finish(), parser.deps.clone())
+        };
 
         let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
 
@@ -470,7 +486,7 @@ fn run_driver() {
             });
             let tgt = dep_target.clone().unwrap_or_else(|| obj_path.clone());
             let mut line = format!("{}: {}", tgt, input);
-            for (path, sys) in &parser.deps {
+            for (path, sys) in &dep_list {
                 if mm_mode && *sys { continue; }
                 line.push(' ');
                 line.push_str(&path.to_string_lossy());

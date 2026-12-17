@@ -720,6 +720,8 @@ pub struct Sym {
     pub asm_name: Option<String>,
     /// True for block-scope VLA variables (slot holds base pointer).
     pub is_vla: bool,
+    /// True when declared with `__attribute__((weak))`.
+    pub is_weak: bool,
 }
 
 impl Sym {

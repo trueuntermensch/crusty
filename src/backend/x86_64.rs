@@ -1506,26 +1506,42 @@ impl Backend for X86_64 {
             self.e("movq %xmm0, %rax");
             return;
         }
+        let is32 = matches!(ty, Type::I32 | Type::U32);
         match op {
-            BinOp::Add => self.e("addq %rcx, %rax"),
+            BinOp::Add => self.e(if is32 { "addl %ecx, %eax" } else { "addq %rcx, %rax" }),
             BinOp::Sub => {
-                self.e("subq %rax, %rcx");
-                self.e("movq %rcx, %rax");
+                self.e(if is32 { "subl %eax, %ecx" } else { "subq %rax, %rcx" });
+                self.e(if is32 { "movl %ecx, %eax" } else { "movq %rcx, %rax" });
             }
-            BinOp::Mul => self.e("imulq %rcx, %rax"),
+            BinOp::Mul => self.e(if is32 { "imull %ecx, %eax" } else { "imulq %rcx, %rax" }),
             BinOp::Div | BinOp::Mod => {
                 let signed = is_signed_ty(ty);
-                self.e("movq %rax, %r10");
-                self.e("movq %rcx, %rax");
-                if signed {
-                    self.e("cqo");
-                    self.e("idivq %r10");
+                if is32 {
+                    self.e("movl %eax, %r10d");
+                    self.e("movl %ecx, %eax");
+                    if signed {
+                        self.e("cdq");
+                        self.e("idivl %r10d");
+                    } else {
+                        self.e("xorl %edx, %edx");
+                        self.e("divl %r10d");
+                    }
+                    if matches!(op, BinOp::Mod) {
+                        self.e("movl %edx, %eax");
+                    }
                 } else {
-                    self.e("xorq %rdx, %rdx");
-                    self.e("divq %r10");
-                }
-                if matches!(op, BinOp::Mod) {
-                    self.e("movq %rdx, %rax");
+                    self.e("movq %rax, %r10");
+                    self.e("movq %rcx, %rax");
+                    if signed {
+                        self.e("cqo");
+                        self.e("idivq %r10");
+                    } else {
+                        self.e("xorq %rdx, %rdx");
+                        self.e("divq %r10");
+                    }
+                    if matches!(op, BinOp::Mod) {
+                        self.e("movq %rdx, %rax");
+                    }
                 }
             }
             BinOp::BitAnd => self.e("andq %rcx, %rax"),
@@ -1533,14 +1549,15 @@ impl Backend for X86_64 {
             BinOp::BitXor => self.e("xorq %rcx, %rax"),
             BinOp::Shl => {
                 self.e("xchgq %rax, %rcx");
-                self.e("shlq %cl, %rax");
+                self.e(if is32 { "shll %cl, %eax" } else { "shlq %cl, %rax" });
             }
             BinOp::Shr => {
                 self.e("xchgq %rax, %rcx");
-                if is_signed_ty(ty) {
-                    self.e("sarq %cl, %rax");
-                } else {
-                    self.e("shrq %cl, %rax");
+                match (is32, is_signed_ty(ty)) {
+                    (true, true) => self.e("sarl %cl, %eax"),
+                    (true, false) => self.e("shrl %cl, %eax"),
+                    (false, true) => self.e("sarq %cl, %rax"),
+                    (false, false) => self.e("shrq %cl, %rax"),
                 }
             }
             _ => {}

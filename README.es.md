@@ -266,10 +266,9 @@ El binario del compilador es Rust y no necesita un compilador C de GNU. La
 salida es ensamblador System V / AAPCS estándar: la prueba freestanding se
 enlaza con `as`+`ld` o con el ensamblador integrado de clang + `ld.lld` y se
 ejecuta sin libc. Para programas hosted sigue haciendo falta una biblioteca C
-y un ensamblador/enlazador. musl no estaba instalado ni se pudo descargar en
-este entorno, así que no se verificó empíricamente; la ruta prevista es
-`-I /ruta/a/musl/include` y enlazar con musl (p. ej. `musl-gcc`, o `ld` con
-`crt1.o`/`libc.a` de musl).
+y un ensamblador/enlazador. `musl-1.2.5` se compila por completo con `crusty`
+(`crt1.o`/`libc.a`), y los programas en C compilados con `crusty` se enlazan
+contra `musl` usando `ld.lld` y se ejecutan sin herramientas ni bibliotecas GNU.
 
 ## Licencia
 

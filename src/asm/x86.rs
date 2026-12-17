@@ -875,13 +875,20 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
     }
 
     // ---- generic ALU / mov with suffix (AT&T) or bare (Intel) ----
-    let (base, size): (String, u32) = if mode64 {
+    let (base, explicit_size): (String, Option<u32>) = if mode64 {
         match size_suffix(&mn) {
-            Some((b, sz)) => (b, sz),
-            None => (mn.clone(), 4),
+            Some((b, sz)) => (b, Some(sz)),
+            None => (mn.clone(), None),
         }
     } else {
-        (mn.clone(), 4)
+        (mn.clone(), None)
+    };
+    let size = explicit_size.unwrap_or(4);
+    let infer_sz = |src: &Op, dst: &Op| -> u32 {
+        explicit_size.unwrap_or_else(|| match (src, dst) {
+            (Op::Reg(_, s), _) | (_, Op::Reg(_, s)) => *s,
+            _ => 4,
+        })
     };
     let alu = is_alu_op(&base);
     if alu {
@@ -893,7 +900,7 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
         };
         let src = parse(src_s.trim().trim_start_matches('*'))?;
         let dst = parse(dst_s)?;
-        return encode_alu(a, &mut enc, &base, size, &src, &dst, mode64);
+        return encode_alu(a, &mut enc, &base, infer_sz(&src, &dst), &src, &dst, mode64);
     }
     match base.as_str() {
         "mov" | "movabs" => {
@@ -904,7 +911,7 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
             };
             let src = parse(src_s.trim().trim_start_matches('*'))?;
             let dst = parse(dst_s)?;
-            return encode_mov(a, &mut enc, size, base == "movabs", &src, &dst, mode64);
+            return encode_mov(a, &mut enc, infer_sz(&src, &dst), base == "movabs", &src, &dst, mode64);
         }
         "movzb" | "movzw" | "movsb" | "movsw" | "movsl" | "movs" | "movz" | "movsx" | "movzx" => {
             return encode_mov_extend(a, &mut enc, &mn, &ops, mode64, &parse);
