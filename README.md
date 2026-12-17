@@ -1,6 +1,9 @@
 > **Languages:** [English](README.md) · [Español](README.es.md) · [Русский](README.ru.md)
 
-# crusty — a small C compiler in Rust
+<div align="center">
+  <img src="cool-logo.webp" alt="crusty logo" width="240" />
+  <h1>crusty — a small C compiler in Rust</h1>
+</div>
 
 `crusty` is a compact C compiler written in Rust (~25k lines including
 six backends), with a full token-stream preprocessor. It emits GNU

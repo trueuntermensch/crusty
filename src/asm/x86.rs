@@ -38,6 +38,7 @@ struct Enc {
     rex_b: bool,
     opcode: u8,
     opcode2: Option<u8>, // 0x0f escape second byte
+    opcode3: Option<u8>, // 0x0f 0x38/0x3a third byte
     reg_field: u32,
     rm: Option<Op>,
     lock: bool,
@@ -349,6 +350,7 @@ impl Enc {
             rex_b: false,
             opcode: 0,
             opcode2: None,
+            opcode3: None,
             reg_field: 0,
             rm: None,
             lock: false,
@@ -371,6 +373,9 @@ impl Enc {
         if let Some(o2) = self.opcode2 {
             pre.push(0x0f);
             pre.push(o2);
+            if let Some(o3) = self.opcode3 {
+                pre.push(o3);
+            }
         } else {
             pre.push(self.opcode);
         }
@@ -535,7 +540,7 @@ fn finish_and_emit(a: &mut Asm, enc: &Enc, rm_bytes: &[u8], disp: Option<(Disp, 
     if enc.rex_needed() {
         pre_len += 1;
     }
-    pre_len += if enc.opcode2.is_some() { 2 } else { 1 };
+    pre_len += if enc.opcode2.is_some() { 2 + enc.opcode3.is_some() as usize } else { 1 };
     let start = a.off();
     let mut buf: Vec<u8> = Vec::new();
     if enc.lock {
@@ -548,6 +553,9 @@ fn finish_and_emit(a: &mut Asm, enc: &Enc, rm_bytes: &[u8], disp: Option<(Disp, 
     if let Some(o2) = enc.opcode2 {
         buf.push(0x0f);
         buf.push(o2);
+        if let Some(o3) = enc.opcode3 {
+            buf.push(o3);
+        }
     } else {
         buf.push(enc.opcode);
     }
@@ -662,22 +670,23 @@ fn size_suffix(mn: &str) -> Option<(String, u32)> {
 }
 
 fn cond_code(mn: &str) -> Option<u32> {
-    // mn without j/set prefix: e,ne,b,ae,be,a,s,ns,p,np,l,ge,le,g
     Some(match mn {
-        "e" => 4,
-        "ne" => 5,
-        "b" => 2,
-        "ae" => 3,
-        "be" => 6,
-        "a" => 7,
+        "o" => 0,
+        "no" => 1,
+        "b" | "c" | "nae" => 2,
+        "ae" | "nb" | "nc" => 3,
+        "e" | "z" => 4,
+        "ne" | "nz" => 5,
+        "be" | "na" => 6,
+        "a" | "nbe" => 7,
         "s" => 8,
         "ns" => 9,
         "p" | "pe" => 10,
         "np" | "po" => 11,
-        "l" => 12,
-        "ge" => 13,
-        "le" => 14,
-        "g" => 15,
+        "l" | "nge" => 12,
+        "ge" | "nl" => 13,
+        "le" | "ng" => 14,
+        "g" | "nle" => 15,
         _ => return None,
     })
 }
@@ -1774,6 +1783,74 @@ fn encode_sse(
         "pause" => {
             a.emit(&[0xf3, 0x90]);
             Some(Ok(()))
+        }
+        "pshufb" | "pabsb" | "pabsw" | "pabsd" | "pmovsxbd" | "pmovzxbd"
+        | "pmulld" | "pminsb" | "pmaxsb" | "pminsd" | "pmaxsd"
+        | "pminuw" | "pmaxuw" | "pminud" | "pmaxud" => {
+            let src = match parse(&ops[0]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let dst = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let opc3 = match mn {
+                "pshufb" => 0x00, "pabsb" => 0x1c, "pabsw" => 0x1d, "pabsd" => 0x1e,
+                "pmovsxbd" => 0x21, "pmovzxbd" => 0x31, "pmulld" => 0x40,
+                "pminsb" => 0x38, "pmaxsb" => 0x3c, "pminsd" => 0x39, "pmaxsd" => 0x3d,
+                "pminuw" => 0x3a, "pmaxuw" => 0x3e, "pminud" => 0x3b, "pmaxud" => 0x3f,
+                _ => unreachable!(),
+            };
+            enc.prefixes.push(0x66);
+            enc.opcode2 = Some(0x38);
+            enc.opcode3 = Some(opc3);
+            let dst_reg = match &dst {
+                Op::Xmm(c) | Op::Reg(c, _) => *c,
+                _ => return Some(Err("sse4 destination must be register".into())),
+            };
+            set_reg_field(&mut enc, dst_reg);
+            Some(match build_rm(&mut enc, &src) {
+                Ok((rmb, disp)) => finish_and_emit(a, &enc, &rmb, disp, &None),
+                Err(e) => Err(e),
+            })
+        }
+        "roundps" | "roundpd" | "roundss" | "roundsd" | "blendps" | "blendpd" | "pblendw"
+        | "pextrd" | "pinsrd" => {
+            if ops.len() < 3 {
+                return Some(Err(format!("{} needs 3 operands", mn)));
+            }
+            let imm = match parse(&ops[0]) {
+                Ok(Op::Imm(e)) => e.add as u8,
+                _ => return Some(Err(format!("{} needs immediate operand", mn))),
+            };
+            let src = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let dst = match parse(&ops[2]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let opc3 = match mn {
+                "roundps" => 0x08, "roundpd" => 0x09, "roundss" => 0x0a, "roundsd" => 0x0b,
+                "blendps" => 0x0c, "blendpd" => 0x0d, "pblendw" => 0x0e,
+                "pextrd" => 0x16, "pinsrd" => 0x22,
+                _ => unreachable!(),
+            };
+            enc.prefixes.push(0x66);
+            enc.opcode2 = Some(0x3a);
+            enc.opcode3 = Some(opc3);
+            let (reg_op, rm_op) = if mn == "pextrd" { (&src, &dst) } else { (&dst, &src) };
+            let rcode = match reg_op {
+                Op::Xmm(c) | Op::Reg(c, _) => *c,
+                _ => return Some(Err("sse4 register operand expected".into())),
+            };
+            set_reg_field(&mut enc, rcode);
+            Some(match build_rm(&mut enc, rm_op) {
+                Ok((rmb, disp)) => finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm as i64))),
+                Err(e) => Err(e),
+            })
+        }
+        "movntps" | "movntpd" | "movntdq" => {
+            let src = match parse(&ops[0]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let dst = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let Op::Xmm(sc) = src else { return Some(Err("movnt source must be xmm".into())); };
+            if mn != "movntps" { enc.prefixes.push(0x66); }
+            enc.opcode2 = Some(if mn == "movntdq" { 0xe7 } else { 0x2b });
+            set_reg_field(&mut enc, sc);
+            Some(match build_rm(&mut enc, &dst) {
+                Ok((rmb, disp)) => finish_and_emit(a, &enc, &rmb, disp, &None),
+                Err(e) => Err(e),
+            })
         }
         "addsd" | "subsd" | "mulsd" | "divsd" | "addss" | "subss" | "mulss" | "divss" => {
             let src = match parse(&ops[0]) {

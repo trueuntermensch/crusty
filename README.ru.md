@@ -1,6 +1,9 @@
 > **Языки:** [English](README.md) · [Español](README.es.md) · [Русский](README.ru.md)
 
-# crusty — маленький C-компилятор на Rust
+<div align="center">
+  <img src="cool-logo.webp" alt="crusty logo" width="240" />
+  <h1>crusty — маленький C-компилятор на Rust</h1>
+</div>
 
 `crusty` — компактный C-компилятор на Rust (~25k строк вместе с шестью бэкендами и ассемблером)
 с полноценным token-stream препроцессором.

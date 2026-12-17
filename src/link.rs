@@ -94,12 +94,21 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
         return Err("truncated ELF header".into());
     }
     let shoff = if is64 { rd64(data, 40) as usize } else { rd32(data, 32) as usize };
-    let (shnum, shstrndx) = if is64 {
+    let (mut shnum, mut shstrndx) = if is64 {
         (rd16(data, 60) as usize, rd16(data, 62) as usize)
     } else {
         (rd16(data, 48) as usize, rd16(data, 50) as usize)
     };
-    if shoff == 0 || shnum == 0 {
+    if shoff == 0 {
+        return Err("object has no section headers".into());
+    }
+    if shnum == 0 && shoff + shentsize <= data.len() {
+        shnum = if is64 { rd64(data, shoff + 32) as usize } else { rd32(data, shoff + 20) as usize };
+    }
+    if shstrndx == 0xffff && shoff + shentsize <= data.len() {
+        shstrndx = if is64 { rd32(data, shoff + 40) as usize } else { rd32(data, shoff + 24) as usize };
+    }
+    if shnum == 0 {
         return Err("object has no section headers".into());
     }
     let get_str = |tab_off: usize, tab_size: usize, off: u32| -> String {
@@ -172,7 +181,8 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
             }
         }
     }
-    // symbols
+    // symbols (with optional SHT_SYMTAB_SHNDX for SHN_XINDEX)
+    let shndx_tab: Option<&OSec> = secs.iter().find(|s| s.typ == 18);
     let mut syms: Vec<OSym> = Vec::new();
     for s in secs.iter() {
         if s.typ != SHT_SYMTAB {
@@ -187,7 +197,7 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
             if o + esz > data.len() {
                 break;
             }
-            let sym = if is64 {
+            let mut sym = if is64 {
                 OSym {
                     name: get_str(soff, ssize, rd32(data, o)),
                     bind: data[o + 4] >> 4,
@@ -204,6 +214,17 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
                     size: rd32(data, o + 8) as u64,
                 }
             };
+            if sym.shndx == 0xffff {
+                if let Some(xt) = shndx_tab {
+                    let xo = i * 4;
+                    if xo + 4 <= xt.data.len() {
+                        let real = u32::from_le_bytes([xt.data[xo], xt.data[xo + 1], xt.data[xo + 2], xt.data[xo + 3]]);
+                        if real <= u16::MAX as u32 {
+                            sym.shndx = real as u16;
+                        }
+                    }
+                }
+            }
             syms.push(sym);
         }
         break;
@@ -349,12 +370,16 @@ pub fn defines_entry(objects: &[String]) -> bool {
 
 // ---------------- linking ----------------
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Cat {
     Text,
     Rodata,
+    Note,
     TlsData,
     TlsBss,
+    PreinitArray,
+    InitArray,
+    FiniArray,
     Data,
     Bss,
 }
@@ -365,6 +390,18 @@ fn classify(sec: &OSec) -> Option<Cat> {
     }
     if sec.flags & SHF_TLS != 0 {
         return Some(if sec.typ == SHT_NOBITS { Cat::TlsBss } else { Cat::TlsData });
+    }
+    if sec.typ == 16 || sec.name == ".preinit_array" || sec.name.starts_with(".preinit_array.") {
+        return Some(Cat::PreinitArray);
+    }
+    if sec.typ == 14 || sec.name == ".init_array" || sec.name.starts_with(".init_array.") {
+        return Some(Cat::InitArray);
+    }
+    if sec.typ == 15 || sec.name == ".fini_array" || sec.name.starts_with(".fini_array.") {
+        return Some(Cat::FiniArray);
+    }
+    if sec.typ == 7 || sec.name.starts_with(".note.") {
+        return Some(Cat::Note);
     }
     if sec.flags & SHF_EXEC != 0 {
         return Some(Cat::Text);
@@ -434,6 +471,9 @@ impl<'x> Resolver<'x> {
             if let Some(&addr) = self.common_addr.get(&s.name) {
                 return Ok(addr as i64);
             }
+            if let Some(a) = self.linker_synth_sym(&s.name) {
+                return Ok(a as i64);
+            }
             if s.bind == STB_WEAK {
                 return Ok(0);
             }
@@ -453,6 +493,31 @@ impl<'x> Resolver<'x> {
     fn defined_value(&self, obj: usize, s: &OSym) -> Result<i64, String> {
         let sec = s.shndx as usize;
         Ok((self.sec_addr(obj, sec) + s.value) as i64)
+    }
+
+    fn linker_synth_sym(&self, name: &str) -> Option<u64> {
+        let cat = match name {
+            "__preinit_array_start" | "__preinit_array_end" => Cat::PreinitArray,
+            "__init_array_start" | "__init_array_end" => Cat::InitArray,
+            "__fini_array_start" | "__fini_array_end" => Cat::FiniArray,
+            _ => return None,
+        };
+        let is_end = name.ends_with("_end");
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for os in &self.out_secs {
+            if classify_out(os) == Some(cat) {
+                lo = lo.min(os.vaddr);
+                hi = hi.max(os.vaddr + os.size);
+            }
+        }
+        if lo == u64::MAX {
+            Some(0)
+        } else if is_end {
+            Some(hi)
+        } else {
+            Some(lo)
+        }
     }
     fn tls_offset(&self, obj: usize, s: &OSym) -> Result<i64, String> {
         // offset within TLS block (variant-independent start-relative)
@@ -957,6 +1022,18 @@ fn classify_out(o: &OutSec) -> Option<Cat> {
     if o.flags & SHF_TLS != 0 {
         return Some(if o.typ == SHT_NOBITS { Cat::TlsBss } else { Cat::TlsData });
     }
+    if o.typ == 16 || o.name == ".preinit_array" || o.name.starts_with(".preinit_array.") {
+        return Some(Cat::PreinitArray);
+    }
+    if o.typ == 14 || o.name == ".init_array" || o.name.starts_with(".init_array.") {
+        return Some(Cat::InitArray);
+    }
+    if o.typ == 15 || o.name == ".fini_array" || o.name.starts_with(".fini_array.") {
+        return Some(Cat::FiniArray);
+    }
+    if o.typ == 7 || o.name.starts_with(".note.") {
+        return Some(Cat::Note);
+    }
     if o.flags & SHF_EXEC != 0 {
         return Some(Cat::Text);
     }
@@ -1151,13 +1228,14 @@ fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls
         push_ph(1, s.flags, s.offset, s.vaddr, s.filesz, s.memsz, s.align, &mut ph);
     }
     if has_tls {
-        // PT_TLS: filesz = tdata bytes, memsz = total
+        // PT_TLS: filesz spans from tls_base to end of last TlsData section (includes alignment)
         let tdata_sz = r
             .out_secs
             .iter()
             .filter(|o| o.flags & SHF_TLS != 0 && o.typ != SHT_NOBITS)
-            .map(|o| o.size)
-            .sum::<u64>();
+            .map(|o| (o.vaddr + o.size).saturating_sub(tls_base))
+            .max()
+            .unwrap_or(0);
         let tls_off = tls_base - base;
         push_ph(7, 4, tls_off, tls_base, tdata_sz, tls_total, 0x1000, &mut ph);
     }
@@ -1362,8 +1440,27 @@ fn apply_x86_64(
 ) -> Result<(), String> {
     match rel.typ {
         1 => wr64(r, oi, rel.sec, rel.offset, s + a),
-        2 | 4 => wr32(r, oi, rel.sec, rel.offset, s + a - p),
-        10 | 11 => wr32(r, oi, rel.sec, rel.offset, s + a),
+        2 | 4 => {
+            let v = s + a - p;
+            if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                return Err(format!("relocation overflow for {}: {}", sym.name, v));
+            }
+            wr32(r, oi, rel.sec, rel.offset, v);
+        }
+        10 => {
+            let v = s + a;
+            if v < 0 || v > u32::MAX as i64 {
+                return Err(format!("R_X86_64_32 overflow for {}: {}", sym.name, v));
+            }
+            wr32(r, oi, rel.sec, rel.offset, v);
+        }
+        11 => {
+            let v = s + a;
+            if v < i32::MIN as i64 || v > i32::MAX as i64 {
+                return Err(format!("R_X86_64_32S overflow for {}: {}", sym.name, v));
+            }
+            wr32(r, oi, rel.sec, rel.offset, v);
+        }
         24 => wr64(r, oi, rel.sec, rel.offset, s + a - p),
         9 | 41 | 42 => {
             let slot = r.got_slot(oi, sym, false)?;

@@ -513,9 +513,21 @@ impl Asm {
                 }
                 Ok(())
             }
-            "protected" | "internal" => {
+            "protected" => {
                 for n in split_ops(rest) {
                     self.globals.insert(n.trim().to_string());
+                }
+                Ok(())
+            }
+            "internal" => {
+                for n in split_ops(rest) {
+                    self.globals.insert(n.trim().to_string());
+                }
+                Ok(())
+            }
+            "local" => {
+                for n in split_ops(rest) {
+                    self.globals.remove(n.trim());
                 }
                 Ok(())
             }
@@ -560,6 +572,39 @@ impl Asm {
             "balign" | "align" => {
                 let n = parse_num(rest.trim()).ok_or("bad .balign")? as u64;
                 self.pad_to(n);
+                Ok(())
+            }
+            "p2align" => {
+                let parts = split_ops(rest);
+                let p = parts.first().and_then(|s| parse_num(s.trim())).ok_or("bad .p2align")? as u32;
+                if p < 30 {
+                    self.pad_to(1u64 << p);
+                }
+                Ok(())
+            }
+            "uleb128" | "sleb128" => {
+                let is_signed = name == "sleb128";
+                for part in split_ops(rest) {
+                    let v = parse_num(part.trim()).ok_or("bad leb128 value")?;
+                    if is_signed {
+                        let mut val = v;
+                        loop {
+                            let byte = (val & 0x7f) as u8;
+                            val >>= 7;
+                            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+                            self.emit(&[if done { byte } else { byte | 0x80 }]);
+                            if done { break; }
+                        }
+                    } else {
+                        let mut val = v as u64;
+                        loop {
+                            let byte = (val & 0x7f) as u8;
+                            val >>= 7;
+                            self.emit(&[if val == 0 { byte } else { byte | 0x80 }]);
+                            if val == 0 { break; }
+                        }
+                    }
+                }
                 Ok(())
             }
             "zero" | "space" | "fill" => {
@@ -634,13 +679,13 @@ impl Asm {
                 }
                 Ok(())
             }
-            "comm" => {
+            "comm" | "lcomm" => {
                 let parts = split_ops(rest);
                 if parts.len() < 2 {
-                    return Err(".comm needs name,size".into());
+                    return Err(".comm/.lcomm needs name,size".into());
                 }
                 let nm = parts[0].trim().to_string();
-                let size = parse_num(parts[1].trim()).ok_or(".comm bad size")? as u64;
+                let size = parse_num(parts[1].trim()).ok_or(".comm/.lcomm bad size")? as u64;
                 let al = if parts.len() >= 3 {
                     parse_num(parts[2].trim()).unwrap_or(1) as u64
                 } else {
@@ -651,7 +696,9 @@ impl Asm {
                 let o = self.off();
                 self.secs[self.cur].data.resize((o + size) as usize, 0);
                 self.labels.insert(nm.clone(), (self.cur, o));
-                self.globals.insert(nm);
+                if name == "comm" {
+                    self.globals.insert(nm);
+                }
                 Ok(())
             }
             "intel_syntax" | "syntax" | "arch" | "fpu" | "code" | "thumb" | "arm" | "thumb_func"
@@ -810,11 +857,69 @@ fn is_label_start(s: &str) -> Option<(String, &str)> {
     }
 }
 
+fn strip_asm_comments(raw: &str, in_block: &mut bool) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if *in_block {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block = false;
+                i += 2;
+                out.push(' ');
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let c = bytes[i];
+        if in_str {
+            out.push(c as char);
+            if c == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                out.push(bytes[i] as char);
+            } else if c == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && c == b'/' && bytes[i + 1] == b'*' {
+            *in_block = true;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && c == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if c == b'#' {
+            let at_start = out.trim().is_empty();
+            let after_ws_comment = (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && (i + 1 >= bytes.len() || bytes[i + 1].is_ascii_whitespace() || bytes[i + 1] == b'!');
+            if at_start || after_ws_comment {
+                break;
+            }
+        }
+        out.push(c as char);
+        i += 1;
+    }
+    out
+}
+
 pub fn assemble(target: Target, text: &str) -> Result<Vec<u8>, String> {
     let mut a = Asm::new(target);
+    let mut in_block_comment = false;
     for (ln, raw) in text.lines().enumerate() {
-        let mut line = raw.trim().to_string();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+        let stripped = strip_asm_comments(raw, &mut in_block_comment);
+        let mut line = stripped.trim().to_string();
+        if line.is_empty() {
             continue;
         }
         // labels (possibly several, possibly followed by an instruction)
@@ -1133,10 +1238,14 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
     extra.sort();
     for g in extra {
         if let Some(&(sec, off)) = a.labels.get(g) {
+            let mut typ = *a.sym_types.get(g).unwrap_or(&elf::STT_NOTYPE);
+            if typ == elf::STT_NOTYPE && a.secs[sec].flags & elf::SHF_TLS != 0 {
+                typ = 6; // STT_TLS (inferred like GAS)
+            }
             syms.push(elf::Symbol {
                 name: g.clone(),
                 bind: if a.weaks.contains(g) { elf::STB_WEAK } else { elf::STB_GLOBAL },
-                typ: *a.sym_types.get(g).unwrap_or(&elf::STT_NOTYPE),
+                typ,
                 other: if a.hidden.contains(g) { 2 } else { 0 },
                 sec: Some(sec),
                 value: off,
