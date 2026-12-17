@@ -6,6 +6,7 @@ pub mod ast;
 pub mod backend;
 pub mod codegen;
 pub mod cpp;
+pub mod dynlink;
 pub mod elf;
 pub mod lexer;
 pub mod link;

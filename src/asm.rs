@@ -116,6 +116,10 @@ pub struct Asm {
     pub sym_types: HashMap<String, u8>,
     pub sym_sizes: HashMap<String, u64>,
     pub fixups: Vec<Fix>,
+    pub dwarf_files: Vec<(u32, String)>,
+    pub dwarf_locs: Vec<(usize, u64, u32, u32, u32)>,
+    pub cfi_ranges: Vec<(usize, u64, u64)>,
+    cfi_open: Option<(usize, u64)>,
 }
 
 pub fn parse_num(s: &str) -> Option<i64> {
@@ -276,6 +280,10 @@ impl Asm {
             sym_types: HashMap::new(),
             sym_sizes: HashMap::new(),
             fixups: Vec::new(),
+            dwarf_files: Vec::new(),
+            dwarf_locs: Vec::new(),
+            cfi_ranges: Vec::new(),
+            cfi_open: None,
         };
         a.section(".text", None, None);
         if target == Target::Arm {
@@ -701,8 +709,38 @@ impl Asm {
                 }
                 Ok(())
             }
+            "file" => {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                if let (Some(id_s), Some(name_s)) = (parts.next(), parts.next()) {
+                    if let Ok(id) = id_s.trim().parse::<u32>() {
+                        let fname = name_s.trim().trim_matches('"').to_string();
+                        self.dwarf_files.push((id, fname));
+                    }
+                }
+                Ok(())
+            }
+            "loc" => {
+                let nums: Vec<u32> = rest.split_whitespace()
+                    .filter_map(|t| t.parse::<u32>().ok())
+                    .collect();
+                if nums.len() >= 2 {
+                    let col = nums.get(2).copied().unwrap_or(0);
+                    self.dwarf_locs.push((self.cur, self.off(), nums[0], nums[1], col));
+                }
+                Ok(())
+            }
+            "cfi_startproc" => {
+                self.cfi_open = Some((self.cur, self.off()));
+                Ok(())
+            }
+            "cfi_endproc" => {
+                if let Some((sec, start)) = self.cfi_open.take() {
+                    self.cfi_ranges.push((sec, start, self.off()));
+                }
+                Ok(())
+            }
             "intel_syntax" | "syntax" | "arch" | "fpu" | "code" | "thumb" | "arm" | "thumb_func"
-            | "eabi_attribute" | "ident" | "file" | "loc" | "cfi_sections" => Ok(()),
+            | "eabi_attribute" | "ident" | "cfi_sections" => Ok(()),
             s if s.starts_with("cfi_") => Ok(()),
             _ => Err(format!("unsupported directive .{}", name)),
         }
@@ -1035,7 +1073,223 @@ fn resolve_sym(a: &Asm, f: &Fix) -> Option<(usize, u64)> {
     a.labels.get(s).copied()
 }
 
+fn push_sleb128(out: &mut Vec<u8>, mut val: i64) {
+    loop {
+        let byte = (val & 0x7f) as u8;
+        val >>= 7;
+        let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+        out.push(if done { byte } else { byte | 0x80 });
+        if done { break; }
+    }
+}
+
+fn push_uleb128(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let byte = (val & 0x7f) as u8;
+        val >>= 7;
+        out.push(if val == 0 { byte } else { byte | 0x80 });
+        if val == 0 { break; }
+    }
+}
+
+fn emit_dwarf_and_eh(a: &mut Asm) {
+    let text_sec = a.sec_index.get(".text").copied().unwrap_or(0);
+    let text_len = a.secs[text_sec].data.len() as u64;
+    let is64 = !matches!(a.target, Target::Arm | Target::X86);
+    let ptr_sz = if is64 { 8u8 } else { 4u8 };
+    let abs_kind = if is64 { Kind::Abs64 } else { Kind::Abs32 };
+    let need_base = (!a.dwarf_files.is_empty() && !a.dwarf_locs.is_empty())
+        || (!a.cfi_ranges.is_empty() && a.target == Target::X86_64);
+    if !need_base {
+        return;
+    }
+    let base_sym = ".L__crusty_text_base".to_string();
+    a.labels.insert(base_sym.clone(), (text_sec, 0));
+
+    if !a.dwarf_files.is_empty() && !a.dwarf_locs.is_empty() {
+        let files = a.dwarf_files.clone();
+        let locs = a.dwarf_locs.clone();
+        let main_name = files[0].1.clone();
+
+        // 1) .debug_line (DWARF v4)
+        let dl_sec = a.section(".debug_line", Some(0), Some(elf::SHT_PROGBITS));
+        a.secs[dl_sec].align = 1;
+        let mut dl = Vec::new();
+        dl.extend_from_slice(&0u32.to_le_bytes()); // unit_length placeholder
+        dl.extend_from_slice(&4u16.to_le_bytes()); // version = 4
+        let hdr_len_off = dl.len();
+        dl.extend_from_slice(&0u32.to_le_bytes()); // header_length placeholder
+        let hdr_start = dl.len();
+        dl.push(1); // minimum_instruction_length
+        dl.push(1); // maximum_operations_per_instruction (DWARF 4)
+        dl.push(1); // default_is_stmt
+        dl.push((-5i8) as u8); // line_base
+        dl.push(14); // line_range
+        dl.push(13); // opcode_base
+        dl.extend_from_slice(&[0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]); // standard_opcode_lengths
+        dl.push(0); // include_directories (empty)
+        for (_, fname) in &files {
+            dl.extend_from_slice(fname.as_bytes());
+            dl.push(0);
+            push_uleb128(&mut dl, 0); // dir index
+            push_uleb128(&mut dl, 0); // mtime
+            push_uleb128(&mut dl, 0); // file size
+        }
+        dl.push(0); // end of file_names
+        let hdr_len = (dl.len() - hdr_start) as u32;
+        dl[hdr_len_off..hdr_len_off + 4].copy_from_slice(&hdr_len.to_le_bytes());
+
+        let mut cur_line: i64 = 1;
+        for &(_sec, off, _fid, line, _col) in &locs {
+            // DW_LNE_set_address
+            dl.push(0);
+            push_uleb128(&mut dl, 1 + ptr_sz as u64);
+            dl.push(2);
+            let addr_off = dl.len() as u64;
+            dl.resize(dl.len() + ptr_sz as usize, 0);
+            a.fixups.push(Fix {
+                sec: dl_sec,
+                off: addr_off,
+                field_off: addr_off,
+                bits: 0,
+                blen: if is64 { 64 } else { 32 },
+                kind: abs_kind,
+                sym: base_sym.clone(),
+                add: off as i64,
+                aux: 0,
+            });
+            let delta = line as i64 - cur_line;
+            if delta != 0 {
+                dl.push(3); // DW_LNS_advance_line
+                push_sleb128(&mut dl, delta);
+                cur_line = line as i64;
+            }
+            dl.push(1); // DW_LNS_copy
+        }
+        // DW_LNE_end_sequence at end of .text
+        dl.push(0);
+        push_uleb128(&mut dl, 1 + ptr_sz as u64);
+        dl.push(2);
+        let end_addr_off = dl.len() as u64;
+        dl.resize(dl.len() + ptr_sz as usize, 0);
+        a.fixups.push(Fix {
+            sec: dl_sec,
+            off: end_addr_off,
+            field_off: end_addr_off,
+            bits: 0,
+            blen: if is64 { 64 } else { 32 },
+            kind: abs_kind,
+            sym: base_sym.clone(),
+            add: text_len as i64,
+            aux: 0,
+        });
+        dl.extend_from_slice(&[0, 1, 1]); // DW_LNE_end_sequence
+        let unit_len = (dl.len() - 4) as u32;
+        dl[0..4].copy_from_slice(&unit_len.to_le_bytes());
+        a.secs[dl_sec].data = dl;
+
+        // 2) .debug_abbrev
+        let da_sec = a.section(".debug_abbrev", Some(0), Some(elf::SHT_PROGBITS));
+        a.secs[da_sec].align = 1;
+        let mut da = Vec::new();
+        push_uleb128(&mut da, 1); // abbrev code 1
+        push_uleb128(&mut da, 0x11); // DW_TAG_compile_unit
+        da.push(0); // DW_CHILDREN_no
+        // DW_AT_name (0x03), DW_FORM_string (0x08)
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08);
+        // DW_AT_stmt_list (0x10), DW_FORM_sec_offset (0x17)
+        push_uleb128(&mut da, 0x10); push_uleb128(&mut da, 0x17);
+        // DW_AT_low_pc (0x11), DW_FORM_addr (0x01)
+        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01);
+        // DW_AT_high_pc (0x12), DW_FORM_data8 (0x07) or data4 (0x06)
+        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, if is64 { 0x07 } else { 0x06 });
+        da.push(0); da.push(0); // end of attrs
+        da.push(0); // end of abbrev table
+        a.secs[da_sec].data = da;
+
+        // 3) .debug_info
+        let di_sec = a.section(".debug_info", Some(0), Some(elf::SHT_PROGBITS));
+        a.secs[di_sec].align = 1;
+        let mut di = Vec::new();
+        di.extend_from_slice(&0u32.to_le_bytes()); // unit_length
+        di.extend_from_slice(&4u16.to_le_bytes()); // version = 4
+        di.extend_from_slice(&0u32.to_le_bytes()); // debug_abbrev_offset = 0
+        di.push(ptr_sz); // address_size
+        push_uleb128(&mut di, 1); // abbrev code 1
+        di.extend_from_slice(main_name.as_bytes());
+        di.push(0);
+        di.extend_from_slice(&0u32.to_le_bytes()); // DW_AT_stmt_list = 0
+        let low_pc_off = di.len() as u64;
+        di.resize(di.len() + ptr_sz as usize, 0);
+        a.fixups.push(Fix {
+            sec: di_sec,
+            off: low_pc_off,
+            field_off: low_pc_off,
+            bits: 0,
+            blen: if is64 { 64 } else { 32 },
+            kind: abs_kind,
+            sym: base_sym.clone(),
+            add: 0,
+            aux: 0,
+        });
+        if is64 {
+            di.extend_from_slice(&text_len.to_le_bytes());
+        } else {
+            di.extend_from_slice(&(text_len as u32).to_le_bytes());
+        }
+        let di_len = (di.len() - 4) as u32;
+        di[0..4].copy_from_slice(&di_len.to_le_bytes());
+        a.secs[di_sec].data = di;
+    }
+
+    if !a.cfi_ranges.is_empty() && a.target == Target::X86_64 {
+        let ranges = a.cfi_ranges.clone();
+        let eh_sec = a.section(".eh_frame", Some(elf::SHF_ALLOC), Some(elf::SHT_PROGBITS));
+        a.secs[eh_sec].align = 8;
+        let mut eh = Vec::new();
+        // CIE (24 bytes): length=20, id=0, ver=1, aug="zR\0", code=1, data=-8(0x78), ret=16, aug_len=1, enc=0x1b
+        eh.extend_from_slice(&20u32.to_le_bytes());
+        eh.extend_from_slice(&0u32.to_le_bytes());
+        eh.push(1);
+        eh.extend_from_slice(b"zR\0");
+        eh.push(1);
+        eh.push(0x78); // sleb128(-8)
+        eh.push(16); // ret_addr reg = RIP (16)
+        eh.push(1); // aug data len
+        eh.push(0x1b); // DW_EH_PE_pcrel | DW_EH_PE_sdata4
+        // DW_CFA_def_cfa(7, 8), DW_CFA_offset(16, 1)
+        eh.extend_from_slice(&[0x0c, 7, 8, 0x80 | 16, 1]);
+        while eh.len() % 8 != 0 { eh.push(0); } // DW_CFA_nop padding
+
+        for &(_sec, start, end) in &ranges {
+            let fde_start = eh.len();
+            eh.extend_from_slice(&20u32.to_le_bytes()); // FDE length = 20
+            let cie_ptr = (fde_start + 4) as u32;
+            eh.extend_from_slice(&cie_ptr.to_le_bytes());
+            let pc_off = eh.len() as u64;
+            eh.extend_from_slice(&0i32.to_le_bytes()); // pc_begin (pcrel32)
+            a.fixups.push(Fix {
+                sec: eh_sec,
+                off: pc_off,
+                field_off: pc_off,
+                bits: 0,
+                blen: 32,
+                kind: Kind::PcRel32,
+                sym: base_sym.clone(),
+                add: start as i64,
+                aux: 0,
+            });
+            let range = end.saturating_sub(start) as u32;
+            eh.extend_from_slice(&range.to_le_bytes());
+            eh.push(0); // aug_len = 0
+            while eh.len() % 8 != 0 { eh.push(0); }
+        }
+        a.secs[eh_sec].data = eh;
+    }
+}
+
 fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
+    emit_dwarf_and_eh(a);
     let rela = rela_target(a.target);
     let mut relocs: Vec<elf::Reloc> = Vec::new();
     // Global symbols referenced but never defined become undefined externs.

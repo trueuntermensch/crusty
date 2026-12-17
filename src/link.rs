@@ -8,71 +8,71 @@ use crate::backend::Target;
 use std::collections::HashMap;
 use std::fs;
 
-const SHT_SYMTAB: u32 = 2;
-const SHT_RELA: u32 = 4;
-const SHT_NOBITS: u32 = 8;
-const SHT_REL: u32 = 9;
+pub(crate) const SHT_SYMTAB: u32 = 2;
+pub(crate) const SHT_RELA: u32 = 4;
+pub(crate) const SHT_NOBITS: u32 = 8;
+pub(crate) const SHT_REL: u32 = 9;
 
-const SHF_WRITE: u64 = 0x1;
-const SHF_ALLOC: u64 = 0x2;
-const SHF_EXEC: u64 = 0x4;
-const SHF_TLS: u64 = 0x400;
+pub(crate) const SHF_WRITE: u64 = 0x1;
+pub(crate) const SHF_ALLOC: u64 = 0x2;
+pub(crate) const SHF_EXEC: u64 = 0x4;
+pub(crate) const SHF_TLS: u64 = 0x400;
 
-const STB_LOCAL: u8 = 0;
-const STB_GLOBAL: u8 = 1;
-const STB_WEAK: u8 = 2;
+pub(crate) const STB_LOCAL: u8 = 0;
+pub(crate) const STB_GLOBAL: u8 = 1;
+pub(crate) const STB_WEAK: u8 = 2;
 
-const SHN_UNDEF: u16 = 0;
-const SHN_ABS: u16 = 0xfff1;
-const SHN_COMMON: u16 = 0xfff2;
-
-#[derive(Clone)]
-struct OSec {
-    name: String,
-    typ: u32,
-    flags: u64,
-    data: Vec<u8>,
-    size: u64,
-    align: u64,
-    off: u64,
-    link: u32,
-    info: u32,
-}
+pub(crate) const SHN_UNDEF: u16 = 0;
+pub(crate) const SHN_ABS: u16 = 0xfff1;
+pub(crate) const SHN_COMMON: u16 = 0xfff2;
 
 #[derive(Clone)]
-struct OSym {
-    name: String,
-    bind: u8,
-    shndx: u16,
-    value: u64,
-    size: u64,
+pub(crate) struct OSec {
+    pub(crate) name: String,
+    pub(crate) typ: u32,
+    pub(crate) flags: u64,
+    pub(crate) data: Vec<u8>,
+    pub(crate) size: u64,
+    pub(crate) align: u64,
+    pub(crate) off: u64,
+    pub(crate) link: u32,
+    pub(crate) info: u32,
 }
 
 #[derive(Clone)]
-struct RReloc {
-    sec: usize,
-    offset: u64,
-    sym: usize,
-    typ: u32,
-    addend: i64,
-    rela: bool,
+pub(crate) struct OSym {
+    pub(crate) name: String,
+    pub(crate) bind: u8,
+    pub(crate) shndx: u16,
+    pub(crate) value: u64,
+    pub(crate) size: u64,
 }
 
-struct Obj {
-    is64: bool,
-    machine: u16,
-    secs: Vec<OSec>,
-    syms: Vec<OSym>,
-    relocs: Vec<RReloc>,
+#[derive(Clone)]
+pub(crate) struct RReloc {
+    pub(crate) sec: usize,
+    pub(crate) offset: u64,
+    pub(crate) sym: usize,
+    pub(crate) typ: u32,
+    pub(crate) addend: i64,
+    pub(crate) rela: bool,
 }
 
-fn rd16(b: &[u8], o: usize) -> u16 {
+pub(crate) struct Obj {
+    pub(crate) is64: bool,
+    pub(crate) machine: u16,
+    pub(crate) secs: Vec<OSec>,
+    pub(crate) syms: Vec<OSym>,
+    pub(crate) relocs: Vec<RReloc>,
+}
+
+pub(crate) fn rd16(b: &[u8], o: usize) -> u16 {
     b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).unwrap_or(0)
 }
-fn rd32(b: &[u8], o: usize) -> u32 {
+pub(crate) fn rd32(b: &[u8], o: usize) -> u32 {
     b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).unwrap_or(0)
 }
-fn rd64(b: &[u8], o: usize) -> u64 {
+pub(crate) fn rd64(b: &[u8], o: usize) -> u64 {
     b.get(o..o + 8).map(|s| {
         let mut a = [0u8; 8];
         a.copy_from_slice(s);
@@ -80,7 +80,7 @@ fn rd64(b: &[u8], o: usize) -> u64 {
     }).unwrap_or(0)
 }
 
-fn parse_object(data: &[u8]) -> Result<Obj, String> {
+pub(crate) fn parse_object(data: &[u8]) -> Result<Obj, String> {
     if data.len() < 52 || &data[0..4] != b"\x7fELF" {
         return Err("not an ELF object".into());
     }
@@ -288,12 +288,12 @@ fn parse_object(data: &[u8]) -> Result<Obj, String> {
 
 // ---------------- archives ----------------
 
-struct Member {
-    name: String,
-    data: Vec<u8>,
+pub(crate) struct Member {
+    pub(crate) name: String,
+    pub(crate) data: Vec<u8>,
 }
 
-fn parse_archive(data: &[u8]) -> Result<Vec<Member>, String> {
+pub(crate) fn parse_archive(data: &[u8]) -> Result<Vec<Member>, String> {
     if data.len() < 8 || &data[0..8] != b"!<arch>\n" {
         return Err("bad archive".into());
     }
@@ -598,7 +598,7 @@ fn got_key(r: &Resolver, obj: usize, s: &OSym, tls: bool) -> GotKey {
     }
 }
 
-fn align_up(v: u64, a: u64) -> u64 {
+pub(crate) fn align_up(v: u64, a: u64) -> u64 {
     if a <= 1 {
         v
     } else {
@@ -1094,13 +1094,13 @@ fn got_slot_value(r: &Resolver, key: &GotKey) -> Result<u64, String> {
     }
 }
 
-fn w16(b: &mut Vec<u8>, v: u16) {
+pub(crate) fn w16(b: &mut Vec<u8>, v: u16) {
     b.extend_from_slice(&v.to_le_bytes());
 }
-fn w32(b: &mut Vec<u8>, v: u32) {
+pub(crate) fn w32(b: &mut Vec<u8>, v: u32) {
     b.extend_from_slice(&v.to_le_bytes());
 }
-fn w64(b: &mut Vec<u8>, v: u64) {
+pub(crate) fn w64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_le_bytes());
 }
 
