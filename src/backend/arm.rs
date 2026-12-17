@@ -102,7 +102,7 @@ impl Arm {
         Arm {
             asm: vec![
                 ".arch armv7-a".into(),
-                ".fpu vfpv3-d16".into(),
+                ".fpu neon".into(),
                 ".syntax unified".into(),
             ],
             nlabel: 0,
@@ -1710,8 +1710,7 @@ impl Backend for Arm {
     fn after_call(&mut self, ret: &Type) {
         if matches!(ret, Type::Decimal128) {
             self.e("sub sp, sp, #32");
-            self.e("vstr q0, [sp]");
-            self.e("vstr q1, [sp, #16]");
+            self.e("vst1.8 {q0, q1}, [sp]");
             self.e("mov r0, sp");
             return;
         }
@@ -1804,8 +1803,7 @@ impl Backend for Arm {
                 _ => panic!("complex return of this element type is not supported"),
             }
         } else if matches!(ret, Type::Decimal128) {
-            self.e("vldr q0, [r0]");
-            self.e("vldr q1, [r0, #16]");
+            self.e("vld1.8 {q0, q1}, [r0]");
         } else if matches!(ret, Type::F64 | Type::Decimal64) {
             self.e("vmov d0, r0, r1");
         } else if matches!(ret, Type::F32 | Type::Decimal32) {

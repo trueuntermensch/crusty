@@ -1498,6 +1498,29 @@ impl Cpp {
             5 => { put("__loongarch__", "1"); put("__loongarch64", "1"); put("__loongarch_lp64", "1"); put("__loongarch_grlen", "64"); put("__loongarch_frlen", "64"); put("__loongarch_hard_float", "1"); put("__loongarch_double_float", "1"); }
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
+        match arch {
+            1 => {
+                put("__ARM_NEON", "1"); put("__ARM_NEON__", "1"); put("__ARM_FEATURE_FMA", "1");
+                put("__ARM_FEATURE_SIMD32", "1"); put("__ARM_FP", "14");
+            }
+            2 => {
+                put("__ARM_NEON", "1"); put("__ARM_NEON__", "1"); put("__ARM_FEATURE_FMA", "1"); put("__ARM_FP", "14");
+            }
+            3 => {}
+            4 => {
+                put("__riscv_vector", "1"); put("__riscv_v", "1");
+                put("__riscv_v_min_vlen", "128"); put("__riscv_v_elen", "64");
+            }
+            5 => {}
+            _ => {
+                put("__SSE__", "1"); put("__SSE2__", "1"); put("__SSE2_MATH__", "1");
+                put("__SSE_MATH__", "1"); put("__SSE3__", "1"); put("__SSSE3__", "1");
+                put("__SSE4_1__", "1"); put("__SSE4_2__", "1");
+                put("__AVX__", "1"); put("__AVX2__", "1"); put("__FMA__", "1");
+                put("__AVX512F__", "1"); put("__AVX512BW__", "1"); put("__AVX512DQ__", "1");
+                put("__AES__", "1"); put("__SHA__", "1"); put("__BMI__", "1"); put("__BMI2__", "1");
+            }
+        }
         drop(put);
         Cpp {
             macros, include_dirs, target, std_mode,
@@ -1946,9 +1969,440 @@ impl Cpp {
         s.push_str("typedef float __m128 __attribute__((vector_size(16)));\n");
         s.push_str("typedef double __m128d __attribute__((vector_size(16)));\n");
         s.push_str("typedef long long __m128i __attribute__((vector_size(16)));\n");
+        s.push_str("typedef float __m256 __attribute__((vector_size(32)));\n");
+        s.push_str("typedef double __m256d __attribute__((vector_size(32)));\n");
+        s.push_str("typedef long long __m256i __attribute__((vector_size(32)));\n");
+        s.push_str("typedef float __m512 __attribute__((vector_size(64)));\n");
+        s.push_str("typedef double __m512d __attribute__((vector_size(64)));\n");
+        s.push_str("typedef long long __m512i __attribute__((vector_size(64)));\n");
+        s.push_str("typedef unsigned char __mmask8;\ntypedef unsigned short __mmask16;\ntypedef unsigned int __mmask32;\ntypedef unsigned long long __mmask64;\n");
+        s.push_str("typedef int __v4si __attribute__((vector_size(16)));\ntypedef unsigned int __v4su __attribute__((vector_size(16)));\n");
+        s.push_str("#define _CMP_EQ_OQ 0x00\n#define _CMP_LT_OS 0x01\n#define _CMP_LE_OS 0x02\n#define _CMP_UNORD_Q 0x03\n#define _CMP_NEQ_UQ 0x04\n#define _CMP_NLT_US 0x05\n#define _CMP_NLE_US 0x06\n#define _CMP_ORD_Q 0x07\n#define _CMP_EQ_UQ 0x08\n#define _CMP_NGE_US 0x09\n#define _CMP_NGT_US 0x0a\n#define _CMP_FALSE_OQ 0x0b\n#define _CMP_NEQ_OQ 0x0c\n#define _CMP_GE_OS 0x0d\n#define _CMP_GT_OS 0x0e\n#define _CMP_TRUE_UQ 0x0f\n#define _CMP_EQ_OS 0x10\n#define _CMP_LT_OQ 0x11\n#define _CMP_LE_OQ 0x12\n#define _CMP_UNORD_S 0x13\n#define _CMP_NEQ_US 0x14\n#define _CMP_NLT_UQ 0x15\n#define _CMP_NLE_UQ 0x16\n#define _CMP_ORD_S 0x17\n#define _CMP_EQ_US 0x18\n#define _CMP_NGE_UQ 0x19\n#define _CMP_NGT_UQ 0x1a\n#define _CMP_FALSE_OS 0x1b\n#define _CMP_NEQ_OS 0x1c\n#define _CMP_GE_OQ 0x1d\n#define _CMP_GT_OQ 0x1e\n#define _CMP_TRUE_US 0x1f\n");
+        s.push_str("typedef long long __v2di __attribute__((vector_size(16)));\n");
         for (name, ret, params) in crate::ast::IA32_TABLE {
             let ps: Vec<String> = params.iter().map(|c| crate::ast::ia32_code_spelling(c).to_string()).collect();
             s.push_str(&format!("extern {} _mm_{}({});\n", crate::ast::ia32_code_spelling(ret), name, ps.join(", ")));
+        }
+        s.push_str(r#"
+static const unsigned char __crusty_aes_sbox[256] = {99,124,119,123,242,107,111,197,48,1,103,43,254,215,171,118,202,130,201,125,250,89,71,240,173,212,162,175,156,164,114,192,183,253,147,38,54,63,247,204,52,165,229,241,113,216,49,21,4,199,35,195,24,150,5,154,7,18,128,226,235,39,178,117,9,131,44,26,27,110,90,160,82,59,214,179,41,227,47,132,83,209,0,237,32,252,177,91,106,203,190,57,74,76,88,207,208,239,170,251,67,77,51,133,69,249,2,127,80,60,159,168,81,163,64,143,146,157,56,245,188,182,218,33,16,255,243,210,205,12,19,236,95,151,68,23,196,167,126,61,100,93,25,115,96,129,79,220,34,42,144,136,70,238,184,20,222,94,11,219,224,50,58,10,73,6,36,92,194,211,172,98,145,149,228,121,231,200,55,109,141,213,78,169,108,86,244,234,101,122,174,8,186,120,37,46,28,166,180,198,232,221,116,31,75,189,139,138,112,62,181,102,72,3,246,14,97,53,87,185,134,193,29,158,225,248,152,17,105,217,142,148,155,30,135,233,206,85,40,223,140,161,137,13,191,230,66,104,65,153,45,15,176,84,187,22};
+static const unsigned char __crusty_aes_inv_sbox[256] = {82,9,106,213,48,54,165,56,191,64,163,158,129,243,215,251,124,227,57,130,155,47,255,135,52,142,67,68,196,222,233,203,84,123,148,50,166,194,35,61,238,76,149,11,66,250,195,78,8,46,161,102,40,217,36,178,118,91,162,73,109,139,209,37,114,248,246,100,134,104,152,22,212,164,92,204,93,101,182,146,108,112,72,80,253,237,185,218,94,21,70,87,167,141,157,132,144,216,171,0,140,188,211,10,247,228,88,5,184,179,69,6,208,44,30,143,202,63,15,2,193,175,189,3,1,19,138,107,58,145,17,65,79,103,220,234,151,242,207,206,240,180,230,115,150,172,116,34,231,173,53,133,226,249,55,232,28,117,223,110,71,241,26,113,29,41,197,137,111,183,98,14,170,24,190,27,252,86,62,75,198,210,121,32,154,219,192,254,120,205,90,244,31,221,168,51,136,7,199,49,177,18,16,89,39,128,236,95,96,81,127,169,25,181,74,13,45,229,122,159,147,201,156,239,160,224,59,77,174,42,245,176,200,235,187,60,131,83,153,97,23,43,4,126,186,119,214,38,225,105,20,99,85,33,12,125};
+static inline unsigned char __crusty_xt(unsigned char x) {
+    return (unsigned char)((x << 1) ^ ((x >> 7) * 0x1b));
+}
+static inline unsigned char __crusty_gf_mul(unsigned char a, unsigned char b) {
+    unsigned char r = 0;
+    for (int i = 0; i < 8; i++) {
+        if (b & 1) r ^= a;
+        unsigned char hi = a & 0x80;
+        a = (unsigned char)(a << 1);
+        if (hi) a ^= 0x1b;
+        b >>= 1;
+    }
+    return r;
+}
+typedef union { __m128i v; unsigned char b[16]; } __crusty_m128b;
+static inline __m128i _mm_aesenc_si128(__m128i a, __m128i k) {
+    __crusty_m128b ua, uk, ur;
+    ua.v = a; uk.v = k;
+    unsigned char t[16];
+    for (int i = 0; i < 16; i++) t[i] = __crusty_aes_sbox[ua.b[i]];
+    for (int c = 0; c < 4; c++) {
+        unsigned char a0 = t[((c + 0) & 3) * 4 + 0];
+        unsigned char a1 = t[((c + 1) & 3) * 4 + 1];
+        unsigned char a2 = t[((c + 2) & 3) * 4 + 2];
+        unsigned char a3 = t[((c + 3) & 3) * 4 + 3];
+        unsigned char b0 = __crusty_xt(a0) ^ __crusty_xt(a1) ^ a1 ^ a2 ^ a3;
+        unsigned char b1 = a0 ^ __crusty_xt(a1) ^ __crusty_xt(a2) ^ a2 ^ a3;
+        unsigned char b2 = a0 ^ a1 ^ __crusty_xt(a2) ^ __crusty_xt(a3) ^ a3;
+        unsigned char b3 = __crusty_xt(a0) ^ a0 ^ a1 ^ a2 ^ __crusty_xt(a3);
+        ur.b[c * 4 + 0] = b0 ^ uk.b[c * 4 + 0];
+        ur.b[c * 4 + 1] = b1 ^ uk.b[c * 4 + 1];
+        ur.b[c * 4 + 2] = b2 ^ uk.b[c * 4 + 2];
+        ur.b[c * 4 + 3] = b3 ^ uk.b[c * 4 + 3];
+    }
+    return ur.v;
+}
+static inline __m128i _mm_aesenclast_si128(__m128i a, __m128i k) {
+    __crusty_m128b ua, uk, ur;
+    ua.v = a; uk.v = k;
+    unsigned char t[16];
+    for (int i = 0; i < 16; i++) t[i] = __crusty_aes_sbox[ua.b[i]];
+    for (int c = 0; c < 4; c++) {
+        ur.b[c * 4 + 0] = t[((c + 0) & 3) * 4 + 0] ^ uk.b[c * 4 + 0];
+        ur.b[c * 4 + 1] = t[((c + 1) & 3) * 4 + 1] ^ uk.b[c * 4 + 1];
+        ur.b[c * 4 + 2] = t[((c + 2) & 3) * 4 + 2] ^ uk.b[c * 4 + 2];
+        ur.b[c * 4 + 3] = t[((c + 3) & 3) * 4 + 3] ^ uk.b[c * 4 + 3];
+    }
+    return ur.v;
+}
+static inline __m128i _mm_aesdec_si128(__m128i a, __m128i k) {
+    __crusty_m128b ua, uk, ur;
+    ua.v = a; uk.v = k;
+    unsigned char t[16];
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            t[c * 4 + r] = __crusty_aes_inv_sbox[ua.b[((c - r) & 3) * 4 + r]];
+        }
+    }
+    for (int c = 0; c < 4; c++) {
+        unsigned char a0 = t[c * 4 + 0], a1 = t[c * 4 + 1], a2 = t[c * 4 + 2], a3 = t[c * 4 + 3];
+        ur.b[c * 4 + 0] = (__crusty_gf_mul(a0, 14) ^ __crusty_gf_mul(a1, 11) ^ __crusty_gf_mul(a2, 13) ^ __crusty_gf_mul(a3, 9)) ^ uk.b[c * 4 + 0];
+        ur.b[c * 4 + 1] = (__crusty_gf_mul(a0, 9) ^ __crusty_gf_mul(a1, 14) ^ __crusty_gf_mul(a2, 11) ^ __crusty_gf_mul(a3, 13)) ^ uk.b[c * 4 + 1];
+        ur.b[c * 4 + 2] = (__crusty_gf_mul(a0, 13) ^ __crusty_gf_mul(a1, 9) ^ __crusty_gf_mul(a2, 14) ^ __crusty_gf_mul(a3, 11)) ^ uk.b[c * 4 + 2];
+        ur.b[c * 4 + 3] = (__crusty_gf_mul(a0, 11) ^ __crusty_gf_mul(a1, 13) ^ __crusty_gf_mul(a2, 9) ^ __crusty_gf_mul(a3, 14)) ^ uk.b[c * 4 + 3];
+    }
+    return ur.v;
+}
+static inline __m128i _mm_aesdeclast_si128(__m128i a, __m128i k) {
+    __crusty_m128b ua, uk, ur;
+    ua.v = a; uk.v = k;
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            ur.b[c * 4 + r] = __crusty_aes_inv_sbox[ua.b[((c - r) & 3) * 4 + r]] ^ uk.b[c * 4 + r];
+        }
+    }
+    return ur.v;
+}
+static inline __m128i _mm_aesimc_si128(__m128i a) {
+    __crusty_m128b ua, ur;
+    ua.v = a;
+    for (int c = 0; c < 4; c++) {
+        unsigned char a0 = ua.b[c * 4 + 0], a1 = ua.b[c * 4 + 1], a2 = ua.b[c * 4 + 2], a3 = ua.b[c * 4 + 3];
+        ur.b[c * 4 + 0] = __crusty_gf_mul(a0, 14) ^ __crusty_gf_mul(a1, 11) ^ __crusty_gf_mul(a2, 13) ^ __crusty_gf_mul(a3, 9);
+        ur.b[c * 4 + 1] = __crusty_gf_mul(a0, 9) ^ __crusty_gf_mul(a1, 14) ^ __crusty_gf_mul(a2, 11) ^ __crusty_gf_mul(a3, 13);
+        ur.b[c * 4 + 2] = __crusty_gf_mul(a0, 13) ^ __crusty_gf_mul(a1, 9) ^ __crusty_gf_mul(a2, 14) ^ __crusty_gf_mul(a3, 11);
+        ur.b[c * 4 + 3] = __crusty_gf_mul(a0, 11) ^ __crusty_gf_mul(a1, 13) ^ __crusty_gf_mul(a2, 9) ^ __crusty_gf_mul(a3, 14);
+    }
+    return ur.v;
+}
+static inline unsigned int __crusty_subword(unsigned int x) {
+    unsigned int r = 0;
+    for (int i = 0; i < 4; i++) r |= ((unsigned int)__crusty_aes_sbox[(x >> (8 * i)) & 255]) << (8 * i);
+    return r;
+}
+static inline __m128i _mm_aeskeygenassist_si128(__m128i a, const int imm8) {
+    __crusty_m128b ua;
+    ua.v = a;
+    unsigned int x1 = (unsigned int)ua.b[4] | ((unsigned int)ua.b[5] << 8) | ((unsigned int)ua.b[6] << 16) | ((unsigned int)ua.b[7] << 24);
+    unsigned int x3 = (unsigned int)ua.b[12] | ((unsigned int)ua.b[13] << 8) | ((unsigned int)ua.b[14] << 16) | ((unsigned int)ua.b[15] << 24);
+    unsigned int s1 = __crusty_subword(x1);
+    unsigned int s3 = __crusty_subword(x3);
+    unsigned int r1 = ((s1 >> 8) | (s1 << 24)) ^ (unsigned int)(imm8 & 255);
+    unsigned int r3 = ((s3 >> 8) | (s3 << 24)) ^ (unsigned int)(imm8 & 255);
+    __crusty_m128b ur;
+    ur.b[0] = (unsigned char)s1; ur.b[1] = (unsigned char)(s1 >> 8); ur.b[2] = (unsigned char)(s1 >> 16); ur.b[3] = (unsigned char)(s1 >> 24);
+    ur.b[4] = (unsigned char)r1; ur.b[5] = (unsigned char)(r1 >> 8); ur.b[6] = (unsigned char)(r1 >> 16); ur.b[7] = (unsigned char)(r1 >> 24);
+    ur.b[8] = (unsigned char)s3; ur.b[9] = (unsigned char)(s3 >> 8); ur.b[10] = (unsigned char)(s3 >> 16); ur.b[11] = (unsigned char)(s3 >> 24);
+    ur.b[12] = (unsigned char)r3; ur.b[13] = (unsigned char)(r3 >> 8); ur.b[14] = (unsigned char)(r3 >> 16); ur.b[15] = (unsigned char)(r3 >> 24);
+    return ur.v;
+}
+typedef union { __m128i v; unsigned int w[4]; } __crusty_m128u;
+static inline unsigned int __crusty_sha_ror(unsigned int x, int n) {
+    return (x >> n) | (x << (32 - n));
+}
+static inline unsigned int __crusty_sha_rol(unsigned int x, int n) {
+    return (x << n) | (x >> (32 - n));
+}
+static inline unsigned int __crusty_sha_s0(unsigned int x) {
+    return __crusty_sha_ror(x, 7) ^ __crusty_sha_ror(x, 18) ^ (x >> 3);
+}
+static inline unsigned int __crusty_sha_s1(unsigned int x) {
+    return __crusty_sha_ror(x, 17) ^ __crusty_sha_ror(x, 19) ^ (x >> 10);
+}
+static inline unsigned int __crusty_sha_S0(unsigned int x) {
+    return __crusty_sha_ror(x, 2) ^ __crusty_sha_ror(x, 13) ^ __crusty_sha_ror(x, 22);
+}
+static inline unsigned int __crusty_sha_S1(unsigned int x) {
+    return __crusty_sha_ror(x, 6) ^ __crusty_sha_ror(x, 11) ^ __crusty_sha_ror(x, 25);
+}
+static inline __m128i _mm_sha256msg1_epu32(__m128i a, __m128i b) {
+    __crusty_m128u ua, ub, ur;
+    ua.v = a; ub.v = b;
+    ur.w[0] = ua.w[0] + __crusty_sha_s0(ua.w[1]);
+    ur.w[1] = ua.w[1] + __crusty_sha_s0(ua.w[2]);
+    ur.w[2] = ua.w[2] + __crusty_sha_s0(ua.w[3]);
+    ur.w[3] = ua.w[3] + __crusty_sha_s0(ub.w[0]);
+    return ur.v;
+}
+static inline __m128i _mm_sha256msg2_epu32(__m128i a, __m128i b) {
+    __crusty_m128u ua, ub, ur;
+    ua.v = a; ub.v = b;
+    unsigned int t0 = ua.w[0] + __crusty_sha_s1(ub.w[2]);
+    unsigned int t1 = ua.w[1] + __crusty_sha_s1(ub.w[3]);
+    ur.w[0] = t0;
+    ur.w[1] = t1;
+    ur.w[2] = ua.w[2] + __crusty_sha_s1(t0);
+    ur.w[3] = ua.w[3] + __crusty_sha_s1(t1);
+    return ur.v;
+}
+static inline __m128i _mm_sha256rnds2_epu32(__m128i a, __m128i b, __m128i k) {
+    __crusty_m128u ua, ub, uk, ur;
+    ua.v = a; ub.v = b; uk.v = k;
+    unsigned int A = ub.w[3], B = ub.w[2], E = ub.w[1], F = ub.w[0];
+    unsigned int C = ua.w[3], D = ua.w[2], G = ua.w[1], H = ua.w[0];
+    for (int i = 0; i < 2; i++) {
+        unsigned int kk = (i == 0) ? uk.w[0] : uk.w[1];
+        unsigned int t1 = H + __crusty_sha_S1(E) + ((E & F) ^ ((~E) & G)) + kk;
+        unsigned int t2 = __crusty_sha_S0(A) + ((A & B) ^ (A & C) ^ (B & C));
+        H = G; G = F; F = E; E = D + t1; D = C; C = B; B = A; A = t1 + t2;
+    }
+    ur.w[0] = F; ur.w[1] = E; ur.w[2] = B; ur.w[3] = A;
+    return ur.v;
+}
+static inline __m128i _mm_sha1msg1_epu32(__m128i a, __m128i b) {
+    __crusty_m128u ua, ub, ur;
+    ua.v = a; ub.v = b;
+    ur.w[0] = ua.w[0] ^ ub.w[2];
+    ur.w[1] = ua.w[1] ^ ub.w[3];
+    ur.w[2] = ua.w[0] ^ ua.w[2];
+    ur.w[3] = ua.w[1] ^ ua.w[3];
+    return ur.v;
+}
+static inline __m128i _mm_sha1msg2_epu32(__m128i a, __m128i b) {
+    __crusty_m128u ua, ub, ur;
+    ua.v = a; ub.v = b;
+    unsigned int t = __crusty_sha_rol(ua.w[3] ^ ub.w[2], 1);
+    ur.w[0] = __crusty_sha_rol(ua.w[0] ^ t, 1);
+    ur.w[1] = __crusty_sha_rol(ua.w[1] ^ ub.w[0], 1);
+    ur.w[2] = __crusty_sha_rol(ua.w[2] ^ ub.w[1], 1);
+    ur.w[3] = t;
+    return ur.v;
+}
+static inline __m128i _mm_sha1nexte_epu32(__m128i a, __m128i b) {
+    __crusty_m128u ua, ub, ur;
+    ua.v = a; ub.v = b;
+    ur.w[0] = ub.w[0];
+    ur.w[1] = ub.w[1];
+    ur.w[2] = ub.w[2];
+    ur.w[3] = ub.w[3] + __crusty_sha_rol(ua.w[3], 30);
+    return ur.v;
+}
+static inline __m128i _mm_sha1rnds4_epu32(__m128i a, __m128i b, const int imm8) {
+    __crusty_m128u ua, ub, ur;
+    ua.v = a; ub.v = b;
+    unsigned int A = ua.w[3], B = ua.w[2], C = ua.w[1], D = ua.w[0], E = 0;
+    int rnd = imm8 & 3;
+    unsigned int k = rnd == 0 ? 0x5A827999u : (rnd == 1 ? 0x6ED9EBA1u : (rnd == 2 ? 0x8F1BBCDCu : 0xCA62C1D6u));
+    for (int i = 0; i < 4; i++) {
+        unsigned int f;
+        if (rnd == 0) f = (B & C) | ((~B) & D);
+        else if (rnd == 2) f = (B & C) ^ (B & D) ^ (C & D);
+        else f = B ^ C ^ D;
+        unsigned int t = __crusty_sha_rol(A, 5) + f + E + ub.w[3 - i] + k;
+        E = D; D = C; C = __crusty_sha_rol(B, 30); B = A; A = t;
+    }
+    ur.w[0] = D; ur.w[1] = C; ur.w[2] = B; ur.w[3] = A;
+    return ur.v;
+}
+static inline unsigned int _andn_u32(unsigned int a, unsigned int b) { return ~a & b; }
+static inline unsigned long long _andn_u64(unsigned long long a, unsigned long long b) { return ~a & b; }
+static inline unsigned int _bextr2_u32(unsigned int a, unsigned int control) {
+    unsigned int start = control & 255, len = (control >> 8) & 255;
+    if (len == 0) return 0;
+    return (a >> start) & (len >= 32 ? 0xffffffffu : ((1u << len) - 1u));
+}
+static inline unsigned int _bextr_u32(unsigned int a, unsigned int start, unsigned int len) {
+    return _bextr2_u32(a, start | (len << 8));
+}
+static inline unsigned long long _bextr2_u64(unsigned long long a, unsigned long long control) {
+    unsigned int start = (unsigned int)(control & 255), len = (unsigned int)((control >> 8) & 255);
+    if (len == 0) return 0;
+    return (a >> start) & (len >= 64 ? ~0ull : ((1ull << len) - 1ull));
+}
+static inline unsigned long long _bextr_u64(unsigned long long a, unsigned int start, unsigned int len) {
+    return _bextr2_u64(a, (unsigned long long)start | ((unsigned long long)len << 8));
+}
+static inline unsigned int _bzhi_u32(unsigned int a, unsigned int index) {
+    if (index >= 32) return a;
+    return a & ((1u << index) - 1u);
+}
+static inline unsigned long long _bzhi_u64(unsigned long long a, unsigned int index) {
+    if (index >= 64) return a;
+    return a & ((1ull << index) - 1ull);
+}
+static inline unsigned int _blsi_u32(unsigned int a) { return a & (0u - a); }
+static inline unsigned long long _blsi_u64(unsigned long long a) { return a & (0ull - a); }
+static inline unsigned int _blsmsk_u32(unsigned int a) { return a ^ (a - 1u); }
+static inline unsigned long long _blsmsk_u64(unsigned long long a) { return a ^ (a - 1ull); }
+static inline unsigned int _blsr_u32(unsigned int a) { return a & (a - 1u); }
+static inline unsigned long long _blsr_u64(unsigned long long a) { return a & (a - 1ull); }
+static inline unsigned int _pdep_u32(unsigned int a, unsigned int mask) {
+    unsigned int r = 0, bit = 1;
+    for (int i = 0; i < 32; i++) {
+        if (mask & 1u) { if (a & 1u) r |= bit; a >>= 1; }
+        mask >>= 1; bit <<= 1;
+    }
+    return r;
+}
+static inline unsigned long long _pdep_u64(unsigned long long a, unsigned long long mask) {
+    unsigned long long r = 0, bit = 1;
+    for (int i = 0; i < 64; i++) {
+        if (mask & 1ull) { if (a & 1ull) r |= bit; a >>= 1; }
+        mask >>= 1; bit <<= 1;
+    }
+    return r;
+}
+static inline unsigned int _pext_u32(unsigned int a, unsigned int mask) {
+    unsigned int r = 0, bit = 1;
+    for (int i = 0; i < 32; i++) {
+        if (mask & 1u) { if (a & 1u) r |= bit; bit <<= 1; }
+        a >>= 1; mask >>= 1;
+    }
+    return r;
+}
+static inline unsigned long long _pext_u64(unsigned long long a, unsigned long long mask) {
+    unsigned long long r = 0, bit = 1;
+    for (int i = 0; i < 64; i++) {
+        if (mask & 1ull) { if (a & 1ull) r |= bit; bit <<= 1; }
+        a >>= 1; mask >>= 1;
+    }
+    return r;
+}
+static inline unsigned int _tzcnt_u32(unsigned int a) { return a ? (unsigned int)__builtin_ctz(a) : 32u; }
+static inline unsigned long long _tzcnt_u64(unsigned long long a) { return a ? (unsigned long long)__builtin_ctzll(a) : 64ull; }
+static inline unsigned int _lzcnt_u32(unsigned int a) { return a ? (unsigned int)__builtin_clz(a) : 32u; }
+static inline unsigned long long _lzcnt_u64(unsigned long long a) { return a ? (unsigned long long)__builtin_clzll(a) : 64ull; }
+static inline unsigned int _mulx_u32(unsigned int a, unsigned int b, unsigned int *hi) {
+    unsigned long long p = (unsigned long long)a * (unsigned long long)b;
+    *hi = (unsigned int)(p >> 32);
+    return (unsigned int)p;
+}
+static inline unsigned long long _mulx_u64(unsigned long long a, unsigned long long b, unsigned long long *hi) {
+    unsigned long long al = a & 0xffffffffull, ah = a >> 32, bl = b & 0xffffffffull, bh = b >> 32;
+    unsigned long long p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;
+    unsigned long long mid = (p0 >> 32) + (p1 & 0xffffffffull) + (p2 & 0xffffffffull);
+    *hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    return (p0 & 0xffffffffull) | (mid << 32);
+}
+static inline unsigned int __crusty_crc32c_byte(unsigned int crc, unsigned char v) {
+    for (int i = 0; i < 8; i++) {
+        unsigned int bit = (crc ^ (unsigned int)v) & 1u;
+        crc >>= 1;
+        if (bit) crc ^= 0x82f63b78u;
+        v >>= 1;
+    }
+    return crc;
+}
+static inline unsigned int _mm_crc32_u8(unsigned int crc, unsigned char v) {
+    return __crusty_crc32c_byte(crc, v);
+}
+static inline unsigned int _mm_crc32_u16(unsigned int crc, unsigned short v) {
+    crc = __crusty_crc32c_byte(crc, (unsigned char)v);
+    return __crusty_crc32c_byte(crc, (unsigned char)(v >> 8));
+}
+static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v) {
+    for (int i = 0; i < 4; i++) crc = __crusty_crc32c_byte(crc, (unsigned char)(v >> (8 * i)));
+    return crc;
+}
+static inline unsigned long long _mm_crc32_u64(unsigned long long crc, unsigned long long v) {
+    for (int i = 0; i < 8; i++) crc = __crusty_crc32c_byte((unsigned int)crc, (unsigned char)(v >> (8 * i)));
+    return crc;
+}
+static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
+"#);
+        s
+    }
+
+    fn neon_header_text() -> String {
+        let mut s = String::new();
+        s.push_str("#include <stdint.h>\n");
+        let defs: &[(&str, &str, usize)] = &[
+            ("int8x8_t", "int8_t", 8), ("int8x16_t", "int8_t", 16),
+            ("int16x4_t", "int16_t", 8), ("int16x8_t", "int16_t", 16),
+            ("int32x2_t", "int32_t", 8), ("int32x4_t", "int32_t", 16),
+            ("int64x1_t", "int64_t", 8), ("int64x2_t", "int64_t", 16),
+            ("uint8x8_t", "uint8_t", 8), ("uint8x16_t", "uint8_t", 16),
+            ("uint16x4_t", "uint16_t", 8), ("uint16x8_t", "uint16_t", 16),
+            ("uint32x2_t", "uint32_t", 8), ("uint32x4_t", "uint32_t", 16),
+            ("uint64x1_t", "uint64_t", 8), ("uint64x2_t", "uint64_t", 16),
+            ("float32x2_t", "float", 8), ("float32x4_t", "float", 16),
+            ("float64x1_t", "double", 8), ("float64x2_t", "double", 16),
+            ("poly8x8_t", "uint8_t", 8), ("poly8x16_t", "uint8_t", 16),
+            ("poly16x4_t", "uint16_t", 8), ("poly16x8_t", "uint16_t", 16),
+            ("poly64x1_t", "uint64_t", 8), ("poly64x2_t", "uint64_t", 16),
+        ];
+        for (name, cty, sz) in defs {
+            s.push_str(&format!("typedef {} {} __attribute__((vector_size({})));\n", cty, name, sz));
+        }
+        let suffixes = ["s8", "u8", "p8", "s16", "u16", "p16", "s32", "u32", "s64", "u64", "f32", "f64"];
+        let stems: &[(&str, bool)] = &[
+            ("vadd", true), ("vsub", true), ("vmul", true), ("vmla", true), ("vmls", true),
+            ("vabd", true), ("vmax", true), ("vmin", true), ("vceq", true), ("vcge", true),
+            ("vcgt", true), ("vcle", true), ("vclt", true), ("vtst", true),
+            ("vand", true), ("vorr", true), ("veor", true), ("vbic", true), ("vorn", true),
+            ("vbsl", true), ("vabs", true), ("vneg", true), ("vnot", true), ("vmvn", true),
+            ("vsqrt", true), ("vrecpe", true), ("vrsqrte", true),
+            ("vqadd", true), ("vqsub", true), ("vqabs", true), ("vqneg", true),
+            ("vqshl", true), ("vqrshl", true), ("vfma", true), ("vfms", true),
+            ("vshl_n", true), ("vshr_n", true), ("vqshl_n", true), ("vqrshl_n", true),
+            ("vdup_n", true), ("vmov_n", true), ("vmul_n", true), ("vmla_n", true), ("vmls_n", true),
+            ("vqdmulh_n", true), ("vqrdmulh_n", true),
+            ("vld1", true), ("vst1", true), ("vext", true),
+            ("vrev64", true), ("vrev32", true), ("vrev16", true),
+            ("vget_low", false), ("vget_high", false), ("vcombine", false),
+            ("vget_lane", true), ("vset_lane", true), ("vld1_lane", true), ("vst1_lane", true),
+            ("vaddv", true), ("vaddlv", true), ("vmaxv", true), ("vminv", true),
+            ("vmovl", false), ("vmovn", false), ("vqmovn", false), ("vqmovun", false),
+            ("vaddl", false), ("vsubl", false), ("vaddw", false), ("vsubw", false),
+        ];
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let qname = |n: &str| -> String {
+            if let Some(b) = n.strip_suffix("_n") { format!("{}q_n", b) }
+            else if let Some(b) = n.strip_suffix("_lane") { format!("{}q_lane", b) }
+            else { format!("{}q", n) }
+        };
+        for (stem, has_q) in stems {
+            for suf in suffixes {
+                names.insert(format!("{}_{}", stem, suf));
+                if *has_q {
+                    names.insert(format!("{}_{}", qname(stem), suf));
+                }
+            }
+        }
+        // Narrow/widening and load/store lane forms also appear with a
+        // trailing type pair for conversions.
+        for out in ["f32", "s32", "u32", "f64", "s64", "u64"] {
+            for inn in ["f32", "s32", "u32", "f64", "s64", "u64"] {
+                if out != inn {
+                    names.insert(format!("vcvt_{}_{}", out, inn));
+                    names.insert(format!("vcvtq_{}_{}", out, inn));
+                }
+            }
+        }
+        for name in names {
+            s.push_str(&format!("#define {} __builtin_neon_{}\n", name, name));
+        }
+        s
+    }
+
+    fn rvv_header_text() -> String {
+        let mut s = String::new();
+        s.push_str("#include <stdint.h>\n#include <stddef.h>\n");
+        let lanes: &[(&str, &str)] = &[
+            ("int8", "int8_t"), ("uint8", "uint8_t"),
+            ("int16", "int16_t"), ("uint16", "uint16_t"),
+            ("int32", "int32_t"), ("uint32", "uint32_t"),
+            ("int64", "int64_t"), ("uint64", "uint64_t"),
+            ("float32", "float"), ("float64", "double"),
+        ];
+        let lmuls: &[(&str, usize)] = &[
+            ("mf8", 2), ("mf4", 4), ("mf2", 8), ("m1", 16),
+            ("m2", 32), ("m4", 64), ("m8", 128),
+        ];
+        for (base, cty) in lanes {
+            let esz = if base.ends_with("8") && !base.ends_with("16") && !base.ends_with("64") { 1 }
+                else if base.ends_with("16") { 2 }
+                else if base.ends_with("32") { 4 }
+                else if base.ends_with("64") { 8 }
+                else if *base == "float64" { 8 }
+                else { 4 };
+            for (lm, bytes) in lmuls {
+                if *bytes < esz { continue; }
+                s.push_str(&format!("typedef {} v{}{}_t __attribute__((vector_size({})));\n", cty, base, lm, bytes));
+            }
+        }
+        for bits in [1, 2, 4, 8, 16, 32, 64] {
+            s.push_str(&format!("typedef uint8_t vbool{}_t;\n", bits));
         }
         s
     }
@@ -1962,6 +2416,18 @@ impl Cpp {
                 | "wmmintrin.h" | "amxintrin.h" | "ia32intrin.h")
             {
                 return Ok((Self::ia32_header_text(), PathBuf::from(base), true));
+            }
+        }
+        if matches!(self.target, crate::backend::Target::Aarch64 | crate::backend::Target::Arm) {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if base == "arm_neon.h" {
+                return Ok((Self::neon_header_text(), PathBuf::from(base), true));
+            }
+        }
+        if self.target == crate::backend::Target::RiscV64 {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if base == "riscv_vector.h" {
+                return Ok((Self::rvv_header_text(), PathBuf::from(base), true));
             }
         }
         for (c, sys) in self.include_candidates(name, this_file, quoted) {
@@ -1979,6 +2445,18 @@ impl Cpp {
                 | "wmmintrin.h" | "amxintrin.h" | "ia32intrin.h")
             {
                 return Ok((Self::ia32_header_text(), PathBuf::from(base), true));
+            }
+        }
+        if matches!(self.target, crate::backend::Target::Aarch64 | crate::backend::Target::Arm) {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if base == "arm_neon.h" {
+                return Ok((Self::neon_header_text(), PathBuf::from(base), true));
+            }
+        }
+        if self.target == crate::backend::Target::RiscV64 {
+            let base = name.rsplit('/').next().unwrap_or(name);
+            if base == "riscv_vector.h" {
+                return Ok((Self::rvv_header_text(), PathBuf::from(base), true));
             }
         }
         let candidates = self.include_candidates(name, this_file, quoted);

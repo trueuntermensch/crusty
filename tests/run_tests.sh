@@ -131,6 +131,15 @@ asm_ok=0; asm_bad=0
     && clang --target=loongarch64-linux-gnu -c "$OUT/asm_la64.s" -o "$OUT/asm_la64_clang.o" >/dev/null 2>&1 \
     && "$CRUSTY" --target=loongarch64 -c tests/cases/t01_arith.c -o "$OUT/asm_la64.o" >/dev/null 2>&1 \
     && { asm_ok=$((asm_ok+1)); echo "  $(green OK) loongarch64"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) loongarch64"; }
+"$CRUSTY" --target=aarch64 -S --keep-asm tests/neon_ext.c -o "$OUT/asm_a64_neon.s" >/dev/null 2>&1 \
+    && clang --target=aarch64-linux-gnu -c "$OUT/asm_a64_neon.s" -o "$OUT/asm_a64_neon.o" >/dev/null 2>&1 \
+    && { asm_ok=$((asm_ok+1)); echo "  $(green OK) aarch64 neon"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) aarch64 neon"; }
+"$CRUSTY" --target=arm -S --keep-asm tests/neon_ext.c -o "$OUT/asm_arm_neon.s" >/dev/null 2>&1 \
+    && clang --target=arm-linux-gnueabihf -c "$OUT/asm_arm_neon.s" -o "$OUT/asm_arm_neon.o" >/dev/null 2>&1 \
+    && { asm_ok=$((asm_ok+1)); echo "  $(green OK) arm32 neon"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) arm32 neon"; }
+"$CRUSTY" --target=riscv64 -S --keep-asm tests/rvv_ext.c -o "$OUT/asm_rvv.s" >/dev/null 2>&1 \
+    && clang --target=riscv64-linux-gnu -c "$OUT/asm_rvv.s" -o "$OUT/asm_rvv.o" >/dev/null 2>&1 \
+    && { asm_ok=$((asm_ok+1)); echo "  $(green OK) riscv64 rvv"; } || { asm_bad=$((asm_bad+1)); echo "  $(red FAIL) riscv64 rvv"; }
 
 echo
 echo "== freestanding link (no libc, no gcc; as+ld or clang+lld) =="

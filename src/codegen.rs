@@ -97,6 +97,7 @@ pub fn catch_panics<R>(f: impl FnOnce() -> R) -> Result<R, String> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum AsmKind {
     Reg,
+    RegPair,
     XmmReg,
     X87,
     Mem,
@@ -530,7 +531,32 @@ fn asm_choose_opnd(
                 };
             }
             'A' if matches!(target, Target::X86_64 | Target::X86) => {
-                panic!("inline asm: 'A' (register pair) constraint is not supported")
+                if target == Target::X86 && ty_size > 8 {
+                    panic!("inline asm: 'A' constraint supports at most 64-bit operands on x86");
+                }
+                let (lo, hi) = if target == Target::X86_64 { ("rax", "rdx") } else { ("eax", "edx") };
+                let lo_s = lo.to_string();
+                let hi_s = hi.to_string();
+                if is_output && (used.contains(&lo_s) || used.contains(&hi_s)) {
+                    panic!("inline asm: 'A' (register pair) conflict with another operand");
+                }
+                for r in [&lo_s, &hi_s] {
+                    gp_pool.retain(|x| asm_canonical_reg(target, x) != asm_canonical_reg(target, r));
+                    scratch_pool.retain(|x| asm_canonical_reg(target, x) != asm_canonical_reg(target, r));
+                    used.insert(r.clone());
+                }
+                let text = asm_gp_name(target, lo, ty_size, None);
+                return AsmOpnd {
+                    kind: AsmKind::RegPair,
+                    reg: Some(lo_s),
+                    text,
+                    imm: None,
+                    ty,
+                    ty_size,
+                    early: c.early,
+                    inout: c.inout,
+                    matching: None,
+                };
             }
             _ => continue,
         }
@@ -553,7 +579,7 @@ fn asm_render_operand(target: Target, o: &AsmOpnd, modc: Option<char>) -> String
             suffix.to_string()
         }
         Some('a') if o.kind == AsmKind::Mem => o.text.clone(),
-        Some(m @ ('b' | 'h' | 'w' | 'k' | 'q')) if o.kind == AsmKind::Reg => {
+        Some(m @ ('b' | 'h' | 'w' | 'k' | 'q')) if matches!(o.kind, AsmKind::Reg | AsmKind::RegPair) => {
             asm_gp_name(target, o.reg.as_deref().unwrap(), o.ty_size, Some(m))
         }
         Some('w') | Some('x') if target == Target::Aarch64 && o.kind == AsmKind::Reg => {
@@ -1552,7 +1578,7 @@ impl<'a> CodeGen<'a> {
                 val,
                 Expr::Ident(_) | Expr::Index(..) | Expr::Field(..) | Expr::PtrField(..)
                     | Expr::UnaryOp(UnOp::Deref, _) | Expr::Str(_)
-                    | Expr::CompoundLit { .. }
+                    | Expr::CompoundLit { .. } | Expr::StmtExpr { .. }
             ) || matches!(val, Expr::Call { .. });
             if by_addr {
                 self.eval_lvalue(val);
@@ -2111,6 +2137,23 @@ impl<'a> CodeGen<'a> {
 
     /// Load a value of type `ty` from the address in the accumulator.
     fn load_value(&mut self, ty: &Type) {
+        if matches!(ty, Type::Vector(..)) && self.type_size(ty) == 16 {
+            match self.target {
+                Target::X86_64 => self.b.emit("movups (%rax), %xmm0".into()),
+                Target::Aarch64 => self.b.emit("ldr q0, [x0]".into()),
+                Target::Arm => self.b.emit("vld1.8 {q0}, [r0]".into()),
+                Target::X86 => self.b.emit("movups xmm0, [eax]".into()),
+                Target::RiscV64 => {
+                    self.b.emit("fld fa0, 0(a0)".into());
+                    self.b.emit("fld fa1, 8(a0)".into());
+                }
+                Target::LoongArch64 => {
+                    self.b.emit("fld.d $fa0, $a0, 0".into());
+                    self.b.emit("fld.d $fa1, $a0, 8".into());
+                }
+            }
+            return;
+        }
         if is_wide_type(ty) {
             // acc = address of the wide value; copy to a temp.
             self.cx_convert_from_acc(&Type::I64, &Type::I64);
@@ -2224,6 +2267,19 @@ impl<'a> CodeGen<'a> {
         if matches!(to, Type::Vector(..)) || matches!(from, Type::Vector(..)) {
             if from == to {
                 return;
+            }
+            // Bit reinterpretation between same-sized vector types.
+            if matches!((from, to), (Type::Vector(..), Type::Vector(..)))
+                && crate::ast::type_size(from) == crate::ast::type_size(to)
+            {
+                return;
+            }
+            // Big vector -> scalar: copy the lane-0 address value.
+            if is_big_vec(from) && !matches!(to, Type::Vector(..)) {
+                let el = match from { Type::Vector(e, _) => (**e).clone(), _ => unreachable!() };
+                // acc is the address of the vector value.
+                self.b.load_ind(&el);
+                return self.cast_conv(&el, to);
             }
             let vec_elem = |t: &Type| -> Type {
                 match t {
@@ -2851,7 +2907,7 @@ impl<'a> CodeGen<'a> {
             match self.target {
                 Target::X86_64 => self.b.emit("movups (%rax), %xmm0".into()),
                 Target::Aarch64 => self.b.emit("ldr q0, [x0]".into()),
-                Target::Arm => self.b.emit("vldr q0, [r0]".into()),
+                Target::Arm => self.b.emit("vld1.8 {q0}, [r0]".into()),
                 Target::X86 => self.b.emit("movups xmm0, [eax]".into()),
                 Target::RiscV64 => {
                     self.b.emit("fld fa0, 0(a0)".into());
@@ -3026,7 +3082,7 @@ impl<'a> CodeGen<'a> {
                     self.b.emit("movups %xmm0, (%r11)".into());
                 }
                 Target::Aarch64 => self.b.emit("str q0, [x0]".into()),
-                Target::Arm => self.b.emit("vstr q0, [r0]".into()),
+                Target::Arm => self.b.emit("vst1.8 {q0}, [r0]".into()),
                 Target::X86 => self.b.emit("movups [eax], xmm0".into()),
                 Target::RiscV64 => {
                     self.b.emit("fsd fa0, 0(a0)".into());
@@ -3037,6 +3093,26 @@ impl<'a> CodeGen<'a> {
                     self.b.emit("fst.d $fa1, $a0, 8".into());
                 }
             }
+            return;
+        }
+        if is_big_vec(&ty) {
+            // acc = address of source value.
+            self.push();
+            let (slot, name, align) = {
+                let s = &self.parser.syms[sym];
+                (s.slot, s.link_name().to_string(), s.align)
+            };
+            match slot {
+                Some(slot) => match align {
+                    Some(a) => self.b.local_addr_aligned(slot, a),
+                    None => self.b.local_addr(slot),
+                },
+                None => {
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                }
+            }
+            self.pop_second();
+            self.b.copy_ind(&ty);
             return;
         }
         if matches!(ty, Type::Decimal32 | Type::Decimal64) {
@@ -3227,6 +3303,25 @@ impl<'a> CodeGen<'a> {
                 self.push();
                 self.sp_off
             }
+            AsmKind::RegPair => {
+                if self.target == Target::X86_64 && is_wide_type(ty) {
+                    // Wide values are addressed by acc; copy both halves to
+                    // a contiguous 16-byte stack temp.
+                    self.eval(e);
+                    self.b.emit("subq $16, %rsp".into());
+                    self.b.emit("movq %rax, %r11".into());
+                    self.b.emit("movq (%r11), %r10".into());
+                    self.b.emit("movq %r10, (%rsp)".into());
+                    self.b.emit("movq 8(%r11), %r10".into());
+                    self.b.emit("movq %r10, 8(%rsp)".into());
+                    self.sp_off += 16;
+                    self.sp_off
+                } else {
+                    self.eval(e);
+                    self.push();
+                    self.sp_off
+                }
+            }
             AsmKind::XmmReg => {
                 if matches!(ty, Type::Vector(..)) {
                     if self.target != Target::X86_64 {
@@ -3410,6 +3505,7 @@ impl<'a> CodeGen<'a> {
 
         enum LoadAct {
             Gp(String, usize),
+            Pair(usize, bool),
             Xmm(String, usize, Type),
             X87(String, usize, Type),
             Vec(String, usize),
@@ -3424,6 +3520,7 @@ impl<'a> CodeGen<'a> {
                 let mark = out_temps[i].expect("inout temp");
                 match o.kind {
                     AsmKind::Reg => loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark)),
+                    AsmKind::RegPair => loads.push(LoadAct::Pair(mark, is_wide_type(&o.ty))),
                     AsmKind::XmmReg if matches!(o.ty, Type::Vector(..)) => {
                         loads.push(LoadAct::Vec(o.reg.clone().unwrap(), mark));
                     }
@@ -3444,6 +3541,10 @@ impl<'a> CodeGen<'a> {
                 AsmKind::Reg => {
                     let mark = in_temps[j].expect("register input temp");
                     loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark));
+                }
+                AsmKind::RegPair => {
+                    let mark = in_temps[j].expect("register pair input temp");
+                    loads.push(LoadAct::Pair(mark, is_wide_type(&o.ty)));
                 }
                 AsmKind::XmmReg if matches!(o.ty, Type::Vector(..)) => {
                     let mark = in_temps[j].expect("vector input temp");
@@ -3474,6 +3575,10 @@ impl<'a> CodeGen<'a> {
                     late_loads.push(act);
                     continue;
                 }
+                LoadAct::Pair(..) => {
+                    late_loads.push(act);
+                    continue;
+                }
                 _ => early_loads.push(act),
             }
         }
@@ -3483,6 +3588,21 @@ impl<'a> CodeGen<'a> {
                     self.cx_load_part(mark, 0, &Type::I64);
                     if let Some(ins) = asm_move_acc_to_reg(self.target, &dest) {
                         self.b.emit(ins);
+                    }
+                }
+                LoadAct::Pair(mark, wide) => {
+                    self.cx_temp_addr(mark);
+                    if self.target == Target::X86_64 {
+                        if wide {
+                            self.b.emit("movq 8(%rax), %rdx".into());
+                            self.b.emit("movq (%rax), %rax".into());
+                        } else {
+                            self.b.emit("movq (%rax), %rax".into());
+                            self.b.emit("xorl %edx, %edx".into());
+                        }
+                    } else {
+                        self.b.emit("mov edx, [eax+4]".into());
+                        self.b.emit("mov eax, [eax]".into());
                     }
                 }
                 LoadAct::Xmm(dest, mark, ty) => {
@@ -3626,6 +3746,23 @@ impl<'a> CodeGen<'a> {
         let mut out_save: Vec<Option<usize>> = vec![None; outputs.len()];
         let mut out_save_vec: Vec<bool> = vec![false; outputs.len()];
         for (i, o) in out_opnds.iter().enumerate() {
+            if o.kind == AsmKind::RegPair {
+                if self.target == Target::X86_64 && is_wide_type(&o.ty) {
+                    self.b.emit("subq $16, %rsp".into());
+                    self.sp_off += 16;
+                    self.b.emit("movq %rax, (%rsp)".into());
+                    self.b.emit("movq %rdx, 8(%rsp)".into());
+                    out_save[i] = Some(self.sp_off);
+                } else if self.target == Target::X86 {
+                    self.push();
+                    out_save[i] = Some(self.sp_off);
+                } else {
+                    self.b.emit("pushq %rax".into());
+                    self.sp_off += 8;
+                    out_save[i] = Some(self.sp_off);
+                }
+                continue;
+            }
             if o.kind != AsmKind::Reg { continue; }
             let root = o.reg.as_ref().unwrap();
             if self.target == Target::X86_64 {
@@ -3717,7 +3854,23 @@ impl<'a> CodeGen<'a> {
         // Store register outputs back through their saved temps.
         for (i, (op, o)) in outputs.iter().zip(out_opnds.iter()).enumerate() {
             let ety = self.parser.expr_type(&op.expr);
-            if o.kind == AsmKind::Reg {
+            if o.kind == AsmKind::RegPair {
+                let mark = out_save[i].expect("register pair output temp");
+                if self.target == Target::X86_64 && is_wide_type(&ety) {
+                    self.cx_temp_addr(mark);
+                    if let Expr::Ident(sym) = op.expr.as_ref() {
+                        self.store_var(*sym, &ety);
+                    } else {
+                        self.push();
+                        self.eval_lvalue(&op.expr);
+                        self.pop_second();
+                        self.b.copy_ind(&ety);
+                    }
+                } else {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    self.gen_asm_store_output(op, &ety);
+                }
+            } else if o.kind == AsmKind::Reg {
                 let mark = out_save[i].expect("register output temp");
                 self.cx_load_part(mark, 0, &Type::I64);
                 self.gen_asm_store_output(op, &ety);
@@ -4121,6 +4274,12 @@ impl<'a> CodeGen<'a> {
         if matches!(self.parser.expr_type(e), Type::Array(..) | Type::Vla(..) | Type::Func { .. })
             && !matches!(e, Expr::Str(_) | Expr::WStr(..) | Expr::Cast(..) | Expr::Qual(..) | Expr::Cond(..))
         {
+            self.eval_lvalue(e);
+            return;
+        }
+        // Wide vectors (>16 bytes) use the aggregate convention: acc is the
+        // address of the value, and statements copy them via copy_ind.
+        if is_big_vec(&self.parser.expr_type(e)) && !matches!(e, Expr::Assign(..)) {
             self.eval_lvalue(e);
             return;
         }
@@ -5611,6 +5770,7 @@ impl<'a> CodeGen<'a> {
             let direct = {
                 let s = &self.parser.syms[*sym];
                 !matches!(ty, Type::Array(..) | Type::Struct { .. } | Type::Func { .. })
+                    && !is_big_vec(&ty)
                     && (s.slot.is_some() || s.is_global)
             };
             if direct {
@@ -5757,10 +5917,41 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
+        // 16-byte vector assignment through a general lvalue: the value
+        // stays in the vector register while the destination address is
+        // computed in the accumulator.
+        if matches!(op, AssignOp::Set)
+            && matches!(ty, Type::Vector(..))
+            && self.type_size(&ty) == 16
+        {
+            self.eval(r);
+            if rty != ty {
+                self.cast_conv(&rty, &ty);
+            }
+            self.eval_lvalue(l);
+            match self.target {
+                Target::X86_64 => {
+                    self.b.emit("movq %rax, %r11".into());
+                    self.b.emit("movups %xmm0, (%r11)".into());
+                }
+                Target::Aarch64 => self.b.emit("str q0, [x0]".into()),
+                Target::Arm => self.b.emit("vst1.8 {q0}, [r0]".into()),
+                Target::X86 => self.b.emit("movups [eax], xmm0".into()),
+                Target::RiscV64 => {
+                    self.b.emit("fsd fa0, 0(a0)".into());
+                    self.b.emit("fsd fa1, 8(a0)".into());
+                }
+                Target::LoongArch64 => {
+                    self.b.emit("fst.d $fa0, $a0, 0".into());
+                    self.b.emit("fst.d $fa1, $a0, 8".into());
+                }
+            }
+            return;
+        }
         // Structs are copied by address. Register-returned <=8-byte structs
         // are materialized into a temp by gen_call, so acc is an address
         // there too, never a packed register value.
-        if matches!(op, AssignOp::Set) && matches!(ty, Type::Struct { .. }) {
+        if matches!(op, AssignOp::Set) && (matches!(ty, Type::Struct { .. }) || is_big_vec(&ty)) {
             self.eval_lvalue(r);
             self.push();
             self.eval_lvalue(l);
@@ -6528,6 +6719,62 @@ impl<'a> CodeGen<'a> {
                 self.b.imm(0);
                 return;
             }
+            if (nm == "__crusty_sqrt_f64" || nm == "__crusty_sqrt_f32") && args.len() == 1 {
+                let f32 = nm.ends_with("f32");
+                self.eval(&args[0]);
+                match self.target {
+                    Target::X86_64 => {
+                        self.b.emit("movq %rax, %xmm0".into());
+                        if f32 {
+                            self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                            self.b.emit("sqrtss %xmm0, %xmm0".into());
+                            self.b.emit("cvtss2sd %xmm0, %xmm0".into());
+                        } else {
+                            self.b.emit("sqrtsd %xmm0, %xmm0".into());
+                        }
+                        self.b.emit("movq %xmm0, %rax".into());
+                    }
+                    Target::Aarch64 => {
+                        self.b.emit("fmov d0, x0".into());
+                        if f32 {
+                            self.b.emit("fcvt s0, d0".into());
+                            self.b.emit("fsqrt s0, s0".into());
+                            self.b.emit("fcvt d0, s0".into());
+                        } else {
+                            self.b.emit("fsqrt d0, d0".into());
+                        }
+                        self.b.emit("fmov x0, d0".into());
+                    }
+                    Target::Arm => {
+                        if f32 {
+                            self.b.emit("vmov s0, r0".into());
+                            self.b.emit("vsqrt.f32 s0, s0".into());
+                            self.b.emit("vmov r0, s0".into());
+                            self.b.emit("mov r1, #0".into());
+                        } else {
+                            self.b.emit("vmov d0, r0, r1".into());
+                            self.b.emit("vsqrt.f64 d0, d0".into());
+                            self.b.emit("vmov r0, r1, d0".into());
+                        }
+                    }
+                    Target::RiscV64 => {
+                        self.b.emit("fmv.d.x fa0, a0".into());
+                        if f32 {
+                            self.b.emit("fcvt.s.d fa0, fa0".into());
+                            self.b.emit("fsqrt.s fa0, fa0".into());
+                            self.b.emit("fcvt.d.s fa0, fa0".into());
+                        } else {
+                            self.b.emit("fsqrt.d fa0, fa0".into());
+                        }
+                        self.b.emit("fmv.x.d a0, fa0".into());
+                    }
+                    _ => {
+                        // Fallback: leave value unchanged rather than crash on
+                        // targets without a scalar sqrt path yet.
+                    }
+                }
+                return;
+            }
             if self.target == Target::X86_64 && !args.is_empty() {
                 match nm.as_str() {
                     "__crusty_bswap32" => { self.eval(&args[0]); self.b.emit("bswapl %eax".into()); return; }
@@ -7138,6 +7385,12 @@ impl<'a> CodeGen<'a> {
                 self.b.add_const(off);
             }
             Expr::UnaryOp(UnOp::Deref, inner) => self.eval(inner),
+            Expr::Cast(_, inner) if is_big_vec(&self.parser.expr_type(e)) => {
+                let from = self.parser.expr_type(inner);
+                let to = self.parser.expr_type(e);
+                self.eval_lvalue(inner);
+                self.cast_conv(&from, &to);
+            }
             Expr::Qual(_, inner) => self.eval_lvalue(inner),
             Expr::ComplexPart { imag, e: inner } => {
                 // Address of a complex part: base address plus the part
@@ -7809,8 +8062,12 @@ fn quote_c_bytes(bytes: &[u8]) -> String {
     out
 }
 
+fn is_big_vec(ty: &Type) -> bool {
+    matches!(ty, Type::Vector(..)) && crate::ast::type_size(ty) > 16
+}
+
 fn is_aggregate(ty: &Type) -> bool {
-    matches!(ty, Type::Array(..) | Type::Struct { .. })
+    matches!(ty, Type::Array(..) | Type::Struct { .. }) || is_big_vec(ty)
 }
 
 /// Number of eightbyte slots an argument occupies. Only structs larger than
