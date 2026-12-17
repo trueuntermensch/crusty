@@ -793,7 +793,7 @@ impl Backend for Aarch64 {
     }
     fn store_ind(&mut self, ty: &Type) {
         match ty {
-            Type::I8 | Type::U8 => self.e("strb w1, [x0]"),
+            Type::I8 | Type::U8 | Type::Bool => self.e("strb w1, [x0]"),
             Type::I16 | Type::U16 => self.e("strh w1, [x0]"),
             Type::I32 | Type::U32 => self.e("str w1, [x0]"),
             Type::F32 => {

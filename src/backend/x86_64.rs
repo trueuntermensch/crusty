@@ -1276,7 +1276,7 @@ impl Backend for X86_64 {
                 self.e("movss %xmm1, (%rax)");
             }
             Type::I16 | Type::U16 => self.e("movw %cx, (%rax)"),
-            Type::I8 | Type::U8 => self.e("movb %cl, (%rax)"),
+            Type::I8 | Type::U8 | Type::Bool => self.e("movb %cl, (%rax)"),
             Type::BitInt(..) => {
                 let st = crate::ast::bitint_storage(ty);
                 self.store_ind(&st);

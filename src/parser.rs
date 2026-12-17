@@ -3728,8 +3728,9 @@ impl Parser {
             // immediately before a case/default label.
             let ok = if self.is_punct(";") {
                 matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(s)) if s == "case" || s == "default")
+                    || matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "}")
             } else {
-                self.is_kw("case") || self.is_kw("default")
+                self.is_kw("case") || self.is_kw("default") || self.is_punct("}")
             };
             if !ok {
                 return Err("fallthrough statement out of place".into());
@@ -6127,7 +6128,7 @@ impl Parser {
         let bt = self.expr_type(base);
         let st = match bt {
             Type::Struct { .. } => bt,
-            Type::Ptr(e) => match e.as_ref() {
+            Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _) => match e.as_ref() {
                 Type::Struct { .. } => (*e).clone(),
                 _ => return Type::I8,
             },

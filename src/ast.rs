@@ -1098,7 +1098,7 @@ fn chunk_is_int_for(target: Target, ty: &Type, k: usize) -> bool {
                 }
             }
             Type::Array(e, Some(n)) => {
-                if *n == 0 || !is_int_ty(e) && !matches!(e.as_ref(), Type::Ptr(_)) {
+                if *n == 0 || (!is_int_ty(e) && !matches!(e.as_ref(), Type::Ptr(_) | Type::F32)) {
                     return false;
                 }
                 if a % type_align_for(target, e).max(1) != 0 {
@@ -1106,7 +1106,7 @@ fn chunk_is_int_for(target: Target, ty: &Type, k: usize) -> bool {
                 }
                 let _ = n;
             }
-            t if is_int_ty(t) || matches!(t, Type::Ptr(_)) => {
+            t if is_int_ty(t) || matches!(t, Type::Ptr(_) | Type::F32) => {
                 if a % type_align_for(target, t).max(1) != 0 {
                     return false;
                 }
@@ -1276,6 +1276,7 @@ pub const IA32_TABLE: &[(&str, &str, &[&str])] = &[
     ("movemask_epi8", "i32", &["I"]),
     ("extract_ps", "i32", &["V", "imm"]),
     ("insert_epi32", "I", &["I", "i32", "imm"]),
+    ("insert_epi16", "I", &["I", "i32", "imm"]),
     ("extract_epi32", "i32", &["I", "imm"]),
     ("cvtps_pd", "D", &["V"]), ("cvtpd_ps", "V", &["D"]),
     ("cvtps_epi32", "I", &["V"]), ("cvttps_epi32", "I", &["V"]),
@@ -1295,7 +1296,7 @@ pub const IA32_TABLE: &[(&str, &str, &[&str])] = &[
     ("cvtepu8_epi16", "I", &["I"]), ("cvtepu8_epi32", "I", &["I"]),
     ("cvtepu16_epi32", "I", &["I"]), ("cvtepu32_epi64", "I", &["I"]),
     ("packus_epi16", "I", &["I", "I"]), ("packss_epi16", "I", &["I", "I"]),
-    ("packus_epi32", "I", &["I", "I"]), ("packssdw", "I", &["I", "I"]),
+    ("packus_epi32", "I", &["I", "I"]), ("packs_epi32", "I", &["I", "I"]), ("packssdw", "I", &["I", "I"]),
     ("sign_epi8", "I", &["I", "I"]), ("sign_epi16", "I", &["I", "I"]),
     ("sign_epi32", "I", &["I", "I"]),
     ("shuffle_epi8", "I", &["I", "I"]),

@@ -1362,6 +1362,8 @@ impl Cpp {
         let (date, time) = date_time_strings();
         put("__DATE__", &format!("\"{}\"", date));
         put("__TIME__", &format!("\"{}\"", time));
+        put("__USER_LABEL_PREFIX__", "");
+        put("__REGISTER_PREFIX__", "");
         put("__WCHAR_TYPE__", "int");
         // Builtin type-name macros system headers spell typedefs with
         // (`typedef __CHAR16_TYPE__ char16_t;`), resp. the GNU version

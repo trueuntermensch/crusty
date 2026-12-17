@@ -67,15 +67,17 @@ struct Obj {
 }
 
 fn rd16(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
+    b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).unwrap_or(0)
 }
 fn rd32(b: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+    b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).unwrap_or(0)
 }
 fn rd64(b: &[u8], o: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[o..o + 8]);
-    u64::from_le_bytes(a)
+    b.get(o..o + 8).map(|s| {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(s);
+        u64::from_le_bytes(a)
+    }).unwrap_or(0)
 }
 
 fn parse_object(data: &[u8]) -> Result<Obj, String> {
@@ -1274,7 +1276,8 @@ fn apply_reloc(r: &mut Resolver, oi: usize, rel: &RReloc) -> Result<(), String> 
     if r.target == Target::RiscV64 && rel.typ == 51 {
         return Ok(());
     }
-    let sym = &r.objs[oi].syms[rel.sym];
+    let sym = r.objs[oi].syms.get(rel.sym)
+        .ok_or_else(|| format!("reloc symbol index {} out of range", rel.sym))?;
     let s_val = r.sym_value(oi, rel.sym)?;
     // REL relocations carry the addend in the field itself.
     let a = if rel.rela {

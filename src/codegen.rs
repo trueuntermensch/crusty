@@ -1055,6 +1055,7 @@ impl<'a> CodeGen<'a> {
     fn sym_addr_value(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
             Expr::Ident(sym) => Some((self.parser.syms[*sym].link_name().to_string(), 0)),
+            Expr::Field(..) if matches!(self.parser.expr_type(e), Type::Array(..)) => self.sym_addr_lvalue(e),
             Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
             Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.sym_addr_value(inner),
             other => self.sym_addr(other),
@@ -1354,7 +1355,7 @@ impl<'a> CodeGen<'a> {
                     self.lower_init(&sty, base_off + off, inner, &mut j, out);
                 }
                 _ if is_aggregate(&sty)
-                    && !is_aggregate(&self.parser.expr_type(&ent.value)) =>
+                    && (matches!(ent.value, Expr::Str(_)) || !is_aggregate(&self.parser.expr_type(&ent.value))) =>
                 {
                     // Braces omitted: the following entries initialize this
                     // subobject's members.
@@ -1472,7 +1473,9 @@ impl<'a> CodeGen<'a> {
             return;
         }
         self.eval(val);
-        if is_double_ty(ty) && !is_double_ty(&vty) {
+        if self.is_f80(&vty) {
+            self.cast_conv(&vty, ty);
+        } else if is_double_ty(ty) && !is_double_ty(&vty) {
             self.b.cast(&vty, &Type::F64);
         } else if matches!(ty, Type::Bool) {
             self.b.cast(&vty, &Type::Bool);
@@ -3743,9 +3746,11 @@ impl<'a> CodeGen<'a> {
                     } else {
                         if let Some(e) = e {
                             self.eval(e);
-                            if matches!(self.cur_ret, Type::BitInt(..)) {
-                                let from = self.parser.expr_type(e);
-                                let to = self.cur_ret.clone();
+                            let from = self.parser.expr_type(e);
+                            let to = self.cur_ret.clone();
+                            if matches!(to, Type::BitInt(..)) || self.is_f80(&from)
+                                || (from != to && (is_double_ty(&to) || is_double_ty(&from)))
+                            {
                                 self.cast_conv(&from, &to);
                             }
                         } else {
@@ -5838,7 +5843,7 @@ impl<'a> CodeGen<'a> {
                 "unpacklo_ps", "unpackhi_ps", "unpacklo_pd", "unpackhi_pd",
                 "unpacklo_epi8", "unpackhi_epi8", "unpacklo_epi16", "unpackhi_epi16",
                 "unpacklo_epi32", "unpackhi_epi32", "unpacklo_epi64", "unpackhi_epi64",
-                "packus_epi16", "packss_epi16", "packus_epi32", "packssdw"].contains(&canon) => {
+                "packus_epi16", "packss_epi16", "packus_epi32", "packs_epi32", "packssdw"].contains(&canon) => {
                 let ins: &str = match canon {
                     "add_epi8" => "paddb", "add_epi16" => "paddw", "add_epi32" => "paddd", "add_epi64" => "paddq",
                     "sub_epi8" => "psubb", "sub_epi16" => "psubw", "sub_epi32" => "psubd", "sub_epi64" => "psubq",
@@ -5863,7 +5868,7 @@ impl<'a> CodeGen<'a> {
                     "unpacklo_epi32" => "punpckldq", "unpackhi_epi32" => "punpckhdq",
                     "unpacklo_epi64" => "punpcklqdq", "unpackhi_epi64" => "punpckhqdq",
                     "packus_epi16" => "packuswb", "packss_epi16" => "packsswb",
-                    "packus_epi32" => "packusdw", "packssdw" => "packssdw",
+                    "packus_epi32" => "packusdw", "packs_epi32" | "packssdw" => "packssdw",
                     _ => unreachable!(),
                 };
                 binop2(self, &args[0], &args[1], ins);
@@ -6017,7 +6022,8 @@ impl<'a> CodeGen<'a> {
                 let iv = imm(self, &args[1]);
                 self.b.emit(format!("pextrd ${}, %xmm0, %eax", iv));
             }
-            "insert_epi32" => {
+            "insert_epi32" | "insert_epi16" => {
+                let ins = if canon == "insert_epi16" { "pinsrw" } else { "pinsrd" };
                 self.eval(&args[0]);
                 self.b.emit("subq $16, %rsp".into());
                 self.sp_off += 16;
@@ -6027,7 +6033,7 @@ impl<'a> CodeGen<'a> {
                 self.b.emit("movups (%rsp), %xmm1".into());
                 self.b.emit("addq $16, %rsp".into());
                 self.sp_off -= 16;
-                self.b.emit(format!("pinsrd ${}, %eax, %xmm1", iv));
+                self.b.emit(format!("{} ${}, %eax, %xmm1", ins, iv));
                 self.b.emit("movaps %xmm1, %xmm0".into());
             }
             "bswap_si128" => {
@@ -6762,6 +6768,10 @@ impl<'a> CodeGen<'a> {
                 self.eval_lvalue(b);
                 self.b.label(&end);
             }
+            Expr::StmtExpr { stmts, value } => {
+                self.gen_materialized_stmts(stmts);
+                self.eval_lvalue(value);
+            }
             other => {
                 if std::env::var_os("CRUSTY_DEBUG").is_some() {
                     let d = format!("{:?}", other);
@@ -7333,6 +7343,32 @@ fn addr_taken_expr(e: &Expr, out: &mut HashSet<SymId>) {
             if let Expr::Ident(sym) = &**dst { out.insert(*sym); }
             addr_taken_expr(dst, out);
             addr_taken_expr(src, out);
+        }
+        Expr::StmtExpr { stmts, value } => {
+            for s in stmts {
+                addr_taken_stmt(s, out);
+            }
+            addr_taken_expr(value, out);
+        }
+        Expr::InitList(es) => {
+            for en in es {
+                addr_taken_expr(&en.value, out);
+            }
+        }
+        Expr::CompoundLit { entries, .. } => {
+            for en in entries {
+                addr_taken_expr(&en.value, out);
+            }
+        }
+        Expr::ComplexLit { re, im, .. } => {
+            addr_taken_expr(re, out);
+            addr_taken_expr(im, out);
+        }
+        Expr::ComplexPart { e, .. } => addr_taken_expr(e, out),
+        Expr::AtomicOp { ptr, val, expected, .. } => {
+            addr_taken_expr(ptr, out);
+            if let Some(v) = val { addr_taken_expr(v, out); }
+            if let Some(v) = expected { addr_taken_expr(v, out); }
         }
         _ => {}
     }
