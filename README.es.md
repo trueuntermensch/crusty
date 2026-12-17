@@ -2,13 +2,21 @@
 
 # crusty — un compilador de C pequeño en Rust
 
-`crusty` es un compilador de C compacto escrito en Rust (~24k líneas
-con cinco backends) y un preprocesador token-stream completo. Emite
-ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386** y **RISC-V64**; ensambla
+`crusty` es un compilador de C compacto escrito en Rust (~25k líneas
+con seis backends) y un preprocesador token-stream completo. Emite
+ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64** y **LoongArch64**; ensambla
 su propia salida con un ensamblador integrado (escribe objetos ELF directamente),
 enlaza los programas freestanding con un enlazador integrado y delega el enlazado
 hosted a la cadena de herramientas del sistema, lo que mantiene
 al compilador pequeño y portable entre Linux/BSD.
+
+## ¿por qué?
+
+odio GNU. código heredado viejo que apenas funciona en tu máquina siempre es peor que algo nuevo y rápido.
+en mi opinión gcc/clang son demasiado grandes y pesados.
+cuanto menos código tenemos, menos vulnerabilidades hay y más rápido compilamos.
+la seguridad de memoria, legibilidad del código, etc. también importan.
+intentaré alcanzar el rendimiento de gcc con una base de código mucho más pequeña, aunque todavía falta para usarlo a diario.
 
 ## Compilación
 
@@ -26,15 +34,15 @@ crusty hello.c -S                  # solo emitir ensamblador (hello.out.s)
 crusty hello.c --keep-asm          # conservar el .s junto al ejecutable
 crusty hello.c --parse-only        # solo front-end (comprobación de sintaxis)
 crusty hello.c --linker=clang      # elegir el driver ensamblador/enlazador
-crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64
+crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64 | loongarch64
 ```
 
 La compilación cruzada usa el driver habitual del destino
-(`aarch64-linux-gnu-gcc`, `arm-linux-gnueabihf-gcc`, `riscv64-linux-gnu-gcc`;
+(`aarch64-linux-gnu-gcc`, `arm-linux-gnueabihf-gcc`, `riscv64-linux-gnu-gcc`, `loongarch64-linux-gnu-gcc`;
 en i386, `gcc -m32`) o cualquier `--linker`
 que entienda el ensamblador emitido. `--target=arm` sigue AAPCS32 con `long`
-de 32 bits; i386 es ILP32 con argumentos por pila (cdecl) y FP x87; RISC-V64
-sigue LP64D. Prueba rápida: `./quicktest.sh`.
+de 32 bits; i386 es ILP32 con argumentos por pila (cdecl) y FP x87; RISC-V64 y LoongArch64
+siguen LP64D. Prueba rápida: `./quicktest.sh`.
 
 ## Arquitectura
 
@@ -45,7 +53,7 @@ sigue LP64D. Prueba rápida: `./quicktest.sh`.
 | Parser | `src/parser.rs` | descenso recursivo, tabla de símbolos, layout de struct |
 | AST | `src/ast.rs` | tipos, expresiones, sentencias, tamaños/alineación |
 | Codegen | `src/codegen.rs` | recorrido de AST independiente del destino |
-| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | selección de instrucciones, ABI, peepholes |
+| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64}.rs` | selección de instrucciones, ABI, peepholes |
 | Ensamblador | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | ensamblador integrado del subconjunto emitido por crusty; escritor de objetos ELF |
 | Enlazador | `src/link.rs` | enlazador estático integrado para programas freestanding (`-nostdlib`); archivos `.a` bajo demanda |
 | Driver | `src/main.rs` | CLI, invoca ensamblador/enlazador |
@@ -207,22 +215,24 @@ como fib.
 
 ## Pruebas de corrección
 
-`tests/run_tests.sh` ejecuta 86 programas de regresión (aritmética, control,
+`tests/run_tests.sh` ejecuta 106 programas de regresión (aritmética, control,
 punteros, arrays, structs/unions, typedefs/punteros a función, globales,
 preprocesador, C11/C23, llamadas variádicas, lista enlazada, ordenación/criba/
 matriz, inicializadores, bitfields, `goto`, VLA, `long double`, TLS, asm
-inline, `__int128`/`_BitInt(<=128)`, capa C++). También ejecuta pruebas
+inline, `__int128`/`_BitInt(<=128)`, capa C++). También ejecuta 10 pruebas
 negativas (el código inválido debe ser rechazado), ensambla la salida para
-x86-64/AArch64/ARM32 y enlaza un
-programa freestanding con `as`+`ld` y `clang`+`ld.lld` (sin libc, sin gcc).
+x86-64/AArch64/ARM32/LoongArch64 y enlaza un
+programa freestanding con `as`+`ld`, `clang`+`ld.lld` y el enlazador integrado (sin libc, sin gcc),
+además de 13 pruebas unitarias (`cargo test`).
 
-- x86-64: 86/86 regresiones pasan y coinciden con `gcc`/`g++`.
-- Fuzzing diferencial: 100/100 programas enteros aleatorios y 50/50 programas
-  double coinciden con `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64, ARM32, i386 y RISC-V64: el CI compila y enlaza el subconjunto
-  portable (`t01`/`t02`/`t03`/`t07`/`t14`) y lo ejecuta bajo qemu-user (job
-  `cross-runtime`); las libcalls anchas de `__int128` son
-  x86-64/AArch64/i386/RISC-V64 (rutinas software propias en ARM32).
+- x86-64: 106/106 regresiones pasan y coinciden con `gcc`/`g++`.
+- Fuzzing diferencial: 100/100 programas enteros aleatorios, 50/50 programas
+  double (`tests/fuzz.py`, `tests/fuzz_float.py`) y `tests/fuzz_diff.py`
+  (`-O0`/`-O2` contra `gcc`) coinciden con la salida de referencia.
+- AArch64, ARM32, i386, RISC-V64 y LoongArch64: el CI compila y enlaza el subconjunto
+  portable en `cross-runtime` (`qemu-user` para AArch64/ARM32/i386/RISC-V64; comprobación
+  de objetos y freestanding para LoongArch64).
+- Proyectos C reales verificados en x86-64: `chibicc` (`make test`), `sqlite3` (`sqlite3.c` + `shell.c`), `miniz`, `linenoise`, `stb_image.h` y `FFmpeg 9.1`.
 
 Las sondas cubren inicializadores, bitfields, `goto`, VLA, locales `static`,
 `long double`, `#embed`, `_BitInt`, literales compuestos, inicializadores

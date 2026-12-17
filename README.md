@@ -2,9 +2,9 @@
 
 # crusty — a small C compiler in Rust
 
-`crusty` is a compact C compiler written in Rust (~24k lines including
-five backends), with a full token-stream preprocessor. It emits GNU
-assembly for **x86-64**, **AArch64**, **ARM32**, **i386** and **RISC-V64**, assembles
+`crusty` is a compact C compiler written in Rust (~25k lines including
+six backends), with a full token-stream preprocessor. It emits GNU
+assembly for **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64** and **LoongArch64**, assembles
 its own output with a built-in assembler (ELF objects written directly), links
 freestanding programs with a built-in linker, and delegates hosted linking to
 the system toolchain, which keeps the compiler small and portable across
@@ -33,14 +33,14 @@ crusty hello.c -S                  # emit assembly only (hello.out.s)
 crusty hello.c --keep-asm          # keep the .s next to the executable
 crusty hello.c --parse-only        # front end only (syntax check)
 crusty hello.c --linker=clang      # choose the assembler/linker driver
-crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64
+crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64 | loongarch64
 ```
 
 Cross-compilation uses the target's usual driver (`aarch64-linux-gnu-gcc`,
-`arm-linux-gnueabihf-gcc`, `riscv64-linux-gnu-gcc`; i386 uses `gcc -m32`) or any
+`arm-linux-gnueabihf-gcc`, `riscv64-linux-gnu-gcc`, `loongarch64-linux-gnu-gcc`; i386 uses `gcc -m32`) or any
 `--linker` that understands the emitted assembly. `--target=arm` follows
 AAPCS32 with 32-bit `long`; i386 is ILP32 with the stack-argument, x87-FP
-cdecl ABI; RISC-V64 follows LP64D.
+cdecl ABI; RISC-V64 and LoongArch64 follow LP64D.
 
 Driver flag policy: `-O*`/`-g*`/`-W*`/`-f*` (except `-fPIC`/`-fpic`),
 `-m*` (except `-m32`, which is rejected) and `-std=*` are accepted for
@@ -59,7 +59,7 @@ deleted. Parse errors carry `file:line:column` locations.
 | Parser | `src/parser.rs` | recursive descent, symbol table, struct layout |
 | AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
 | Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine |
-| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64}.rs` | instruction selection, ABI, peepholes |
+| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64}.rs` | instruction selection, ABI, peepholes |
 | Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in assembler for crusty's own emitted subset; ELF object writer |
 | Linker | `src/link.rs` | built-in static linker for freestanding (`-nostdlib`) programs; archives pulled on demand |
 | Driver | `src/main.rs` | CLI, invokes the assembler/linker |
@@ -247,25 +247,26 @@ code such as fib.
 
 ## Correctness tests
 
-`tests/run_tests.sh` runs 86 regression programs (arithmetic, control flow,
+`tests/run_tests.sh` runs 106 regression programs (arithmetic, control flow,
 pointers, arrays, structs/unions, typedefs/function pointers, globals,
 preprocessor, C11/C23, variadic calls, linked list, sorting/sieve/matrix,
 C++ syntax layer, initializers, bitfields, `goto`, VLAs, static locals,
 `long double`, compound literals, designated
 initializers, global/string array initializers, large struct returns,
 `_Alignas` layout, `float` precision, TLS pthreads, inline asm,
-`__int128`/`_BitInt(<=128)`, and crusty<->gcc mixed-ABI objects). It also runs 6 negative
-tests (invalid code must be rejected), assembles the output for x86-64/AArch64/ARM32, and links a freestanding
-program with `as`+`ld` and `clang`+`ld.lld` (no libc, no gcc).
-Unit tests live in the sources (`cargo test`).
+`__int128`/`_BitInt(<=128)`, and crusty<->gcc mixed-ABI objects). It also runs 10 negative
+tests (invalid code must be rejected), assembles the output for x86-64/AArch64/ARM32/LoongArch64, and links a freestanding
+program with `as`+`ld`, `clang`+`ld.lld`, and the internal linker (no libc, no gcc).
+Unit tests live in the sources (`cargo test`, 13 tests).
 
-- x86-64: 86/86 regression tests pass and match `gcc`/`g++` reference output.
-- Differential fuzzing: 100/100 random integer programs and 50/50 random
-  double programs match `gcc -O0` (`tests/fuzz.py`, `tests/fuzz_float.py`).
-- AArch64, ARM32, i386 and RISC-V64: CI cross-builds and links the portable
-  subset (`t01`/`t02`/`t03`/`t07`/`t14`) and runs it under qemu-user
-  (`cross-runtime` job); wide `__int128` libcalls are x86-64/AArch64/i386/
-  RISC-V64 (own software helpers on ARM32).
+- x86-64: 106/106 regression tests pass and match `gcc`/`g++` reference output.
+- Differential fuzzing: 100/100 random integer programs, 50/50 random
+  double programs (`tests/fuzz.py`, `tests/fuzz_float.py`), and `tests/fuzz_diff.py`
+  (`-O0`/`-O2` against `gcc`) match reference output.
+- AArch64, ARM32, i386, RISC-V64 and LoongArch64: CI cross-builds and links the portable
+  subset under `cross-runtime` (`qemu-user` for AArch64/ARM32/i386/RISC-V64; object &
+  freestanding checks for LoongArch64).
+- Real-world C codebases verified on x86-64: `chibicc` (`make test`), `sqlite3` (`sqlite3.c` + `shell.c`), `miniz`, `linenoise`, `stb_image.h`, and `FFmpeg 9.1`.
 
 ### Real-world build: FFmpeg 9.1
 
