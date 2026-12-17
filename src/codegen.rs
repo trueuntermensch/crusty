@@ -42,6 +42,8 @@ pub struct CodeGen<'a> {
     /// Set when generation aborted via a panic converted to an error by
     /// `gen_program_opt` (unsupported construct); drivers must report it
     /// instead of emitting `finish()` output.
+    /// Emit DWARF `.file`/`.loc` and `.cfi_*` directives when `-g` is active.
+    debug_info: bool,
     pub error: Option<String>,
     /// Symbols whose address is taken somewhere in the current function
     /// (loop unrolling must not apply: the unrolled copy reads the
@@ -643,6 +645,7 @@ impl<'a> CodeGen<'a> {
             wide_consts: Vec::new(),
             fp_const_regs: std::collections::HashMap::new(),
             fp_const_map: std::collections::HashMap::new(),
+            debug_info: false,
             error: None,
             addr_taken: HashSet::new(),
         }
@@ -690,23 +693,33 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_program_opt(parser: &Parser, target: Target, pic: bool, opt_level: u8) -> CodeGen<'_> {
+        Self::gen_program_opt_debug(parser, target, pic, opt_level, false)
+    }
+
+    pub fn gen_program_opt_debug(parser: &Parser, target: Target, pic: bool, opt_level: u8, debug_info: bool) -> CodeGen<'_> {
         // Unsupported constructs are reported via `error`, not a panic:
         // generation code predates error propagation (`-> ()`), so a
         // panic here is caught and converted.
-        match catch_panics(|| Self::gen_program_opt_inner(parser, target, pic, opt_level)) {
+        match catch_panics(|| Self::gen_program_opt_inner(parser, target, pic, opt_level, debug_info)) {
             Ok(cg) => cg,
             Err(msg) => {
                 let mut cg = CodeGen::with_pic(parser, target, pic);
                 cg.opt_level = opt_level;
+                cg.debug_info = debug_info;
                 cg.error = Some(msg);
                 cg
             }
         }
     }
 
-    fn gen_program_opt_inner(parser: &Parser, target: Target, pic: bool, opt_level: u8) -> CodeGen<'_> {
+    fn gen_program_opt_inner(parser: &Parser, target: Target, pic: bool, opt_level: u8, debug_info: bool) -> CodeGen<'_> {
         let mut cg = CodeGen::with_pic(parser, target, pic);
         cg.opt_level = opt_level;
+        cg.debug_info = debug_info;
+        if debug_info && !parser.file_name.is_empty() {
+            let esc = parser.file_name.replace('\\', "\\\\").replace('"', "\\\"");
+            cg.b.emit(format!(".file 1 \"{}\"", esc));
+        }
         for line in &parser.top_asm {
             cg.b.emit(line.clone());
         }
@@ -1749,6 +1762,12 @@ impl<'a> CodeGen<'a> {
             self.b.emit(format!(".section {},\"ax\",@progbits", sec));
         }
         self.b.func_begin(&func.name, frame, func.is_static);
+        if self.debug_info {
+            self.b.emit(".cfi_startproc".into());
+            if !self.parser.file_name.is_empty() {
+                self.b.emit(".loc 1 1 0".into());
+            }
+        }
         if !func.is_static && self.parser.syms[func.sym].is_weak {
             self.b.emit(format!(".weak {}", func.name));
         }
@@ -1895,6 +1914,9 @@ impl<'a> CodeGen<'a> {
             self.b.ret(&func.ret);
         }
         self.b.func_end(&func.name);
+        if self.debug_info {
+            self.b.emit(".cfi_endproc".into());
+        }
         if self.parser.syms[func.sym].section.is_some() {
             self.b.emit(".text".into());
         }

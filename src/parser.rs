@@ -293,8 +293,18 @@ impl Parser {
         for n in &undefs { pp.undef(n); }
         let src = pp.run(&src, this_file.as_deref())?;
         let deps = pp.deps().to_vec();
-        let (toks, tok_spans) = crate::lexer::Lexer::lex_with_spans(&src)?;
         let file_name = this_file.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        Self::new_from_preprocessed(src, file_name, deps, target, std_mode)
+    }
+
+    pub fn new_from_preprocessed(
+        src: String,
+        file_name: String,
+        deps: Vec<(std::path::PathBuf, bool)>,
+        target: crate::backend::Target,
+        std_mode: crate::cpp::StdMode,
+    ) -> Result<Parser, String> {
+        let (toks, tok_spans) = crate::lexer::Lexer::lex_with_spans(&src)?;
         Ok(Parser {
             toks,
             tok_spans,
@@ -739,6 +749,21 @@ impl Parser {
         }
         self.check_program()?;
         Ok(())
+    }
+
+    pub fn collect_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for f in &self.funcs {
+            let fs = &self.syms[f.sym];
+            if !fs.defined || f.body.is_empty() { continue; }
+            if !matches!(f.ret, Type::Void) && !fs.is_noreturn && f.name != "main" {
+                let ends_ret = matches!(f.body.last(), Some(Stmt::Return(_)));
+                if !ends_ret {
+                    out.push(format!("in function '{}': control may reach end of non-void function [-Wreturn-type]", f.name));
+                }
+            }
+        }
+        out
     }
 
     // ---------- constant folding / algebraic simplification ----------

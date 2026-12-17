@@ -67,6 +67,7 @@ fn run_driver() {
     let mut link_args: Vec<String> = Vec::new();
     let mut nostdlib = false;
     let mut opt_level: u8 = 2;
+    let mut opt_explicit = false;
     let mut inputs: Vec<String> = Vec::new();
     let mut defines: Vec<(String, String)> = Vec::new();
     let mut undefs: Vec<String> = Vec::new();
@@ -75,15 +76,39 @@ fn run_driver() {
     let mut dep_stdout = false;
     let mut dep_write = false;
     let mut dep_file: Option<String> = None;
-    let mut dep_target: Option<String> = None;
+    let mut dep_targets: Vec<String> = Vec::new();
     let mut mm_mode = false;
     let mut shared = false;
     let mut pic = false;
+    let mut pie = false;
     let mut forced_includes: Vec<std::path::PathBuf> = Vec::new();
     let mut warned_ignored = false;
     let mut std_mode = cpp::StdMode::default_permissive();
+    let mut verbose = false;
+    let mut dry_run = false;
+    let mut save_temps = false;
+    let mut sysroot: Option<std::path::PathBuf> = None;
+    let mut asm_args: Vec<String> = Vec::new();
+    let mut lang_override: Option<String> = None;
+    let mut input_langs: Vec<(String, Option<String>)> = Vec::new();
+    let mut dump_mode: Option<String> = None;
+    let mut no_stdinc = false;
+    let mut no_builtininc = false;
+    let mut undef_all = false;
+    let mut dump_macros: Option<char> = None;
+    let mut imacros_files: Vec<std::path::PathBuf> = Vec::new();
+    let mut diag_color = std::env::var_os("NO_COLOR").is_none()
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut werror = false;
+    let mut wall = false;
+    let mut debug_info = false;
 
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.first().map(|s| s.as_str()) == Some("--ar") {
+        run_builtin_ar(&raw_args[1..]);
+        return;
+    }
+    let args = expand_response_files(raw_args);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -116,6 +141,9 @@ fn run_driver() {
             "-c" => compile_only = true,
             "-shared" => shared = true,
             "-fPIC" | "-fpic" => pic = true,
+            "-fPIE" | "-fpie" => { pic = true; pie = true; }
+            "-pie" => { pie = true; link_args.push("-pie".into()); }
+            "-no-pie" => { pie = false; link_args.push("-no-pie".into()); }
             "-E" => emit_cpp = true,
             // Dependency generation: `-M`/`-MM` print to stdout (implies -E);
             // `-MD`/`-MMD` also write a .d file next to the object.
@@ -131,25 +159,31 @@ fn run_driver() {
             "-MT" | "-MQ" => {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: -MT requires a value"); exit(2); }
-                dep_target = Some(args[i].clone());
+                dep_targets.push(args[i].clone());
             }
             s if s.starts_with("-MF") && s.len() > 3 => dep_file = Some(s[3..].to_string()),
             s if (s.starts_with("-MT") || s.starts_with("-MQ")) && s.len() > 3 => {
-                dep_target = Some(s[3..].to_string());
+                dep_targets.push(s[3..].to_string());
             }
             "-x" => {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: -x requires a value"); exit(2); }
                 match args[i].as_str() {
-                    "c" | "none" => {}
-                    other => { eprintln!("crusty: unsupported language for -x: {} (only 'c' is supported)", other); exit(2); }
+                    "c" | "c++" | "c-header" | "assembler" | "assembler-with-cpp" => {
+                        lang_override = Some(args[i].clone());
+                    }
+                    "none" => lang_override = None,
+                    other => { eprintln!("crusty: unsupported language for -x: {}", other); exit(2); }
                 }
             }
             s if s.starts_with("-x") && s.len() > 2 => {
                 let lang = s[2..].trim_start_matches('=');
                 match lang {
-                    "c" | "none" => {}
-                    other => { eprintln!("crusty: unsupported language for -x: {} (only 'c' is supported)", other); exit(2); }
+                    "c" | "c++" | "c-header" | "assembler" | "assembler-with-cpp" => {
+                        lang_override = Some(lang.to_string());
+                    }
+                    "none" => lang_override = None,
+                    other => { eprintln!("crusty: unsupported language for -x: {}", other); exit(2); }
                 }
             }
             "-include" => {
@@ -162,15 +196,95 @@ fn run_driver() {
                 forced_includes.push(std::path::PathBuf::from(f));
             }
             "-imacros" => {
-                eprintln!("crusty: -imacros is not supported (use -include instead)");
-                exit(2);
+                i += 1;
+                if i >= args.len() { eprintln!("crusty: -imacros requires a value"); exit(2); }
+                imacros_files.push(std::path::PathBuf::from(args[i].clone()));
             }
+            s if s.starts_with("-imacros") && s.len() > "-imacros".len() => {
+                let f = s["-imacros".len()..].trim_start_matches('=');
+                imacros_files.push(std::path::PathBuf::from(f));
+            }
+            "-dM" => dump_macros = Some('M'),
+            "-dD" => dump_macros = Some('D'),
+            "-dN" => dump_macros = Some('N'),
+            "-C" | "-CC" => {}
+            "-undef" => undef_all = true,
+            "-nostdinc" => no_stdinc = true,
+            "-nobuiltininc" => no_builtininc = true,
             "-idirafter" | "-iquote" => {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: {} requires a value", args[i - 1]); exit(2); }
                 include_dirs.push(std::path::PathBuf::from(args[i].clone()));
             }
-            "-pthread" => link_args.push("-pthread".into()),
+            "-pthread" => {
+                add_define(&mut defines, "_REENTRANT=1");
+                link_args.push("-pthread".into());
+            }
+            "-v" => verbose = true,
+            "-###" => { verbose = true; dry_run = true; }
+            "-save-temps" | "--save-temps" => save_temps = true,
+            "-dumpmachine" => dump_mode = Some("machine".into()),
+            "-dumpversion" | "-dumpfullversion" => dump_mode = Some("version".into()),
+            "-print-search-dirs" => dump_mode = Some("search-dirs".into()),
+            "-print-libgcc-file-name" => dump_mode = Some("libgcc".into()),
+            s if s.starts_with("-print-file-name=") => {
+                dump_mode = Some(format!("file:{}", &s["-print-file-name=".len()..]));
+            }
+            s if s.starts_with("-print-prog-name=") => {
+                dump_mode = Some(format!("prog:{}", &s["-print-prog-name=".len()..]));
+            }
+            "--sysroot" | "-isysroot" => {
+                i += 1;
+                if i >= args.len() { eprintln!("crusty: {} requires a value", args[i - 1]); exit(2); }
+                sysroot = Some(std::path::PathBuf::from(&args[i]));
+                link_args.push(format!("--sysroot={}", args[i]));
+            }
+            s if s.starts_with("--sysroot=") => {
+                let p = &s["--sysroot=".len()..];
+                sysroot = Some(std::path::PathBuf::from(p));
+                link_args.push(s.to_string());
+            }
+            s if s.starts_with("-isysroot") && s.len() > "-isysroot".len() => {
+                let p = s["-isysroot".len()..].trim_start_matches('=');
+                sysroot = Some(std::path::PathBuf::from(p));
+                link_args.push(format!("--sysroot={}", p));
+            }
+            s if s.starts_with("-Wl,") => {
+                for part in s[4..].split(',') {
+                    if !part.is_empty() { link_args.push(part.to_string()); }
+                }
+            }
+            "-Xlinker" => {
+                i += 1;
+                if i >= args.len() { eprintln!("crusty: -Xlinker requires a value"); exit(2); }
+                link_args.push(args[i].clone());
+            }
+            s if s.starts_with("-Wa,") => {
+                asm_args.push(s.to_string());
+            }
+            "-Xassembler" => {
+                i += 1;
+                if i >= args.len() { eprintln!("crusty: -Xassembler requires a value"); exit(2); }
+                asm_args.push("-Wa,".to_string() + &args[i]);
+            }
+            s if s.starts_with("-Wp,") => {
+                let parts: Vec<&str> = s[4..].split(',').collect();
+                let mut pi = 0;
+                while pi < parts.len() {
+                    let p = parts[pi];
+                    if p == "-D" && pi + 1 < parts.len() { pi += 1; add_define(&mut defines, parts[pi]); }
+                    else if let Some(d) = p.strip_prefix("-D") { add_define(&mut defines, d); }
+                    else if p == "-U" && pi + 1 < parts.len() { pi += 1; undefs.push(parts[pi].to_string()); }
+                    else if let Some(u) = p.strip_prefix("-U") { undefs.push(u.to_string()); }
+                    else if p == "-I" && pi + 1 < parts.len() { pi += 1; include_dirs.push(std::path::PathBuf::from(parts[pi])); }
+                    else if let Some(inc) = p.strip_prefix("-I") { include_dirs.push(std::path::PathBuf::from(inc)); }
+                    else if p == "-MD" { dep_write = true; }
+                    else if p == "-MMD" { dep_write = true; mm_mode = true; }
+                    else if p == "-MF" && pi + 1 < parts.len() { pi += 1; dep_file = Some(parts[pi].to_string()); }
+                    else if (p == "-MT" || p == "-MQ") && pi + 1 < parts.len() { pi += 1; dep_targets.push(parts[pi].to_string()); }
+                    pi += 1;
+                }
+            }
             "-nostdlib" | "-nodefaultlibs" => {
                 nostdlib = true;
                 link_args.push(args[i].clone());
@@ -213,6 +327,7 @@ fn run_driver() {
                     }
                 }
                 if s.starts_with("-O") {
+                    opt_explicit = true;
                     let v = &s[2..];
                     opt_level = match v {
                         "0" => 0,
@@ -240,7 +355,26 @@ fn run_driver() {
                     target = Target::X86_64;
                     target_explicit = true;
                 }
-                if !s.starts_with("-std=") && !s.starts_with("-O") && !warned_ignored {
+                if s == "-Werror" { werror = true; }
+                if s == "-Wall" || s == "-Wextra" { wall = true; }
+                if let Some(cm) = s.strip_prefix("-fdiagnostics-color") {
+                    diag_color = match cm {
+                        "" | "=always" | "=auto" => true,
+                        "=never" => false,
+                        _ => diag_color,
+                    };
+                }
+                if s.starts_with("-g") && s != "-g0" { debug_info = true; }
+                if !s.starts_with("-std=") && !s.starts_with("-O")
+                    && !s.starts_with("-fvisibility=") && s != "-ffunction-sections"
+                    && s != "-fdata-sections" && !s.starts_with("-fstack-protector")
+                    && !s.starts_with("-march=") && !s.starts_with("-mtune=")
+                    && !s.starts_with("-fdiagnostics-color")
+                    && !s.starts_with("-fsanitize=") && s != "--coverage"
+                    && s != "-fprofile-arcs" && s != "-ftest-coverage"
+                    && !s.starts_with("-W") && s != "-w" && !s.starts_with("-g")
+                    && s != "-pipe" && !warned_ignored
+                {
                     eprintln!("crusty: warning: ignoring unsupported compiler options (first: {}); crusty has no optimisation/debug levels yet", s);
                     warned_ignored = true;
                 }
@@ -269,14 +403,61 @@ fn run_driver() {
                 eprintln!("crusty: unknown option: {}", s);
                 exit(2);
             }
-            s => inputs.push(s.to_string()),
+            s => {
+                inputs.push(s.to_string());
+                input_langs.push((s.to_string(), lang_override.clone()));
+            }
         }
         i += 1;
     }
 
+    let triple = target_triple(target);
+    if let Some(dm) = dump_mode {
+        match dm.as_str() {
+            "machine" => println!("{}", triple),
+            "version" => println!("12.2.0"),
+            "search-dirs" => {
+                let mut dirs = vec!["/usr/local/lib", "/usr/lib", "/lib"];
+                if let Some(sr) = &sysroot {
+                    println!("install: {}/usr/lib/crusty/{}/", sr.display(), env!("CARGO_PKG_VERSION"));
+                    println!("programs: ={}/usr/bin:={}/bin", sr.display(), sr.display());
+                    println!("libraries: ={}/usr/lib:={}/lib", sr.display(), sr.display());
+                } else {
+                    println!("install: /usr/lib/crusty/{}/", env!("CARGO_PKG_VERSION"));
+                    println!("programs: =/usr/bin:/bin");
+                    println!("libraries: ={}", dirs.join(":"));
+                }
+                let _ = &mut dirs;
+            }
+            "libgcc" => println!("libgcc.a"),
+            s if s.starts_with("file:") => {
+                let fname = &s[5..];
+                let sr = sysroot.as_deref().unwrap_or_else(|| Path::new("/"));
+                let cand = ["usr/lib", "lib", "usr/local/lib"].iter()
+                    .map(|d| sr.join(d).join(fname))
+                    .find(|p| p.exists());
+                println!("{}", cand.map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| fname.to_string()));
+            }
+            s if s.starts_with("prog:") => {
+                let pname = &s[5..];
+                println!("{}", pname);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if verbose {
+        eprintln!("crusty version {} (target {})", env!("CARGO_PKG_VERSION"), triple);
+    }
     if inputs.is_empty() {
+        if verbose { return; }
         eprint!("{}", usage_text());
         exit(2);
+    }
+    if dry_run {
+        eprintln!("crusty-cc {} {}", triple, inputs.join(" "));
+        return;
     }
     // `-o` names a single output file; with `-c`/`-S` and several inputs
     // it would silently overwrite earlier outputs.
@@ -295,7 +476,10 @@ fn run_driver() {
     // For cross targets, search the cross compiler's system include dirs
     // after the user -I dirs (but before the host's hardcoded /usr/include
     // in the preprocessor, whose glibc headers select the wrong stubs).
-    if target != Target::X86_64 {
+    if let Some(sr) = &sysroot {
+        include_dirs.push(sr.join("usr/include"));
+        include_dirs.push(sr.join("usr/local/include"));
+    } else if target != Target::X86_64 {
         let mut cross_dirs = cross_include_dirs(&linker_bin, x86_m32);
         if cross_dirs.is_empty() {
             match target {
@@ -309,6 +493,35 @@ fn run_driver() {
         }
         include_dirs.extend(cross_dirs);
     }
+    let mut pp_defines = defines.clone();
+    if opt_explicit && opt_level >= 1 {
+        pp_defines.push(("__OPTIMIZE__".into(), "1".into()));
+    }
+    if shared || pic {
+        pp_defines.push(("__PIC__".into(), "2".into()));
+        pp_defines.push(("__pic__".into(), "2".into()));
+    }
+    if pie {
+        pp_defines.push(("__PIE__".into(), "2".into()));
+        pp_defines.push(("__pie__".into(), "2".into()));
+    }
+    let make_pp = || {
+        let mut pp = cpp::Cpp::with_target_and_std(include_dirs.clone(), target, std_mode);
+        if undef_all { pp.undef_all(); }
+        pp.set_no_stdinc(no_stdinc);
+        pp.set_no_builtininc(no_builtininc);
+        pp.set_sysroot(sysroot.clone());
+        pp.set_forced_includes(forced_includes.clone());
+        for (n, v) in &pp_defines { pp.define(n, v); }
+        for n in &undefs { pp.undef(n); }
+        for im in &imacros_files {
+            if let Ok(s) = fs::read_to_string(im) {
+                let _ = pp.run(&s, Some(im.as_path()));
+            }
+        }
+        pp
+    };
+
     if (shared || pic) && matches!(target, Target::Arm | Target::X86 | Target::RiscV64) {
         eprintln!("crusty: PIC/shared libraries are not supported for the {} backend yet (absolute relocations)", target.name());
         exit(2);
@@ -324,18 +537,18 @@ fn run_driver() {
         for input in &inputs {
             let ext = Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
             if ext == "o" || ext == "a" || ext == "so" { continue; }
-            let tgt = dep_target.clone().unwrap_or_else(|| {
-                let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
+            let tgt = if !dep_targets.is_empty() {
+                dep_targets.join(" ")
+            } else {
+                let stem = if input == "-" { "a".to_string() } else {
+                    Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into())
+                };
                 format!("{}.o", stem)
-            });
-            let src = match fs::read_to_string(input) {
-                Ok(s) => s,
-                Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
             };
-            let mut pp = cpp::Cpp::with_target_and_std(include_dirs.clone(), target, std_mode); pp.set_forced_includes(forced_includes.clone());
-            for (n, v) in &defines { pp.define(n, v); }
-            for n in &undefs { pp.undef(n); }
-            let text = match pp.run(&src, Some(Path::new(input))) {
+            let src = read_input_source(input);
+            let mut pp = make_pp();
+            let path_opt = if input == "-" { None } else { Some(Path::new(input)) };
+            let text = match pp.run(&src, path_opt) {
                 Ok(t) => t,
                 Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
             };
@@ -365,19 +578,23 @@ fn run_driver() {
         for input in &inputs {
             let ext = Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
             if ext == "o" || ext == "a" || ext == "so" { continue; }
-            let src = match fs::read_to_string(input) {
-                Ok(s) => s,
-                Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
-            };
-            let mut pp = cpp::Cpp::with_target_and_std(include_dirs.clone(), target, std_mode); pp.set_forced_includes(forced_includes.clone());
-            for (n, v) in &defines { pp.define(n, v); }
-            for n in &undefs { pp.undef(n); }
-            let text = match pp.run(&src, Some(Path::new(input))) {
+            let src = read_input_source(input);
+            let mut pp = make_pp();
+            let path_opt = if input == "-" { None } else { Some(Path::new(input)) };
+            let text = match pp.run(&src, path_opt) {
                 Ok(t) => t,
                 Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
             };
-            out_text.push_str(&text);
-            if !text.ends_with('\n') { out_text.push('\n'); }
+            if dump_macros == Some('M') {
+                out_text.push_str(&pp.dump_macros());
+            } else if matches!(dump_macros, Some('D' | 'N')) {
+                out_text.push_str(&pp.dump_macros());
+                out_text.push_str(&text);
+                if !text.ends_with('\n') { out_text.push('\n'); }
+            } else {
+                out_text.push_str(&text);
+                if !text.ends_with('\n') { out_text.push('\n'); }
+            }
         }
         match &out {
             Some(o) if o != "-" => {
@@ -395,24 +612,32 @@ fn run_driver() {
     let mut obj_dir: Option<std::path::PathBuf> = None;
     let mut wrote_any = false;
 
-    for (idx, input) in inputs.iter().enumerate() {
+    for (idx, (input, lang_opt)) in input_langs.iter().enumerate() {
         let ext = Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext == "o" || ext == "a" || ext == "so" {
             objects.push(input.clone());
             continue;
         }
-        let src = match fs::read_to_string(input) {
-            Ok(s) => s,
-            Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
-        };
+        let src = read_input_source(input);
+        let is_asm = matches!(lang_opt.as_deref(), Some("assembler" | "assembler-with-cpp"))
+            || ext == "s" || ext == "S";
+        let is_asm_cpp = matches!(lang_opt.as_deref(), Some("assembler-with-cpp")) || ext == "S";
+        let path_opt = if input == "-" { None } else { Some(std::path::PathBuf::from(input)) };
 
-        let (asm_text, dep_list): (String, Vec<(std::path::PathBuf, bool)>) = if ext == "s" || ext == "S" {
-            if ext == "S" {
-                let mut pp = cpp::Cpp::with_target_and_std(include_dirs.clone(), target, std_mode);
-                pp.set_forced_includes(forced_includes.clone());
-                for (n, v) in &defines { pp.define(n, v); }
-                for n in &undefs { pp.undef(n); }
-                let text = match pp.run(&src, Some(Path::new(input))) {
+        let stem = if input == "-" { "a".to_string() } else {
+            Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into())
+        };
+        if save_temps && !is_asm {
+            let mut pp = make_pp();
+            if let Ok(t) = pp.run(&src, path_opt.as_deref()) {
+                let _ = fs::write(format!("{}.i", stem), t);
+            }
+        }
+
+        let (asm_text, dep_list): (String, Vec<(std::path::PathBuf, bool)>) = if is_asm {
+            if is_asm_cpp {
+                let mut pp = make_pp();
+                let text = match pp.run(&src, path_opt.as_deref()) {
                     Ok(t) => t,
                     Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
                 };
@@ -421,16 +646,14 @@ fn run_driver() {
                 (src, Vec::new())
             }
         } else {
-            let mut parser = match Parser::new_with_options(
-                src,
-                Some(std::path::PathBuf::from(input)),
-                include_dirs.clone(),
-                defines.clone(),
-                undefs.clone(),
-                target,
-                forced_includes.clone(),
-                std_mode,
-            ) {
+            let mut pp = make_pp();
+            let pp_text = match pp.run(&src, path_opt.as_deref()) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
+            };
+            let deps = pp.deps().to_vec();
+            let fname = path_opt.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "<stdin>".into());
+            let mut parser = match Parser::new_from_preprocessed(pp_text, fname, deps, target, std_mode) {
                 Ok(p) => p,
                 Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
             };
@@ -438,11 +661,25 @@ fn run_driver() {
             match codegen::catch_panics(|| parser.parse_program()) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    eprintln!("crusty: parse error: {}", e);
+                    let tag = if diag_color { "\x1b[1;31mparse error:\x1b[0m" } else { "parse error:" };
+                    eprintln!("crusty: {} {}", tag, e);
                     exit(1);
                 }
                 Err(msg) => {
-                    eprintln!("crusty: parse error: {}: {}", input, msg);
+                    let tag = if diag_color { "\x1b[1;31mparse error:\x1b[0m" } else { "parse error:" };
+                    eprintln!("crusty: {} {}: {}", tag, input, msg);
+                    exit(1);
+                }
+            }
+            if wall {
+                let warns = parser.collect_warnings();
+                let wtag = if diag_color { "\x1b[1;35mwarning:\x1b[0m" } else { "warning:" };
+                for w in &warns {
+                    eprintln!("crusty: {} {}", wtag, w);
+                }
+                if werror && !warns.is_empty() {
+                    let etag = if diag_color { "\x1b[1;31merror:\x1b[0m" } else { "error:" };
+                    eprintln!("crusty: {} warnings treated as errors (-Werror)", etag);
                     exit(1);
                 }
             }
@@ -451,15 +688,14 @@ fn run_driver() {
                 continue;
             }
 
-            let cg = codegen::CodeGen::gen_program_opt(&parser, target, shared || pic, opt_level);
+            let cg = codegen::CodeGen::gen_program_opt_debug(&parser, target, shared || pic, opt_level, debug_info);
             if let Some(e) = &cg.error {
-                eprintln!("crusty: error: {}: {}", input, e);
+                let tag = if diag_color { "\x1b[1;31merror:\x1b[0m" } else { "error:" };
+                eprintln!("crusty: {} {}: {}", tag, input, e);
                 exit(1);
             }
             (cg.finish(), parser.deps.clone())
         };
-
-        let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
 
         if emit_asm {
             let asm_path = match &out { Some(o) if inputs.len() == 1 => o.clone(), _ => format!("{}.s", stem) };
@@ -480,11 +716,19 @@ fn run_driver() {
         };
         // `-MD`/`-MMD`: write a make-style dependency file listing the
         // source and every header the preprocessor opened.
-        if dep_write && compile_only {
+        if dep_write {
             let dpath = dep_file.clone().unwrap_or_else(|| {
-                Path::new(&obj_path).with_extension("d").to_string_lossy().to_string()
+                if compile_only {
+                    Path::new(&obj_path).with_extension("d").to_string_lossy().to_string()
+                } else {
+                    format!("{}.d", stem)
+                }
             });
-            let tgt = dep_target.clone().unwrap_or_else(|| obj_path.clone());
+            let tgt = if !dep_targets.is_empty() {
+                dep_targets.join(" ")
+            } else {
+                obj_path.clone()
+            };
             let mut line = format!("{}: {}", tgt, input);
             for (path, sys) in &dep_list {
                 if mm_mode && *sys { continue; }
@@ -503,7 +747,8 @@ fn run_driver() {
         // external driver on any unsupported construct (e.g. verbatim user
         // asm lines).
         let internal_default = matches!(target, Target::RiscV64 | Target::LoongArch64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
-        let use_internal = env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
+        let use_internal = !debug_info
+            && env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
             && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
         let mut assembled = false;
         if use_internal {
@@ -521,8 +766,8 @@ fn run_driver() {
                 }
             }
         }
-        if keep_asm {
-            let _ = fs::write(format!("{}.s", obj_path), &asm_text);
+        if keep_asm || save_temps {
+            let _ = fs::write(format!("{}.s", if save_temps { stem.as_str() } else { obj_path.as_str() }), &asm_text);
         }
         if !assembled {
             let asm_path = format!("{}.s", obj_path);
@@ -532,13 +777,14 @@ fn run_driver() {
             }
             let mut cmd = Command::new(&linker_bin);
             if x86_m32 { cmd.arg("-m32"); }
+            for a in &asm_args { cmd.arg(a); }
             cmd.arg("-c").arg(&asm_path).arg("-o").arg(&obj_path);
             match cmd.status() {
                 Ok(st) if st.success() => {}
-                Ok(st) => { if !keep_asm { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: assembler failed: {}", st); exit(1); }
-                Err(e) => { if !keep_asm { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: cannot run assembler {}: {}", linker_bin, e); exit(1); }
+                Ok(st) => { if !keep_asm && !save_temps { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: assembler failed: {}", st); exit(1); }
+                Err(e) => { if !keep_asm && !save_temps { let _ = fs::remove_file(&asm_path); } eprintln!("crusty: cannot run assembler {}: {}", linker_bin, e); exit(1); }
             }
-            if !keep_asm { let _ = fs::remove_file(&asm_path); }
+            if !keep_asm && !save_temps { let _ = fs::remove_file(&asm_path); }
         }
 
         if compile_only {
@@ -650,5 +896,100 @@ fn add_define(defines: &mut Vec<(String, String)>, arg: &str) {
     match arg.split_once('=') {
         Some((n, v)) => defines.push((n.to_string(), v.to_string())),
         None => defines.push((arg.to_string(), "1".to_string())),
+    }
+}
+
+fn read_input_source(input: &str) -> String {
+    if input == "-" {
+        use std::io::Read;
+        let mut s = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut s) {
+            eprintln!("crusty: cannot read stdin: {}", e);
+            exit(1);
+        }
+        s
+    } else {
+        match fs::read_to_string(input) {
+            Ok(s) => s,
+            Err(e) => { eprintln!("crusty: cannot read {}: {}", input, e); exit(1); }
+        }
+    }
+}
+
+fn target_triple(target: Target) -> &'static str {
+    match target {
+        Target::X86_64 => "x86_64-linux-gnu",
+        Target::Aarch64 => "aarch64-linux-gnu",
+        Target::Arm => "arm-linux-gnueabihf",
+        Target::X86 => "i686-linux-gnu",
+        Target::RiscV64 => "riscv64-linux-gnu",
+        Target::LoongArch64 => "loongarch64-linux-gnu",
+    }
+}
+
+fn expand_response_files(raw: Vec<String>) -> Vec<String> {
+    fn expand_inner(args: Vec<String>, depth: usize, out: &mut Vec<String>) {
+        if depth > 16 { return; }
+        for a in args {
+            if let Some(path) = a.strip_prefix('@') {
+                if let Ok(content) = fs::read_to_string(path) {
+                    let mut parsed = Vec::new();
+                    let mut cur = String::new();
+                    let mut in_sq = false;
+                    let mut in_dq = false;
+                    let mut esc = false;
+                    for ch in content.chars() {
+                        if esc { cur.push(ch); esc = false; continue; }
+                        if ch == '\\' && !in_sq { esc = true; continue; }
+                        if ch == '\'' && !in_dq { in_sq = !in_sq; continue; }
+                        if ch == '"' && !in_sq { in_dq = !in_dq; continue; }
+                        if ch.is_whitespace() && !in_sq && !in_dq {
+                            if !cur.is_empty() { parsed.push(std::mem::take(&mut cur)); }
+                        } else {
+                            cur.push(ch);
+                        }
+                    }
+                    if !cur.is_empty() { parsed.push(cur); }
+                    expand_inner(parsed, depth + 1, out);
+                    continue;
+                }
+            }
+            out.push(a);
+        }
+    }
+    let mut out = Vec::new();
+    expand_inner(raw, 0, &mut out);
+    out
+}
+
+fn run_builtin_ar(args: &[String]) {
+    if args.len() < 2 {
+        eprintln!("crusty --ar: usage: crusty --ar rcs <archive.a> <member.o>...");
+        exit(2);
+    }
+    let _flags = &args[0];
+    let archive_path = &args[1];
+    let members = &args[2..];
+    let mut out: Vec<u8> = b"!<arch>\n".to_vec();
+    for m in members {
+        let data = match fs::read(m) {
+            Ok(d) => d,
+            Err(e) => { eprintln!("crusty --ar: cannot read {}: {}", m, e); exit(1); }
+        };
+        let fname = Path::new(m).file_name().and_then(|s| s.to_str()).unwrap_or(m);
+        let name_field = format!("{}/", &fname[..fname.len().min(15)]);
+        let hdr = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            name_field, 0, 0, 0, "100644", data.len()
+        );
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(&data);
+        if data.len() % 2 != 0 {
+            out.push(b'\n');
+        }
+    }
+    if let Err(e) = fs::write(archive_path, out) {
+        eprintln!("crusty --ar: cannot write {}: {}", archive_path, e);
+        exit(1);
     }
 }

@@ -655,7 +655,8 @@ impl Asm {
                 Ok(())
             }
             "intel_syntax" | "syntax" | "arch" | "fpu" | "code" | "thumb" | "arm" | "thumb_func"
-            | "eabi_attribute" | "ident" => Ok(()),
+            | "eabi_attribute" | "ident" | "file" | "loc" | "cfi_sections" => Ok(()),
+            s if s.starts_with("cfi_") => Ok(()),
             _ => Err(format!("unsupported directive .{}", name)),
         }
     }

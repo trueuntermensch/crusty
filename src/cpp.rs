@@ -96,6 +96,12 @@ pub struct Cpp {
     once_files: std::collections::HashSet<PathBuf>,
     /// Files from `-include`, prepended to the main source in `run`.
     forced_includes: Vec<PathBuf>,
+    /// Disable standard system include paths (`-nostdinc`).
+    no_stdinc: bool,
+    /// Disable compiler-builtin include paths (`-nobuiltininc`).
+    no_builtininc: bool,
+    /// Optional `--sysroot` prefix for system headers.
+    sysroot: Option<PathBuf>,
     /// Headers opened while preprocessing, in discovery order. The `bool` is
     /// true for system headers (searched after the `-I` directories).
     deps: Vec<(PathBuf, bool)>,
@@ -1431,6 +1437,13 @@ impl Cpp {
         put("__USER_LABEL_PREFIX__", "");
         put("__REGISTER_PREFIX__", "");
         put("__WCHAR_TYPE__", "int");
+        put("__VERSION__", "\"12.2.0 (crusty)\"");
+        put("__GNUC_PATCHLEVEL__", "0");
+        put("__BIGGEST_ALIGNMENT__", "16");
+        put("__STDC_IEC_559__", "1");
+        if !std_mode.is_gnu() {
+            put("__STRICT_ANSI__", "1");
+        }
         // Builtin type-name macros system headers spell typedefs with
         // (`typedef __CHAR16_TYPE__ char16_t;`), resp. the GNU version
         // markers glibc's <tgmath.h> et al. gate feature selection on.
@@ -1486,7 +1499,55 @@ impl Cpp {
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);
-        Cpp { macros, include_dirs, target, std_mode, once_files: std::collections::HashSet::new(), forced_includes: Vec::new(), deps: Vec::new(), depth: 0, counter: 0 }
+        Cpp {
+            macros, include_dirs, target, std_mode,
+            once_files: std::collections::HashSet::new(),
+            forced_includes: Vec::new(),
+            no_stdinc: false,
+            no_builtininc: false,
+            sysroot: None,
+            deps: Vec::new(), depth: 0, counter: 0,
+        }
+    }
+
+    pub fn set_no_stdinc(&mut self, v: bool) { self.no_stdinc = v; }
+    pub fn set_no_builtininc(&mut self, v: bool) { self.no_builtininc = v; }
+    pub fn set_sysroot(&mut self, sr: Option<PathBuf>) { self.sysroot = sr; }
+
+    pub fn undef_all(&mut self) {
+        self.macros.retain(|k, _| matches!(k.as_str(),
+            "__STDC__" | "__STDC_VERSION__" | "__STDC_HOSTED__"
+            | "__DATE__" | "__TIME__" | "__FILE__" | "__LINE__"
+        ));
+    }
+
+    pub fn dump_macros(&self) -> String {
+        let mut keys: Vec<&String> = self.macros.keys().collect();
+        keys.sort();
+        let mut out = String::new();
+        for k in keys {
+            let m = &self.macros[k];
+            out.push_str("#define ");
+            out.push_str(k);
+            if m.func {
+                out.push('(');
+                for (idx, p) in m.params.iter().enumerate() {
+                    if idx > 0 { out.push(','); }
+                    out.push_str(p);
+                }
+                if m.varargs {
+                    if !m.params.is_empty() { out.push(','); }
+                    out.push_str("...");
+                }
+                out.push(')');
+            }
+            if !m.body.is_empty() {
+                out.push(' ');
+                out.push_str(&toks_to_string(&m.body));
+            }
+            out.push('\n');
+        }
+        out
     }
 
     /// Define an object-like macro (used for command-line `-D`).
@@ -1853,14 +1914,25 @@ impl Cpp {
         if quoted { if let Some(dir) = this_file.and_then(|f| f.parent()) { candidates.push((dir.join(name), false)); } }
         for d in &self.include_dirs { candidates.push((d.join(name), false)); }
         candidates.push((PathBuf::from(name), false));
-        candidates.push((PathBuf::from("/usr/include").join(name), true));
-        candidates.push((PathBuf::from("/usr/local/include").join(name), true));
-        candidates.push((PathBuf::from("/usr/include/x86_64-linux-gnu").join(name), true));
-        if let Ok(gcc) = std::fs::read_dir("/usr/lib/gcc") {
-            for e in gcc.flatten() {
-                let v = e.path();
-                for sub in ["include", "include-fixed"] { let d = v.join(sub).join(name); if d.exists() { candidates.push((d, true)); } }
-                if let Ok(vv) = std::fs::read_dir(&v) { for v2 in vv.flatten() { for sub in ["include", "include-fixed"] { let d = v2.path().join(sub).join(name); if d.exists() { candidates.push((d, true)); } } } }
+        if !self.no_stdinc {
+            if let Some(sr) = &self.sysroot {
+                candidates.push((sr.join("usr/include").join(name), true));
+                candidates.push((sr.join("usr/local/include").join(name), true));
+            } else {
+                candidates.push((PathBuf::from("/usr/include").join(name), true));
+                candidates.push((PathBuf::from("/usr/local/include").join(name), true));
+                if self.target == crate::backend::Target::X86_64 {
+                    candidates.push((PathBuf::from("/usr/include/x86_64-linux-gnu").join(name), true));
+                }
+            }
+            if !self.no_builtininc {
+                if let Ok(gcc) = std::fs::read_dir("/usr/lib/gcc") {
+                    for e in gcc.flatten() {
+                        let v = e.path();
+                        for sub in ["include", "include-fixed"] { let d = v.join(sub).join(name); if d.exists() { candidates.push((d, true)); } }
+                        if let Ok(vv) = std::fs::read_dir(&v) { for v2 in vv.flatten() { for sub in ["include", "include-fixed"] { let d = v2.path().join(sub).join(name); if d.exists() { candidates.push((d, true)); } } } }
+                    }
+                }
             }
         }
         candidates

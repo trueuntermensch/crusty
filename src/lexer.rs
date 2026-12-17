@@ -277,10 +277,19 @@ fn line_col(src: &str, pos: usize) -> (usize, usize) {
     (line, pos.saturating_sub(last) + 1)
 }
 
+fn parse_line_marker(line_bytes: &[u8]) -> Option<usize> {
+    let s = std::str::from_utf8(line_bytes).ok()?.trim_start();
+    let rest = s.strip_prefix('#')?.trim_start();
+    let rest = rest.strip_prefix("line").map(|r| r.trim_start()).unwrap_or(rest);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse::<usize>().ok() }
+}
+
 fn spans_for(src: &str, starts: &[usize]) -> Vec<Span> {
     let mut spans = Vec::with_capacity(starts.len());
     let bytes = src.as_bytes();
     let (mut line, mut col) = (1usize, 1usize);
+    let mut line_start = 0usize;
     let mut p = 0usize;
     for pos in 0..=bytes.len() {
         while p < starts.len() && starts[p] == pos {
@@ -288,7 +297,17 @@ fn spans_for(src: &str, starts: &[usize]) -> Vec<Span> {
             p += 1;
         }
         if pos < bytes.len() {
-            if bytes[pos] == b'\n' { line += 1; col = 1; } else { col += 1; }
+            if bytes[pos] == b'\n' {
+                if let Some(new_ln) = parse_line_marker(&bytes[line_start..pos]) {
+                    line = new_ln;
+                } else {
+                    line += 1;
+                }
+                col = 1;
+                line_start = pos + 1;
+            } else {
+                col += 1;
+            }
         }
     }
     while p < starts.len() {
