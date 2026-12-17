@@ -723,7 +723,7 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
         Target::X86_64 | Target::Aarch64 => 0x400000,
         Target::Arm => 0x8000,
         Target::X86 => 0x8048000,
-        Target::RiscV64 => 0x10000,
+        Target::RiscV64 | Target::LoongArch64 => 0x10000,
     };
     let page: u64 = 0x1000;
     let phnum: u64 = 5; // 3 LOAD + PT_TLS + PT_GNU_STACK (phnum adjusted if no TLS)
@@ -939,14 +939,18 @@ fn inner_obj(defs: &HashMap<String, (usize, usize)>, name: &str) -> Option<usize
     defs.get(name).map(|&(o, _)| o)
 }
 
-fn got_reloc_needs_slot(_t: Target, typ: u32) -> bool {
-    matches!(typ, 3 | 9 | 20 | 22 | 41 | 42)
+fn got_reloc_needs_slot(t: Target, typ: u32) -> bool {
+    match t {
+        Target::LoongArch64 => matches!(typ, 75 | 76 | 97),
+        _ => matches!(typ, 3 | 9 | 20 | 22 | 41 | 42),
+    }
 }
 
 fn got_reloc_is_tls(t: Target, typ: u32) -> bool {
     match t {
         Target::X86_64 => typ == 22,
         Target::X86 => matches!(typ, 14 | 15 | 16 | 17),
+        Target::LoongArch64 => typ == 97,
         _ => false,
     }
 }
@@ -1228,6 +1232,7 @@ impl<'x> Resolver<'x> {
     fn eflags(&self) -> u32 {
         match self.target {
             Target::RiscV64 => 0x5,
+            Target::LoongArch64 => 0x43,
             Target::Arm => 0x05000000,
             _ => 0,
         }
@@ -1291,7 +1296,61 @@ fn apply_reloc(r: &mut Resolver, oi: usize, rel: &RReloc) -> Result<(), String> 
         Target::Aarch64 => apply_aarch64(r, oi, rel, sym, s_val, a, p),
         Target::Arm => apply_arm(r, oi, rel, sym, s_val, a, p),
         Target::RiscV64 => apply_riscv(r, oi, rel, sym, s_val, a, p),
+        Target::LoongArch64 => apply_loongarch64(r, oi, rel, sym, s_val, a, p),
     }
+}
+
+fn apply_loongarch64(
+    r: &mut Resolver,
+    oi: usize,
+    rel: &RReloc,
+    sym: &OSym,
+    s: i64,
+    a: i64,
+    p: i64,
+) -> Result<(), String> {
+    let rd = |r: &Resolver| -> u32 {
+        let osec = &r.out_secs[r.sec_map[&(oi, rel.sec)]];
+        let o = rel.offset as usize;
+        u32::from_le_bytes([osec.data[o], osec.data[o + 1], osec.data[o + 2], osec.data[o + 3]])
+    };
+    match rel.typ {
+        1 => wr32(r, oi, rel.sec, rel.offset, s + a),
+        2 => wr64(r, oi, rel.sec, rel.offset, s + a),
+        66 => {
+            let d = ((s + a - p) >> 2) as u32;
+            let lo16 = d & 0xffff;
+            let hi10 = (d >> 16) & 0x3ff;
+            let w = (rd(r) & 0xfc00_0000) | (lo16 << 10) | hi10;
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        71 => {
+            let target = s + a;
+            let hi20 = (((target + 0x800) & !0xfff) - (p & !0xfff)) >> 12;
+            let w = (rd(r) & 0xfe00_001f) | (((hi20 as u32) & 0xfffff) << 5);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        72 => {
+            let lo12 = (s + a) & 0xfff;
+            let w = (rd(r) & 0xffc0_03ff) | (((lo12 as u32) & 0xfff) << 10);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        75 => {
+            let g = r.got_slot(oi, sym, false)? as i64;
+            let hi20 = (((g + 0x800) & !0xfff) - (p & !0xfff)) >> 12;
+            let w = (rd(r) & 0xfe00_001f) | (((hi20 as u32) & 0xfffff) << 5);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        76 => {
+            let g = r.got_slot(oi, sym, false)? as i64;
+            let lo12 = g & 0xfff;
+            let w = (rd(r) & 0xffc0_03ff) | (((lo12 as u32) & 0xfff) << 10);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        100 => {}
+        _ => return Err(format!("unsupported loongarch64 reloc type {}", rel.typ)),
+    }
+    Ok(())
 }
 
 fn apply_x86_64(

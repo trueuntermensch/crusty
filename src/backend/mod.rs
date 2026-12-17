@@ -6,6 +6,7 @@ use crate::ast::Type;
 pub mod aarch64;
 pub mod arm;
 pub mod i386;
+pub mod loongarch64;
 pub mod riscv64;
 pub mod x86_64;
 
@@ -16,6 +17,7 @@ pub enum Target {
     Arm,
     X86,
     RiscV64,
+    LoongArch64,
 }
 
 impl Target {
@@ -26,6 +28,7 @@ impl Target {
             "arm" | "arm32" | "armv7" | "armv7a" => Some(Target::Arm),
             "i386" | "i486" | "i586" | "i686" => Some(Target::X86),
             "riscv64" => Some(Target::RiscV64),
+            "loongarch64" | "loongarch" => Some(Target::LoongArch64),
             _ => None,
         }
     }
@@ -36,6 +39,7 @@ impl Target {
             Target::Arm => "arm",
             Target::X86 => "i386",
             Target::RiscV64 => "riscv64",
+            Target::LoongArch64 => "loongarch64",
         }
     }
     pub fn default_linker(&self) -> &'static str {
@@ -45,6 +49,7 @@ impl Target {
             Target::Arm => "arm-linux-gnueabihf-gcc",
             Target::X86 => "gcc",
             Target::RiscV64 => "riscv64-linux-gnu-gcc",
+            Target::LoongArch64 => "loongarch64-linux-gnu-gcc",
         }
     }
 }

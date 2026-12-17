@@ -10,6 +10,13 @@ freestanding programs with a built-in linker, and delegates hosted linking to
 the system toolchain, which keeps the compiler small and portable across
 Linux/BSD.
 
+## why?
+i hate GNU. old legacy code that barely works on your machine is always worse than something new and fast. 
+imo gcc/clang are way too big and bloated.
+the less code we have, the fewer vulnerabilities we have, and the faster we compile. 
+memory safety, code readability, etc. matter too.
+i'll try to reach gcc's performance with a smaller codebase, but i'm still far from daily-driver quality.
+
 ## Build
 
 ```sh

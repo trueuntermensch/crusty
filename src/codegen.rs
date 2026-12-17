@@ -264,6 +264,7 @@ fn asm_gp_name(target: Target, root: &str, ty_size: usize, modc: Option<char>) -
         }
         Target::Arm => format!("%{}", root.trim_start_matches('%')),
         Target::RiscV64 => format!("%{}", root.trim_start_matches('%')),
+        Target::LoongArch64 => format!("${}", root.trim_start_matches('$').trim_start_matches('%')),
     }
 }
 
@@ -274,6 +275,7 @@ fn asm_mem_text(target: Target, scratch: &str) -> String {
         Target::X86 => format!("[{}]", scratch),
         Target::Arm => format!("[{}]", scratch),
         Target::RiscV64 => format!("({})", scratch),
+        Target::LoongArch64 => format!("{}, 0", scratch),
     }
 }
 
@@ -281,7 +283,7 @@ fn asm_imm_text(target: Target, v: i128) -> String {
     match target {
         Target::X86_64 | Target::X86 => format!("${}", v),
         Target::Aarch64 | Target::Arm => format!("#{}", v),
-        Target::RiscV64 => v.to_string(),
+        Target::RiscV64 | Target::LoongArch64 => v.to_string(),
     }
 }
 
@@ -498,6 +500,7 @@ fn asm_move_reg_to_acc(target: Target, reg: &str) -> String {
         Target::Aarch64 => format!("mov x0, {}", reg),
         Target::Arm => format!("mov r0, {}", reg),
         Target::RiscV64 => format!("mv a0, {}", reg),
+        Target::LoongArch64 => format!("move $a0, {}", reg),
     }
 }
 
@@ -517,6 +520,9 @@ fn asm_move_acc_to_reg(target: Target, reg: &str) -> Option<String> {
         }
         Target::RiscV64 => {
             if reg == "a0" { None } else { Some(format!("mv {}, a0", reg)) }
+        }
+        Target::LoongArch64 => {
+            if reg == "$a0" || reg == "a0" { None } else { Some(format!("move {}, $a0", reg)) }
         }
     }
 }
@@ -545,6 +551,7 @@ impl<'a> CodeGen<'a> {
             Target::Arm => Box::new(crate::backend::arm::Arm::new()),
             Target::X86 => Box::new(crate::backend::i386::I386::new()),
             Target::RiscV64 => Box::new(crate::backend::riscv64::RiscV64::new()),
+            Target::LoongArch64 => Box::new(crate::backend::loongarch64::LoongArch64::new()),
         };
         CodeGen {
             b,
@@ -2687,6 +2694,10 @@ impl<'a> CodeGen<'a> {
                     self.b.emit("fld fa0, 0(a0)".into());
                     self.b.emit("fld fa1, 8(a0)".into());
                 }
+                Target::LoongArch64 => {
+                    self.b.emit("fld.d $fa0, $a0, 0".into());
+                    self.b.emit("fld.d $fa1, $a0, 8".into());
+                }
             }
             return;
         }
@@ -2857,6 +2868,10 @@ impl<'a> CodeGen<'a> {
                 Target::RiscV64 => {
                     self.b.emit("fsd fa0, 0(a0)".into());
                     self.b.emit("fsd fa1, 8(a0)".into());
+                }
+                Target::LoongArch64 => {
+                    self.b.emit("fst.d $fa0, $a0, 0".into());
+                    self.b.emit("fst.d $fa1, $a0, 8".into());
                 }
             }
             return;
@@ -3094,6 +3109,7 @@ impl<'a> CodeGen<'a> {
             Target::X86 => (vec!["ecx", "edx", "esi", "edi"], vec![], vec!["esi", "edi"]),
             Target::Arm => (vec!["r1", "r2", "r3"], vec![], vec!["r12"]),
             Target::RiscV64 => (vec!["a1", "a2", "a3", "a4", "a5", "t0", "t2"], vec![], vec!["t1"]),
+            Target::LoongArch64 => (vec!["$a1", "$a2", "$a3", "$a4", "$a5", "$t0", "$t2"], vec![], vec!["$t1"]),
         };
         let clobber_set: HashSet<String> = clobbers.iter()
             .map(|c| asm_canonical_reg(self.target, c))
@@ -4453,6 +4469,7 @@ impl<'a> CodeGen<'a> {
                 Target::Arm => self.b.emit("sub sp, sp, #8".into()),
                 Target::X86 => self.b.emit("sub esp, 8".into()),
                 Target::RiscV64 => self.b.emit("addi sp, sp, -8".into()),
+                Target::LoongArch64 => self.b.emit("addi.d $sp, $sp, -8".into()),
             }
             self.sp_off += 8;
         }
@@ -5156,6 +5173,7 @@ impl<'a> CodeGen<'a> {
                     Target::X86_64 | Target::X86 => self.b.emit("mfence".into()),
                     Target::Aarch64 | Target::Arm => self.b.emit("dmb sy".into()),
                     Target::RiscV64 => self.b.emit("fence rw, rw".into()),
+                    Target::LoongArch64 => self.b.emit("dbar 0".into()),
                 }
                 self.b.imm(0);
             }
@@ -6215,7 +6233,7 @@ impl<'a> CodeGen<'a> {
             // position (bits in a-regs / stack), not in fa regs; only
             // fixed parameters use fa. Classify "..." FP lanes as int.
             let rv_vararg = varargs
-                && self.target == Target::RiscV64
+                && matches!(self.target, Target::RiscV64 | Target::LoongArch64)
                 && ti >= sret_off + ptypes.len();
             for k in 0..n {
                 let lt = if self.is_f80(t) {
@@ -6491,6 +6509,12 @@ impl<'a> CodeGen<'a> {
                         self.b.emit(format!("ld a0, {}(t0)", 8 * k));
                         self.push();
                     }
+                } else if self.target == Target::LoongArch64 {
+                    self.b.emit("move $t0, $a0".into());
+                    for k in 0..self.struct_lanes(&targets[i]) {
+                        self.b.emit(format!("ld.d $a0, $t0, {}", 8 * k));
+                        self.push();
+                    }
                 } else {
                     self.b.emit("movq %rax, %r10".into());
                     for k in 0..self.struct_lanes(&targets[i]) {
@@ -6529,6 +6553,11 @@ impl<'a> CodeGen<'a> {
                 self.b.emit("fmv.d.x fa0, a0".into());
                 self.b.emit("fcvt.s.d fa0, fa0".into());
                 self.b.emit("fmv.x.d a0, fa0".into());
+            }
+            if matches!(to, Type::F32) && self.target == Target::LoongArch64 {
+                self.b.emit("movgr2fr.d $fa0, $a0".into());
+                self.b.emit("fcvt.s.d $fa0, $fa0".into());
+                self.b.emit("movfr2gr.d $a0, $fa0".into());
             }
             self.push();
             // Temps leaked while evaluating this argument (complex/F80
@@ -6660,6 +6689,21 @@ impl<'a> CodeGen<'a> {
                         }
                     }
                     self.b.emit("mv a0, sp".into());
+                }
+                Target::LoongArch64 => {
+                    self.b.emit(format!("addi.d $sp, $sp, -{}", 16 * lanes));
+                    self.sp_off += 16 * lanes;
+                    let (mut dc, mut ic) = (0usize, 0usize);
+                    for k in 0..lanes {
+                        if self.chunk_float_ty(&ret, k).is_some() {
+                            self.b.emit(format!("fst.d $fa{}, $sp, {}", dc, 8 * k));
+                            dc += 1;
+                        } else {
+                            self.b.emit(format!("st.d $a{}, $sp, {}", ic, 8 * k));
+                            ic += 1;
+                        }
+                    }
+                    self.b.emit("move $a0, $sp".into());
                 }
             }
         }

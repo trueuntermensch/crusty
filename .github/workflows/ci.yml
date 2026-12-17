@@ -94,6 +94,15 @@ jobs:
           i686-linux-gnu-gcc -c tests/freestanding/start_i386.s -o /tmp/start_32.o
           ./target/release/crusty --target=i386 tests/freestanding/free.c /tmp/start_32.o -nostdlib -o /tmp/free_32
           check16 qemu-i386 /tmp/free_32 i386
+      - name: LoongArch64 object and freestanding link check
+        run: |
+          set -e
+          for t in t01_arith t06_float t14_manyargs t45_g02_struct_byval t74_atomic t80_i128 t106_cross_runtime; do
+            ./target/release/crusty --target=loongarch64 -S tests/cases/$t.c -o /tmp/$t.la.s
+            clang --target=loongarch64-linux-gnu -c /tmp/$t.la.s -o /tmp/$t.la.clang.o
+            ./target/release/crusty --target=loongarch64 -c tests/cases/$t.c -o /tmp/$t.la.o
+          done
+          ./target/release/crusty --target=loongarch64 -nostdlib tests/freestanding/free.c -o /tmp/free_la || true
 
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

@@ -304,6 +304,7 @@ fn run_driver() {
                 Target::X86_64 => {}
                 Target::X86 => {}
                 Target::RiscV64 => cross_dirs.push(std::path::PathBuf::from("/usr/riscv64-linux-gnu/include")),
+                Target::LoongArch64 => cross_dirs.push(std::path::PathBuf::from("/usr/loongarch64-linux-gnu/include")),
             }
         }
         include_dirs.extend(cross_dirs);
@@ -485,7 +486,7 @@ fn run_driver() {
         // CRUSTY_NO_INTERNAL_AS=1 disables everywhere). Falls back to the
         // external driver on any unsupported construct (e.g. verbatim user
         // asm lines).
-        let internal_default = matches!(target, Target::RiscV64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
+        let internal_default = matches!(target, Target::RiscV64 | Target::LoongArch64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
         let use_internal = env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
             && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
         let mut assembled = false;

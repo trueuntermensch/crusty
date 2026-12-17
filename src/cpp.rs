@@ -1199,6 +1199,7 @@ impl Cpp {
             crate::backend::Target::X86_64 => (0usize, 8usize),
             crate::backend::Target::X86 => (3usize, 4usize),
             crate::backend::Target::RiscV64 => (4usize, 8usize),
+            crate::backend::Target::LoongArch64 => (5usize, 8usize),
         };
         let mut macros = HashMap::new();
         let mut put = |name: &str, body: &str| { macros.insert(name.into(), Macro { func: false, params: vec![], varargs: false, vararg_name: None, body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect() }); };
@@ -1416,6 +1417,7 @@ impl Cpp {
             2 => { put("__arm__", "1"); put("__ARM_ARCH", "7"); put("__ARM_EABI__", "1"); put("__ILP32__", "1"); put("__ARM_PCS_VFP", "1"); put("__ARM_PCS", "1"); }
             3 => { put("__i386__", "1"); put("__i386", "1"); put("__ILP32__", "1"); }
             4 => { put("__riscv", "1"); put("__riscv_xlen", "64"); put("__LP64__", "1"); put("__riscv_float_abi_double", "1"); put("__riscv_flen", "64"); }
+            5 => { put("__loongarch__", "1"); put("__loongarch64", "1"); put("__loongarch_lp64", "1"); put("__loongarch_grlen", "64"); put("__loongarch_frlen", "64"); put("__loongarch_hard_float", "1"); put("__loongarch_double_float", "1"); }
             _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
         }
         drop(put);

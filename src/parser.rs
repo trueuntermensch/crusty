@@ -426,14 +426,14 @@ impl Parser {
         match self.target {
             Target::X86_64 => Type::Array(Rc::new(Type::Ptr(Rc::new(Type::Void))), Some(3)),
             Target::Aarch64 => Type::Array(Rc::new(Type::Ptr(Rc::new(Type::Void))), Some(4)),
-            Target::RiscV64 | Target::Arm | Target::X86 => Type::Ptr(Rc::new(Type::Void)),
+            Target::RiscV64 | Target::LoongArch64 | Target::Arm | Target::X86 => Type::Ptr(Rc::new(Type::Void)),
         }
     }
     fn va_area_bytes(&self) -> usize {
         match self.target {
             Target::X86_64 => 176,
             Target::Aarch64 => 192,
-            Target::RiscV64 | Target::Arm | Target::X86 => 1,
+            Target::RiscV64 | Target::LoongArch64 | Target::Arm | Target::X86 => 1,
         }
     }
     fn type_size_expr(&self, ty: &Type) -> Expr {

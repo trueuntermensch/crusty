@@ -9,6 +9,7 @@ use crate::elf;
 use std::collections::{HashMap, HashSet};
 
 pub mod arm;
+pub mod loongarch64;
 pub mod riscv;
 pub mod x86;
 pub mod aarch64;
@@ -50,6 +51,15 @@ pub enum Kind {
     ArmJump24,
     ArmPrel31,
     ArmTlsGd,
+    // LoongArch64
+    LaB16,
+    LaB21,
+    LaB26,
+    LaPcalaHi20,
+    LaPcalaLo12,
+    LaGotHi20,
+    LaGotLo12,
+    LaTlsGdHi20,
 }
 
 #[derive(Clone)]
@@ -626,6 +636,7 @@ impl Asm {
     fn instruction(&mut self, mn: &str, ops: &[String], line: &str) -> Result<(), String> {
         match self.target {
             Target::RiscV64 => riscv::encode(self, mn, ops, line),
+            Target::LoongArch64 => loongarch64::encode(self, mn, ops, line),
             Target::Aarch64 => aarch64::encode(self, mn, ops, line),
             Target::X86_64 | Target::X86 => x86::encode(self, mn, ops, line),
             Target::Arm => arm::encode(self, mn, ops, line),
@@ -818,12 +829,13 @@ pub fn assemble(target: Target, text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn rela_target(t: Target) -> bool {
-    matches!(t, Target::X86_64 | Target::Aarch64 | Target::RiscV64)
+    matches!(t, Target::X86_64 | Target::Aarch64 | Target::RiscV64 | Target::LoongArch64)
 }
 
 fn arch_patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String> {
     match a.target {
         Target::RiscV64 => riscv::patch_local(a, f, target_off),
+        Target::LoongArch64 => loongarch64::patch_local(a, f, target_off),
         Target::Aarch64 => aarch64::patch_local(a, f, target_off),
         Target::X86_64 | Target::X86 => x86::patch_local(a, f, target_off),
         Target::Arm => arm::patch_local(a, f, target_off),
@@ -832,6 +844,7 @@ fn arch_patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, Strin
 fn arch_reloc(a: &Asm, f: &Fix) -> (u32, i64) {
     match a.target {
         Target::RiscV64 => riscv::reloc(f),
+        Target::LoongArch64 => loongarch64::reloc(f),
         Target::Aarch64 => aarch64::reloc(f),
         Target::X86_64 => x86::reloc(f, true),
         Target::X86 => x86::reloc(f, false),
@@ -1101,6 +1114,7 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         Target::X86_64 => (true, elf::EM_X86_64, 0),
         Target::Aarch64 => (true, elf::EM_AARCH64, 0),
         Target::RiscV64 => (true, elf::EM_RISCV, 0x5), // EF_RISCV_RVC | double-float ABI
+        Target::LoongArch64 => (true, elf::EM_LOONGARCH, 0x43), // DOUBLE-FLOAT | OBJ-v1
         Target::Arm => (false, elf::EM_ARM, 0x0500_0000),
         Target::X86 => (false, elf::EM_386, 0),
     };
