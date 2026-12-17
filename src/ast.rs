@@ -899,6 +899,26 @@ pub fn compute_layout_for(
     for f in fields {
         let a = field_align_for(target, f, struct_packed);
         if let Some(w) = f.bit_width {
+            let unit_bytes = type_size_for(target, &f.ty).max(1);
+            let unit_bits = unit_bytes * 8;
+            if w == 0 {
+                if !is_union {
+                    bitpos = align_up(bitpos, unit_bits);
+                }
+                out.push(FieldLayout {
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    byte_off: bitpos / 8,
+                    bit: Some((0, 0)),
+                });
+                continue;
+            }
+            if !is_union && !struct_packed && !f.packed {
+                let off_in_unit = bitpos % unit_bits;
+                if off_in_unit + w > unit_bits {
+                    bitpos = align_up(bitpos, unit_bits);
+                }
+            }
             let total_bit = if is_union { 0 } else { bitpos };
             out.push(FieldLayout {
                 name: f.name.clone(),
@@ -931,7 +951,9 @@ pub fn layout_struct_for(
     let mut max_align = 1usize;
     let mut max_size = 0usize;
     for f in fields {
-        max_align = max_align.max(field_align_for(target, f, struct_packed));
+        if f.bit_width != Some(0) {
+            max_align = max_align.max(field_align_for(target, f, struct_packed));
+        }
         max_size = max_size.max(type_size_for(target, &f.ty));
     }
     let lay = compute_layout_for(target, fields, is_union, struct_packed);

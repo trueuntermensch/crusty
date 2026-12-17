@@ -49,6 +49,8 @@ pub struct Parser {
     last_asm_name: Option<String>,
     pub aliases: Vec<(String, String, bool)>,
     pub weak_externs: Vec<String>,
+    /// File-scope linkage & type table for redeclaration checks: `(is_static, is_extern, ty)`.
+    file_linkage: HashMap<String, (bool, bool, Type)>,
     /// `__attribute__((packed))` seen on declaration specifiers.
     pending_packed: bool,
     /// Inline function definitions `(func_idx, is_gnu_inline)` for C99 linkage.
@@ -278,6 +280,7 @@ impl Parser {
             last_asm_name: None,
             aliases: Vec::new(),
             weak_externs: Vec::new(),
+            file_linkage: HashMap::new(),
             pending_packed: false,
             inline_defs: vec![],
             non_inline_decls: std::collections::HashSet::new(),
@@ -1359,14 +1362,57 @@ impl Parser {
 
     /// Reject member accesses on a fully-known struct/union that name a
     /// nonexistent field. Without this the compiler silently used offset 0.
+    fn record_file_decl(&mut self, name: &str, is_static: bool, is_extern: bool, ty: &Type) -> Result<(), String> {
+        if let Some((prev_static, _prev_extern, prev_ty)) = self.file_linkage.get(name).cloned() {
+            if is_static && !prev_static {
+                return Err(format!("static declaration of '{}' follows non-static declaration", name));
+            }
+            if !is_static && !is_extern && prev_static {
+                return Err(format!("non-static declaration of '{}' follows static declaration", name));
+            }
+            if !self.decls_compatible(&prev_ty, ty) {
+                return Err(format!("conflicting types for '{}'", name));
+            }
+        } else {
+            self.file_linkage.insert(name.to_string(), (is_static, is_extern, ty.clone()));
+        }
+        Ok(())
+    }
+
+    fn decls_compatible(&self, a: &Type, b: &Type) -> bool {
+        let a = self.resolve_ty(a);
+        let b = self.resolve_ty(b);
+        match (&a, &b) {
+            (Type::Func { ret: r1, params: p1, varargs: v1 }, Type::Func { ret: r2, params: p2, varargs: v2 }) => {
+                if !self.decls_compatible(r1, r2) { return false; }
+                if (p1.is_empty() && !*v1) || (p2.is_empty() && !*v2) {
+                    return true;
+                }
+                *v1 == *v2 && p1.len() == p2.len()
+                    && p1.iter().zip(p2.iter()).all(|(x, y)| self.decls_compatible(x, y))
+            }
+            (Type::Array(e1, n1), Type::Array(e2, n2)) => {
+                self.decls_compatible(e1, e2) && (n1.is_none() || n2.is_none() || n1 == n2)
+            }
+            (Type::Ptr(x), Type::Ptr(y)) => self.decls_compatible(x, y),
+            (Type::Struct { name: n1, is_union: u1, .. }, Type::Struct { name: n2, is_union: u2, .. }) => {
+                u1 == u2 && (n1 == n2 || n1.is_none() || n2.is_none())
+            }
+            (Type::Atomic(x), Type::Atomic(y)) => self.decls_compatible(x, y),
+            _ => a == b,
+        }
+    }
+
     fn check_program(&self) -> Result<(), String> {
         for f in &self.funcs {
             if !self.syms[f.sym].defined {
                 continue;
             }
+            let ret_ty = self.resolve_ty(&f.ret);
             for s in &f.body {
-                self.check_stmt(s)?;
+                self.check_stmt(s, &ret_ty)?;
             }
+            self.check_vla_gotos(&f.body)?;
         }
         for g in &self.globals {
             if let Some(init) = &g.init {
@@ -1376,7 +1422,73 @@ impl Parser {
         Ok(())
     }
 
-    fn check_stmt(&self, s: &Stmt) -> Result<(), String> {
+    fn check_vla_gotos(&self, body: &[Stmt]) -> Result<(), String> {
+        let mut labels: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut gotos: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut next_vla = 1usize;
+        fn walk(
+            s: &Stmt,
+            path: &mut Vec<usize>,
+            next_vla: &mut usize,
+            labels: &mut HashMap<String, Vec<usize>>,
+            gotos: &mut Vec<(String, Vec<usize>)>,
+        ) {
+            match s {
+                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                    let saved = path.len();
+                    for x in v {
+                        walk(x, path, next_vla, labels, gotos);
+                    }
+                    path.truncate(saved);
+                }
+                Stmt::Vla { .. } => {
+                    let id = *next_vla;
+                    *next_vla += 1;
+                    path.push(id);
+                }
+                Stmt::Label { name, body } => {
+                    labels.insert(name.clone(), path.clone());
+                    walk(body, path, next_vla, labels, gotos);
+                }
+                Stmt::Goto { label } => {
+                    gotos.push((label.clone(), path.clone()));
+                }
+                Stmt::If { then, els, .. } => {
+                    walk(then, path, next_vla, labels, gotos);
+                    if let Some(e) = els { walk(e, path, next_vla, labels, gotos); }
+                }
+                Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                    walk(body, path, next_vla, labels, gotos);
+                }
+                Stmt::For { init, body, .. } => {
+                    let saved = path.len();
+                    if let Some(i) = init { walk(i, path, next_vla, labels, gotos); }
+                    walk(body, path, next_vla, labels, gotos);
+                    path.truncate(saved);
+                }
+                Stmt::Switch { cases, .. } => {
+                    for c in cases {
+                        walk(&c.body, path, next_vla, labels, gotos);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut path = Vec::new();
+        for s in body {
+            walk(s, &mut path, &mut next_vla, &mut labels, &mut gotos);
+        }
+        for (target, gpath) in gotos {
+            if let Some(lpath) = labels.get(&target) {
+                if lpath.iter().any(|id| !gpath.contains(id)) {
+                    return Err(format!("cannot jump into scope of variably modified type at label '{}'", target));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_stmt(&self, s: &Stmt, ret_ty: &Type) -> Result<(), String> {
         match s {
             Stmt::Empty | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::InlineAsm(_) => Ok(()),
             Stmt::InlineAsmExt { outputs, inputs, .. } => {
@@ -1388,41 +1500,129 @@ impl Parser {
             Stmt::CaseLabel(Some(e)) => self.check_expr(e),
             Stmt::CaseLabel(None) => Ok(()),
             Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                for s in v { self.check_stmt(s)?; } Ok(())
+                for s in v { self.check_stmt(s, ret_ty)?; } Ok(())
             }
-            Stmt::Expr(e) | Stmt::Return(Some(e)) => self.check_expr(e),
-            Stmt::Return(None) => Ok(()),
+            Stmt::Expr(e) => self.check_expr(e),
+            Stmt::Return(Some(e)) => {
+                self.check_expr(e)?;
+                let et = self.resolve_ty(&self.expr_type(e));
+                if matches!(ret_ty, Type::Void) {
+                    if !matches!(et, Type::Void) {
+                        return Err("'return' with a value, in function returning void".into());
+                    }
+                } else {
+                    self.check_assign_types(ret_ty, &et, e)?;
+                }
+                Ok(())
+            }
+            Stmt::Return(None) => {
+                if !matches!(ret_ty, Type::Void) && !self.std_mode.is_gnu() {
+                    return Err("non-void function should return a value".into());
+                }
+                Ok(())
+            }
             Stmt::Decl(vars) => {
                 for v in vars {
-                    if let Some(init) = &v.init { self.check_expr(init)?; }
+                    if let Some(init) = &v.init {
+                        self.check_expr(init)?;
+                    }
                 }
                 Ok(())
             }
             Stmt::If { cond, then, els } => {
                 self.check_expr(cond)?;
-                self.check_stmt(then)?;
-                if let Some(e) = els { self.check_stmt(e)?; }
+                self.check_stmt(then, ret_ty)?;
+                if let Some(e) = els { self.check_stmt(e, ret_ty)?; }
                 Ok(())
             }
-            Stmt::While { cond, body } => { self.check_expr(cond)?; self.check_stmt(body) }
-            Stmt::DoWhile { body, cond } => { self.check_stmt(body)?; self.check_expr(cond) }
+            Stmt::While { cond, body } => { self.check_expr(cond)?; self.check_stmt(body, ret_ty) }
+            Stmt::DoWhile { body, cond } => { self.check_stmt(body, ret_ty)?; self.check_expr(cond) }
             Stmt::For { init, cond, step, body } => {
-                if let Some(i) = init { self.check_stmt(i)?; }
+                if let Some(i) = init { self.check_stmt(i, ret_ty)?; }
                 if let Some(c) = cond { self.check_expr(c)?; }
                 if let Some(st) = step { self.check_expr(st)?; }
-                self.check_stmt(body)
+                self.check_stmt(body, ret_ty)
             }
             Stmt::Switch { tag, cases } => {
                 self.check_expr(tag)?;
+                let tt = self.resolve_ty(&self.expr_type(tag));
+                if !crate::ast::is_int_ty(&tt) {
+                    return Err(format!("statement requires expression of integer type ('{}' invalid)", ty_label(&tt)));
+                }
+                let mut seen_default = false;
+                let mut seen_vals: HashSet<i128> = HashSet::new();
                 for c in cases {
-                    for e in &c.exprs { self.check_expr(e)?; }
-                    self.check_stmt(&c.body)?;
+                    if c.is_default {
+                        if seen_default {
+                            return Err("multiple default labels in one switch".into());
+                        }
+                        seen_default = true;
+                    }
+                    for e in &c.exprs {
+                        self.check_expr(e)?;
+                        if let Some(v) = self.const_eval_i128(e) {
+                            if !seen_vals.insert(v) {
+                                return Err(format!("duplicate case value '{}'", v));
+                            }
+                        }
+                    }
+                    self.check_stmt(&c.body, ret_ty)?;
                 }
                 Ok(())
             }
-            Stmt::Label { body, .. } => self.check_stmt(body),
+            Stmt::Label { body, .. } => self.check_stmt(body, ret_ty),
             Stmt::Vla { size, .. } => self.check_expr(size),
         }
+    }
+
+    fn is_lvalue_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Ident(sym) => !matches!(self.resolve_ty(&self.syms[*sym].ty), Type::Func { .. }),
+            Expr::UnaryOp(UnOp::Deref, _) | Expr::Index(..) | Expr::PtrField(..) => true,
+            Expr::Field(base, _) | Expr::ComplexPart { e: base, .. } => self.is_lvalue_expr(base),
+            Expr::Qual(_, inner) => self.is_lvalue_expr(inner),
+            Expr::CompoundLit { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn is_bitfield_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Field(base, name) | Expr::PtrField(base, name) => {
+                let bt = self.resolve_ty(&self.expr_type(base));
+                let st = match &bt {
+                    Type::Struct { .. } => Some(bt),
+                    Type::Ptr(inner) => Some(self.resolve_ty(inner)),
+                    _ => None,
+                };
+                if let Some(st) = st {
+                    if let Some(l) = self.find_field(&st, name) {
+                        return l.1.bit.is_some();
+                    }
+                }
+                false
+            }
+            Expr::Qual(_, inner) => self.is_bitfield_expr(inner),
+            _ => false,
+        }
+    }
+
+    fn check_assign_types(&self, dst: &Type, src: &Type, _rhs: &Expr) -> Result<(), String> {
+        let d = self.resolve_ty(dst);
+        let s = self.resolve_ty(src);
+        if matches!(d, Type::Void) || matches!(s, Type::Void) {
+            return Err(format!("incompatible types assigning '{}' to '{}'", ty_label(&s), ty_label(&d)));
+        }
+        if let Type::Struct { name: dn, is_union: du, .. } = &d {
+            match &s {
+                Type::Struct { name: sn, is_union: su, .. } if du == su && (dn == sn || dn.is_none() || sn.is_none()) => return Ok(()),
+                _ => return Err(format!("assigning to '{}' from incompatible type '{}'", ty_label(&d), ty_label(&s))),
+            }
+        }
+        if matches!(s, Type::Struct { .. }) {
+            return Err(format!("assigning to '{}' from incompatible type '{}'", ty_label(&d), ty_label(&s)));
+        }
+        Ok(())
     }
 
     fn check_expr(&self, e: &Expr) -> Result<(), String> {
@@ -1433,18 +1633,127 @@ impl Parser {
             Expr::Call { callee, args, .. } => {
                 self.check_expr(callee)?;
                 for a in args { self.check_expr(a)?; }
+                let ct = self.resolve_ty(&self.expr_type(callee));
+                let fty = match &ct {
+                    Type::Func { .. } => Some(&ct),
+                    Type::Ptr(inner) if matches!(inner.as_ref(), Type::Func { .. }) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                if let Some(Type::Func { params, .. }) = fty {
+                    for (a, p) in args.iter().zip(params.iter()) {
+                        let at = self.resolve_ty(&self.expr_type(a));
+                        self.check_assign_types(p, &at, a)?;
+                    }
+                }
                 Ok(())
             }
-            Expr::BinOp(_, a, b) => { self.check_expr(a)?; self.check_expr(b) }
-            Expr::UnaryOp(_, a) => self.check_expr(a),
-            Expr::IncDec { e, .. } => self.check_expr(e),
-            Expr::Assign(_, l, r) => { self.check_expr(l)?; self.check_expr(r) }
+            Expr::BinOp(op, a, b) => {
+                self.check_expr(a)?;
+                self.check_expr(b)?;
+                let lt = self.resolve_ty(&self.expr_type(a));
+                let rt = self.resolve_ty(&self.expr_type(b));
+                let is_ptr = |t: &Type| matches!(t, Type::Ptr(_) | Type::Array(..) | Type::Vla(..));
+                match op {
+                    BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                        if is_ptr(&lt) || is_ptr(&rt) {
+                            return Err(format!("invalid operands to binary expression ('{}' and '{}')", ty_label(&lt), ty_label(&rt)));
+                        }
+                    }
+                    BinOp::Add => {
+                        if is_ptr(&lt) && is_ptr(&rt) {
+                            return Err("invalid operands to binary '+' (have two pointers)".into());
+                        }
+                        if (is_ptr(&lt) && !crate::ast::is_int_ty(&rt)) || (is_ptr(&rt) && !crate::ast::is_int_ty(&lt)) {
+                            return Err(format!("invalid operands to binary '+' ('{}' and '{}')", ty_label(&lt), ty_label(&rt)));
+                        }
+                    }
+                    BinOp::Sub => {
+                        if is_ptr(&rt) && !is_ptr(&lt) {
+                            return Err("invalid operands to binary '-' (integer minus pointer)".into());
+                        }
+                        if is_ptr(&lt) && !is_ptr(&rt) && !crate::ast::is_int_ty(&rt) {
+                            return Err(format!("invalid operands to binary '-' ('{}' and '{}')", ty_label(&lt), ty_label(&rt)));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Expr::UnaryOp(op, a) => {
+                self.check_expr(a)?;
+                let at = self.resolve_ty(&self.expr_type(a));
+                match op {
+                    UnOp::Deref => {
+                        if !matches!(at, Type::Ptr(_) | Type::Array(..) | Type::Vla(..) | Type::Func { .. }) {
+                            return Err(format!("indirection requires pointer operand ('{}' invalid)", ty_label(&at)));
+                        }
+                    }
+                    UnOp::Addr => {
+                        if !self.is_lvalue_expr(a) && !matches!(at, Type::Func { .. } | Type::Array(..)) {
+                            return Err("lvalue required as unary '&' operand".into());
+                        }
+                        if self.is_bitfield_expr(a) {
+                            return Err("address of bit-field requested".into());
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Expr::IncDec { e, .. } => {
+                self.check_expr(e)?;
+                if !self.is_lvalue_expr(e) {
+                    return Err("expression is not assignable".into());
+                }
+                let et = self.resolve_ty(&self.expr_type(e));
+                if matches!(et, Type::Array(..) | Type::Func { .. } | Type::Void) {
+                    return Err(format!("cannot increment/decrement value of type '{}'", ty_label(&et)));
+                }
+                Ok(())
+            }
+            Expr::Assign(_, l, r) => {
+                self.check_expr(l)?;
+                self.check_expr(r)?;
+                if !self.is_lvalue_expr(l) {
+                    return Err("expression is not assignable".into());
+                }
+                let lt = self.resolve_ty(&self.expr_type(l));
+                if matches!(lt, Type::Array(..) | Type::Func { .. }) {
+                    return Err(format!("array or function type '{}' is not assignable", ty_label(&lt)));
+                }
+                let rt = self.resolve_ty(&self.expr_type(r));
+                self.check_assign_types(&lt, &rt, r)?;
+                Ok(())
+            }
             Expr::Cast(_, a) | Expr::Qual(_, a) => self.check_expr(a),
             Expr::Cond(a, b, c) => {
                 self.check_expr(a)?; self.check_expr(b)?; self.check_expr(c)
             }
-            Expr::Sizeof { e, .. } => {
-                if let Some(e) = e { self.check_expr(e)?; }
+            Expr::Sizeof { ty, e } => {
+                if let Some(e) = e {
+                    self.check_expr(e)?;
+                }
+                let target_ty = if let Some(t) = ty {
+                    self.resolve_ty(t)
+                } else if let Some(inner) = e {
+                    if matches!(inner.as_ref(), Expr::Str(_)) {
+                        return Ok(());
+                    }
+                    self.resolve_ty(&self.expr_type(inner))
+                } else {
+                    return Ok(());
+                };
+                if matches!(target_ty, Type::Void) && !self.std_mode.is_gnu() {
+                    return Err("invalid application of 'sizeof' to a void type".into());
+                }
+                if let Type::Struct { .. } = &target_ty {
+                    if self.resolve_struct(&target_ty).map_or(true, |fs| fs.is_empty() && matches!(target_ty, Type::Struct { fields: None, .. })) {
+                        return Err(format!("invalid application of 'sizeof' to an incomplete type '{}'", ty_label(&target_ty)));
+                    }
+                }
+                if matches!(target_ty, Type::Array(_, None)) {
+                    return Err(format!("invalid application of 'sizeof' to an incomplete type '{}'", ty_label(&target_ty)));
+                }
                 Ok(())
             }
             Expr::Index(a, b) => { self.check_expr(a)?; self.check_expr(b) }
@@ -1483,7 +1792,7 @@ impl Parser {
                 self.check_expr(dst)?; self.check_expr(src)
             }
             Expr::StmtExpr { stmts, value } => {
-                for s in stmts { self.check_stmt(s)?; }
+                for s in stmts { self.check_stmt(s, &Type::Void)?; }
                 self.check_expr(value)
             }
             Expr::ComplexLit { re, im, .. } => { self.check_expr(re)?; self.check_expr(im) }
@@ -1573,6 +1882,9 @@ impl Parser {
                 return Err("'auto' may only be used with a single declarator".into());
             }
             let sym = self.define(&name, ty.clone(), true);
+            if matches!(ty, Type::Func { .. }) || d_attrs.alias.is_none() {
+                self.record_file_decl(&name, is_static_decl, is_extern, &ty)?;
+            }
             self.syms[sym].align = match (self.pending_align, d_attrs.aligned) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
@@ -1789,6 +2101,9 @@ impl Parser {
                 }
             }
             let sym = self.define(&name, ty.clone(), true);
+            if matches!(ty, Type::Func { .. }) || d_attrs.alias.is_none() {
+                self.record_file_decl(&name, is_static_decl, is_extern, &ty)?;
+            }
             self.syms[sym].align = eff_align;
             self.syms[sym].tls = eff_tls;
             self.syms[sym].asm_name = asm_name;
@@ -1906,7 +2221,8 @@ impl Parser {
             if self.is_punct(";") {
                 self.advance();
             }
-            let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
+            let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types.clone(), varargs });
+            self.record_file_decl(&name, is_static, is_extern, &Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs })?;
             self.syms[fsym].is_func = true;
             self.syms[fsym].defined = false;
             self.syms[fsym].asm_name = asm_name;
@@ -1934,7 +2250,8 @@ impl Parser {
         }
         // definition: skip `void` params (no slots)
         let params: Vec<SymId> = visible;
-        let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs });
+        let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types.clone(), varargs });
+        self.record_file_decl(&name, is_static, is_extern, &Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs })?;
         self.syms[fsym].is_func = true;
         self.syms[fsym].defined = true;
         self.syms[fsym].asm_name = asm_name;
@@ -2422,6 +2739,17 @@ impl Parser {
                             qnode: fq,
                             packed: fpacked,
                         });
+                    } else if bit_width.is_some() {
+                        fl.push(StructField {
+                            name: String::new(),
+                            ty: fty,
+                            align: falign,
+                            bit_width,
+                            bit_offset: 0,
+                            quals: fq.quals,
+                            qnode: fq,
+                            packed: fpacked,
+                        });
                     } else if bit_width.is_none() && matches!(fty, Type::Struct { fields: Some(_), .. }) {
                         // C11 anonymous struct/union member: keep it in the
                         // layout, its fields are looked up through it.
@@ -2523,9 +2851,15 @@ impl Parser {
                     if let Some(v) = self.const_eval_ice(&e) { val = v; }
                 }
                 let id2 = self.define(&id, repr.clone(), false);
+                if fixed.is_none() && !self.std_mode.is_gnu() && (val < i32::MIN as i64 || val > i32::MAX as i64) {
+                    return Err(format!("overflow in enumeration value '{}'", id));
+                }
                 self.syms[id2].const_value = Some(val);
-                val += 1;
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    val = val.checked_add(1).ok_or_else(|| format!("overflow in enumeration value after '{}'", id))?;
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             self.expect_punct("}")?;
@@ -3169,9 +3503,15 @@ impl Parser {
             }
             Expr::Qual(_, inner) => self.const_eval_i128(inner),
             Expr::Sizeof { ty, e } => {
-                if let Some(t) = ty { Some(self.type_size(&self.resolve_ty(t)) as i128) }
+                if let Some(t) = ty {
+                    let rt = self.resolve_ty(t);
+                    Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i128)
+                }
                 else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i128) }
-                else if let Some(inner) = e { Some(self.type_size(&self.resolve_ty(&self.expr_type(inner))) as i128) }
+                else if let Some(inner) = e {
+                    let rt = self.resolve_ty(&self.expr_type(inner));
+                    Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i128)
+                }
                 else { None }
             }
             Expr::UnaryOp(op, a) => {
@@ -3413,12 +3753,14 @@ impl Parser {
             Expr::Sizeof { ty, e } => {
                 if let Some(t) = ty {
                     let rt = self.resolve_ty(t);
-                    if crate::ast::type_has_vla(&rt) { None } else { Some(self.type_size(&rt) as i64) }
+                    if crate::ast::type_has_vla(&rt) { None }
+                    else { Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i64) }
                 }
                 else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i64) }
                 else if let Some(inner) = e {
                     let rt = self.resolve_ty(&self.expr_type(inner));
-                    if crate::ast::type_has_vla(&rt) { None } else { Some(self.type_size(&rt) as i64) }
+                    if crate::ast::type_has_vla(&rt) { None }
+                    else { Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i64) }
                 }
                 else { None }
             }
@@ -5918,6 +6260,32 @@ impl Parser {
             Some(Tok::ULLong(v)) => {
                 self.advance();
                 Ok(Expr::Cast(Type::U64, Box::new(Expr::UInt(v))))
+            }
+            Some(Tok::BitInt(v, signed, bits)) => {
+                self.advance();
+                self.require_std(5, "_BitInt literal suffix")?;
+                let ty = Type::BitInt(bits, signed);
+                let val_expr = if v <= u64::MAX as u128 {
+                    if signed && v <= i64::MAX as u128 {
+                        Expr::Int(v as i64)
+                    } else {
+                        Expr::UInt(v as u64)
+                    }
+                } else {
+                    let hi = (v >> 64) as u64;
+                    let lo = v as u64;
+                    let t128 = Type::BitInt(128, signed);
+                    Expr::BinOp(
+                        BinOp::BitOr,
+                        Box::new(Expr::BinOp(
+                            BinOp::Shl,
+                            Box::new(Expr::Cast(t128.clone(), Box::new(Expr::UInt(hi)))),
+                            Box::new(Expr::Int(64)),
+                        )),
+                        Box::new(Expr::Cast(t128, Box::new(Expr::UInt(lo)))),
+                    )
+                };
+                Ok(Expr::Cast(ty, Box::new(val_expr)))
             }
             Some(Tok::Float(v, kind)) => {
                 self.advance();

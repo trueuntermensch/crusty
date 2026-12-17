@@ -4123,7 +4123,8 @@ impl<'a> CodeGen<'a> {
                     if crate::ast::type_has_vla(&rt) {
                         self.emit_type_size(&rt);
                     } else {
-                        self.b.imm(self.type_size(&rt) as i64);
+                        let sz = if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) };
+                        self.b.imm(sz as i64);
                     }
                 } else if let Some(Expr::Str(s)) = e.as_deref() {
                     self.b.imm((s.len() + 1) as i64);
@@ -4132,7 +4133,8 @@ impl<'a> CodeGen<'a> {
                     if crate::ast::type_has_vla(&rt) {
                         self.emit_type_size(&rt);
                     } else {
-                        self.b.imm(self.type_size(&rt) as i64);
+                        let sz = if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) };
+                        self.b.imm(sz as i64);
                     }
                 } else {
                     self.b.imm(0);

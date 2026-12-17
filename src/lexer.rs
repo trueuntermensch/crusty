@@ -15,6 +15,8 @@ pub enum Tok {
     /// Non-decimal `l`-suffixed literal in `(i32::MAX as u64 + 1)..=(u32::MAX as u64)`:
     /// `unsigned long` (`U32`) on ILP32, `long` (`I64`) on LP64.
     HexLong(u64),
+    /// C23 `_BitInt` literal (`123wb`, `255uwb`): `(value, signed, min_bits)`.
+    BitInt(u128, bool, u16),
     /// Suffix kind: 0 = double, 1 = float (`f`), 2 = long double (`l`).
     Float(f64, u8),
     /// Imaginary literal (`2.0i`, GNU/C11 Annex G spelling).
@@ -302,6 +304,37 @@ fn is_ident_char(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
 fn parse_int(text: &str) -> Result<Tok, String> {
     let clean: String = text.chars().filter(|&c| c != '\'').collect();
     let b = clean.as_bytes();
+    let lower = clean.to_ascii_lowercase();
+    let wb_suf = if lower.ends_with("uwb") || lower.ends_with("wbu") {
+        Some((false, clean.len() - 3))
+    } else if lower.ends_with("wb") {
+        Some((true, clean.len() - 2))
+    } else {
+        None
+    };
+    if let Some((signed, num_end)) = wb_suf {
+        let num_str = &clean[..num_end];
+        let (digits, radix) = if let Some(h) = num_str.strip_prefix("0x").or_else(|| num_str.strip_prefix("0X")) {
+            (h, 16u32)
+        } else if let Some(bin) = num_str.strip_prefix("0b").or_else(|| num_str.strip_prefix("0B")) {
+            (bin, 2u32)
+        } else if num_str.len() > 1 && num_str.starts_with('0') {
+            (&num_str[1..], 8u32)
+        } else {
+            (num_str, 10u32)
+        };
+        if digits.is_empty() {
+            return Err(format!("invalid integer literal: {}", text));
+        }
+        let v = u128::from_str_radix(digits, radix)
+            .map_err(|_| format!("invalid integer literal: {}", text))?;
+        let used = 128 - v.leading_zeros() as u16;
+        let bits = if signed { (used + 1).max(2) } else { used.max(1) };
+        if bits > 128 {
+            return Err(format!("_BitInt literal exceeds 128 bits: {}", text));
+        }
+        return Ok(Tok::BitInt(v, signed, bits));
+    }
     let mut end = b.len();
     while end > 0 && matches!(b[end - 1], b'u' | b'U' | b'l' | b'L') {
         end -= 1;
@@ -776,7 +809,7 @@ impl Lexer {
                         continue;
                     }
                     hex_int = true;
-                    while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
+                    while i < n && b[i].is_ascii_alphanumeric() { i += 1; }
                     }
                 } else {
                     while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
@@ -801,7 +834,7 @@ impl Lexer {
                     } else if i < n && (b[i] == b'f' || b[i] == b'F') {
                         i += 1;
                     } else {
-                        while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
+                        while i < n && (matches!(b[i], b'u' | b'U' | b'l' | b'L' | b'w' | b'W') || (matches!(b[i], b'b' | b'B') && i > start && matches!(b[i - 1], b'w' | b'W'))) { i += 1; }
                     }
                     // Imaginary suffix (`2.0i`, `1.0fi`, `1.0iF`): handled below.
                     if i < n && matches!(b[i], b'i' | b'I' | b'j' | b'J') {
