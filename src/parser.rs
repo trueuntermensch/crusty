@@ -190,6 +190,57 @@ fn alloc_inline_slot(
 /// the enclosing function (compound literals / statement expressions
 /// with hidden syms, materialized struct-return calls, direct
 /// self-calls), or when the node budget is exceeded.
+fn unwrap_single_stmt(s: &Stmt) -> &Stmt {
+    match s {
+        Stmt::Block(v) if v.len() == 1 => unwrap_single_stmt(&v[0]),
+        other => other,
+    }
+}
+
+fn extract_inline_ret_chain(stmts: &[Stmt]) -> Option<Expr> {
+    if stmts.is_empty() {
+        return None;
+    }
+    match unwrap_single_stmt(&stmts[0]) {
+        Stmt::Return(Some(e)) if stmts.len() == 1 => Some(e.clone()),
+        Stmt::If { cond, then, els: Some(el) } if stmts.len() == 1 => {
+            if let (Stmt::Return(Some(te)), Stmt::Return(Some(ee))) =
+                (unwrap_single_stmt(then), unwrap_single_stmt(el))
+            {
+                Some(Expr::Cond(
+                    Box::new(cond.clone()),
+                    Box::new(te.clone()),
+                    Box::new(ee.clone()),
+                ))
+            } else {
+                None
+            }
+        }
+        Stmt::If { cond, then, els: None } if stmts.len() >= 2 => {
+            if let Stmt::Return(Some(te)) = unwrap_single_stmt(then) {
+                let rest = extract_inline_ret_chain(&stmts[1..])?;
+                Some(Expr::Cond(
+                    Box::new(cond.clone()),
+                    Box::new(te.clone()),
+                    Box::new(rest),
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_inline_body(body: &[Stmt]) -> Option<(&[Stmt], Expr)> {
+    let mut split = 0usize;
+    while split < body.len() && matches!(body[split], Stmt::Decl(_)) {
+        split += 1;
+    }
+    let ret = extract_inline_ret_chain(&body[split..])?;
+    Some((&body[..split], ret))
+}
+
 fn scan_stmt_inline(s: &Stmt, self_sym: SymId, count: &mut usize) -> bool {
     *count += 1;
     if *count > 64 {
@@ -1198,8 +1249,12 @@ impl Parser {
         if f.body.is_empty() {
             return false;
         }
+        let (decl_slice, ret_expr) = match extract_inline_body(&f.body) {
+            Some(x) => x,
+            None => return false,
+        };
         let mut count = 0usize;
-        for stmt in &f.body[..f.body.len() - 1] {
+        for stmt in decl_slice {
             match stmt {
                 Stmt::Decl(vars) => {
                     if vars.iter().any(|v| self.syms[v.sym].is_global) {
@@ -1223,10 +1278,7 @@ impl Parser {
                 _ => 0,
             }
         };
-        match f.body.last() {
-            Some(Stmt::Return(Some(e))) => !scan_expr_inline(e, f.sym, &mut count) && count <= max_nodes,
-            _ => false,
-        }
+        !scan_expr_inline(&ret_expr, f.sym, &mut count) && count <= max_nodes
     }
 
     fn clone_sym_in_frame(&mut self, old: SymId, frame_next: &mut usize) -> SymId {
@@ -1240,12 +1292,12 @@ impl Parser {
     fn try_inline_call(&mut self, tidx: usize, args: Vec<Expr>, frame_next: &mut usize) -> Option<Expr> {
         let (params, decl_groups, ret_expr) = {
             let f = &self.funcs[tidx];
-            let ret = match f.body.last() {
-                Some(Stmt::Return(Some(e))) => e.clone(),
-                _ => return None,
+            let (decl_slice, ret) = match extract_inline_body(&f.body) {
+                Some(x) => x,
+                None => return None,
             };
             let mut decls: Vec<Vec<VarDef>> = Vec::new();
-            for stmt in &f.body[..f.body.len() - 1] {
+            for stmt in decl_slice {
                 match stmt {
                     Stmt::Decl(v) => decls.push(v.clone()),
                     _ => return None,

@@ -410,6 +410,15 @@ pub fn emit_x86_64(
     // using incoming ABI registers directly!
     let shrink_wrap = detect_shrink_wrap(f, &const_vals, &fused_cmp_for_term, &aliased_loads);
 
+    // 5c. Binary additive self-recursion elimination (e.g. fib(n-1) + fib(n-2)):
+    // Convert the recursive sum into an accumulator loop over the smaller step
+    // while recursing on the larger step with an inlined base-case check.
+    if let Some(sw) = &shrink_wrap {
+        if let Some(tre_asm) = try_emit_binary_add_tre(f, sw, &const_vals, &aliased_loads) {
+            return tre_asm;
+        }
+    }
+
     // 6. Emit prologue.
     let mut out: Vec<String> = Vec::with_capacity(64);
     out.push(".text".into());
@@ -1368,4 +1377,189 @@ fn detect_shrink_wrap(
         });
     }
     None
+}
+
+/// Detect and emit accumulator-based tail-recursion elimination for
+/// single-parameter functions of the form:
+///   if (n < K) return n;  // or return C;
+///   return self(n - c1) + self(n - c2);  (with c1 > 0, c2 > 0)
+///
+/// Transforms the call tree into a loop stepping by `min(c1, c2)` and
+/// recursing on `max(c1, c2)`, with the base case inlined before the call.
+fn try_emit_binary_add_tre(
+    f: &IrFunc,
+    sw: &ShrinkWrap,
+    const_vals: &HashMap<VReg, i64>,
+    aliased_loads: &HashSet<VReg>,
+) -> Option<Vec<String>> {
+    if f.params.len() != 1 || f.blocks.len() != 3 || sw.lhs_param_idx != 0 {
+        return None;
+    }
+    let rt = f.ret_ty?;
+    let p_sym = f.params[0];
+    let p_ty = f.sym_tys.get(&p_sym).copied()?;
+    if p_ty != rt || p_ty.is_64() {
+        // Keep v1 focused on 32-bit int/uint (matches fib, tribonacci helpers, etc.)
+        return None;
+    }
+    // Check that the fast path is a lower-bound guard:
+    //   fast on `n < K` or `n <= K` (so slow path decrements n toward the base case).
+    let base_excl_k: i64 = match (sw.op, sw.fast_on_true) {
+        (BinOp::Lt, true) | (BinOp::Ge, false) => sw.rhs_const,
+        (BinOp::Le, true) | (BinOp::Gt, false) => sw.rhs_const.checked_add(1)?,
+        _ => return None,
+    };
+    if !fits_i32(base_excl_k) {
+        return None;
+    }
+    // Find slow block.
+    let slow_blk = f
+        .blocks
+        .iter()
+        .find(|bk| bk.id != 0 && bk.id != sw.fast_block_id)?;
+    let IrTerm::Return(Some(ret_v)) = slow_blk.term else {
+        return None;
+    };
+    // Verify slow block computes `self(n - c1) + self(n - c2)` with no stores or other calls.
+    let mut sub_consts: HashMap<VReg, i64> = HashMap::new();
+    let mut self_calls: Vec<(VReg, i64)> = Vec::new();
+    let mut sum_pair: Option<(VReg, VReg, VReg)> = None;
+    let is_param_load = |v: VReg| -> bool {
+        if !aliased_loads.contains(&v) {
+            return false;
+        }
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if inst.dst == Some(v) {
+                    return matches!(inst.op, IrOp::LoadLocal(s) if s == p_sym);
+                }
+            }
+        }
+        false
+    };
+
+    for inst in &slow_blk.insts {
+        match &inst.op {
+            IrOp::LoadLocal(s) if *s == p_sym => {}
+            IrOp::Const(_) => {}
+            IrOp::BinOp(BinOp::Sub, a, b) => {
+                if is_param_load(*a) {
+                    if let Some(&c) = const_vals.get(b) {
+                        if c > 0 && fits_i32(c) {
+                            if let Some(d) = inst.dst {
+                                sub_consts.insert(d, c);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                return None;
+            }
+            IrOp::Call {
+                name,
+                args,
+                varargs: false,
+                ret_void: false,
+            } if *name == f.name && args.len() == 1 => {
+                let &step = sub_consts.get(&args[0])?;
+                let d = inst.dst?;
+                self_calls.push((d, step));
+            }
+            IrOp::BinOp(BinOp::Add, a, b) => {
+                let d = inst.dst?;
+                sum_pair = Some((d, *a, *b));
+            }
+            _ => return None,
+        }
+    }
+    if self_calls.len() != 2 {
+        return None;
+    }
+    let (sum_d, sa, sb) = sum_pair?;
+    if sum_d != ret_v {
+        return None;
+    }
+    let (c0_v, c0_step) = self_calls[0];
+    let (c1_v, c1_step) = self_calls[1];
+    if !((sa == c0_v && sb == c1_v) || (sa == c1_v && sb == c0_v)) {
+        return None;
+    }
+
+    // Loop on the smaller step, recurse on the larger step to minimize the call tree!
+    let loop_step = c0_step.min(c1_step);
+    let rec_step = c0_step.max(c1_step);
+
+    let signed = sw.cmp_ty.is_signed();
+    let j_to_slow = if signed { "jge" } else { "jae" };
+    let j_to_base = if signed { "jl" } else { "jb" };
+    let slow_lbl = format!(".Lir_{}_slow", f.name);
+    let loop_lbl = format!(".Lir_{}_loop", f.name);
+    let base_lbl = format!(".Lir_{}_base", f.name);
+    let next_lbl = format!(".Lir_{}_next", f.name);
+
+    let mut out = Vec::with_capacity(40);
+    out.push(".text".into());
+    if !f.is_static {
+        out.push(format!(".globl {}", f.name));
+    }
+    out.push(format!(".type {}, @function", f.name));
+    out.push(format!("{}:", f.name));
+    // Fast path (no frame / no push/pop):
+    out.push(format!("cmpl ${}, %edi", base_excl_k));
+    out.push(format!("{} {}", j_to_slow, slow_lbl));
+    match sw.fast_ret {
+        SwRet::Param(0) => out.push("movl %edi, %eax".into()),
+        SwRet::Const(0) => out.push("xorl %eax, %eax".into()),
+        SwRet::Const(c) => out.push(format!("movl ${}, %eax", c)),
+        _ => return None,
+    }
+    out.push("ret".into());
+
+    // Slow path with accumulator loop:
+    out.push(format!("{}:", slow_lbl));
+    out.push("pushq %rbp".into());
+    out.push("movq %rsp, %rbp".into());
+    out.push("pushq %rbx".into());
+    out.push("pushq %r12".into());
+    out.push("movl %edi, %ebx".into());
+    out.push("xorl %r12d, %r12d".into());
+
+    out.push(format!("{}:", loop_lbl));
+    out.push(format!("leal -{}(%rbx), %edi", rec_step));
+    out.push(format!("cmpl ${}, %edi", base_excl_k));
+    out.push(format!("{} {}", j_to_base, base_lbl));
+    out.push(format!("call {}@PLT", f.name));
+    out.push("addl %eax, %r12d".into());
+    out.push(format!("jmp {}", next_lbl));
+
+    out.push(format!("{}:", base_lbl));
+    match sw.fast_ret {
+        SwRet::Param(0) => out.push("addl %edi, %r12d".into()),
+        SwRet::Const(0) => {}
+        SwRet::Const(c) => out.push(format!("addl ${}, %r12d", c)),
+        _ => return None,
+    }
+
+    out.push(format!("{}:", next_lbl));
+    out.push(format!("subl ${}, %ebx", loop_step));
+    out.push(format!("cmpl ${}, %ebx", base_excl_k));
+    out.push(format!("{} {}", j_to_slow.replace("jge", "jge"), loop_lbl));
+
+    match sw.fast_ret {
+        SwRet::Param(0) => {
+            out.push("movl %r12d, %eax".into());
+            out.push("addl %ebx, %eax".into());
+        }
+        SwRet::Const(0) => out.push("movl %r12d, %eax".into()),
+        SwRet::Const(c) => {
+            out.push(format!("leal {}(%r12), %eax", c));
+        }
+        _ => return None,
+    }
+    out.push("popq %r12".into());
+    out.push("popq %rbx".into());
+    out.push("popq %rbp".into());
+    out.push("ret".into());
+    out.push(format!(".size {}, .-{}", f.name, f.name));
+    Some(out)
 }
