@@ -849,6 +849,7 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
         Target::Arm => 0x8000,
         Target::X86 => 0x8048000,
         Target::RiscV64 | Target::LoongArch64 => 0x10000,
+        Target::Ppc64 => 0x1000_0000,
     };
     let page: u64 = 0x1000;
     let phnum: u64 = 5; // 3 LOAD + PT_TLS + PT_GNU_STACK (phnum adjusted if no TLS)
@@ -1072,6 +1073,7 @@ fn inner_obj(defs: &HashMap<String, (usize, usize)>, name: &str) -> Option<usize
 fn got_reloc_needs_slot(t: Target, typ: u32) -> bool {
     match t {
         Target::LoongArch64 => matches!(typ, 75 | 76 | 97),
+        Target::Ppc64 => false,
         _ => matches!(typ, 3 | 9 | 20 | 22 | 41 | 42),
     }
 }
@@ -1081,6 +1083,7 @@ fn got_reloc_is_tls(t: Target, typ: u32) -> bool {
         Target::X86_64 => typ == 22,
         Target::X86 => matches!(typ, 14 | 15 | 16 | 17),
         Target::LoongArch64 => typ == 97,
+        Target::Ppc64 => false,
         _ => false,
     }
 }
@@ -1376,6 +1379,7 @@ impl<'x> Resolver<'x> {
         match self.target {
             Target::RiscV64 => 0x5,
             Target::LoongArch64 => 0x43,
+            Target::Ppc64 => 2, // ELFv2 ABI
             Target::Arm => 0x05000000,
             _ => 0,
         }
@@ -1440,7 +1444,56 @@ fn apply_reloc(r: &mut Resolver, oi: usize, rel: &RReloc) -> Result<(), String> 
         Target::Arm => apply_arm(r, oi, rel, sym, s_val, a, p),
         Target::RiscV64 => apply_riscv(r, oi, rel, sym, s_val, a, p),
         Target::LoongArch64 => apply_loongarch64(r, oi, rel, sym, s_val, a, p),
+        Target::Ppc64 => apply_ppc64(r, oi, rel, sym, s_val, a, p),
     }
+}
+
+fn apply_ppc64(
+    r: &mut Resolver,
+    oi: usize,
+    rel: &RReloc,
+    _sym: &OSym,
+    s: i64,
+    a: i64,
+    p: i64,
+) -> Result<(), String> {
+    let rd = |r: &Resolver| -> u32 {
+        let osec = &r.out_secs[r.sec_map[&(oi, rel.sec)]];
+        let o = rel.offset as usize;
+        u32::from_le_bytes([osec.data[o], osec.data[o + 1], osec.data[o + 2], osec.data[o + 3]])
+    };
+    let val = s.wrapping_add(a);
+    match rel.typ {
+        1 => wr32(r, oi, rel.sec, rel.offset, val), // ADDR32
+        38 => wr64(r, oi, rel.sec, rel.offset, val), // ADDR64
+        26 => wr32(r, oi, rel.sec, rel.offset, val.wrapping_sub(p)), // REL32
+        4 => { // ADDR16_LO
+            let w = (rd(r) & !0xffff) | ((val as u32) & 0xffff);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        5 => { // ADDR16_HI
+            let w = (rd(r) & !0xffff) | (((val >> 16) as u32) & 0xffff);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        6 => { // ADDR16_HA
+            let ha = (val.wrapping_add(0x8000) >> 16) as u32;
+            let w = (rd(r) & !0xffff) | (ha & 0xffff);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        10 => { // REL24
+            let d = val.wrapping_sub(p);
+            let w = (rd(r) & !0x03ff_fffc) | ((d as u32) & 0x03ff_fffc);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        11 => { // REL14
+            let d = val.wrapping_sub(p);
+            let w = (rd(r) & !0x0000_fffc) | ((d as u32) & 0x0000_fffc);
+            wr32(r, oi, rel.sec, rel.offset, w as i64);
+        }
+        0 => {}
+        other => return Err(format!("ppc64: unsupported relocation type {}", other)),
+    }
+    Ok(())
 }
 
 fn apply_loongarch64(

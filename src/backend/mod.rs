@@ -7,6 +7,7 @@ pub mod aarch64;
 pub mod arm;
 pub mod i386;
 pub mod loongarch64;
+pub mod ppc64;
 pub mod riscv64;
 pub mod x86_64;
 
@@ -18,6 +19,7 @@ pub enum Target {
     X86,
     RiscV64,
     LoongArch64,
+    Ppc64,
 }
 
 impl Target {
@@ -29,6 +31,7 @@ impl Target {
             "i386" | "i486" | "i586" | "i686" => Some(Target::X86),
             "riscv64" => Some(Target::RiscV64),
             "loongarch64" | "loongarch" => Some(Target::LoongArch64),
+            "ppc64le" | "ppc64" | "ppc" | "powerpc64le" | "powerpc64" | "powerpc" => Some(Target::Ppc64),
             _ => None,
         }
     }
@@ -40,6 +43,7 @@ impl Target {
             Target::X86 => "i386",
             Target::RiscV64 => "riscv64",
             Target::LoongArch64 => "loongarch64",
+            Target::Ppc64 => "ppc64le",
         }
     }
     pub fn default_linker(&self) -> &'static str {
@@ -50,6 +54,7 @@ impl Target {
             Target::X86 => "gcc",
             Target::RiscV64 => "riscv64-linux-gnu-gcc",
             Target::LoongArch64 => "loongarch64-linux-gnu-gcc",
+            Target::Ppc64 => "powerpc64le-linux-gnu-gcc",
         }
     }
 }
