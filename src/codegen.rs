@@ -6037,6 +6037,125 @@ impl<'a> CodeGen<'a> {
     /// so the main loop runs in pairs with a single condition test.
     /// Bodies with break/continue/goto/labels, or writes to the
     /// induction variable, are rejected.
+    fn try_vectorize_fp_sum(&mut self, iv: SymId, lo: i64, diff: i64, body: &Stmt) -> bool {
+        // Only vectorize exact-in-double integer induction ranges.
+        if diff < 4 || lo < 0 || lo.saturating_add(diff) > (1i64 << 52) {
+            return false;
+        }
+        fn unwrap_expr(mut s: &Stmt) -> Option<&Expr> {
+            loop {
+                match s {
+                    Stmt::Block(v) if v.len() == 1 => s = &v[0],
+                    Stmt::Expr(e) => return Some(e),
+                    _ => return None,
+                }
+            }
+        }
+        let Some(expr) = unwrap_expr(body) else {
+            return false;
+        };
+        let Expr::Assign(AssignOp::Add, lhs, rhs) = expr else {
+            return false;
+        };
+        let Expr::Ident(acc) = lhs.as_ref() else {
+            return false;
+        };
+        if *acc == iv || self.addr_taken.contains(acc) {
+            return false;
+        }
+        if !matches!(self.parser.syms[*acc].ty, Type::F64) {
+            return false;
+        }
+        let Expr::BinOp(BinOp::Div, num, den) = rhs.as_ref() else {
+            return false;
+        };
+        let num_val = match num.as_ref() {
+            Expr::Float(v) => *v,
+            _ => return false,
+        };
+        let den_is_iv = match den.as_ref() {
+            Expr::Ident(s) => *s == iv,
+            Expr::Cast(_, inner) => matches!(inner.as_ref(), Expr::Ident(s) if *s == iv),
+            _ => false,
+        };
+        if !den_is_iv {
+            return false;
+        }
+
+        let vec_count = (diff / 4) * 4;
+        let rem = diff - vec_count;
+        let c_lbl = self.fp_const_label(num_val.to_bits());
+        let step_lbl = self.fp_const_label(4.0f64.to_bits());
+        let v0_lbl = self.fp_const_label((lo as f64).to_bits());
+        let v1_lbl = self.fp_const_label(((lo + 1) as f64).to_bits());
+        let v2_lbl = self.fp_const_label(((lo + 2) as f64).to_bits());
+        let v3_lbl = self.fp_const_label(((lo + 3) as f64).to_bits());
+        let loop_lbl = self.new_label("vecfp");
+
+        // Initialize packed induction vectors [lo, lo+1] and [lo+2, lo+3].
+        self.b.emit(format!("movsd {}(%rip), %xmm0", v0_lbl));
+        self.b.emit(format!("movsd {}(%rip), %xmm1", v1_lbl));
+        self.b.emit("unpcklpd %xmm1, %xmm0".into());
+        self.b.emit(format!("movsd {}(%rip), %xmm1", v2_lbl));
+        self.b.emit(format!("movsd {}(%rip), %xmm3", v3_lbl));
+        self.b.emit("unpcklpd %xmm3, %xmm1".into());
+        // Constant broadcast [C, C] in %xmm2, [4.0, 4.0] in %xmm6.
+        self.b.emit(format!("movsd {}(%rip), %xmm2", c_lbl));
+        self.b.emit("unpcklpd %xmm2, %xmm2".into());
+        self.b.emit(format!("movsd {}(%rip), %xmm6", step_lbl));
+        self.b.emit("unpcklpd %xmm6, %xmm6".into());
+        // Two independent vector accumulators %xmm4, %xmm5.
+        self.b.emit("pxor %xmm4, %xmm4".into());
+        self.b.emit("pxor %xmm5, %xmm5".into());
+        self.b.emit(format!("movq ${}, %rcx", vec_count));
+
+        self.b.label(&loop_lbl);
+        self.b.emit("movapd %xmm2, %xmm3".into());
+        self.b.emit("divpd %xmm0, %xmm3".into());
+        self.b.emit("addpd %xmm3, %xmm4".into());
+        self.b.emit("addpd %xmm6, %xmm0".into());
+        self.b.emit("movapd %xmm2, %xmm7".into());
+        self.b.emit("divpd %xmm1, %xmm7".into());
+        self.b.emit("addpd %xmm7, %xmm5".into());
+        self.b.emit("addpd %xmm6, %xmm1".into());
+        self.b.emit("subq $4, %rcx".into());
+        self.b.emit(format!("jne {}", loop_lbl));
+
+        // Horizontal reduction into %xmm4.
+        self.b.emit("addpd %xmm5, %xmm4".into());
+        self.b.emit("movapd %xmm4, %xmm0".into());
+        self.b.emit("unpckhpd %xmm4, %xmm0".into());
+        self.b.emit("addsd %xmm0, %xmm4".into());
+
+        // Scalar tail (0..3 iterations).
+        if rem > 0 {
+            self.b.emit(format!("movsd {}(%rip), %xmm2", c_lbl));
+            for k in 0..rem {
+                let idx_val = lo + vec_count + k;
+                self.b.emit(format!("movq ${}, %rax", idx_val));
+                self.b.emit("cvtsi2sd %rax, %xmm0".into());
+                self.b.emit("movapd %xmm2, %xmm1".into());
+                self.b.emit("divsd %xmm0, %xmm1".into());
+                self.b.emit("addsd %xmm1, %xmm4".into());
+            }
+        }
+
+        // Add reduced sum into `acc`.
+        if let Some(r) = self.freg_of.get(*acc).copied().flatten() {
+            self.b.emit(format!("addsd %xmm4, %xmm{}", 8 + r));
+        } else {
+            let slot = self.sym_slot(*acc);
+            self.b.emit(format!("movsd -{}(%rbp), %xmm0", slot));
+            self.b.emit("addsd %xmm4, %xmm0".into());
+            self.b.emit(format!("movsd %xmm0, -{}(%rbp)", slot));
+        }
+        // Set induction var `iv` to final value `lo + diff`.
+        self.b.imm(lo + diff);
+        let iv_ty = self.parser.syms[iv].ty.clone();
+        self.store_var(iv, &iv_ty);
+        true
+    }
+
     fn try_unroll_for(
         &mut self,
         init: &Option<Box<Stmt>>,
@@ -6130,6 +6249,13 @@ impl<'a> CodeGen<'a> {
         };
         if !step_ok || stmt_has_break_continue(body) || stmt_has_label(body) || stmt_assigns_sym(body, iv) || self.addr_taken.contains(&iv) {
             return false;
+        }
+        if self.target == Target::X86_64
+            && inc
+            && diff >= 4
+            && self.try_vectorize_fp_sum(iv, a, diff, body)
+        {
+            return true;
         }
         let end = self.new_label("forend");
         let peel_label = self.new_label("forpeel");

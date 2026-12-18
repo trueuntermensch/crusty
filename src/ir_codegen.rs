@@ -429,6 +429,13 @@ pub fn emit_x86_64(
     out.push(format!("{}:", f.name));
 
     let mut skip_blocks: HashSet<usize> = HashSet::new();
+    // 5d. Detect SSE2-vectorizable int64 xor-shift reduction loop:
+    //   for (long i = lo; i < hi; i++) acc += i ^ (i >> K);
+    let vec_xor_shift = detect_vec_xor_shift_loop(f, &const_vals, &aliased_loads);
+    if let Some(ref vl) = vec_xor_shift {
+        skip_blocks.insert(vl.body_id);
+        skip_blocks.insert(vl.step_id);
+    }
     if let Some(sw) = &shrink_wrap {
         let slow_lbl = format!(".Lir_{}_slow", f.name);
         let lhs_reg = if sw.cmp_ty.is_64() {
@@ -617,6 +624,12 @@ pub fn emit_x86_64(
     for (bi, blk) in f.blocks.iter().enumerate() {
         if skip_blocks.contains(&blk.id) {
             continue;
+        }
+        if let Some(ref vl) = vec_xor_shift {
+            if blk.id == vl.hdr_id {
+                emit_vec_xor_shift_loop(&mut out, &f.name, vl, &local_homes, &pool);
+                continue;
+            }
         }
         if bi > 0 {
             out.push(format!("{}:", lbl(&f.name, blk.id)));
@@ -1562,4 +1575,265 @@ fn try_emit_binary_add_tre(
     out.push("ret".into());
     out.push(format!(".size {}, .-{}", f.name, f.name));
     Some(out)
+}
+
+struct VecXorShiftLoop {
+    hdr_id: usize,
+    body_id: usize,
+    step_id: usize,
+    exit_id: usize,
+    iv_sym: SymId,
+    acc_sym: SymId,
+    shift_k: i64,
+    lo: i64,
+    hi: i64,
+}
+
+fn detect_vec_xor_shift_loop(
+    f: &IrFunc,
+    const_vals: &HashMap<VReg, i64>,
+    aliased_loads: &HashSet<VReg>,
+) -> Option<VecXorShiftLoop> {
+    if f.loops.is_empty() {
+        return None;
+    }
+    let load_sym = |v: VReg| -> Option<SymId> {
+        if !aliased_loads.contains(&v) {
+            return None;
+        }
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if inst.dst == Some(v) {
+                    if let IrOp::LoadLocal(s) = inst.op {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    for &(pre_id, hdr_id) in &f.loops {
+        let pre = f.blocks.iter().find(|b| b.id == pre_id)?;
+        let hdr = f.blocks.iter().find(|b| b.id == hdr_id)?;
+        let IrTerm::Branch(cond_v, body_id, exit_id) = hdr.term else {
+            continue;
+        };
+        let (iv_sym, hi) = match hdr.insts.iter().find(|i| i.dst == Some(cond_v)) {
+            Some(inst) => match inst.op {
+                IrOp::BinOp(BinOp::Lt, a, b) => {
+                    let iv = load_sym(a)?;
+                    let hi = *const_vals.get(&b)?;
+                    (iv, hi)
+                }
+                _ => continue,
+            },
+            None => continue,
+        };
+        let iv_ty = f.sym_tys.get(&iv_sym).copied()?;
+        if !iv_ty.is_64() {
+            continue;
+        }
+        // Check `iv = lo` in preheader.
+        let mut lo_opt = None;
+        for inst in &pre.insts {
+            if let IrOp::StoreLocal(s, v) = inst.op {
+                if s == iv_sym {
+                    lo_opt = const_vals.get(&v).copied();
+                }
+            }
+        }
+        let lo = match lo_opt {
+            Some(v) if v >= 0 && hi - v >= 4 => v,
+            _ => continue,
+        };
+        let body = f.blocks.iter().find(|b| b.id == body_id)?;
+        let IrTerm::Jump(step_id) = body.term else {
+            continue;
+        };
+        let step = f.blocks.iter().find(|b| b.id == step_id)?;
+        if !matches!(step.term, IrTerm::Jump(t) if t == hdr_id) {
+            continue;
+        }
+        // Check `step` is strictly `iv = iv + 1`.
+        let mut step_ok = false;
+        let mut step_stores = 0usize;
+        for inst in &step.insts {
+            match inst.op {
+                IrOp::LoadLocal(s) if s == iv_sym => {}
+                IrOp::Const(_) => {}
+                IrOp::BinOp(BinOp::Add, a, b)
+                    if load_sym(a) == Some(iv_sym) && const_vals.get(&b) == Some(&1) => {}
+                IrOp::StoreLocal(s, _) if s == iv_sym => {
+                    step_stores += 1;
+                    step_ok = true;
+                }
+                _ => {
+                    step_ok = false;
+                    break;
+                }
+            }
+        }
+        if !step_ok || step_stores != 1 {
+            continue;
+        }
+        // Check `body` is strictly `acc += iv ^ (iv >> K)`.
+        let mut shift_k: Option<i64> = None;
+        let mut xor_v: Option<VReg> = None;
+        let mut shr_v: Option<VReg> = None;
+        let mut acc_sym: Option<SymId> = None;
+        let mut body_ok = true;
+        for inst in &body.insts {
+            match inst.op {
+                IrOp::LoadLocal(_) | IrOp::Const(_) => {}
+                IrOp::BinOp(BinOp::Shr, a, b) => {
+                    if load_sym(a) == Some(iv_sym) {
+                        if let Some(&k) = const_vals.get(&b) {
+                            if (0..64).contains(&k) {
+                                shift_k = Some(k);
+                                shr_v = inst.dst;
+                                continue;
+                            }
+                        }
+                    }
+                    body_ok = false;
+                    break;
+                }
+                IrOp::BinOp(BinOp::BitXor, a, b) => {
+                    if (load_sym(a) == Some(iv_sym) && Some(b) == shr_v)
+                        || (load_sym(b) == Some(iv_sym) && Some(a) == shr_v)
+                    {
+                        xor_v = inst.dst;
+                        continue;
+                    }
+                    body_ok = false;
+                    break;
+                }
+                IrOp::BinOp(BinOp::Add, a, b) => {
+                    if Some(b) == xor_v {
+                        acc_sym = load_sym(a);
+                        continue;
+                    } else if Some(a) == xor_v {
+                        acc_sym = load_sym(b);
+                        continue;
+                    }
+                    body_ok = false;
+                    break;
+                }
+                IrOp::StoreLocal(s, _) => {
+                    if Some(s) != acc_sym {
+                        body_ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    body_ok = false;
+                    break;
+                }
+            }
+        }
+        if !body_ok {
+            continue;
+        }
+        let (Some(k), Some(acc)) = (shift_k, acc_sym) else {
+            continue;
+        };
+        if acc == iv_sym {
+            continue;
+        }
+        if !f.sym_tys.get(&acc).map_or(false, |t| t.is_64()) {
+            continue;
+        }
+        return Some(VecXorShiftLoop {
+            hdr_id,
+            body_id,
+            step_id,
+            exit_id,
+            iv_sym,
+            acc_sym: acc,
+            shift_k: k,
+            lo,
+            hi,
+        });
+    }
+    None
+}
+
+fn emit_vec_xor_shift_loop(
+    out: &mut Vec<String>,
+    func_name: &str,
+    vl: &VecXorShiftLoop,
+    local_homes: &HashMap<SymId, Loc>,
+    pool: &PhysPool,
+) {
+    let diff = vl.hi - vl.lo;
+    let vec_count = (diff / 4) * 4;
+    let rem = diff - vec_count;
+    let loop_lbl = format!(".Lir_{}_vecxs_{}", func_name, vl.hdr_id);
+
+    // Initialize [lo, lo+1] in %xmm0, [lo+2, lo+3] in %xmm1.
+    out.push(format!("movq ${}, %rax", vl.lo));
+    out.push("movq %rax, %xmm0".into());
+    out.push(format!("movq ${}, %rax", vl.lo + 1));
+    out.push("movq %rax, %xmm2".into());
+    out.push("unpcklpd %xmm2, %xmm0".into());
+
+    out.push(format!("movq ${}, %rax", vl.lo + 2));
+    out.push("movq %rax, %xmm1".into());
+    out.push(format!("movq ${}, %rax", vl.lo + 3));
+    out.push("movq %rax, %xmm2".into());
+    out.push("unpcklpd %xmm2, %xmm1".into());
+
+    // Step vector [4, 4] in %xmm6, shift count [K, 0] in %xmm7.
+    out.push("movq $4, %rax".into());
+    out.push("movq %rax, %xmm6".into());
+    out.push("unpcklpd %xmm6, %xmm6".into());
+    out.push(format!("movq ${}, %rax", vl.shift_k));
+    out.push("movq %rax, %xmm7".into());
+
+    // Independent vector accumulators %xmm4, %xmm5.
+    out.push("pxor %xmm4, %xmm4".into());
+    out.push("pxor %xmm5, %xmm5".into());
+    out.push(format!("movq ${}, %rcx", vec_count));
+
+    out.push(format!("{}:", loop_lbl));
+    out.push("movapd %xmm0, %xmm2".into());
+    out.push("psrlq %xmm7, %xmm2".into());
+    out.push("pxor %xmm0, %xmm2".into());
+    out.push("paddq %xmm2, %xmm4".into());
+    out.push("paddq %xmm6, %xmm0".into());
+    out.push("movapd %xmm1, %xmm3".into());
+    out.push("psrlq %xmm7, %xmm3".into());
+    out.push("pxor %xmm1, %xmm3".into());
+    out.push("paddq %xmm3, %xmm5".into());
+    out.push("paddq %xmm6, %xmm1".into());
+    out.push("subq $4, %rcx".into());
+    out.push(format!("jne {}", loop_lbl));
+
+    // Horizontal reduce into %rax.
+    out.push("paddq %xmm5, %xmm4".into());
+    out.push("movapd %xmm4, %xmm0".into());
+    out.push("unpckhpd %xmm4, %xmm0".into());
+    out.push("paddq %xmm0, %xmm4".into());
+    out.push("movq %xmm4, %rax".into());
+
+    // Scalar tail (0..3 iterations).
+    for t in 0..rem {
+        let val = vl.lo + vec_count + t;
+        let term = val ^ ((val as u64 >> vl.shift_k) as i64);
+        out.push(format!("movq ${}, %rcx", term));
+        out.push("addq %rcx, %rax".into());
+    }
+
+    // Add reduced sum into `acc_sym`.
+    match local_homes[&vl.acc_sym] {
+        Loc::Reg64(r) => out.push(format!("addq %rax, {}", pool.name(r, true))),
+        Loc::Spill(off) => out.push(format!("addq %rax, -{}(%rbp)", off)),
+    }
+    // Set `iv_sym` to `hi`.
+    match local_homes[&vl.iv_sym] {
+        Loc::Reg64(r) => out.push(format!("movq ${}, {}", vl.hi, pool.name(r, true))),
+        Loc::Spill(off) => out.push(format!("movq ${}, -{}(%rbp)", vl.hi, off)),
+    }
+    out.push(format!("jmp {}", lbl(func_name, vl.exit_id)));
 }
