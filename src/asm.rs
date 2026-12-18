@@ -107,6 +107,8 @@ pub struct Asm {
     pub secs: Vec<Sec>,
     pub sec_index: HashMap<String, usize>,
     pub cur: usize,
+    prev_sec: usize,
+    sec_stack: Vec<(usize, usize)>,
     pub labels: HashMap<String, (usize, u64)>,
     pub num_labels: Vec<(u32, usize, u64)>,
     pub globals: HashSet<String>,
@@ -271,6 +273,8 @@ impl Asm {
             secs: Vec::new(),
             sec_index: HashMap::new(),
             cur: 0,
+            prev_sec: 0,
+            sec_stack: Vec::new(),
             labels: HashMap::new(),
             num_labels: Vec::new(),
             globals: HashSet::new(),
@@ -338,6 +342,9 @@ impl Asm {
 
     pub fn section(&mut self, name: &str, flags: Option<u64>, typ: Option<u32>) -> usize {
         if let Some(&i) = self.sec_index.get(name) {
+            if self.cur != i {
+                self.prev_sec = self.cur;
+            }
             self.cur = i;
             return i;
         }
@@ -365,6 +372,9 @@ impl Asm {
         });
         let i = self.secs.len() - 1;
         self.sec_index.insert(name.to_string(), i);
+        if self.cur != i {
+            self.prev_sec = self.cur;
+        }
         self.cur = i;
         i
     }
@@ -442,7 +452,7 @@ impl Asm {
 
     fn directive(&mut self, name: &str, rest: &str) -> Result<(), String> {
         match name {
-            "section" => {
+            "section" | "pushsection" => {
                 let parts = split_ops(rest);
                 let sec_name = parts.first().cloned().unwrap_or_default();
                 let mut flags = None;
@@ -474,7 +484,23 @@ impl Asm {
                         });
                     }
                 }
+                if name == "pushsection" {
+                    self.sec_stack.push((self.cur, self.prev_sec));
+                }
                 self.section(&sec_name, flags, typ);
+                Ok(())
+            }
+            "popsection" => {
+                let (cur, prev) = self
+                    .sec_stack
+                    .pop()
+                    .ok_or_else(|| ".popsection without matching .pushsection".to_string())?;
+                self.cur = cur;
+                self.prev_sec = prev;
+                Ok(())
+            }
+            "previous" => {
+                std::mem::swap(&mut self.cur, &mut self.prev_sec);
                 Ok(())
             }
             "text" => {

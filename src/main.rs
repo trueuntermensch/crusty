@@ -293,6 +293,21 @@ fn run_driver() {
                 nostdlib = true;
                 link_args.push(args[i].clone());
             }
+            "-r" => {
+                link_args.push("-no-pie".into());
+                link_args.push("-Wl,-r".into());
+            }
+            "-T" => {
+                i += 1;
+                if i >= args.len() { eprintln!("crusty: -T requires a linker script path"); exit(2); }
+                link_args.push(format!("-Wl,-T,{}", args[i]));
+            }
+            s if s.starts_with("-T") && s.len() > 2 => {
+                link_args.push(format!("-Wl,-T,{}", &s[2..]));
+            }
+            "--gc-sections" => {
+                link_args.push("-Wl,--gc-sections".into());
+            }
             "-static" => link_args.push("-static".into()),
             "-D" => {
                 i += 1;
@@ -909,7 +924,16 @@ fn run_driver() {
     // Internal freestanding linker: attempted for -nostdlib builds and
     // whenever the objects define _start (no crt needed); falls back to
     // the external linker on any unsupported input.
+    let has_ext_link_feat = link_args.iter().any(|a| {
+        a == "-r"
+            || a == "-Wl,-r"
+            || a == "--gc-sections"
+            || a == "-Wl,--gc-sections"
+            || a.starts_with("-T")
+            || a.starts_with("-Wl,-T")
+    });
     let try_internal = !shared
+        && !has_ext_link_feat
         && env::var_os("CRUSTY_NO_INTERNAL_LINK").is_none()
         && (nostdlib
             || env::var_os("CRUSTY_INTERNAL_LINK").is_some()
@@ -937,6 +961,7 @@ fn run_driver() {
         }
     }
     let try_dyn_internal = target == Target::X86_64
+        && !has_ext_link_feat
         && env::var_os("CRUSTY_NO_INTERNAL_LINK").is_none()
         && (env::var_os("CRUSTY_INTERNAL_LINK").is_some() || !tool_exists(&linker_bin));
     if try_dyn_internal {
