@@ -20,6 +20,19 @@ the less code we have, the fewer vulnerabilities we have, and the faster we comp
 memory safety, code readability, etc. matter too.
 i'll try to reach gcc's performance with a smaller codebase, but i'm still far from daily-driver quality.
 
+## Performance snapshot
+
+Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.10.14` (default `-O2`). Reproduce with `sh bench.sh`.
+
+| Benchmark | `crusty` (compile / execute) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
+|---|---:|---:|---:|---:|---:|
+| **`fib`** (`tests/bench_fib.c`) | **12 ms** / **5 ms** | 19 ms / 14 ms | 44 ms / 3 ms | 29 ms / 22 ms | 33 ms / 8 ms |
+| **`intloop`** | 27 ms / **21 ms** | 19 ms / 149 ms | 24 ms / 38 ms | 29 ms / 49 ms | 35 ms / 19 ms |
+| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 21 ms / 39 ms | 23 ms / 10 ms | 42 ms / 38 ms | 33 ms / 20 ms |
+| **`bench_big.c`** (300 funcs, `-S`) | **19 ms** | 104 ms | 650 ms | 33 ms | 419 ms |
+
+Highlights: **34.2× faster compile** than `gcc -O2` (`19 ms` vs `650 ms` on `bench_big.c`), **1.8× faster** than `gcc -O2` on `intloop`, **2× faster** than `clang -O2` on `fp`, and **faster than `clang -O2` on `fib`** (`5 ms` vs `8 ms`).
+
 ## Build
 
 ```sh

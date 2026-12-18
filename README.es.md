@@ -21,6 +21,19 @@ cuanto menos código tenemos, menos vulnerabilidades hay y más rápido compilam
 la seguridad de memoria, legibilidad del código, etc. también importan.
 intentaré alcanzar el rendimiento de gcc con una base de código mucho más pequeña, aunque todavía falta para usarlo a diario.
 
+## Resumen de rendimiento
+
+Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.10.14` (`-O2` por defecto). Reproducir con `sh bench.sh`.
+
+| Benchmark | `crusty` (compilación / ejecución) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
+|---|---:|---:|---:|---:|---:|
+| **`fib`** (`tests/bench_fib.c`) | **12 ms** / **5 ms** | 19 ms / 14 ms | 44 ms / 3 ms | 29 ms / 22 ms | 33 ms / 8 ms |
+| **`intloop`** | 27 ms / **21 ms** | 19 ms / 149 ms | 24 ms / 38 ms | 29 ms / 49 ms | 35 ms / 19 ms |
+| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 21 ms / 39 ms | 23 ms / 10 ms | 42 ms / 38 ms | 33 ms / 20 ms |
+| **`bench_big.c`** (300 funcs, `-S`) | **19 ms** | 104 ms | 650 ms | 33 ms | 419 ms |
+
+Destacados: compilación **34.2× más rápida** que `gcc -O2` (`19 ms` vs `650 ms` en `bench_big.c`), **1.8× más rápido** que `gcc -O2` en `intloop`, **2× más rápido** que `clang -O2` en `fp` y **más rápido que `clang -O2` en `fib`** (`5 ms` vs `8 ms`).
+
 ## Compilación
 
 ```sh
