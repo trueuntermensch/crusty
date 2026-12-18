@@ -138,6 +138,7 @@ fn lbl(func_name: &str, id: usize) -> String {
 pub fn emit_x86_64(
     f: &IrFunc,
     _pic: bool,
+    no_sse: bool,
     gen_str: &mut dyn FnMut(&[u8]) -> String,
 ) -> Vec<String> {
     let pool = PhysPool::new(f.has_calls);
@@ -431,7 +432,11 @@ pub fn emit_x86_64(
     let mut skip_blocks: HashSet<usize> = HashSet::new();
     // 5d. Detect SSE2-vectorizable int64 xor-shift reduction loop:
     //   for (long i = lo; i < hi; i++) acc += i ^ (i >> K);
-    let vec_xor_shift = detect_vec_xor_shift_loop(f, &const_vals, &aliased_loads);
+    let vec_xor_shift = if no_sse {
+        None
+    } else {
+        detect_vec_xor_shift_loop(f, &const_vals, &aliased_loads)
+    };
     if let Some(ref vl) = vec_xor_shift {
         skip_blocks.insert(vl.body_id);
         skip_blocks.insert(vl.step_id);

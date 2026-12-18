@@ -97,6 +97,10 @@ fn run_driver() {
     let mut undef_all = false;
     let mut dump_macros: Option<char> = None;
     let mut imacros_files: Vec<std::path::PathBuf> = Vec::new();
+    let mut no_sse = false;
+    let mut no_red_zone = false;
+    let mut mcmodel_kernel = false;
+    let mut patchable_fn_entry: Option<(u32, u32)> = None;
     let mut diag_color = std::env::var_os("NO_COLOR").is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut werror = false;
@@ -360,6 +364,86 @@ fn run_driver() {
                 }
                 if s == "-Werror" { werror = true; }
                 if s == "-Wall" || s == "-Wextra" { wall = true; }
+                // Kernel / freestanding machine & codegen flags
+                match s {
+                    "-mno-sse" | "-mno-sse2" | "-mno-sse3" | "-mno-ssse3"
+                    | "-mno-sse4" | "-mno-sse4.1" | "-mno-sse4.2"
+                    | "-mno-mmx" | "-mno-avx" | "-mno-avx2"
+                    | "-mno-3dnow" | "-mno-fp-ret-in-387" | "-mgeneral-regs-only" => {
+                        no_sse = true;
+                        for m in [
+                            "__SSE__", "__SSE2__", "__SSE2_MATH__", "__SSE_MATH__",
+                            "__SSE3__", "__SSSE3__", "__SSE4_1__", "__SSE4_2__",
+                            "__MMX__", "__AVX__", "__AVX2__",
+                        ] {
+                            if !undefs.iter().any(|u| u == m) {
+                                undefs.push(m.to_string());
+                            }
+                        }
+                    }
+                    "-mno-red-zone" => no_red_zone = true,
+                    "-mred-zone" => no_red_zone = false,
+                    "-mcmodel=kernel" => {
+                        mcmodel_kernel = true;
+                        add_define(&mut defines, "__code_model_kernel__=1");
+                    }
+                    _ => {}
+                }
+                if let Some(pfe) = s.strip_prefix("-fpatchable-function-entry=") {
+                    let mut parts = pfe.split(',');
+                    if let Some(Ok(n)) = parts.next().map(|x| x.parse::<u32>()) {
+                        let m = parts.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+                        patchable_fn_entry = Some((n, m));
+                    }
+                }
+                let is_known_kernel_flag = s.starts_with("-mno-sse")
+                    || s.starts_with("-mno-ssse")
+                    || s.starts_with("-mno-mmx")
+                    || s.starts_with("-mno-avx")
+                    || s == "-mno-3dnow"
+                    || s == "-mno-fp-ret-in-387"
+                    || s == "-mgeneral-regs-only"
+                    || s == "-msse" || s == "-msse2" || s == "-mmmx" || s == "-mavx" || s == "-mavx2"
+                    || s == "-mno-red-zone" || s == "-mred-zone"
+                    || s.starts_with("-mcmodel=")
+                    || s.starts_with("-mpreferred-stack-boundary=")
+                    || s.starts_with("-mstack-alignment=")
+                    || s.starts_with("-mindirect-branch")
+                    || s.starts_with("-mfunction-return=")
+                    || s == "-mrecord-mcount" || s == "-mfentry" || s == "-mnop-mcount"
+                    || s == "-msoft-float" || s == "-mhard-float" || s == "-mno-80387"
+                    || s.starts_with("-mregparm=") || s == "-mskip-rax-setup"
+                    || s == "-mretpoline" || s.starts_with("-mharden-sls=")
+                    || s == "-mmitigate-rop" || s == "-mtls-direct-seg-refs"
+                    || s == "-m32" || s == "-m64"
+                    || s.starts_with("-fpatchable-function-entry=")
+                    || s == "-fno-delete-null-pointer-checks"
+                    || s == "-fconserve-stack"
+                    || s == "-fno-strict-overflow" || s == "-fstrict-overflow"
+                    || s == "-fno-strict-aliasing" || s == "-fstrict-aliasing"
+                    || s == "-fomit-frame-pointer" || s == "-fno-omit-frame-pointer"
+                    || s == "-fno-asynchronous-unwind-tables"
+                    || s == "-fno-common" || s == "-fcommon"
+                    || s == "-fno-PIE" || s == "-fno-pie" || s == "-fno-PIC" || s == "-fno-pic"
+                    || s == "-fshort-wchar" || s == "-fwrapv"
+                    || s.starts_with("-fno-var-tracking")
+                    || s == "-fno-jump-tables"
+                    || s == "-fno-optimize-sibling-calls"
+                    || s.starts_with("-falign-functions")
+                    || s.starts_with("-falign-jumps")
+                    || s.starts_with("-falign-loops")
+                    || s.starts_with("-falign-labels")
+                    || s.starts_with("-fmacro-prefix-map=")
+                    || s.starts_with("-ffile-prefix-map=")
+                    || s.starts_with("-fdebug-prefix-map=")
+                    || s.starts_with("-fno-reorder-blocks")
+                    || s.starts_with("-fno-ipa-")
+                    || s.starts_with("-fno-tree-")
+                    || s.starts_with("-fno-builtin") || s.starts_with("-fbuiltin")
+                    || s.starts_with("-fzero-call-used-regs=")
+                    || s.starts_with("-fcf-protection")
+                    || s.starts_with("-ftrivial-auto-var-init=")
+                    || s == "-funsigned-char" || s == "-fsigned-char";
                 if let Some(cm) = s.strip_prefix("-fdiagnostics-color") {
                     diag_color = match cm {
                         "" | "=always" | "=auto" => true,
@@ -369,6 +453,7 @@ fn run_driver() {
                 }
                 if s.starts_with("-g") && s != "-g0" { debug_info = true; }
                 if !s.starts_with("-std=") && !s.starts_with("-O")
+                    && !is_known_kernel_flag
                     && !s.starts_with("-fvisibility=") && s != "-ffunction-sections"
                     && s != "-fdata-sections" && !s.starts_with("-fstack-protector")
                     && !s.starts_with("-march=") && !s.starts_with("-mtune=")
@@ -691,7 +776,19 @@ fn run_driver() {
                 continue;
             }
 
-            let cg = codegen::CodeGen::gen_program_opt_debug(&parser, target, shared || pic, opt_level, debug_info);
+            let cg = codegen::CodeGen::gen_program_with_opts(
+                &parser,
+                target,
+                codegen::CodeGenOpts {
+                    pic: shared || pic,
+                    opt_level,
+                    debug_info,
+                    no_sse,
+                    no_red_zone,
+                    mcmodel_kernel,
+                    patchable_fn_entry,
+                },
+            );
             if let Some(e) = &cg.error {
                 let tag = if diag_color { "\x1b[1;31merror:\x1b[0m" } else { "error:" };
                 eprintln!("crusty: {} {}: {}", tag, input, e);

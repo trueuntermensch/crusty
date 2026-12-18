@@ -10,6 +10,31 @@ fn is_scalar_int_or_float_ty(ty: &Type) -> bool {
         | Type::F32 | Type::F64 | Type::F80)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CodeGenOpts {
+    pub pic: bool,
+    pub opt_level: u8,
+    pub debug_info: bool,
+    pub no_sse: bool,
+    pub no_red_zone: bool,
+    pub mcmodel_kernel: bool,
+    pub patchable_fn_entry: Option<(u32, u32)>,
+}
+
+impl Default for CodeGenOpts {
+    fn default() -> Self {
+        Self {
+            pic: false,
+            opt_level: 2,
+            debug_info: false,
+            no_sse: false,
+            no_red_zone: false,
+            mcmodel_kernel: false,
+            patchable_fn_entry: None,
+        }
+    }
+}
+
 pub struct CodeGen<'a> {
     pub b: Box<dyn Backend>,
     pub parser: &'a Parser,
@@ -50,6 +75,14 @@ pub struct CodeGen<'a> {
     /// instead of emitting `finish()` output.
     /// Emit DWARF `.file`/`.loc` and `.cfi_*` directives when `-g` is active.
     debug_info: bool,
+    /// Strict general-regs-only mode (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`).
+    no_sse: bool,
+    /// Disallow x86-64 red zone (`-mno-red-zone`).
+    no_red_zone: bool,
+    /// Kernel code model (`-mcmodel=kernel`).
+    mcmodel_kernel: bool,
+    /// `-fpatchable-function-entry=N,M`: emit N leading NOPs before each function.
+    patchable_fn_entry: Option<(u32, u32)>,
     pub error: Option<String>,
     /// Symbols whose address is taken somewhere in the current function
     /// (loop unrolling must not apply: the unrolled copy reads the
@@ -678,6 +711,10 @@ impl<'a> CodeGen<'a> {
             fp_const_regs: std::collections::HashMap::new(),
             fp_const_map: std::collections::HashMap::new(),
             debug_info: false,
+            no_sse: false,
+            no_red_zone: false,
+            mcmodel_kernel: false,
+            patchable_fn_entry: None,
             error: None,
             addr_taken: HashSet::new(),
         }
@@ -729,25 +766,47 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn gen_program_opt_debug(parser: &Parser, target: Target, pic: bool, opt_level: u8, debug_info: bool) -> CodeGen<'_> {
+        Self::gen_program_with_opts(
+            parser,
+            target,
+            CodeGenOpts {
+                pic,
+                opt_level,
+                debug_info,
+                ..CodeGenOpts::default()
+            },
+        )
+    }
+
+    pub fn gen_program_with_opts(parser: &Parser, target: Target, opts: CodeGenOpts) -> CodeGen<'_> {
         // Unsupported constructs are reported via `error`, not a panic:
         // generation code predates error propagation (`-> ()`), so a
         // panic here is caught and converted.
-        match catch_panics(|| Self::gen_program_opt_inner(parser, target, pic, opt_level, debug_info)) {
+        match catch_panics(|| Self::gen_program_opt_inner(parser, target, opts)) {
             Ok(cg) => cg,
             Err(msg) => {
-                let mut cg = CodeGen::with_pic(parser, target, pic);
-                cg.opt_level = opt_level;
-                cg.debug_info = debug_info;
+                let mut cg = CodeGen::with_pic(parser, target, opts.pic);
+                cg.opt_level = opts.opt_level;
+                cg.debug_info = opts.debug_info;
+                cg.no_sse = opts.no_sse;
+                cg.no_red_zone = opts.no_red_zone;
+                cg.mcmodel_kernel = opts.mcmodel_kernel;
+                cg.patchable_fn_entry = opts.patchable_fn_entry;
                 cg.error = Some(msg);
                 cg
             }
         }
     }
 
-    fn gen_program_opt_inner(parser: &Parser, target: Target, pic: bool, opt_level: u8, debug_info: bool) -> CodeGen<'_> {
-        let mut cg = CodeGen::with_pic(parser, target, pic);
-        cg.opt_level = opt_level;
-        cg.debug_info = debug_info;
+    fn gen_program_opt_inner(parser: &Parser, target: Target, opts: CodeGenOpts) -> CodeGen<'_> {
+        let mut cg = CodeGen::with_pic(parser, target, opts.pic);
+        cg.opt_level = opts.opt_level;
+        cg.debug_info = opts.debug_info;
+        cg.no_sse = opts.no_sse;
+        cg.no_red_zone = opts.no_red_zone;
+        cg.mcmodel_kernel = opts.mcmodel_kernel;
+        cg.patchable_fn_entry = opts.patchable_fn_entry;
+        let debug_info = opts.debug_info;
         if debug_info && !parser.file_name.is_empty() {
             let esc = parser.file_name.replace('\\', "\\\\").replace('"', "\\\"");
             cg.b.emit(format!(".file 1 \"{}\"", esc));
@@ -1693,6 +1752,7 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::X86_64
             && self.opt_level >= 1
             && !self.debug_info
+            && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
             && self.parser.syms[func.sym].section.is_none()
@@ -1704,7 +1764,7 @@ impl<'a> CodeGen<'a> {
             if let Some(mut irf) = crate::ir::IrBuilder::try_lower_func(func, &self.parser) {
                 crate::ir::optimize_ir(&mut irf);
                 let mut str_labels = Vec::new();
-                let lines = crate::ir_codegen::emit_x86_64(&irf, self.pic, &mut |bytes| {
+                let lines = crate::ir_codegen::emit_x86_64(&irf, self.pic, self.no_sse, &mut |bytes| {
                     self.str_n += 1;
                     let label = format!(".Lstr{}", self.str_n);
                     str_labels.push((label.clone(), bytes.to_vec()));
@@ -1762,7 +1822,7 @@ impl<'a> CodeGen<'a> {
         }
         // XMM-allocated `double` locals (x86-64); spilled around calls.
         let mut nfregs = 0;
-        if self.b.nfregs() > 0 && stmts_have_loop(&func.body) {
+        if !self.no_sse && self.b.nfregs() > 0 && stmts_have_loop(&func.body) {
             let mut taken = HashSet::new();
             for s in &func.body {
                 addr_taken_stmt(s, &mut taken);
@@ -1788,7 +1848,7 @@ impl<'a> CodeGen<'a> {
         // Loop-invariant FP constants get callee-saved xmm12+ registers
         // (loaded once in the prologue instead of per iteration).
         self.fp_const_regs.clear();
-        if self.target == Target::X86_64 && stmts_have_loop(&func.body) {
+        if !self.no_sse && self.target == Target::X86_64 && stmts_have_loop(&func.body) {
             let mut seen: Vec<u64> = Vec::new();
             for s in &func.body {
                 collect_fp_consts_stmt(s, &mut seen);
@@ -1835,6 +1895,11 @@ impl<'a> CodeGen<'a> {
             self.b.emit(format!(".section {},\"ax\",@progbits", sec));
         }
         self.b.func_begin(&func.name, frame, func.is_static);
+        if let Some((n, _m)) = self.patchable_fn_entry {
+            for _ in 0..n {
+                self.b.emit("nop".into());
+            }
+        }
         if self.debug_info {
             self.b.emit(".cfi_startproc".into());
             if !self.parser.file_name.is_empty() {
@@ -6250,7 +6315,8 @@ impl<'a> CodeGen<'a> {
         if !step_ok || stmt_has_break_continue(body) || stmt_has_label(body) || stmt_assigns_sym(body, iv) || self.addr_taken.contains(&iv) {
             return false;
         }
-        if self.target == Target::X86_64
+        if !self.no_sse
+            && self.target == Target::X86_64
             && inc
             && diff >= 4
             && self.try_vectorize_fp_sum(iv, a, diff, body)
