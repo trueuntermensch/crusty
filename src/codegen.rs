@@ -1690,6 +1690,33 @@ impl<'a> CodeGen<'a> {
 
     // ---------- functions ----------
     fn gen_func(&mut self, func: &FuncDef) {
+        if self.target == Target::X86_64
+            && self.opt_level >= 1
+            && !self.debug_info
+            && func.sret.is_none()
+            && func.va_area.is_none()
+            && self.parser.syms[func.sym].section.is_none()
+            && func.constructor.is_none()
+            && func.destructor.is_none()
+            && !self.parser.syms[func.sym].is_weak
+            && self.parser.syms[func.sym].visibility.is_none()
+        {
+            if let Some(mut irf) = crate::ir::IrBuilder::try_lower_func(func, &self.parser) {
+                crate::ir::optimize_ir(&mut irf);
+                let mut str_labels = Vec::new();
+                let lines = crate::ir_codegen::emit_x86_64(&irf, self.pic, &mut |bytes| {
+                    self.str_n += 1;
+                    let label = format!(".Lstr{}", self.str_n);
+                    str_labels.push((label.clone(), bytes.to_vec()));
+                    label
+                });
+                self.rodata.extend(str_labels);
+                for line in lines {
+                    self.b.emit(line);
+                }
+                return;
+            }
+        }
         self.sp_off = 0;
         self.cur_name = func.name.clone();
         self.cur_ret = func.ret.clone();
