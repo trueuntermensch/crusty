@@ -607,6 +607,10 @@ pub(crate) fn align_up(v: u64, a: u64) -> u64 {
 }
 
 pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
+    link_gc(objects, target, false)
+}
+
+pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<Vec<u8>, String> {
     // ---- load objects, pulling archive members on demand ----
     let mut objs: Vec<Obj> = Vec::new();
     let mut archives: Vec<(Vec<Member>, HashMap<String, usize>, Vec<bool>)> = Vec::new();
@@ -737,6 +741,64 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
         }
     }
 
+    // ---- --gc-sections reachability BFS ----
+    let live_secs: Option<std::collections::HashSet<(usize, usize)>> = if gc_sections {
+        let mut live = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mark = |oi: usize, si: usize, live: &mut std::collections::HashSet<(usize, usize)>, queue: &mut std::collections::VecDeque<(usize, usize)>| {
+            if oi < objs.len() && si < objs[oi].secs.len() && live.insert((oi, si)) {
+                queue.push_back((oi, si));
+            }
+        };
+        for root in ["_start", "main"] {
+            if let Some(&(oi, si)) = defs.get(root) {
+                let shndx = objs[oi].syms[si].shndx;
+                if shndx < 0xff00 && shndx != SHN_UNDEF {
+                    mark(oi, shndx as usize, &mut live, &mut queue);
+                }
+            }
+        }
+        for (oi, o) in objs.iter().enumerate() {
+            for (si, s) in o.secs.iter().enumerate() {
+                if s.name.starts_with(".init_array")
+                    || s.name.starts_with(".fini_array")
+                    || s.name.starts_with(".preinit_array")
+                    || s.name.starts_with(".ctors")
+                    || s.name.starts_with(".dtors")
+                    || s.name.starts_with(".note")
+                    || s.name == ".eh_frame"
+                {
+                    mark(oi, si, &mut live, &mut queue);
+                }
+            }
+        }
+        if !queue.is_empty() {
+            while let Some((oi, si)) = queue.pop_front() {
+                for rel in &objs[oi].relocs {
+                    if rel.sec != si {
+                        continue;
+                    }
+                    let sym = &objs[oi].syms[rel.sym];
+                    if sym.bind == STB_LOCAL || sym.name.is_empty() {
+                        if sym.shndx < 0xff00 && sym.shndx != SHN_UNDEF {
+                            mark(oi, sym.shndx as usize, &mut live, &mut queue);
+                        }
+                    } else if let Some(&(doi, dsi)) = defs.get(&sym.name) {
+                        let dsym = &objs[doi].syms[dsi];
+                        if dsym.shndx < 0xff00 && dsym.shndx != SHN_UNDEF {
+                            mark(doi, dsym.shndx as usize, &mut live, &mut queue);
+                        }
+                    }
+                }
+            }
+            Some(live)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // ---- GOT slot pre-scan ----
     let got_needs: Vec<(usize, usize, bool)> = {
         let mut needs: Vec<(usize, usize, bool)> = Vec::new();
@@ -801,6 +863,11 @@ pub fn link(objects: &[String], target: Target) -> Result<Vec<u8>, String> {
         for (oi, o) in objs.iter().enumerate() {
             for (si, s) in o.secs.iter().enumerate() {
                 if classify(s) == Some(cat) {
+                    if let Some(ref live) = live_secs {
+                        if !live.contains(&(oi, si)) {
+                            continue;
+                        }
+                    }
                     // merge into one output section per input section (keep
                     // simple: one output section per input section, named as-is)
                     let idx = out_secs.len();

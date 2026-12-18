@@ -924,11 +924,12 @@ fn run_driver() {
     // Internal freestanding linker: attempted for -nostdlib builds and
     // whenever the objects define _start (no crt needed); falls back to
     // the external linker on any unsupported input.
+    let gc_sections = link_args
+        .iter()
+        .any(|a| a == "--gc-sections" || a == "-Wl,--gc-sections");
     let has_ext_link_feat = link_args.iter().any(|a| {
         a == "-r"
             || a == "-Wl,-r"
-            || a == "--gc-sections"
-            || a == "-Wl,--gc-sections"
             || a.starts_with("-T")
             || a.starts_with("-Wl,-T")
     });
@@ -939,7 +940,7 @@ fn run_driver() {
             || env::var_os("CRUSTY_INTERNAL_LINK").is_some()
             || crusty::link::defines_entry(&objects));
     if try_internal {
-        match crusty::link::link(&objects, target) {
+        match crusty::link::link_gc(&objects, target, gc_sections) {
             Ok(bytes) => {
                 if fs::write(&out_exe, &bytes).is_ok() {
                     #[cfg(unix)]
