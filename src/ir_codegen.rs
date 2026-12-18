@@ -36,17 +36,24 @@ struct PhysPool {
 
 impl PhysPool {
     fn new(has_calls: bool) -> Self {
-        let mut names64: Vec<&'static str> = CALLEE_64.to_vec();
-        let mut names32: Vec<&'static str> = CALLEE_32.to_vec();
-        let callee_count = names64.len();
         if !has_calls {
-            names64.extend_from_slice(&SCRATCH_LEAF_64);
-            names32.extend_from_slice(&SCRATCH_LEAF_32);
-        }
-        Self {
-            names64,
-            names32,
-            callee_count,
+            // Prefer caller-saved scratch regs first for leaf functions so
+            // short functions need ZERO push/pop instructions.
+            let mut names64: Vec<&'static str> = SCRATCH_LEAF_64.to_vec();
+            let mut names32: Vec<&'static str> = SCRATCH_LEAF_32.to_vec();
+            names64.extend_from_slice(&CALLEE_64);
+            names32.extend_from_slice(&CALLEE_32);
+            Self {
+                names64,
+                names32,
+                callee_count: 0, // handled via index check below
+            }
+        } else {
+            Self {
+                names64: CALLEE_64.to_vec(),
+                names32: CALLEE_32.to_vec(),
+                callee_count: CALLEE_64.len(),
+            }
         }
     }
 
@@ -59,7 +66,12 @@ impl PhysPool {
     }
 
     fn is_callee(&self, idx: usize) -> bool {
-        idx < self.callee_count
+        if self.callee_count == 0 {
+            // Leaf pool: first 4 are scratch (%r8..%r11), rest are callee-saved.
+            idx >= SCRATCH_LEAF_64.len()
+        } else {
+            idx < self.callee_count
+        }
     }
 }
 
@@ -304,10 +316,10 @@ pub fn emit_x86_64(
         local_homes.insert(sym, loc);
     }
 
-    // 4. Allocate homes for materialized vregs.
+    // 4. Linear-scan register allocation for materialized vregs.
     let mut vlocs: Vec<VLoc> = vec![VLoc::Const(0); f.vreg_tys.len()];
-    let mut vreg_pool_start = next_reg;
-    let _ = &mut vreg_pool_start;
+    let vreg_pool_start = next_reg;
+    let mut mat_vregs: Vec<VReg> = Vec::new();
 
     for v in 0..f.vreg_tys.len() {
         if let Some(&c) = const_vals.get(&v) {
@@ -332,20 +344,45 @@ pub fn emit_x86_64(
         } else if fused_cmp_for_term.contains_key(&v) || fused_store_binops.contains(&v) {
             // Will be fused directly into terminator or store.
         } else if use_count[v] > 0 {
-            let loc = if next_reg < pool.names64.len() {
-                let r = next_reg;
-                next_reg += 1;
-                if pool.is_callee(r) {
-                    used_callee.push(r);
-                }
-                Loc::Reg64(r)
-            } else {
-                let off = next_spill;
-                next_spill += 8;
-                Loc::Spill(off)
-            };
-            vlocs[v] = VLoc::Home(loc);
+            mat_vregs.push(v);
         }
+    }
+
+    // Compute (first_def, last_use) intervals across flattened block order.
+    let intervals = compute_vreg_intervals(f, &mat_vregs);
+    let mut active: Vec<(usize, Loc)> = Vec::new(); // (last_pos, loc)
+    let mut free_spills: Vec<i32> = Vec::new();
+
+    for (v, first, last) in intervals {
+        let mut still_active = Vec::with_capacity(active.len());
+        for (end, loc) in active {
+            if end < first {
+                if let Loc::Spill(off) = loc {
+                    free_spills.push(off);
+                }
+            } else {
+                still_active.push((end, loc));
+            }
+        }
+        active = still_active;
+
+        let chosen_reg = (vreg_pool_start..pool.names64.len()).find(|&r| {
+            !active.iter().any(|&(_, al)| matches!(al, Loc::Reg64(ar) if ar == r))
+        });
+        let loc = if let Some(r) = chosen_reg {
+            if pool.is_callee(r) {
+                used_callee.push(r);
+            }
+            Loc::Reg64(r)
+        } else if let Some(off) = free_spills.pop() {
+            Loc::Spill(off)
+        } else {
+            let off = next_spill;
+            next_spill += 8;
+            Loc::Spill(off)
+        };
+        active.push((last, loc));
+        vlocs[v] = VLoc::Home(loc);
     }
 
     used_callee.sort_unstable();
@@ -353,10 +390,25 @@ pub fn emit_x86_64(
 
     // 5. Compute aligned stack frame size.
     let raw_spill = (next_spill - 8).max(0) as usize;
+    let use_rbp = f.has_calls || raw_spill > 0;
     let callee_bytes = used_callee.len() * 8;
-    let total = raw_spill + callee_bytes;
-    let pad = if total % 16 != 0 { 16 - (total % 16) } else { 0 };
+    let total = raw_spill + callee_bytes + if use_rbp { 0 } else { 8 };
+    let pad = if f.has_calls || raw_spill > 0 {
+        if total % 16 != 0 {
+            16 - (total % 16)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let spill_frame = raw_spill + pad;
+
+    // 5b. Detect shrink-wrap opportunity for entry block:
+    // If block 0 is a pure param/const comparison branching directly to a
+    // leaf return block (`fast_b`), emit the fast path BEFORE the prologue
+    // using incoming ABI registers directly!
+    let shrink_wrap = detect_shrink_wrap(f, &const_vals, &fused_cmp_for_term, &aliased_loads);
 
     // 6. Emit prologue.
     let mut out: Vec<String> = Vec::with_capacity(64);
@@ -366,8 +418,74 @@ pub fn emit_x86_64(
     }
     out.push(format!(".type {}, @function", f.name));
     out.push(format!("{}:", f.name));
-    out.push("pushq %rbp".into());
-    out.push("movq %rsp, %rbp".into());
+
+    let mut skip_blocks: HashSet<usize> = HashSet::new();
+    if let Some(sw) = &shrink_wrap {
+        let slow_lbl = format!(".Lir_{}_slow", f.name);
+        let lhs_reg = if sw.cmp_ty.is_64() {
+            ARG_REGS_64[sw.lhs_param_idx]
+        } else {
+            ARG_REGS_32[sw.lhs_param_idx]
+        };
+        if fits_i32(sw.rhs_const) {
+            out.push(format!(
+                "{} ${}, {}",
+                if sw.cmp_ty.is_64() { "cmpq" } else { "cmpl" },
+                sw.rhs_const,
+                lhs_reg
+            ));
+        } else {
+            out.push(format!("movabsq ${}, %rax", sw.rhs_const));
+            out.push(format!(
+                "{} {}, {}",
+                if sw.cmp_ty.is_64() { "cmpq" } else { "cmpl" },
+                if sw.cmp_ty.is_64() { "%rax" } else { "%eax" },
+                lhs_reg
+            ));
+        }
+        // Jump to slow path if fast-path condition is FALSE.
+        out.push(format!(
+            "{} {}",
+            cmp_jcc(sw.op, sw.cmp_ty.is_signed(), sw.fast_on_true),
+            slow_lbl
+        ));
+        match sw.fast_ret {
+            SwRet::Param(pi) => {
+                let r64 = f.ret_ty.map_or(false, |t| t.is_64());
+                let src = if r64 { ARG_REGS_64[pi] } else { ARG_REGS_32[pi] };
+                out.push(format!(
+                    "{} {}, {}",
+                    if r64 { "movq" } else { "movl" },
+                    src,
+                    if r64 { "%rax" } else { "%eax" }
+                ));
+            }
+            SwRet::Const(c) => {
+                let r64 = f.ret_ty.map_or(false, |t| t.is_64());
+                if c == 0 {
+                    out.push("xorl %eax, %eax".into());
+                } else if r64 && !fits_i32(c) {
+                    out.push(format!("movabsq ${}, %rax", c));
+                } else {
+                    out.push(format!(
+                        "{} ${}, {}",
+                        if r64 { "movq" } else { "movl" },
+                        c,
+                        if r64 { "%rax" } else { "%eax" }
+                    ));
+                }
+            }
+        }
+        out.push("ret".into());
+        out.push(format!("{}:", slow_lbl));
+        skip_blocks.insert(0);
+        skip_blocks.insert(sw.fast_block_id);
+    }
+
+    if use_rbp {
+        out.push("pushq %rbp".into());
+        out.push("movq %rsp, %rbp".into());
+    }
     for &r in &used_callee {
         out.push(format!("pushq {}", pool.name(r, true)));
     }
@@ -411,7 +529,9 @@ pub fn emit_x86_64(
         for &r in used_callee.iter().rev() {
             out.push(format!("popq {}", pool.name(r, true)));
         }
-        out.push("popq %rbp".into());
+        if use_rbp {
+            out.push("popq %rbp".into());
+        }
         out.push("ret".into());
     };
 
@@ -486,10 +606,14 @@ pub fn emit_x86_64(
 
     // 7. Emit basic blocks.
     for (bi, blk) in f.blocks.iter().enumerate() {
+        if skip_blocks.contains(&blk.id) {
+            continue;
+        }
         if bi > 0 {
             out.push(format!("{}:", lbl(&f.name, blk.id)));
         }
         let mut ii = 0usize;
+        let mut skip_term = false;
         while ii < blk.insts.len() {
             let inst = &blk.insts[ii];
             let is64 = inst.ty.is_64();
@@ -880,6 +1004,26 @@ pub fn emit_x86_64(
                         let a64 = aty.is_64();
                         load_val(&mut out, av, ARG_REGS_64[ai], ARG_REGS_32[ai], a64);
                     }
+                    let is_tail = ii + 1 == blk.insts.len()
+                        && !*varargs
+                        && !*ret_void
+                        && matches!(blk.term, IrTerm::Return(Some(rv)) if Some(rv) == inst.dst)
+                        && inst.dst.map_or(false, |d| use_count[d] == 1);
+                    if is_tail {
+                        if spill_frame > 0 {
+                            out.push(format!("addq ${}, %rsp", spill_frame));
+                        }
+                        for &r in used_callee.iter().rev() {
+                            out.push(format!("popq {}", pool.name(r, true)));
+                        }
+                        if use_rbp {
+                            out.push("popq %rbp".into());
+                        }
+                        out.push(format!("jmp {}@PLT", name));
+                        skip_term = true;
+                        ii += 1;
+                        continue;
+                    }
                     if *varargs {
                         out.push("xorl %eax, %eax".into());
                     }
@@ -894,6 +1038,10 @@ pub fn emit_x86_64(
                 }
             }
             ii += 1;
+        }
+
+        if skip_term {
+            continue;
         }
 
         // Emit terminator.
@@ -1042,4 +1190,182 @@ fn inst_uses(op: &IrOp, v: VReg) -> bool {
         IrOp::Call { args, .. } => args.contains(&v),
         IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) => false,
     }
+}
+
+/// Compute linear `(vreg, first_def, last_use)` intervals across the
+/// flattened CFG order, conservatively extending intervals that span any
+/// loop header/backedge so registers are never clobbered across iterations.
+fn compute_vreg_intervals(f: &IrFunc, mat_vregs: &[VReg]) -> Vec<(VReg, usize, usize)> {
+    let mat_set: HashSet<VReg> = mat_vregs.iter().copied().collect();
+    let mut first: HashMap<VReg, usize> = HashMap::new();
+    let mut last: HashMap<VReg, usize> = HashMap::new();
+    let mut pos = 0usize;
+    let mut block_start = vec![0usize; f.blocks.len()];
+    let mut block_end = vec![0usize; f.blocks.len()];
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        block_start[bi] = pos;
+        for inst in &blk.insts {
+            if let Some(d) = inst.dst {
+                if mat_set.contains(&d) {
+                    first.entry(d).or_insert(pos);
+                    last.insert(d, pos);
+                }
+            }
+            for &v in mat_vregs {
+                if inst_uses(&inst.op, v) {
+                    last.insert(v, pos);
+                }
+            }
+            pos += 1;
+        }
+        match blk.term {
+            IrTerm::Branch(c, _, _) | IrTerm::Return(Some(c)) => {
+                if mat_set.contains(&c) {
+                    last.insert(c, pos);
+                }
+            }
+            _ => {}
+        }
+        block_end[bi] = pos;
+        pos += 1;
+    }
+
+    // Extend intervals that cross loop regions conservatively to the end of the loop.
+    let mut loop_spans: Vec<(usize, usize)> = Vec::new();
+    for &(_pre, hdr) in &f.loops {
+        if hdr < f.blocks.len() {
+            let lstart = block_start[hdr];
+            let mut lend = block_end[hdr];
+            for (bi, blk) in f.blocks.iter().enumerate() {
+                if let IrTerm::Jump(t) | IrTerm::Branch(_, t, _) = blk.term {
+                    if t == hdr && bi >= hdr {
+                        lend = lend.max(block_end[bi]);
+                    }
+                }
+            }
+            loop_spans.push((lstart, lend));
+        }
+    }
+
+    let mut out = Vec::with_capacity(mat_vregs.len());
+    for &v in mat_vregs {
+        if let (Some(&f_pos), Some(&l_pos)) = (first.get(&v), last.get(&v)) {
+            let mut end = l_pos;
+            for &(ls, le) in &loop_spans {
+                if f_pos < ls && end >= ls && end < le {
+                    end = le;
+                }
+            }
+            out.push((v, f_pos, end));
+        }
+    }
+    out.sort_by_key(|&(_, f_pos, l_pos)| (f_pos, l_pos));
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SwRet {
+    Param(usize),
+    Const(i64),
+}
+
+struct ShrinkWrap {
+    op: BinOp,
+    lhs_param_idx: usize,
+    rhs_const: i64,
+    cmp_ty: IrTy,
+    fast_block_id: usize,
+    fast_on_true: bool,
+    fast_ret: SwRet,
+}
+
+fn detect_shrink_wrap(
+    f: &IrFunc,
+    const_vals: &HashMap<VReg, i64>,
+    fused_cmp_for_term: &HashMap<VReg, (BinOp, VReg, VReg, IrTy)>,
+    aliased_loads: &HashSet<VReg>,
+) -> Option<ShrinkWrap> {
+    if !f.has_calls || f.blocks.len() < 3 || f.ret_ty.is_none() {
+        return None;
+    }
+    let b0 = &f.blocks[0];
+    // Block 0 must not contain calls or stores.
+    if b0.insts
+        .iter()
+        .any(|i| matches!(i.op, IrOp::Call { .. } | IrOp::StoreLocal(..)))
+    {
+        return None;
+    }
+    let IrTerm::Branch(c, then_id, else_id) = b0.term else {
+        return None;
+    };
+    let &(op, a, b, cmp_ty) = fused_cmp_for_term.get(&c)?;
+    let &rhs_const = const_vals.get(&b)?;
+    if !aliased_loads.contains(&a) {
+        return None;
+    }
+    let lhs_sym = b0.insts.iter().find_map(|i| {
+        if i.dst == Some(a) {
+            if let IrOp::LoadLocal(sym) = i.op {
+                return Some(sym);
+            }
+        }
+        None
+    })?;
+    let lhs_param_idx = f.params.iter().position(|&p| p == lhs_sym)?;
+
+    let check_fast = |bid: usize| -> Option<SwRet> {
+        let blk = f.blocks.iter().find(|bk| bk.id == bid)?;
+        if blk
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Call { .. } | IrOp::StoreLocal(..)))
+        {
+            return None;
+        }
+        let IrTerm::Return(Some(rv)) = blk.term else {
+            return None;
+        };
+        if let Some(&cv) = const_vals.get(&rv) {
+            return Some(SwRet::Const(cv));
+        }
+        if aliased_loads.contains(&rv) {
+            let sym = blk.insts.iter().find_map(|i| {
+                if i.dst == Some(rv) {
+                    if let IrOp::LoadLocal(s) = i.op {
+                        return Some(s);
+                    }
+                }
+                None
+            })?;
+            let pi = f.params.iter().position(|&p| p == sym)?;
+            return Some(SwRet::Param(pi));
+        }
+        None
+    };
+
+    if let Some(fr) = check_fast(then_id) {
+        return Some(ShrinkWrap {
+            op,
+            lhs_param_idx,
+            rhs_const,
+            cmp_ty,
+            fast_block_id: then_id,
+            fast_on_true: true,
+            fast_ret: fr,
+        });
+    }
+    if let Some(fr) = check_fast(else_id) {
+        return Some(ShrinkWrap {
+            op,
+            lhs_param_idx,
+            rhs_const,
+            cmp_ty,
+            fast_block_id: else_id,
+            fast_on_true: false,
+            fast_ret: fr,
+        });
+    }
+    None
 }

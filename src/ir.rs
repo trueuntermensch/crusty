@@ -275,6 +275,10 @@ impl<'a> IrBuilder<'a> {
                 Some(())
             }
             Stmt::Return(e) => {
+                if let Some(Expr::Cond(c, t, el)) = e {
+                    self.lower_return_cond(c, t, el)?;
+                    return Some(());
+                }
                 let v = match (e, self.func.ret_ty) {
                     (Some(x), Some(rt)) => {
                         let rv = self.lower_expr(x)?;
@@ -433,6 +437,24 @@ impl<'a> IrBuilder<'a> {
             }
             _ => None,
         }
+    }
+
+    fn lower_return_cond(&mut self, c: &Expr, t: &Expr, el: &Expr) -> Option<()> {
+        let cv = self.lower_expr(c)?;
+        let then_b = self.new_block();
+        let else_b = self.new_block();
+        self.func.blocks[self.cur_block].term = IrTerm::Branch(cv, then_b, else_b);
+
+        self.cur_block = then_b;
+        self.terminated = false;
+        self.lower_stmt(&Stmt::Return(Some(t.clone())))?;
+
+        self.cur_block = else_b;
+        self.terminated = false;
+        self.lower_stmt(&Stmt::Return(Some(el.clone())))?;
+
+        self.terminated = true;
+        Some(())
     }
 
     fn maybe_cast(&mut self, v: VReg, to: IrTy) -> VReg {
