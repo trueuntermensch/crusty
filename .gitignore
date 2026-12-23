@@ -3,5 +3,20 @@
 
 # Local scratch/test artifacts
 /tmp/
+/tests/
 /tests/testout/
 push_token.md
+
+# Build / compiler / editor artifacts
+*.o
+*.a
+*.so
+*.out
+*.s
+*.d
+*.elf
+*.swp
+*.bak
+*~
+.DS_Store
+Thumbs.db
