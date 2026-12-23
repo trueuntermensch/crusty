@@ -6286,26 +6286,7 @@ impl Parser {
         })
     }
 
-    /// Symbol for the libgcc complex-division helper of `elem`'s width,
-    /// declared on first use (or the user's own declaration if present).
-    fn cx_div_libcall(&mut self, elem: &Type) -> SymId {
-        let name = match elem {
-            Type::F32 => "__divsc3",
-            Type::F80 => "__divxc3",
-            _ => "__divdc3",
-        };
-        if let Some(id) = self.lookup(name) {
-            return id;
-        }
-        let cty = Type::Complex(Rc::new(elem.clone()));
-        self.define(name, Type::Func {
-            ret: Rc::new(cty.clone()),
-            params: vec![Rc::new(cty.clone()), Rc::new(cty)],
-            varargs: false,
-        }, false)
-    }
-
-    /// Declare (or reuse) a libgcc BID helper function symbol.
+    /// Declare (or reuse) a BID helper function symbol for `_Decimal*`.
     fn dec_libcall(&mut self, name: &str, ret: Type, params: Vec<Type>) -> SymId {
         if let Some(id) = self.lookup(name) {
             return id;
@@ -6557,14 +6538,29 @@ impl Parser {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 let tres = self.alloc_local("", Type::Complex(Rc::new(elem.clone())));
                 if matches!(op, BinOp::Div) {
-                    // Divide via libgcc (__divsc3/__divdc3/__divxc3):
-                    // the naive formula mishandles overflow, underflow,
-                    // infinities and division by zero.
-                    let f = self.cx_div_libcall(&elem);
-                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::Call {
-                        callee: Box::new(Expr::Ident(f)),
-                        args: vec![Expr::Ident(tl), Expr::Ident(tr)],
-                        ret_buf: None,
+                    // Self-contained complex division (no libgcc __div*c3 dependency):
+                    // (a + bi) / (c + di) = ((ac + bd) / d, (bc - ad) / d), d = c*c + d*d.
+                    let tden = self.alloc_local("", elem.clone());
+                    let den = bop(
+                        BinOp::Add,
+                        bop(BinOp::Mul, rr.clone(), rr.clone()),
+                        bop(BinOp::Mul, ri.clone(), ri.clone()),
+                    );
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tden)), Box::new(den))));
+                    let re = bop(
+                        BinOp::Div,
+                        bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())),
+                        Expr::Ident(tden),
+                    );
+                    let im = bop(
+                        BinOp::Div,
+                        bop(BinOp::Sub, bop(BinOp::Mul, li.clone(), rr.clone()), bop(BinOp::Mul, lr.clone(), ri.clone())),
+                        Expr::Ident(tden),
+                    );
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
+                        ty: Type::Complex(Rc::new(elem)),
+                        re: Box::new(re),
+                        im: Box::new(im),
                     }))));
                     Expr::Ident(tres)
                 } else {

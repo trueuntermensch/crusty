@@ -17,6 +17,8 @@ pub struct LoongArch64 {
     va_save: usize,
     sp_save_off: isize,
     i128_helpers: bool,
+    no_frame: bool,
+    frameless: bool,
 }
 
 impl LoongArch64 {
@@ -27,6 +29,8 @@ impl LoongArch64 {
             va_save: 0,
             sp_save_off: 0,
             i128_helpers: false,
+            no_frame: false,
+            frameless: false,
         }
     }
 
@@ -442,7 +446,24 @@ impl Backend for LoongArch64 {
         self.va_save = bytes;
     }
 
+    fn set_no_frame(&mut self, on: bool) {
+        self.no_frame = on;
+    }
+    fn supports_tail_call(&self) -> bool {
+        true
+    }
+    fn tail_call(&mut self, name: &str) {
+        if !self.frameless {
+            self.add_imm("$sp", "$fp", -16);
+            self.emit("ld.d $fp, $sp, 0".into());
+            self.emit("ld.d $ra, $sp, 8".into());
+            self.emit("addi.d $sp, $sp, 16".into());
+        }
+        self.emit(format!("b {}", name));
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
         let mut f = (frame + 16 + 15) & !15;
         if f < 16 {
             f = 16;
@@ -455,6 +476,9 @@ impl Backend for LoongArch64 {
         }
         self.emit(format!(".type {}, @function", name));
         self.emit(format!("{}:", name));
+        if self.frameless {
+            return;
+        }
         self.add_imm("$sp", "$sp", -(f as isize));
         self.add_imm("$t0", "$sp", self.sp_save_off);
         self.emit("st.d $ra, $t0, 8".into());
@@ -464,10 +488,12 @@ impl Backend for LoongArch64 {
 
     fn func_end(&mut self, name: &str) {
         self.emit(format!(".Lret_{}:", name));
-        self.add_imm("$sp", "$fp", -16);
-        self.emit("ld.d $fp, $sp, 0".into());
-        self.emit("ld.d $ra, $sp, 8".into());
-        self.emit("addi.d $sp, $sp, 16".into());
+        if !self.frameless {
+            self.add_imm("$sp", "$fp", -16);
+            self.emit("ld.d $fp, $sp, 0".into());
+            self.emit("ld.d $ra, $sp, 8".into());
+            self.emit("addi.d $sp, $sp, 16".into());
+        }
         self.emit("ret".into());
         self.emit(format!(".size {}, .-{}", name, name));
     }

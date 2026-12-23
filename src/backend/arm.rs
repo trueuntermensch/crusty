@@ -95,6 +95,8 @@ pub struct Arm {
     nlabel: usize,
     va_save: usize,
     va_off: usize,
+    no_frame: bool,
+    frameless: bool,
 }
 
 impl Arm {
@@ -108,6 +110,20 @@ impl Arm {
             nlabel: 0,
             va_save: 0,
             va_off: 0,
+            no_frame: false,
+            frameless: false,
+        }
+    }
+    fn emit_epilogue(&mut self) {
+        self.e("mov sp, r11");
+        self.e("ldr r12, [r11, #12]");
+        self.e("ldr lr, [r11, #44]");
+        self.e("add sp, sp, #20");
+        self.e("pop {r4, r5, r6, r7, r8, r9}");
+        self.e("ldr r11, [r11, #16]");
+        self.e("mov sp, r12");
+        if self.va_save > 0 {
+            self.e("add sp, sp, #16");
         }
     }
     fn e(&mut self, s: impl Into<String>) {
@@ -917,10 +933,27 @@ impl Backend for Arm {
         self.va_save = bytes;
     }
 
+    fn set_no_frame(&mut self, on: bool) {
+        self.no_frame = on;
+    }
+    fn supports_tail_call(&self) -> bool {
+        true
+    }
+    fn tail_call(&mut self, name: &str) {
+        if !self.frameless {
+            self.emit_epilogue();
+        }
+        self.e(format!("b {}", name));
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         if !is_static { self.e(format!(".globl {}", name)); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
+        if self.frameless {
+            return;
+        }
         // Align the frame pointer to 16 bytes (AAPCS only guarantees 8):
         // r12 holds the entry sp, sp is aligned down, then a 48-byte saved
         // block is pushed/stored (pad, entry sp at [r11,#12], caller fp at
@@ -1809,17 +1842,17 @@ impl Backend for Arm {
         } else if matches!(ret, Type::F32 | Type::Decimal32) {
             self.e("vmov s0, r0");
         }
-        self.e("mov sp, r11");
-        self.e("ldr r12, [r11, #12]");
-        self.e("ldr lr, [r11, #44]");
-        self.e("add sp, sp, #20");
-        self.e("pop {r4, r5, r6, r7, r8, r9}");
-        self.e("ldr r11, [r11, #16]");
-        self.e("mov sp, r12");
-        if self.va_save > 0 {
-            self.e("add sp, sp, #16");
+        if !self.frameless {
+            self.emit_epilogue();
         }
         self.e("bx lr");
+    }
+
+    fn f32_round(&mut self) {
+        self.e("vmov d0, r0, r1");
+        self.e("vcvt.f32.f64 s0, d0");
+        self.e("vcvt.f64.f32 d0, s0");
+        self.e("vmov r0, r1, d0");
     }
 
     fn finish(&mut self) {

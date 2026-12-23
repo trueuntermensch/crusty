@@ -18,6 +18,8 @@ pub struct Ppc64 {
     out: Vec<String>,
     lbl: usize,
     va_save: usize,
+    no_frame: bool,
+    frameless: bool,
 }
 
 impl Ppc64 {
@@ -26,6 +28,8 @@ impl Ppc64 {
             out: Vec::new(),
             lbl: 0,
             va_save: 0,
+            no_frame: false,
+            frameless: false,
         }
     }
 
@@ -177,6 +181,118 @@ impl Backend for Ppc64 {
         self.va_save = bytes;
     }
 
+    fn set_no_frame(&mut self, on: bool) {
+        self.no_frame = on;
+    }
+    fn supports_tail_call(&self) -> bool {
+        true
+    }
+    fn tail_call(&mut self, name: &str) {
+        if !self.frameless {
+            self.emit("addi 1, 31, 16".into());
+            self.emit("ld 0, 16(1)".into());
+            self.emit("mtlr 0".into());
+            self.emit("ld 31, -8(1)".into());
+        }
+        self.emit(format!("b {}", name));
+    }
+    fn tls_addr(&mut self, name: &str) {
+        self.emit(format!("addis 3, 13, {}@tprel@ha", name));
+        self.emit(format!("addi 3, 3, {}@tprel@l", name));
+    }
+
+    fn atomic_load(&mut self, ty: &Type) {
+        self.emit("sync".into());
+        self.load_ind(ty);
+        self.emit("lwsync".into());
+    }
+
+    fn atomic_store(&mut self, ty: &Type) {
+        self.emit("lwsync".into());
+        let sz = crate::ast::type_size_for(crate::backend::Target::Ppc64, ty);
+        match sz {
+            1 => self.emit("stb 11, 0(3)".into()),
+            2 => self.emit("sth 11, 0(3)".into()),
+            4 => self.emit("stw 11, 0(3)".into()),
+            _ => self.emit("std 11, 0(3)".into()),
+        }
+        self.emit("sync".into());
+    }
+
+    fn atomic_exchange(&mut self, ty: &Type) {
+        let sz = crate::ast::type_size_for(crate::backend::Target::Ppc64, ty);
+        let (lx, sx) = match sz {
+            1 => ("lbarx", "stbcx."),
+            2 => ("lharx", "sthcx."),
+            4 => ("lwarx", "stwcx."),
+            _ => ("ldarx", "stdcx."),
+        };
+        let lp = self.fresh("xchg");
+        self.emit("lwsync".into());
+        self.emit(format!("{}:", lp));
+        self.emit(format!("{} 10, 0, 3", lx));
+        self.emit(format!("{} 11, 0, 3", sx));
+        self.emit(format!("bne {}", lp));
+        self.emit("isync".into());
+        self.emit("mr 3, 10".into());
+    }
+
+    fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
+        let sz = crate::ast::type_size_for(crate::backend::Target::Ppc64, ty);
+        let (lx, sx) = match sz {
+            1 => ("lbarx", "stbcx."),
+            2 => ("lharx", "sthcx."),
+            4 => ("lwarx", "stwcx."),
+            _ => ("ldarx", "stdcx."),
+        };
+        let insn = match op {
+            BinOp::Add => "add 9, 10, 11",
+            BinOp::Sub => "subf 9, 11, 10",
+            BinOp::BitAnd => "and 9, 10, 11",
+            BinOp::BitOr => "or 9, 10, 11",
+            BinOp::BitXor => "xor 9, 10, 11",
+            _ => return,
+        };
+        let lp = self.fresh("fop");
+        self.emit("lwsync".into());
+        self.emit(format!("{}:", lp));
+        self.emit(format!("{} 10, 0, 3", lx));
+        self.emit(insn.into());
+        self.emit(format!("{} 9, 0, 3", sx));
+        self.emit(format!("bne {}", lp));
+        self.emit("isync".into());
+        self.emit("mr 3, 10".into());
+    }
+
+    fn atomic_cas(&mut self, ty: &Type) {
+        let sz = crate::ast::type_size_for(crate::backend::Target::Ppc64, ty);
+        let (lx, sx, ld_exp, st_exp, cmp) = match sz {
+            1 => ("lbarx", "stbcx.", "lbz", "stb", "cmpw"),
+            2 => ("lharx", "sthcx.", "lhz", "sth", "cmpw"),
+            4 => ("lwarx", "stwcx.", "lwz", "stw", "cmpw"),
+            _ => ("ldarx", "stdcx.", "ld", "std", "cmpd"),
+        };
+        let lp = self.fresh("cas");
+        let fail = self.fresh("casf");
+        let done = self.fresh("casd");
+        self.emit("ld 8, 0(1)".into()); // expected addr (not consumed)
+        self.emit(format!("{} 9, 0(8)", ld_exp));
+        self.emit("lwsync".into());
+        self.emit(format!("{}:", lp));
+        self.emit(format!("{} 10, 0, 3", lx));
+        self.emit(format!("{} 10, 9", cmp));
+        self.emit(format!("bne {}", fail));
+        self.emit(format!("{} 11, 0, 3", sx));
+        self.emit(format!("bne {}", lp));
+        self.emit("isync".into());
+        self.emit("li 3, 1".into());
+        self.emit(format!("b {}", done));
+        self.emit(format!("{}:", fail));
+        self.emit(format!("{} 10, 0(8)", st_exp));
+        self.emit("li 3, 0".into());
+        self.emit(format!("{}:", done));
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         self.emit(".text".into());
         if !is_static {
@@ -184,6 +300,10 @@ impl Backend for Ppc64 {
         }
         self.emit(format!(".type {}, @function", name));
         self.emit(format!("{}:", name));
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
+        if self.frameless {
+            return;
+        }
         let total = ((frame + self.va_save + 48 + 15) / 16) * 16;
         self.emit("mflr 0".into());
         self.emit("std 0, 16(1)".into());
@@ -671,10 +791,12 @@ impl Backend for Ppc64 {
         if matches!(ret, Type::F32 | Type::F64) {
             self.emit("mtfprd 1, 3".into());
         }
-        self.emit("addi 1, 31, 16".into());
-        self.emit("ld 0, 16(1)".into());
-        self.emit("mtlr 0".into());
-        self.emit("ld 31, -8(1)".into());
+        if !self.frameless {
+            self.emit("addi 1, 31, 16".into());
+            self.emit("ld 0, 16(1)".into());
+            self.emit("mtlr 0".into());
+            self.emit("ld 31, -8(1)".into());
+        }
         self.emit("blr".into());
     }
 }

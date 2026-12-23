@@ -5,10 +5,10 @@
   <h1>crusty — a small C compiler in Rust</h1>
 </div>
 
-`crusty` is a compact C compiler written in Rust (~25k lines including
-six backends), with a full token-stream preprocessor. It emits GNU
-assembly for **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64** and **LoongArch64**, assembles
-its own output with a built-in assembler (ELF objects written directly), links
+`crusty` is a compact C compiler written in Rust (~50k lines including
+seven backends), with a full token-stream preprocessor. It emits GNU
+assembly for **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** and **PowerPC64 LE**, assembles
+its own output with a built-in assembler (ELF objects written directly, including x86 VEX/EVEX for AVX/AVX2/AVX-512), links
 freestanding programs with a built-in linker, and delegates hosted linking to
 the system toolchain, which keeps the compiler small and portable across
 Linux/BSD.
@@ -49,7 +49,7 @@ crusty hello.c -S                  # emit assembly only (hello.out.s)
 crusty hello.c --keep-asm          # keep the .s next to the executable
 crusty hello.c --parse-only        # front end only (syntax check)
 crusty hello.c --linker=clang      # choose the assembler/linker driver
-crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64 | loongarch64
+crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 (or x86) | riscv64 | loongarch64 | ppc64le
 ```
 
 Cross-compilation uses the target's usual driver (`aarch64-linux-gnu-gcc`,
@@ -75,9 +75,9 @@ deleted. Parse errors carry `file:line:column` locations.
 | Parser | `src/parser.rs` | recursive descent, symbol table, struct layout |
 | AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
 | Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine |
-| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64}.rs` | instruction selection, ABI, peepholes |
-| Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in assembler for crusty's own emitted subset; ELF object writer |
-| Linker | `src/link.rs` | built-in static linker for freestanding (`-nostdlib`) programs; archives pulled on demand |
+| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | instruction selection, ABI, peepholes |
+| Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in ELF assembler for all 7 targets (incl. `src/asm/x86_vex.rs` for AVX/AVX2/AVX-512/FMA3/BMI1/2) |
+| Linker | `src/link.rs`, `src/dynlink.rs` | built-in static linker with `--gc-sections` (`-nostdlib`), x86-64 dynamic linking/`-shared` |
 | Driver | `src/main.rs` | CLI, invokes the assembler/linker |
 
 Value model: expression results live in the accumulator (`%rax`/`eax`, `x0`,
@@ -94,12 +94,13 @@ generated code close to `gcc -O0`.
 
 ## Supported subset
 
-- **Targets (7)**: `x86_64`, `aarch64`, `arm` (AAPCS32), `i386` (ILP32), `riscv64` (LP64D), `loongarch64` (LP64D), **`ppc64le`** (ELFv2 ABI).
-- **C standard**: C99/C11/C17/C23 core (`-std=c89|c99|c11|c17|c23|gnu*`) — scalars, pointers, arrays, structs/unions with padding, designated & compound initializers, bitfields, `goto`, VLAs, `static` locals, function pointers, variadic calls (`va_list` defs on x86-64/i386), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic`, `_Thread_local`, `_Complex`, `_BitInt(<=128)`, `__int128`, `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
+- **Targets (7)**: `x86_64`, `aarch64`, `arm` (AAPCS32), `i386`/`x86` (ILP32), `riscv64` (LP64D), `loongarch64` (LP64D), **`ppc64le`** (ELFv2 ABI).
+- **C standard**: C99/C11/C17/C23 core (`-std=c89|c99|c11|c17|c23|gnu*`) — scalars, pointers, arrays, structs/unions with padding, designated & compound initializers, bitfields, `goto`, VLAs, `static` locals, function pointers, variadic functions (`va_list` on x86-64/aarch64/arm/i386/riscv64/loongarch64), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic` (incl. i386 1/2/4-byte), `_Thread_local`, `_Complex`, `_BitInt(<=128)`, `__int128`, `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
 - **Preprocessor**: full token-stream preprocessor (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
-- **Extensions**: GNU builtins (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof`, etc.), extended inline asm (incl. `.pushsection`/`.popsection`/`.previous`), x86 SSE/SSE2 intrinsics & `vector_size`.
-- **Optimizer & codegen**: CFG IR pipeline (`src/ir.rs`, `src/ir_codegen.rs`) with const/copy prop, CSE, DCE, LICM, linear-scan register allocation, frameless leaf functions, shrink-wrapping, tail-call / binary-TRE elimination, branching inlining, and 4-wide SSE2 loop vectorization; `.bss`/`.rodata` sections with `.type @object`/`.size`.
-- **Toolchain**: built-in ELF assembler for all 7 targets, built-in static linker with native `--gc-sections` (`-nostdlib`), x86-64 `-shared`/`-fPIC` and `-g` debug info, plus kernel/freestanding flags (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
+- **Extensions**: GNU builtins (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof`, etc.), extended inline asm (incl. `.pushsection`/`.popsection`/`.previous`), x86 SSE/SSE2/AVX/AVX2/AVX-512/FMA3/BMI1/2 & `vector_size`.
+- **Optimizer & codegen**: CFG IR pipeline (`src/ir.rs`, `src/ir_codegen.rs`, x86-64) with const/copy prop, CSE, DCE, LICM, linear-scan register allocation, callee-saved regalloc (`x86_64`, `aarch64`), frameless leaf functions (`x86_64`, `aarch64`, `arm`, `i386`), tail-call elimination (`x86_64`, `aarch64`, `arm`, `i386`), shrink-wrapping, branching inlining, and 4-wide SSE2 loop vectorization; `.bss`/`.rodata` sections with `.type @object`/`.size`.
+- **Toolchain**: built-in ELF assembler for all 7 targets (incl. x86 VEX/EVEX in `src/asm/x86_vex.rs` and AArch64 GOT relocations), built-in static linker with native `--gc-sections` (`-nostdlib`), `-fPIC` on x86-64/AArch64, x86-64 `-shared`/`-g` debug info, plus kernel/freestanding flags (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
+- **libgcc independence**: `__int128` helpers, i386 64-bit div/mod, ARM `u64->f64`, and `_Complex` division are self-contained (no `__div*c3` dependency). Only `_Decimal32/64/128` (`__bid_*`) still calls libgcc helpers.
 
 See [docs/DETAILS.md](docs/DETAILS.md) for per-target ABI notes, preprocessor details, and known limitations.
 

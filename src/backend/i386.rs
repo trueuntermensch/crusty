@@ -16,6 +16,8 @@ pub struct I386 {
     asm: Vec<String>,
     ctr: usize,
     va_first_off: usize,
+    no_frame: bool,
+    frameless: bool,
 }
 
 fn width_of(ty: &Type) -> usize {
@@ -67,7 +69,17 @@ impl I386 {
             asm: vec![".intel_syntax noprefix".to_string()],
             ctr: 0,
             va_first_off: 0,
+            no_frame: false,
+            frameless: false,
         }
+    }
+
+    fn emit_epilogue(&mut self) {
+        self.e("lea esp, [ebp-12]");
+        self.e("pop edi");
+        self.e("pop esi");
+        self.e("pop ebx");
+        self.e("pop ebp");
     }
 
     fn e(&mut self, s: impl Into<String>) {
@@ -324,12 +336,29 @@ impl Backend for I386 {
         self.append_div_helpers();
     }
 
+    fn set_no_frame(&mut self, on: bool) {
+        self.no_frame = on;
+    }
+    fn supports_tail_call(&self) -> bool {
+        true
+    }
+    fn tail_call(&mut self, name: &str) {
+        if !self.frameless {
+            self.emit_epilogue();
+        }
+        self.e(format!("jmp {}", name));
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         if !is_static {
             self.e(format!(".globl {}", name));
         }
         self.e(format!(".type {}, @function", name));
         self.e(format!("{}:", name));
+        self.frameless = self.no_frame && frame == 0;
+        if self.frameless {
+            return;
+        }
         self.e("push ebp");
         self.e("mov ebp, esp");
         self.e("push ebx");
@@ -1381,12 +1410,114 @@ impl Backend for I386 {
             }
             _ => {}
         }
-        self.e("lea esp, [ebp-12]");
-        self.e("pop edi");
-        self.e("pop esi");
-        self.e("pop ebx");
-        self.e("pop ebp");
+        if !self.frameless {
+            self.emit_epilogue();
+        }
         self.e("ret");
+    }
+
+    fn atomic_load(&mut self, ty: &Type) {
+        self.load_ind(ty);
+    }
+
+    fn atomic_store(&mut self, ty: &Type) {
+        let sz = type_size_for(crate::backend::Target::X86, ty);
+        match sz {
+            1 => self.e("xchg byte ptr [eax], cl"),
+            2 => self.e("xchg word ptr [eax], cx"),
+            4 => self.e("xchg dword ptr [eax], ecx"),
+            _ => panic!("atomic store of {}-byte type is not supported on i386", sz),
+        }
+    }
+
+    fn atomic_exchange(&mut self, ty: &Type) {
+        let sz = type_size_for(crate::backend::Target::X86, ty);
+        let signed = is_signed_int(ty);
+        match sz {
+            1 => {
+                self.e("xchg byte ptr [eax], cl");
+                self.e(if signed { "movsx eax, cl" } else { "movzx eax, cl" });
+            }
+            2 => {
+                self.e("xchg word ptr [eax], cx");
+                self.e(if signed { "movsx eax, cx" } else { "movzx eax, cx" });
+            }
+            4 => {
+                self.e("xchg dword ptr [eax], ecx");
+                self.e("mov eax, ecx");
+            }
+            _ => panic!("atomic exchange of {}-byte type is not supported on i386", sz),
+        }
+        self.e(if signed { "cdq" } else { "xor edx, edx" });
+    }
+
+    fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
+        let sz = type_size_for(crate::backend::Target::X86, ty);
+        let signed = is_signed_int(ty);
+        let (ptr_kw, reg_r, reg_c) = match sz {
+            1 => ("byte ptr", "al", "cl"),
+            2 => ("word ptr", "ax", "cx"),
+            4 => ("dword ptr", "eax", "ecx"),
+            _ => panic!("atomic fetch-op of {}-byte type is not supported on i386", sz),
+        };
+        if matches!(op, BinOp::Add | BinOp::Sub) {
+            if op == BinOp::Sub {
+                self.e(format!("neg {}", reg_c));
+            }
+            self.e(format!("lock xadd {} [eax], {}", ptr_kw, reg_c));
+            match sz {
+                1 => self.e(if signed { "movsx eax, cl" } else { "movzx eax, cl" }),
+                2 => self.e(if signed { "movsx eax, cx" } else { "movzx eax, cx" }),
+                _ => self.e("mov eax, ecx"),
+            }
+            self.e(if signed { "cdq" } else { "xor edx, edx" });
+            return;
+        }
+        let op_mn = match op {
+            BinOp::BitAnd => "and",
+            BinOp::BitOr => "or",
+            BinOp::BitXor => "xor",
+            _ => panic!("atomic fetch-op {:?} is not supported on i386", op),
+        };
+        let lp = self.lbl();
+        self.e("mov esi, eax");
+        self.e("mov edi, ecx");
+        self.e(format!("mov {}, {} [esi]", reg_r, ptr_kw));
+        self.e(format!("{}:", lp));
+        self.e("mov ecx, eax");
+        self.e(format!("{} ecx, edi", op_mn));
+        self.e(format!("lock cmpxchg {} [esi], {}", ptr_kw, reg_c));
+        self.e(format!("jne {}", lp));
+        match sz {
+            1 => self.e(if signed { "movsx eax, al" } else { "movzx eax, al" }),
+            2 => self.e(if signed { "movsx eax, ax" } else { "movzx eax, ax" }),
+            _ => {}
+        }
+        self.e(if signed { "cdq" } else { "xor edx, edx" });
+    }
+
+    fn atomic_cas(&mut self, ty: &Type) {
+        let sz = type_size_for(crate::backend::Target::X86, ty);
+        let (ptr_kw, reg_r, reg_c) = match sz {
+            1 => ("byte ptr", "al", "cl"),
+            2 => ("word ptr", "ax", "cx"),
+            4 => ("dword ptr", "eax", "ecx"),
+            _ => panic!("atomic compare-exchange of {}-byte type is not supported on i386", sz),
+        };
+        let fail = self.lbl();
+        let done = self.lbl();
+        self.e("mov esi, eax");
+        self.e("mov edi, [esp]");
+        self.e(format!("mov {}, {} [edi]", reg_r, ptr_kw));
+        self.e(format!("lock cmpxchg {} [esi], {}", ptr_kw, reg_c));
+        self.e(format!("jne {}", fail));
+        self.e("mov eax, 1");
+        self.e(format!("jmp {}", done));
+        self.e(format!("{}:", fail));
+        self.e(format!("mov {} [edi], {}", ptr_kw, reg_r));
+        self.e("xor eax, eax");
+        self.e(format!("{}:", done));
+        self.e("xor edx, edx");
     }
 
     fn alloca(&mut self) {

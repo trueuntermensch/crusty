@@ -25,10 +25,10 @@ pub enum Target {
 impl Target {
     pub fn parse(s: &str) -> Option<Target> {
         match s {
-            "x86_64" | "x86-64" | "amd64" | "x86" => Some(Target::X86_64),
+            "x86_64" | "x86-64" | "amd64" => Some(Target::X86_64),
             "aarch64" | "arm64" => Some(Target::Aarch64),
             "arm" | "arm32" | "armv7" | "armv7a" => Some(Target::Arm),
-            "i386" | "i486" | "i586" | "i686" => Some(Target::X86),
+            "x86" | "i386" | "i486" | "i586" | "i686" => Some(Target::X86),
             "riscv64" => Some(Target::RiscV64),
             "loongarch64" | "loongarch" => Some(Target::LoongArch64),
             "ppc64le" | "ppc64" | "ppc" | "powerpc64le" | "powerpc64" | "powerpc" => Some(Target::Ppc64),

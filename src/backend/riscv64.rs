@@ -17,6 +17,8 @@ pub struct RiscV64 {
     va_save: usize,
     va_gp: u32,
     va_stack: usize,
+    no_frame: bool,
+    frameless: bool,
 }
 
 #[derive(Default)]
@@ -110,7 +112,7 @@ fn reserved(args: &[Arg]) -> usize {
 
 impl RiscV64 {
     pub fn new() -> RiscV64 {
-        RiscV64 { asm: Vec::new(), ctr: 0, va_save: 0, va_gp: 0, va_stack: 0 }
+        RiscV64 { asm: Vec::new(), ctr: 0, va_save: 0, va_gp: 0, va_stack: 0, no_frame: false, frameless: false }
     }
 
     fn e(&mut self, s: impl Into<String>) {
@@ -184,12 +186,41 @@ impl Backend for RiscV64 {
         self.va_save = bytes;
     }
 
+    fn set_no_frame(&mut self, on: bool) {
+        self.no_frame = on;
+    }
+    fn supports_tail_call(&self) -> bool {
+        true
+    }
+    fn tail_call(&mut self, name: &str) {
+        if !self.frameless {
+            self.e("mv sp, s0");
+            self.e("ld s0, 8(sp)");
+            self.e("ld ra, 0(sp)");
+            if self.va_save > 0 {
+                self.e("addi sp, sp, 80");
+            } else {
+                self.e("addi sp, sp, 16");
+            }
+        }
+        self.e(format!("tail {}", name));
+    }
+    fn tls_addr(&mut self, name: &str) {
+        self.e(format!("lui a0, %tprel_hi({})", name));
+        self.e(format!("add a0, a0, tp, %tprel_add({})", name));
+        self.e(format!("addi a0, a0, %tprel_lo({})", name));
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         if !is_static {
             self.e(format!(".globl {}", name));
         }
         self.e(format!(".type {}, @function", name));
         self.e(format!("{}:", name));
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
+        if self.frameless {
+            return;
+        }
         if self.va_save > 0 {
             self.e("addi sp, sp, -80");
             for i in 0..8 {
@@ -989,13 +1020,15 @@ impl Backend for RiscV64 {
             self.e("fmv.d.x fa0, a0");
             self.e("fcvt.s.d fa0, fa0");
         }
-        self.e("mv sp, s0");
-        self.e("ld s0, 8(sp)");
-        self.e("ld ra, 0(sp)");
-        if self.va_save > 0 {
-            self.e("addi sp, sp, 80");
-        } else {
-            self.e("addi sp, sp, 16");
+        if !self.frameless {
+            self.e("mv sp, s0");
+            self.e("ld s0, 8(sp)");
+            self.e("ld ra, 0(sp)");
+            if self.va_save > 0 {
+                self.e("addi sp, sp, 80");
+            } else {
+                self.e("addi sp, sp, 16");
+            }
         }
         self.e("ret");
     }
