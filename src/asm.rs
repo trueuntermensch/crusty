@@ -997,50 +997,128 @@ fn strip_asm_comments(raw: &str, in_block: &mut bool) -> String {
     out
 }
 
-pub fn assemble(target: Target, text: &str) -> Result<Vec<u8>, String> {
-    let mut a = Asm::new(target);
-    let mut in_block_comment = false;
-    for (ln, raw) in text.lines().enumerate() {
-        let stripped = strip_asm_comments(raw, &mut in_block_comment);
-        let mut line = stripped.trim().to_string();
-        if line.is_empty() {
-            continue;
+pub struct DirectChunk {
+    pub data: Vec<u8>,
+    pub labels: Vec<(String, u64)>,
+    pub globals: Vec<String>,
+    pub sym_types: Vec<(String, u8)>,
+    pub sym_sizes: Vec<(String, u64)>,
+    pub fixups: Vec<DirectFix>,
+}
+
+#[derive(Clone)]
+pub struct DirectFix {
+    pub off: u64,
+    pub field_off: u64,
+    pub kind: Kind,
+    pub sym: String,
+    pub add: i64,
+}
+
+impl Asm {
+    /// Append a pre-encoded machine code chunk directly into the current section
+    /// without formatting or parsing any assembly text.
+    pub fn emit_chunk(&mut self, chunk: &DirectChunk) {
+        let base = self.off();
+        let sec = self.cur;
+        self.secs[sec].data.extend_from_slice(&chunk.data);
+        for (name, off) in &chunk.labels {
+            self.labels.insert(name.clone(), (sec, base + *off));
         }
+        for name in &chunk.globals {
+            self.globals.insert(name.clone());
+        }
+        for (name, typ) in &chunk.sym_types {
+            self.sym_types.insert(name.clone(), *typ);
+        }
+        for (name, sz) in &chunk.sym_sizes {
+            self.sym_sizes.insert(name.clone(), *sz);
+        }
+        for fx in &chunk.fixups {
+            self.fixups.push(Fix {
+                sec,
+                off: base + fx.off,
+                field_off: base + fx.field_off,
+                bits: 0,
+                blen: 0,
+                kind: fx.kind,
+                sym: fx.sym.clone(),
+                add: fx.add,
+                aux: 0,
+            });
+        }
+    }
+
+    pub fn define_label(&mut self, name: impl Into<String>) {
+        self.labels.insert(name.into(), (self.cur, self.off()));
+    }
+
+    pub fn feed_line(&mut self, raw: &str, in_block_comment: &mut bool) -> Result<(), String> {
+        let owned;
+        let trimmed = if !*in_block_comment
+            && !raw.contains('/')
+            && !raw.contains('#')
+            && !raw.contains(';')
+            && !raw.contains('"')
+        {
+            raw.trim()
+        } else {
+            owned = strip_asm_comments(raw, in_block_comment);
+            owned.trim()
+        };
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let mut line = trimmed;
         // labels (possibly several, possibly followed by an instruction)
-        while let Some((lab, rest)) = is_label_start(&line) {
-            if lab.starts_with('.') && !lab.starts_with(".L") && lab.len() > 1 && !lab[1..].chars().all(|c| c.is_ascii_alphanumeric() || c=='_' || c=='.' || c=='$') {
+        while let Some((lab, rest)) = is_label_start(line) {
+            if lab.starts_with('.')
+                && !lab.starts_with(".L")
+                && lab.len() > 1
+                && !lab[1..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$')
+            {
                 break;
             }
             if !lab.is_empty() && lab.chars().all(|c| c.is_ascii_digit()) {
                 let n: u32 = lab.parse().unwrap_or(0);
-                a.num_labels.push((n, a.cur, a.off()));
+                self.num_labels.push((n, self.cur, self.off()));
             } else {
-                a.labels.insert(lab, (a.cur, a.off()));
+                self.labels.insert(lab, (self.cur, self.off()));
             }
-            line = rest.to_string();
+            line = rest;
             if line.is_empty() {
-                break;
+                return Ok(());
             }
-        }
-        if line.is_empty() {
-            continue;
         }
         if let Some(d) = line.strip_prefix('.') {
             let (name, rest) = match d.find(|c: char| c.is_whitespace()) {
                 Some(p) => (&d[..p], d[p..].trim()),
                 None => (d, ""),
             };
-            a.directive(name, rest).map_err(|e| format!("line {}: {}", ln + 1, e))?;
-            continue;
+            return self.directive(name, rest);
         }
-        // instruction: mnemonic is first token
         let (mn, ops_str) = match line.find(|c: char| c.is_whitespace()) {
-            Some(p) => (line[..p].to_string(), line[p..].trim().to_string()),
-            None => (line.clone(), String::new()),
+            Some(p) => (&line[..p], line[p..].trim()),
+            None => (line, ""),
         };
-        let ops = split_ops(&ops_str);
-        a.instruction(&mn, &ops, &line)
-            .map_err(|e| format!("line {}: {}: {}", ln + 1, line, e))?;
+        let ops = split_ops(ops_str);
+        self.instruction(mn, &ops, line)
+            .map_err(|e| format!("{}: {}", line, e))
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<u8>, String> {
+        finish(self)
+    }
+}
+
+pub fn assemble(target: Target, text: &str) -> Result<Vec<u8>, String> {
+    let mut a = Asm::new(target);
+    let mut in_block_comment = false;
+    for (ln, raw) in text.lines().enumerate() {
+        a.feed_line(raw, &mut in_block_comment)
+            .map_err(|e| format!("line {}: {}", ln + 1, e))?;
     }
     finish(&mut a)
 }

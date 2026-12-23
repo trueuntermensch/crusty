@@ -5,9 +5,10 @@
   <h1>crusty — a small C compiler in Rust</h1>
 </div>
 
-`crusty` is a compact C compiler written in Rust (~53k lines including
-seven backends), with a full token-stream preprocessor. It emits GNU
-assembly for **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** and **PowerPC64 LE**, assembles
+`crusty` is a compact C compiler written in Rust (~54k lines including
+seven backends), with a full token-stream preprocessor. It emits direct
+x86-64 ELF machine code from CFG IR (bypassing `.s` text round-trips for `-c`/linking)
+and GNU assembly for **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** and **PowerPC64 LE**, assembles
 its own output with a built-in assembler (ELF objects written directly, including x86 VEX/EVEX for AVX/AVX2/AVX-512), links
 freestanding programs with a built-in linker, and delegates hosted linking to
 the system toolchain, which keeps the compiler small and portable across
@@ -22,16 +23,17 @@ i'll try to reach gcc's performance with a smaller codebase, but i'm still far f
 
 ## Performance snapshot
 
-Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.10.14` (default `-O2`). Reproduce with `sh bench.sh`.
+Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (default `-O2`). Reproduce with `sh bench.sh`.
 
 | Benchmark | `crusty` (compile / execute) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
 |---|---:|---:|---:|---:|---:|
-| **`fib`** (`tests/bench_fib.c`) | **12 ms** / **5 ms** | 19 ms / 14 ms | 44 ms / 3 ms | 29 ms / 22 ms | 33 ms / 8 ms |
-| **`intloop`** | 27 ms / **21 ms** | 19 ms / 149 ms | 24 ms / 38 ms | 29 ms / 49 ms | 35 ms / 19 ms |
-| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 21 ms / 39 ms | 23 ms / 10 ms | 42 ms / 38 ms | 33 ms / 20 ms |
-| **`bench_big.c`** (300 funcs, `-S`) | **19 ms** | 104 ms | 650 ms | 33 ms | 419 ms |
+| **`fib`** (`tests/bench_fib.c`) | **12 ms** / 10 ms | 19 ms / 13 ms | 44 ms / 3 ms | 29 ms / 12 ms | 30 ms / 6 ms |
+| **`intloop`** | **11 ms** / 123 ms | 20 ms / 106 ms | 22 ms / 38 ms | 28 ms / 52 ms | 31 ms / 19 ms |
+| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 19 ms / 40 ms | 23 ms / 10 ms | 27 ms / 40 ms | 31 ms / 20 ms |
+| **`bench_big.c`** (300 funcs, `-S`) | **16 ms** | 105 ms | 675 ms | 25 ms | 263 ms |
+| **2,000 funcs (`-O2 -c`, direct ELF)** | **67.1 ms** *(92.3 ms via `.s`)* | 567.3 ms | 2569.6 ms | — | — |
 
-Highlights: **34.2× faster compile** than `gcc -O2` (`19 ms` vs `650 ms` on `bench_big.c`), **1.8× faster** than `gcc -O2` on `intloop`, **2× faster** than `clang -O2` on `fp`, and **faster than `clang -O2` on `fib`** (`5 ms` vs `8 ms`).
+Highlights: **42.2× faster `-S`** than `gcc -O2` (`16 ms` vs `675 ms` on `bench_big.c`), **38.3× faster `-O2 -c`** via direct x86-64 ELF emission (`67.1 ms` vs `2569.6 ms` on 2,000 funcs — **27.3% faster** than text `.s` round-trip and faster than `-S` `76.5 ms`), and **2× faster** than `clang -O2` on `fp`. *(Note: `src/ir_x86_emit.rs` does not yet port `LocalAlias`/register coalescing from `src/ir_codegen.rs`, so `fib`/`intloop` execution times are temporarily slower than the text IR path.)*
 
 ## Build
 
@@ -81,7 +83,8 @@ deleted. Parse errors carry `file:line:column` locations.
 | Lexer | `src/lexer.rs` | tokenizer, string escapes/concatenation, literals |
 | Parser | `src/parser.rs` | recursive descent, symbol table, struct layout |
 | AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
-| Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine |
+| IR & Opt | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_x86_emit.rs` | CFG IR, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2 vectorization, direct x86-64 machine-code emitter |
+| Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine + direct ELF writer (`finish_elf`) |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | instruction selection, ABI, peepholes |
 | Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in ELF assembler for all 7 targets (incl. `src/asm/x86_vex.rs` for AVX/AVX2/AVX-512/FMA3/BMI1/2) |
 | Linker | `src/link.rs`, `src/dynlink.rs` | built-in static linker with `--gc-sections` (`-nostdlib`), x86-64 dynamic linking/`-shared` |
@@ -105,7 +108,7 @@ generated code close to `gcc -O0`.
 - **C standard**: C99/C11/C17/C23 core (`-std=c89|c99|c11|c17|c23|gnu*`) — scalars, pointers, arrays, structs/unions with padding, designated & compound initializers, bitfields, `goto`, VLAs, `static` locals, function pointers, variadic functions (`va_list` on all 7 targets), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic` (all 7 targets), `_Thread_local` (all 7 targets), `_Complex`, `_BitInt(<=128)`, `__int128` (all 64-bit targets + ARM32), `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
 - **Preprocessor**: full token-stream preprocessor (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
 - **Extensions**: GNU builtins (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof`, etc.), extended inline asm (incl. `.pushsection`/`.popsection`/`.previous`), x86 SSE/SSE2/AVX/AVX2/AVX-512/FMA3/BMI1/2 & `vector_size`.
-- **Optimizer & codegen**: CFG IR pipeline (`src/ir.rs`, `src/ir_codegen.rs`, x86-64) with const/copy prop, CSE, DCE, LICM, linear-scan register allocation; callee-saved GPR regalloc (`nregs`), frameless leaf functions, tail-call elimination, `f32_round`, and `alloca` on **all 7 targets**; callee-saved FP regalloc (`nfregs` & `fconst_save`) on all 6 applicable targets (excl. x87-only `i386`); 80-bit `long double` (`f80`) on `x86_64` and `i386`; 4-wide SSE2 loop vectorization; `.bss`/`.rodata` sections with `.type`/`.size` (`%` on ARM32).
+- **Optimizer & codegen**: CFG IR pipeline (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`) with `mem2reg_local`, const/copy prop, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, direct x86-64 machine-code emission (`src/ir_x86_emit.rs`, bypassing `.s` text round-trips), callee-saved GPR regalloc (`nregs`), frameless leaf functions, tail-call elimination, `f32_round`, and `alloca` on **all 7 targets**; callee-saved FP regalloc (`nfregs` & `fconst_save`) on all 6 applicable targets (excl. x87-only `i386`); 80-bit `long double` (`f80`) on `x86_64` and `i386`; 4-wide SSE2 loop vectorization; `.bss`/`.rodata` sections with `.type`/`.size` (`%` on ARM32).
 - **Toolchain**: built-in ELF assembler for all 7 targets (incl. x86 VEX/EVEX in `src/asm/x86_vex.rs` and AArch64 GOT relocations), built-in static linker with native `--gc-sections` (`-nostdlib`), `-fPIC` on all 7 targets, x86-64 `-shared`/`-g` debug info, Cargo feature flags to strip unused targets, plus kernel/freestanding flags (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
 - **libgcc independence**: `__int128` helpers, i386 64-bit div/mod, ARM `u64->f64`, and `_Complex` division are self-contained (no `__div*c3` dependency). Only `_Decimal32/64/128` (`__bid_*`) still calls libgcc helpers.
 

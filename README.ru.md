@@ -5,12 +5,12 @@
   <h1>crusty — маленький C-компилятор на Rust</h1>
 </div>
 
-`crusty` — компактный C-компилятор на Rust (~25k строк вместе с шестью бэкендами и ассемблером)
+`crusty` — компактный C-компилятор на Rust (~54k строк вместе с семью бэкендами и ассемблером)
 с полноценным token-stream препроцессором.
-Выдаёт GNU-ассемблер для **x86-64**,
-**AArch64**, **ARM32**, **i386**, **RISC-V64** и **LoongArch64**, собирает собственный вывод
-встроенным ассемблером (ELF-объекты пишутся напрямую), линкером — freestanding-программы,
-а hosted-линковку делегирует системному тулчейну —
+Для `x86-64` умеет генерировать машинный код ELF **напрямую из CFG IR** (в обход текстового `.s`),
+выдаёт GNU-ассемблер для **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** и **PowerPC64 LE**,
+собирает собственный вывод встроенным ассемблером (ELF-объекты пишутся напрямую, включая x86 VEX/EVEX для AVX/AVX2/AVX-512),
+линкером — freestanding-программы, а hosted-линковку делегирует системному тулчейну —
 компилятор остаётся маленьким и переносимым на Linux/BSD.
 
 ## почему?
@@ -23,23 +23,31 @@
 
 ## Срез производительности
 
-Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.10.14` (по умолчанию `-O2`). Воспроизведение: `sh bench.sh`.
+Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (по умолчанию `-O2`). Воспроизведение: `sh bench.sh`.
 
 | Бенчмарк | `crusty` (компиляция / выполнение) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
 |---|---:|---:|---:|---:|---:|
-| **`fib`** (`tests/bench_fib.c`) | **12 мс** / **5 мс** | 19 мс / 14 мс | 44 мс / 3 мс | 29 мс / 22 мс | 33 мс / 8 мс |
-| **`intloop`** | 27 мс / **21 мс** | 19 мс / 149 мс | 24 мс / 38 мс | 29 мс / 49 мс | 35 мс / 19 мс |
-| **`fp`** (`tests/bench_fp.c`) | **12 мс** / **10 мс** | 21 мс / 39 мс | 23 мс / 10 мс | 42 мс / 38 мс | 33 мс / 20 мс |
-| **`bench_big.c`** (300 ф-ций, `-S`) | **19 мс** | 104 мс | 650 мс | 33 мс | 419 мс |
+| **`fib`** (`tests/bench_fib.c`) | **12 мс** / 10 мс | 19 мс / 13 мс | 44 мс / 3 мс | 29 мс / 12 мс | 30 мс / 6 мс |
+| **`intloop`** | **11 мс** / 123 мс | 20 мс / 106 мс | 22 мс / 38 мс | 28 мс / 52 мс | 31 мс / 19 мс |
+| **`fp`** (`tests/bench_fp.c`) | **12 мс** / **10 мс** | 19 мс / 40 мс | 23 мс / 10 мс | 27 мс / 40 мс | 31 мс / 20 мс |
+| **`bench_big.c`** (300 ф-ций, `-S`) | **16 мс** | 105 мс | 675 мс | 25 мс | 263 мс |
+| **2 000 ф-ций (`-O2 -c`, прямой ELF)** | **67.1 мс** *(92.3 мс через `.s`)* | 567.3 мс | 2569.6 мс | — | — |
 
-Коротко: компиляция **в 34.2× быстрее `gcc -O2`** (`19 мс` vs `650 мс` на `bench_big.c`), рантайм **в 1.8× быстрее `gcc -O2` на `intloop`**, **в 2× быстрее `clang -O2` на `fp`** и **быстрее `clang -O2` на `fib`** (`5 мс` vs `8 мс`).
+Коротко: компиляция **`-S` в 42.2× быстрее `gcc -O2`** (`16 мс` vs `675 мс` на `bench_big.c`), **`-O2 -c` в 38.3× быстрее `gcc -O2`** благодаря прямой эмиссии x86-64 ELF (`67.1 мс` vs `2569.6 мс` на 2 000 функциях — **на 27.3% быстрее** текстового пути `.s` и быстрее `-S` `76.5 мс`), рантайм **в 2× быстрее `clang -O2` на `fp`**. *(В первой версии `src/ir_x86_emit.rs` ещё не перенесён коалесинг регистров/`LocalAlias` из `src/ir_codegen.rs`, поэтому время исполнения `fib`/`intloop` временно ниже текстового IR-пути.)*
 
 ## Сборка
 
 ```sh
 cargo build --release
-# бинарник: target/release/crusty
+# бинарник: target/release/crusty (~5.0 MB со всеми 7 целями)
+
+# Сборка под конкретные цели / embedded (меньше размер бинарника):
+cargo build --release --no-default-features --features x86_64   # ~4.1 MB (-17%)
+cargo build --release --no-default-features --features riscv64  # ~3.7 MB (-26%)
+cargo build --release --no-default-features --features "x86_64,aarch64"
 ```
+
+Доступные feature-флаги: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`.
 
 ## Использование
 
@@ -50,7 +58,7 @@ crusty hello.c -S                  # только ассемблер (hello.out.
 crusty hello.c --keep-asm          # сохранить .s рядом с исполняемым
 crusty hello.c --parse-only        # только фронтенд (проверка синтаксиса)
 crusty hello.c --linker=clang      # выбор драйвера ассемблера/линкера
-crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64 | loongarch64
+crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 (или x86) | riscv64 | loongarch64 | ppc64le
 ```
 
 Кросс-компиляция использует обычный драйвер цели (`aarch64-linux-gnu-gcc`,
@@ -68,10 +76,11 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 | Лексер | `src/lexer.rs` | токенизатор, escapes и склейка строк |
 | Парсер | `src/parser.rs` | рекурсивный спуск, таблица символов, layout struct |
 | AST | `src/ast.rs` | типы, выражения, стейтменты, размеры/выравнивание |
-| Codegen | `src/codegen.rs` | независимый от цели обход AST (стек-машина) |
-| Бэкенды | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64}.rs` | выбор инструкций, ABI, peephole |
-| Ассемблер | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | встроенный ассемблер подмножества, выдаваемого crusty; запись ELF-объектов |
-| Линкер | `src/link.rs` | встроенный статический линкер для freestanding-программ (`-nostdlib`); архивы подтягиваются по требованию |
+| IR и опт. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_x86_emit.rs` | CFG IR, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2-векторизация, прямой эмиттер машинного кода x86-64 |
+| Codegen | `src/codegen.rs` | независимый от цели обход AST (стек-машина) + прямая запись ELF (`finish_elf`) |
+| Бэкенды | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | выбор инструкций, ABI, peephole |
+| Ассемблер | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | встроенный ELF-ассемблер для всех 7 целей (вкл. `src/asm/x86_vex.rs` для AVX/AVX2/AVX-512/FMA3/BMI1/2) |
+| Линкер | `src/link.rs`, `src/dynlink.rs` | встроенный статический линкер с `--gc-sections` (`-nostdlib`), динамическая линковка/`-shared` на x86-64 |
 | Driver | `src/main.rs` | CLI, запуск ассемблера/линкера |
 
 Модель значений: результат в аккумуляторе (`%rax`/`eax`, `x0`, `r0:r1`, `a0`);
@@ -87,8 +96,9 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 - **Стандарт C**: ядро C99/C11/C17/C23 (`-std=c89|c99|c11|c17|c23|gnu*`) — скаляры, указатели, массивы, struct/union с выравниванием, designated- и compound-инициализаторы, bitfields, `goto`, VLA, `static`-локальные, указатели на функции, variadic-вызовы (`va_list` в определениях на x86-64/i386), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic`, `_Thread_local`, `_Complex`, `_BitInt(<=128)`, `__int128`, `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
 - **Препроцессор**: полноценный token-stream (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
 - **Расширения**: GNU-builtins (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof` и др.), расширенный inline asm (вкл. `.pushsection`/`.popsection`/`.previous`), x86 SSE/SSE2 интринсики и `vector_size`.
-- **Оптимизатор и кодоген**: CFG IR-пайплайн (`src/ir.rs`, `src/ir_codegen.rs`) со свёрткой/распространением констант и копий, CSE, DCE, LICM, linear-scan аллокатором, frameless листовыми функциями, shrink-wrapping, TCO / бинарным TRE, инлайнингом с ветвлениями и 4-wide SSE2-векторизацией циклов; секции `.bss`/`.rodata` с `.type @object`/`.size`.
-- **Тулчейн**: встроенный ELF-ассемблер для всех 7 целей, встроенный статический линкер с нативным `--gc-sections` (`-nostdlib`), `-shared`/`-fPIC` и `-g` на x86-64, плюс флаги ядра Linux (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
+- **Оптимизатор и кодоген**: CFG IR-пайплайн (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`) с `mem2reg_local`, const/copy prop, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, прямой генерацией машинного кода x86-64 (`src/ir_x86_emit.rs`, без текстового `.s` round-trip), callee-saved GPR regalloc (`nregs`), frameless листовыми функциями, tail-call elimination, `f32_round` и `alloca` на **всех 7 целях**; FP regalloc (`nfregs` и `fconst_save`) на 6 применимых целях (кроме x87 `i386`); 80-битный `long double` (`f80`) на `x86_64` и `i386`; 4-wide SSE2-векторизация циклов; секции `.bss`/`.rodata` с `.type`/`.size` (`%` на ARM32).
+- **Тулчейн**: встроенный ELF-ассемблер для всех 7 целей (вкл. x86 VEX/EVEX в `src/asm/x86_vex.rs` и GOT-релокации AArch64), встроенный статический линкер с нативным `--gc-sections` (`-nostdlib`), `-fPIC` на всех 7 целях, `-shared`/`-g` на x86-64, Cargo feature-флаги для вырезания ненужных целей, плюс флаги ядра Linux (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
+- **Независимость от libgcc**: `__int128`, 64-битные `div`/`mod` на i386, `u64->f64` на ARM и деление `_Complex` реализованы напрямую (без `__div*c3`). Только `_Decimal32/64/128` (`__bid_*`) пока вызывает хелперы libgcc.
 
 Подробности по ABI, препроцессору и ограничениям вынесены в [docs/DETAILS.md](docs/DETAILS.md).
 

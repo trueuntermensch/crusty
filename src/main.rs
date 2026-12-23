@@ -852,7 +852,11 @@ fn run_driver() {
                 continue;
             }
 
-            let cg = codegen::CodeGen::gen_program_with_opts(
+            let internal_default = matches!(target, Target::RiscV64 | Target::LoongArch64 | Target::Ppc64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
+            let use_internal_pre = env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
+                && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
+            let direct_elf = !emit_asm && !keep_asm && !save_temps && use_internal_pre && target == Target::X86_64;
+            let mut cg = codegen::CodeGen::gen_program_with_opts(
                 &parser,
                 target,
                 codegen::CodeGenOpts {
@@ -863,12 +867,68 @@ fn run_driver() {
                     no_red_zone,
                     mcmodel_kernel,
                     patchable_fn_entry,
+                    direct_elf,
                 },
             );
             if let Some(e) = &cg.error {
                 let tag = if diag_color { "\x1b[1;31merror:\x1b[0m" } else { "error:" };
                 eprintln!("crusty: {} {}: {}", tag, input, e);
                 exit(1);
+            }
+            if direct_elf {
+                let obj_path = if compile_only {
+                    match &out { Some(o) if inputs.len() == 1 => o.clone(), _ => format!("{}.o", stem) }
+                } else {
+                    let dir = obj_dir.get_or_insert_with(make_temp_dir);
+                    dir.join(format!("obj{}.o", idx)).to_string_lossy().to_string()
+                };
+                if dep_write {
+                    let dpath = dep_file.clone().unwrap_or_else(|| {
+                        if compile_only {
+                            Path::new(&obj_path).with_extension("d").to_string_lossy().to_string()
+                        } else {
+                            format!("{}.d", stem)
+                        }
+                    });
+                    let tgt = if !dep_targets.is_empty() {
+                        dep_targets.join(" ")
+                    } else {
+                        obj_path.clone()
+                    };
+                    let mut line = format!("{}: {}", tgt, input);
+                    for (path, sys) in &parser.deps {
+                        if mm_mode && *sys { continue; }
+                        line.push(' ');
+                        line.push_str(&path.to_string_lossy());
+                    }
+                    line.push('\n');
+                    if let Err(e) = fs::write(&dpath, line) {
+                        eprintln!("crusty: cannot write {}: {}", dpath, e);
+                        exit(1);
+                    }
+                }
+                match codegen::catch_panics(|| cg.finish_elf()) {
+                    Ok(Ok(bytes)) => {
+                        if fs::write(&obj_path, &bytes).is_err() {
+                            eprintln!("crusty: cannot write {}", obj_path);
+                            exit(1);
+                        }
+                        if compile_only {
+                            eprintln!("crusty: compiled {} -> {}", input, obj_path);
+                            wrote_any = true;
+                        } else {
+                            temp_objects.push(obj_path.clone());
+                            objects.push(obj_path);
+                        }
+                        continue;
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("crusty: direct ELF emitter: {}, falling back to external assembler", e);
+                    }
+                    Err(msg) => {
+                        eprintln!("crusty: direct ELF emitter: {}, falling back to external assembler", msg);
+                    }
+                }
             }
             (cg.finish(), parser.deps.clone())
         };

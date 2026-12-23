@@ -5,10 +5,11 @@
   <h1>crusty — un compilador de C pequeño en Rust</h1>
 </div>
 
-`crusty` es un compilador de C compacto escrito en Rust (~25k líneas
-con seis backends) y un preprocesador token-stream completo. Emite
-ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64** y **LoongArch64**; ensambla
-su propia salida con un ensamblador integrado (escribe objetos ELF directamente),
+`crusty` es un compilador de C compacto escrito en Rust (~54k líneas
+con siete backends) y un preprocesador token-stream completo. Emite
+código máquina ELF x86-64 **directamente desde el CFG IR** (sin pasar por `.s`)
+y ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** y **PowerPC64 LE**; ensambla
+su propia salida con un ensamblador integrado (escribe objetos ELF directamente, incl. x86 VEX/EVEX para AVX/AVX2/AVX-512),
 enlaza los programas freestanding con un enlazador integrado y delega el enlazado
 hosted a la cadena de herramientas del sistema, lo que mantiene
 al compilador pequeño y portable entre Linux/BSD.
@@ -23,23 +24,31 @@ intentaré alcanzar el rendimiento de gcc con una base de código mucho más peq
 
 ## Resumen de rendimiento
 
-Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.10.14` (`-O2` por defecto). Reproducir con `sh bench.sh`.
+Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (`-O2` por defecto). Reproducir con `sh bench.sh`.
 
 | Benchmark | `crusty` (compilación / ejecución) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
 |---|---:|---:|---:|---:|---:|
-| **`fib`** (`tests/bench_fib.c`) | **12 ms** / **5 ms** | 19 ms / 14 ms | 44 ms / 3 ms | 29 ms / 22 ms | 33 ms / 8 ms |
-| **`intloop`** | 27 ms / **21 ms** | 19 ms / 149 ms | 24 ms / 38 ms | 29 ms / 49 ms | 35 ms / 19 ms |
-| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 21 ms / 39 ms | 23 ms / 10 ms | 42 ms / 38 ms | 33 ms / 20 ms |
-| **`bench_big.c`** (300 funcs, `-S`) | **19 ms** | 104 ms | 650 ms | 33 ms | 419 ms |
+| **`fib`** (`tests/bench_fib.c`) | **12 ms** / 10 ms | 19 ms / 13 ms | 44 ms / 3 ms | 29 ms / 12 ms | 30 ms / 6 ms |
+| **`intloop`** | **11 ms** / 123 ms | 20 ms / 106 ms | 22 ms / 38 ms | 28 ms / 52 ms | 31 ms / 19 ms |
+| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 19 ms / 40 ms | 23 ms / 10 ms | 27 ms / 40 ms | 31 ms / 20 ms |
+| **`bench_big.c`** (300 funcs, `-S`) | **16 ms** | 105 ms | 675 ms | 25 ms | 263 ms |
+| **2,000 funcs (`-O2 -c`, ELF directo)** | **67.1 ms** *(92.3 ms vía `.s`)* | 567.3 ms | 2569.6 ms | — | — |
 
-Destacados: compilación **34.2× más rápida** que `gcc -O2` (`19 ms` vs `650 ms` en `bench_big.c`), **1.8× más rápido** que `gcc -O2` en `intloop`, **2× más rápido** que `clang -O2` en `fp` y **más rápido que `clang -O2` en `fib`** (`5 ms` vs `8 ms`).
+Destacados: **`-S` 42.2× más rápido** que `gcc -O2` (`16 ms` vs `675 ms` en `bench_big.c`), **`-O2 -c` 38.3× más rápido** mediante emisión directa de ELF x86-64 (`67.1 ms` vs `2569.6 ms` en 2,000 funcs — **27.3% más rápido** que el paso por `.s` y más rápido que `-S` `76.5 ms`), y **2× más rápido** que `clang -O2` en `fp`. *(En esta primera versión, `src/ir_x86_emit.rs` aún no incluye `LocalAlias`/coalescing de registros de `src/ir_codegen.rs`, por lo que el tiempo de ejecución de `fib`/`intloop` es temporalmente más lento.)*
 
 ## Compilación
 
 ```sh
 cargo build --release
-# binario: target/release/crusty
+# binario: target/release/crusty (~5.0 MB con los 7 destinos)
+
+# Compilaciones por destino / embedded (binario más pequeño):
+cargo build --release --no-default-features --features x86_64   # ~4.1 MB (-17%)
+cargo build --release --no-default-features --features riscv64  # ~3.7 MB (-26%)
+cargo build --release --no-default-features --features "x86_64,aarch64"
 ```
+
+Feature flags disponibles: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`.
 
 ## Uso
 
@@ -50,7 +59,7 @@ crusty hello.c -S                  # solo emitir ensamblador (hello.out.s)
 crusty hello.c --keep-asm          # conservar el .s junto al ejecutable
 crusty hello.c --parse-only        # solo front-end (comprobación de sintaxis)
 crusty hello.c --linker=clang      # elegir el driver ensamblador/enlazador
-crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 | riscv64 | loongarch64
+crusty hello.c --target=aarch64    # x86_64 | aarch64 | arm | i386 (o x86) | riscv64 | loongarch64 | ppc64le
 ```
 
 La compilación cruzada usa el driver habitual del destino
@@ -68,10 +77,11 @@ siguen LP64D. Prueba rápida: `./quicktest.sh`.
 | Léxico | `src/lexer.rs` | tokenizador, escapes y concatenación de strings |
 | Parser | `src/parser.rs` | descenso recursivo, tabla de símbolos, layout de struct |
 | AST | `src/ast.rs` | tipos, expresiones, sentencias, tamaños/alineación |
-| Codegen | `src/codegen.rs` | recorrido de AST independiente del destino |
-| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64}.rs` | selección de instrucciones, ABI, peepholes |
-| Ensamblador | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | ensamblador integrado del subconjunto emitido por crusty; escritor de objetos ELF |
-| Enlazador | `src/link.rs` | enlazador estático integrado para programas freestanding (`-nostdlib`); archivos `.a` bajo demanda |
+| IR y opt. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_x86_emit.rs` | CFG IR, prop. de constantes/copias, DSE, strength reduction, CSE, DCE, LICM, vectorización SSE2, emisor directo x86-64 |
+| Codegen | `src/codegen.rs` | recorrido de AST independiente del destino + escritor ELF directo (`finish_elf`) |
+| Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | selección de instrucciones, ABI, peepholes |
+| Ensamblador | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | ensamblador ELF integrado para los 7 destinos (incl. `src/asm/x86_vex.rs` para AVX/AVX2/AVX-512/FMA3/BMI1/2) |
+| Enlazador | `src/link.rs`, `src/dynlink.rs` | enlazador estático integrado con `--gc-sections` (`-nostdlib`), enlazado dinámico/`-shared` en x86-64 |
 | Driver | `src/main.rs` | CLI, invoca ensamblador/enlazador |
 
 Modelo de valores: el resultado queda en el acumulador (`%rax`/`eax`, `x0`,
@@ -88,8 +98,9 @@ completa ni inlining.
 - **Estándar C**: núcleo C99/C11/C17/C23 (`-std=c89|c99|c11|c17|c23|gnu*`) — escalares, punteros, arrays, structs/unions con padding, inicializadores designados y compuestos, bitfields, `goto`, VLA, locales `static`, punteros a función, llamadas variádicas (`va_list` en definiciones en x86-64/i386), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic`, `_Thread_local`, `_Complex`, `_BitInt(<=128)`, `__int128`, `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
 - **Preprocesador**: token-stream completo (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
 - **Extensiones**: builtins GNU (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof`, etc.), asm inline extendido (incl. `.pushsection`/`.popsection`/`.previous`), intrínsecos x86 SSE/SSE2 y `vector_size`.
-- **Optimizador y codegen**: pipeline CFG IR (`src/ir.rs`, `src/ir_codegen.rs`) con propagación de constantes/copias, CSE, DCE, LICM, asignador linear-scan, funciones hoja sin marco, shrink-wrapping, eliminación TCO / TRE binario, inlining con ramas y vectorización SSE2 de 4 vías; secciones `.bss`/`.rodata` con `.type @object`/`.size`.
-- **Toolchain**: ensamblador ELF integrado para los 7 destinos, enlazador estático integrado con `--gc-sections` nativo (`-nostdlib`), `-shared`/`-fPIC` y `-g` en x86-64, y flags del kernel Linux (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
+- **Optimizador y codegen**: pipeline CFG IR (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`) con `mem2reg_local`, propagación de constantes/copias, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, emisión directa de código máquina x86-64 (`src/ir_x86_emit.rs`, sin paso por `.s`), GPR regalloc callee-saved (`nregs`), funciones hoja sin marco, eliminación TCO, `f32_round` y `alloca` en **los 7 destinos**; FP regalloc (`nfregs` y `fconst_save`) en los 6 destinos aplicables (excl. `i386` x87); `long double` de 80 bits (`f80`) en `x86_64` y `i386`; vectorización SSE2 de 4 vías; secciones `.bss`/`.rodata` con `.type`/`.size` (`%` en ARM32).
+- **Toolchain**: ensamblador ELF integrado para los 7 destinos (incl. x86 VEX/EVEX en `src/asm/x86_vex.rs` y relocalizaciones GOT en AArch64), enlazador estático integrado con `--gc-sections` nativo (`-nostdlib`), `-fPIC` en los 7 destinos, `-shared`/`-g` en x86-64, feature flags de Cargo para omitir destinos no usados, y flags del kernel Linux (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
+- **Independencia de libgcc**: los helpers `__int128`, div/mod de 64 bits en i386, `u64->f64` en ARM y división `_Complex` son autónomos (sin `__div*c3`). Solo `_Decimal32/64/128` (`__bid_*`) sigue llamando a helpers de libgcc.
 
 Consulta [docs/DETAILS.md](docs/DETAILS.md) para los detalles de ABI, preprocesador y limitaciones conocidas.
 

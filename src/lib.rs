@@ -13,6 +13,8 @@ pub mod ir;
 pub mod ir_aarch64;
 #[cfg(feature = "x86_64")]
 pub mod ir_codegen;
+#[cfg(feature = "x86_64")]
+pub mod ir_x86_emit;
 pub mod lexer;
 pub mod link;
 pub mod parser;

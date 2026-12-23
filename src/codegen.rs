@@ -19,6 +19,9 @@ pub struct CodeGenOpts {
     pub no_red_zone: bool,
     pub mcmodel_kernel: bool,
     pub patchable_fn_entry: Option<(u32, u32)>,
+    /// Emit raw machine bytes directly for supported IR functions (bypassing
+    /// `.s` text formatting and parsing). Used when compiling straight to `.o`.
+    pub direct_elf: bool,
 }
 
 impl Default for CodeGenOpts {
@@ -31,6 +34,7 @@ impl Default for CodeGenOpts {
             no_red_zone: false,
             mcmodel_kernel: false,
             patchable_fn_entry: None,
+            direct_elf: false,
         }
     }
 }
@@ -85,6 +89,8 @@ pub struct CodeGen<'a> {
     mcmodel_kernel: bool,
     /// `-fpatchable-function-entry=N,M`: emit N leading NOPs before each function.
     patchable_fn_entry: Option<(u32, u32)>,
+    direct_elf: bool,
+    direct_chunks: Vec<crate::asm::DirectChunk>,
     pub error: Option<String>,
     /// Symbols whose address is taken somewhere in the current function
     /// (loop unrolling must not apply: the unrolled copy reads the
@@ -846,9 +852,54 @@ impl<'a> CodeGen<'a> {
             no_red_zone: false,
             mcmodel_kernel: false,
             patchable_fn_entry: None,
+            direct_elf: false,
+            direct_chunks: Vec::new(),
             error: None,
             addr_taken: HashSet::new(),
         }
+    }
+
+    pub fn finish_elf(&mut self) -> Result<Vec<u8>, String> {
+        self.b.finish();
+        let mut a = crate::asm::Asm::new(self.target);
+        let mut in_block_comment = false;
+
+        a.section(".text", None, None);
+        for chunk in &self.direct_chunks {
+            a.emit_chunk(chunk);
+        }
+        for line in self.b.asm() {
+            a.feed_line(line, &mut in_block_comment)?;
+        }
+
+        a.section(".rodata", None, None);
+        a.pad_to(8);
+        a.define_label(".LCneg");
+        a.emit(&(-1.0f64).to_le_bytes());
+        for (label, bits) in &self.fp_consts {
+            a.define_label(label.clone());
+            a.emit_u64(*bits);
+        }
+        for (label, bytes) in &self.f80_consts {
+            a.pad_to(16);
+            a.define_label(label.clone());
+            a.emit(bytes);
+        }
+        for line in &self.wide_consts {
+            a.feed_line(line, &mut in_block_comment)?;
+        }
+        for (label, s) in &self.rodata {
+            a.define_label(label.clone());
+            a.emit(s);
+            a.emit(&[0]);
+        }
+
+        a.section(".data", None, None);
+        for line in &self.data_lines {
+            a.feed_line(line, &mut in_block_comment)?;
+        }
+
+        a.finish()
     }
 
     pub fn finish(self) -> String {
@@ -937,6 +988,7 @@ impl<'a> CodeGen<'a> {
         cg.no_red_zone = opts.no_red_zone;
         cg.mcmodel_kernel = opts.mcmodel_kernel;
         cg.patchable_fn_entry = opts.patchable_fn_entry;
+        cg.direct_elf = opts.direct_elf;
         let debug_info = opts.debug_info;
         if debug_info && !parser.file_name.is_empty() {
             let esc = parser.file_name.replace('\\', "\\\\").replace('"', "\\\"");
@@ -1990,6 +2042,22 @@ impl<'a> CodeGen<'a> {
                     }
                     crate::ir::optimize_ir(&mut irf);
                     let mut str_labels = Vec::new();
+                    if self.direct_elf {
+                        if let Some(chunk) = crate::ir_x86_emit::emit_x86_64_direct(
+                            &irf,
+                            self.no_sse,
+                            &mut |bytes| {
+                                self.str_n += 1;
+                                let label = format!(".Lstr{}", self.str_n);
+                                str_labels.push((label.clone(), bytes.to_vec()));
+                                label
+                            },
+                        ) {
+                            self.rodata.extend(str_labels);
+                            self.direct_chunks.push(chunk);
+                            return;
+                        }
+                    }
                     let lines = crate::ir_codegen::emit_x86_64(&irf, self.pic, self.no_sse, &mut |bytes| {
                         self.str_n += 1;
                         let label = format!(".Lstr{}", self.str_n);
