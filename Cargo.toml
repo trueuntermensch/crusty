@@ -1,6 +1,6 @@
 [package]
 name = "crusty"
-version = "0.11.4"
+version = "0.11.5"
 edition = "2021"
 license = "ISC"
 
@@ -10,3 +10,14 @@ path = "src/main.rs"
 
 [profile.release]
 opt-level = 3
+
+[features]
+default = ["all-targets"]
+all-targets = ["x86_64", "aarch64", "arm", "i386", "riscv64", "loongarch64", "ppc64le"]
+x86_64 = []
+aarch64 = []
+arm = []
+i386 = []
+riscv64 = []
+loongarch64 = []
+ppc64le = []

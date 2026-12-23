@@ -351,6 +351,22 @@ impl Backend for I386 {
         self.append_div_helpers();
     }
 
+    fn nregs(&self) -> usize {
+        1
+    }
+    fn set_nregs(&mut self, _n: usize) {}
+    fn reg_load(&mut self, _i: usize) {
+        self.e("mov eax, edi");
+        self.e("cdq");
+    }
+    fn reg_store(&mut self, _i: usize) {
+        self.e("mov edi, eax");
+    }
+    fn reg_add_const(&mut self, _i: usize, delta: i64) {
+        if delta != 0 {
+            self.e(format!("add edi, {}", delta as i32));
+        }
+    }
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -594,6 +610,7 @@ impl Backend for I386 {
     }
 
     fn copy_ind(&mut self, ty: &Type) {
+        self.e("push edi");
         self.e("mov esi, eax");
         self.e("mov edi, ecx");
         let size = type_size_for(crate::backend::Target::X86, ty);
@@ -614,6 +631,7 @@ impl Backend for I386 {
         }
         self.e("mov eax, esi");
         self.e("mov edx, 0");
+        self.e("pop edi");
     }
 
     fn stack_addr(&mut self) {
@@ -689,6 +707,7 @@ impl Backend for I386 {
                 self.e("mov edx, ebx");
             }
             BinOp::Mul => {
+                self.e("push edi");
                 self.e("mov esi, eax");
                 self.e("mov edi, edx");
                 self.e("mov eax, ecx");
@@ -697,15 +716,18 @@ impl Backend for I386 {
                 self.e("imul edi, ecx");
                 self.e("add edx, esi");
                 self.e("add edx, edi");
+                self.e("pop edi");
             }
             BinOp::Div | BinOp::Mod => {
                 let name = Self::divmod_name(op, ty);
+                self.e("push edi");
                 self.e("push edx");
                 self.e("push eax");
                 self.e("push ebx");
                 self.e("push ecx");
                 self.e(format!("call {}", name));
                 self.e("add esp, 16");
+                self.e("pop edi");
             }
             BinOp::Shl => {
                 let norm = self.lbl();
@@ -980,6 +1002,7 @@ impl Backend for I386 {
             return;
         }
         // eax = addr, ecx:ebx = value; addr saved in edi
+        self.e("push edi");
         self.e("mov edi, eax");
         match ty {
             Type::F64 => {
@@ -999,6 +1022,7 @@ impl Backend for I386 {
                 self.e("fstp qword ptr [edi]");
                 self.e("mov eax, [edi]");
                 self.e("mov edx, [edi+4]");
+                self.e("pop edi");
                 return;
             }
             Type::F32 => {
@@ -1017,6 +1041,7 @@ impl Backend for I386 {
                 self.e("fstp dword ptr [edi]");
                 self.e("mov eax, [edi]");
                 self.e("mov edx, 0");
+                self.e("pop edi");
                 return;
             }
             _ => {}
@@ -1136,6 +1161,7 @@ impl Backend for I386 {
         }
         self.e("mov [edi], eax");
         self.e("mov [edi+4], edx");
+        self.e("pop edi");
     }
 
     fn cast(&mut self, from: &Type, to: &Type) {
@@ -1516,6 +1542,7 @@ impl Backend for I386 {
             _ => panic!("atomic fetch-op {:?} is not supported on i386", op),
         };
         let lp = self.lbl();
+        self.e("push edi");
         self.e("mov esi, eax");
         self.e("mov edi, ecx");
         self.e(format!("mov {}, {} [esi]", reg_r, ptr_kw));
@@ -1530,6 +1557,7 @@ impl Backend for I386 {
             _ => {}
         }
         self.e(if signed { "cdq" } else { "xor edx, edx" });
+        self.e("pop edi");
     }
 
     fn atomic_cas(&mut self, ty: &Type) {
@@ -1542,8 +1570,9 @@ impl Backend for I386 {
         };
         let fail = self.lbl();
         let done = self.lbl();
+        self.e("push edi");
         self.e("mov esi, eax");
-        self.e("mov edi, [esp]");
+        self.e("mov edi, [esp+4]");
         self.e(format!("mov {}, {} [edi]", reg_r, ptr_kw));
         self.e(format!("lock cmpxchg {} [esi], {}", ptr_kw, reg_c));
         self.e(format!("jne {}", fail));
@@ -1554,6 +1583,7 @@ impl Backend for I386 {
         self.e("xor eax, eax");
         self.e(format!("{}:", done));
         self.e("xor edx, edx");
+        self.e("pop edi");
     }
 
     fn alloca(&mut self) {
@@ -1585,5 +1615,157 @@ impl Backend for I386 {
         self.e("mov eax, [esp]");
         self.e("mov edx, 0");
         self.e("add esp, 8");
+    }
+
+    // ---- x87 long double (80-bit) ----
+    fn f80_supported(&self) -> bool {
+        true
+    }
+    fn f80_copy_to_temp(&mut self) {
+        self.e("sub esp, 16");
+        self.e("mov ecx, [eax]");
+        self.e("mov [esp], ecx");
+        self.e("mov ecx, [eax+4]");
+        self.e("mov [esp+4], ecx");
+        self.e("mov ecx, [eax+8]");
+        self.e("mov [esp+8], ecx");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+    fn f80_binop(&mut self, op: BinOp) {
+        self.e("mov eax, [esp]");
+        self.e("fld tbyte ptr [eax]");
+        self.e("mov eax, [esp+24]");
+        self.e("fld tbyte ptr [eax]");
+        let ins = match op {
+            BinOp::Add => "faddp st(1), st",
+            BinOp::Sub => "fsubp st(1), st",
+            BinOp::Mul => "fmulp st(1), st",
+            BinOp::Div => "fdivp st(1), st",
+            _ => "faddp st(1), st",
+        };
+        self.e(ins);
+        self.e("add esp, 48");
+        self.e("sub esp, 16");
+        self.e("fstp tbyte ptr [esp]");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+    fn f80_cmp(&mut self, op: BinOp) {
+        self.e("mov eax, [esp+24]");
+        self.e("fld tbyte ptr [eax]");
+        self.e("mov eax, [esp]");
+        self.e("fld tbyte ptr [eax]");
+        self.e("fucomip st, st(1)");
+        self.e("fstp st(0)");
+        match op {
+            BinOp::Lt => self.e("seta al"),
+            BinOp::Le => self.e("setae al"),
+            BinOp::Gt => self.e("setb al"),
+            BinOp::Ge => self.e("setbe al"),
+            BinOp::Eq => {
+                self.e("sete al");
+                self.e("setnp cl");
+                self.e("and al, cl");
+            }
+            BinOp::Ne => {
+                self.e("setne al");
+                self.e("setp cl");
+                self.e("or al, cl");
+            }
+            _ => self.e("setne al"),
+        }
+        self.e("movzx eax, al");
+        self.e("xor edx, edx");
+        self.e("add esp, 48");
+    }
+    fn f80_neg(&mut self) {
+        self.e("fld tbyte ptr [eax]");
+        self.e("fchs");
+        self.e("fstp tbyte ptr [eax]");
+    }
+    fn f80_inc(&mut self, inc: bool) {
+        self.e("fld tbyte ptr [eax]");
+        self.e("fld1");
+        if !inc {
+            self.e("fchs");
+        }
+        self.e("faddp st(1), st");
+        self.e("fstp tbyte ptr [eax]");
+    }
+    fn f80_from_int(&mut self) {
+        self.e("sub esp, 16");
+        self.e("mov [esp], eax");
+        self.e("mov [esp+4], edx");
+        self.e("fild qword ptr [esp]");
+        self.e("fstp tbyte ptr [esp]");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+    fn f80_from_double(&mut self) {
+        self.e("sub esp, 16");
+        self.e("mov [esp], eax");
+        self.e("mov [esp+4], edx");
+        self.e("fld qword ptr [esp]");
+        self.e("fstp tbyte ptr [esp]");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+    fn f80_to_int(&mut self, _signed: bool) {
+        self.e("fld tbyte ptr [eax]");
+        self.e("sub esp, 8");
+        self.e("fisttp qword ptr [esp]");
+        self.e("mov eax, [esp]");
+        self.e("mov edx, [esp+4]");
+        self.e("add esp, 24");
+    }
+    fn f80_to_double(&mut self) {
+        self.e("fld tbyte ptr [eax]");
+        self.e("sub esp, 8");
+        self.e("fstp qword ptr [esp]");
+        self.e("mov eax, [esp]");
+        self.e("mov edx, [esp+4]");
+        self.e("add esp, 24");
+    }
+    fn f80_store_ind(&mut self) {
+        self.e("mov ecx, [esp]");
+        self.e("fld tbyte ptr [ecx]");
+        self.e("fstp tbyte ptr [eax]");
+        self.e("add esp, 8");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+    fn f80_arg_push(&mut self) {
+        self.e("mov ecx, [eax]");
+        self.e("mov edx, [eax+4]");
+        self.e("mov esi, [eax+8]");
+        self.e("add esp, 16");
+        self.e("push esi");
+        self.e("push edx");
+        self.e("push ecx");
+    }
+    fn f80_return(&mut self) {
+        self.e("fld tbyte ptr [eax]");
+        self.e("add esp, 16");
+    }
+    fn f80_after_call(&mut self) {
+        self.e("sub esp, 16");
+        self.e("fstp tbyte ptr [esp]");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
+    }
+    fn f80_store_below(&mut self) {
+        self.e("mov eax, [esp+16]");
+        self.e("fld tbyte ptr [esp]");
+        self.e("fstp tbyte ptr [eax]");
+        self.e("mov ecx, [esp]");
+        self.e("mov edx, [esp+4]");
+        self.e("mov esi, [esp+8]");
+        self.e("add esp, 8");
+        self.e("mov [esp], ecx");
+        self.e("mov [esp+4], edx");
+        self.e("mov [esp+8], esi");
+        self.e("mov eax, esp");
+        self.e("mov edx, 0");
     }
 }

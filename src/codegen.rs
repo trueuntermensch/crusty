@@ -794,13 +794,22 @@ impl<'a> CodeGen<'a> {
 
     pub fn with_pic(parser: &'a Parser, target: Target, pic: bool) -> CodeGen<'a> {
         let b: Box<dyn Backend> = match target {
+            #[cfg(feature = "x86_64")]
             Target::X86_64 => Box::new(crate::backend::x86_64::X86_64::with_pic(pic)),
+            #[cfg(feature = "aarch64")]
             Target::Aarch64 => Box::new(crate::backend::aarch64::Aarch64::with_pic(pic)),
+            #[cfg(feature = "arm")]
             Target::Arm => Box::new(crate::backend::arm::Arm::with_pic(pic)),
+            #[cfg(feature = "i386")]
             Target::X86 => Box::new(crate::backend::i386::I386::with_pic(pic)),
+            #[cfg(feature = "riscv64")]
             Target::RiscV64 => Box::new(crate::backend::riscv64::RiscV64::new()),
+            #[cfg(feature = "loongarch64")]
             Target::LoongArch64 => Box::new(crate::backend::loongarch64::LoongArch64::new()),
-            Target::Ppc64 => Box::new(crate::backend::ppc64::Ppc64::new()),
+            #[cfg(feature = "ppc64le")]
+            Target::Ppc64 => Box::new(crate::backend::ppc64::Ppc64::with_pic(pic)),
+            #[allow(unreachable_patterns)]
+            _ => panic!("target '{}' is not enabled in this build (rebuild with --features {})", target.name(), target.name()),
         };
         CodeGen {
             b,
@@ -1922,6 +1931,7 @@ impl<'a> CodeGen<'a> {
 
     // ---------- functions ----------
     fn gen_func(&mut self, func: &FuncDef) {
+        #[cfg(feature = "x86_64")]
         if self.target == Target::X86_64
             && self.opt_level >= 1
             && !self.debug_info

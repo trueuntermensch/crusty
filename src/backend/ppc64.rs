@@ -14,22 +14,78 @@
 use crate::ast::{type_align, type_size, AssignOp, BinOp, Type};
 use crate::backend::{Arg, Backend};
 
+const PPC_CREGS: [&str; 4] = ["18", "19", "20", "21"];
+const PPC_FREGS: [&str; 4] = ["18", "19", "20", "21"];
+const PPC_FCONST: [&str; 4] = ["22", "23", "24", "25"];
+
 pub struct Ppc64 {
     out: Vec<String>,
     lbl: usize,
     va_save: usize,
+    va_gp: usize,
+    pic: bool,
+    nregs: usize,
+    nfregs: usize,
+    nconst_regs: usize,
+    extra_off: usize,
     no_frame: bool,
     frameless: bool,
+    need_i128_helpers: bool,
 }
 
 impl Ppc64 {
     pub fn new() -> Ppc64 {
+        Self::with_pic(false)
+    }
+    pub fn with_pic(pic: bool) -> Ppc64 {
         Ppc64 {
             out: Vec::new(),
             lbl: 0,
             va_save: 0,
+            va_gp: 0,
+            pic,
+            nregs: 0,
+            nfregs: 0,
+            nconst_regs: 0,
+            extra_off: 0,
             no_frame: false,
             frameless: false,
+            need_i128_helpers: false,
+        }
+    }
+    fn update_extra_off(&mut self) {
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        self.extra_off = g + f + c;
+    }
+    fn local_off(&self, slot: usize) -> isize {
+        -(slot as isize) - self.extra_off as isize
+    }
+    fn save_callee_regs(&mut self) {
+        for i in 0..self.nregs {
+            self.emit(format!("std {}, -{}(31)", PPC_CREGS[i], 8 * (i + 1)));
+        }
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nfregs {
+            self.emit(format!("stfd {}, -{}(31)", PPC_FREGS[i], g + 8 * (i + 1)));
+        }
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nconst_regs {
+            self.emit(format!("stfd {}, -{}(31)", PPC_FCONST[i], g + f + 8 * (i + 1)));
+        }
+    }
+    fn restore_callee_regs(&mut self) {
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nconst_regs {
+            self.emit(format!("lfd {}, -{}(31)", PPC_FCONST[i], g + f + 8 * (i + 1)));
+        }
+        for i in 0..self.nfregs {
+            self.emit(format!("lfd {}, -{}(31)", PPC_FREGS[i], g + 8 * (i + 1)));
+        }
+        for i in 0..self.nregs {
+            self.emit(format!("ld {}, -{}(31)", PPC_CREGS[i], 8 * (i + 1)));
         }
     }
 
@@ -181,6 +237,90 @@ impl Backend for Ppc64 {
         self.va_save = bytes;
     }
 
+    fn nregs(&self) -> usize {
+        PPC_CREGS.len()
+    }
+    fn set_nregs(&mut self, n: usize) {
+        self.nregs = n.min(PPC_CREGS.len());
+        self.update_extra_off();
+    }
+    fn reg_load(&mut self, i: usize) {
+        self.emit(format!("mr 3, {}", PPC_CREGS[i]));
+    }
+    fn reg_store(&mut self, i: usize) {
+        self.emit(format!("mr {}, 3", PPC_CREGS[i]));
+    }
+    fn reg_add_const(&mut self, i: usize, delta: i64) {
+        let r = PPC_CREGS[i];
+        if delta == 0 {
+            return;
+        }
+        if (-32768..=32767).contains(&delta) {
+            self.emit(format!("addi {}, {}, {}", r, r, delta));
+        } else {
+            self.imm_to("12", delta);
+            self.emit(format!("add {}, {}, 12", r, r));
+        }
+    }
+    fn nfregs(&self) -> usize {
+        PPC_FREGS.len()
+    }
+    fn set_nfregs(&mut self, n: usize) {
+        self.nfregs = n.min(PPC_FREGS.len());
+        self.update_extra_off();
+    }
+    fn freg_load(&mut self, i: usize) {
+        self.emit(format!("mffprd 3, {}", PPC_FREGS[i]));
+    }
+    fn freg_store(&mut self, i: usize) {
+        self.emit(format!("mtfprd {}, 3", PPC_FREGS[i]));
+    }
+    fn freg_save(&mut self, i: usize, slot: usize) {
+        let off = self.local_off(slot);
+        self.emit(format!("stfd {}, {}(31)", PPC_FREGS[i], off));
+    }
+    fn freg_restore(&mut self, i: usize, slot: usize) {
+        let off = self.local_off(slot);
+        self.emit(format!("lfd {}, {}(31)", PPC_FREGS[i], off));
+    }
+    fn set_nconst_regs(&mut self, n: usize) {
+        self.nconst_regs = n.min(PPC_FCONST.len());
+        self.update_extra_off();
+    }
+    fn fconst_save(&mut self) {
+        // f22..f25 are callee-saved in ELFv2 (saved/restored in prologue/epilogue).
+    }
+    fn fconst_restore(&mut self) {
+        // f22..f25 are callee-saved in ELFv2.
+    }
+    fn va_save_regs(&mut self, area: usize) {
+        let base = self.local_off(area);
+        for i in 0..8 {
+            self.fp_store_off(&(3 + i).to_string(), base + (i * 8) as isize);
+        }
+    }
+    fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, area: usize) {
+        let base = self.local_off(area) + (self.va_gp.min(8) * 8) as isize;
+        if (-32768..=32767).contains(&(base as i64)) {
+            self.emit(format!("addi 12, 31, {}", base));
+        } else {
+            self.imm_to("12", base as i64);
+            self.emit("add 12, 31, 12".into());
+        }
+        self.emit("std 12, 0(3)".into());
+    }
+    fn va_copy_state(&mut self, _state: usize) {
+        self.emit("std 11, 0(3)".into());
+    }
+    fn va_arg_fetch(&mut self, ty: &Type) {
+        let sz = crate::ast::type_size_for(crate::backend::Target::Ppc64, ty);
+        let step = ((sz + 7) & !7).max(8);
+        self.emit("ld 12, 0(3)".into());
+        self.emit(format!("addi 10, 12, {}", step));
+        self.emit("std 10, 0(3)".into());
+        self.emit("mr 3, 12".into());
+        self.load_ind(ty);
+    }
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -189,6 +329,7 @@ impl Backend for Ppc64 {
     }
     fn tail_call(&mut self, name: &str) {
         if !self.frameless {
+            self.restore_callee_regs();
             self.emit("addi 1, 31, 16".into());
             self.emit("ld 0, 16(1)".into());
             self.emit("mtlr 0".into());
@@ -300,11 +441,11 @@ impl Backend for Ppc64 {
         }
         self.emit(format!(".type {}, @function", name));
         self.emit(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
-        let total = ((frame + self.va_save + 48 + 15) / 16) * 16;
+        let total = ((frame + self.extra_off + self.va_save + 48 + 15) / 16) * 16;
         self.emit("mflr 0".into());
         self.emit("std 0, 16(1)".into());
         self.emit("std 31, -8(1)".into());
@@ -312,6 +453,7 @@ impl Backend for Ppc64 {
         self.emit("stdux 1, 1, 12".into());
         self.imm_to("31", total as i64 - 16);
         self.emit("add 31, 31, 1".into());
+        self.save_callee_regs();
     }
 
     fn func_end(&mut self, name: &str) {
@@ -322,7 +464,7 @@ impl Backend for Ppc64 {
         let mut gp = 0usize;
         let mut fp = 0usize;
         for (slot, arg) in params {
-            let off = -(*slot as isize);
+            let off = self.local_off(*slot);
             if matches!(arg.ty, Type::F32 | Type::F64) && !arg.mem && fp < 13 {
                 let freg = 1 + fp;
                 self.emit(format!("mffprd 3, {}", freg));
@@ -340,6 +482,7 @@ impl Backend for Ppc64 {
                 gp += 1;
             }
         }
+        self.va_gp = gp;
     }
 
     fn trap(&mut self) {
@@ -359,7 +502,7 @@ impl Backend for Ppc64 {
     }
 
     fn local_addr(&mut self, slot: usize) {
-        let off = -(slot as isize);
+        let off = self.local_off(slot);
         if (-32768..=32767).contains(&(off as i64)) {
             self.emit(format!("addi 3, 31, {}", off));
         } else {
@@ -369,8 +512,16 @@ impl Backend for Ppc64 {
     }
 
     fn global_addr(&mut self, name: &str) {
-        self.emit(format!("lis 3, {}@ha", name));
-        self.emit(format!("addi 3, 3, {}@l", name));
+        if self.pic {
+            self.emit(format!("addis 3, 2, {}@toc@ha", name));
+            self.emit(format!("ld 3, {}@toc@l(3)", name));
+        } else {
+            self.emit(format!("lis 3, {}@ha", name));
+            self.emit(format!("addi 3, 3, {}@l", name));
+        }
+    }
+    fn func_addr(&mut self, name: &str) {
+        self.global_addr(name);
     }
 
     fn local_load(&mut self, slot: usize) {
@@ -781,22 +932,326 @@ impl Backend for Ppc64 {
         self.emit("ld 2, 24(1)".into());
     }
 
+    fn i128_libcall(&mut self, name: &str, shift: bool) {
+        self.need_i128_helpers = true;
+        self.emit("ld 10, 0(1)".into());
+        self.emit("addi 1, 1, 8".into());
+        if shift {
+            self.emit("mr 5, 3".into());
+            self.emit("ld 3, 0(10)".into());
+            self.emit("ld 4, 8(10)".into());
+        } else {
+            self.emit("mr 9, 3".into());
+            self.emit("ld 3, 0(10)".into());
+            self.emit("ld 4, 8(10)".into());
+            self.emit("ld 5, 0(9)".into());
+            self.emit("ld 6, 8(9)".into());
+        }
+        self.emit(format!("bl {}", super::i128_helper_label(name)));
+        self.emit("addi 1, 1, -16".into());
+        self.emit("std 3, 0(1)".into());
+        self.emit("std 4, 8(1)".into());
+        self.emit("mr 3, 1".into());
+    }
+
+    fn i128_from_double(&mut self, signed: bool) {
+        self.need_i128_helpers = true;
+        self.emit("mtfprd 1, 3".into());
+        self.emit(format!("bl {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.emit("addi 1, 1, -16".into());
+        self.emit("std 3, 0(1)".into());
+        self.emit("std 4, 8(1)".into());
+        self.emit("mr 3, 1".into());
+    }
+
+    fn i128_to_double(&mut self, signed: bool) {
+        self.need_i128_helpers = true;
+        self.emit("ld 4, 8(3)".into());
+        self.emit("ld 3, 0(3)".into());
+        self.emit(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.emit("mffprd 3, 1".into());
+    }
+
     fn after_call(&mut self, ret: &Type) {
+        if matches!(ret, Type::I128 | Type::U128) {
+            self.emit("addi 1, 1, -16".into());
+            self.emit("std 3, 0(1)".into());
+            self.emit("std 4, 8(1)".into());
+            self.emit("mr 3, 1".into());
+            return;
+        }
         if matches!(ret, Type::F32 | Type::F64) {
             self.emit("mffprd 3, 1".into());
         }
     }
 
     fn ret(&mut self, ret: &Type) {
-        if matches!(ret, Type::F32 | Type::F64) {
+        if matches!(ret, Type::I128 | Type::U128) {
+            self.emit("ld 4, 8(3)".into());
+            self.emit("ld 3, 0(3)".into());
+        } else if matches!(ret, Type::F32 | Type::F64) {
             self.emit("mtfprd 1, 3".into());
         }
         if !self.frameless {
+            self.restore_callee_regs();
             self.emit("addi 1, 31, 16".into());
             self.emit("ld 0, 16(1)".into());
             self.emit("mtlr 0".into());
             self.emit("ld 31, -8(1)".into());
         }
         self.emit("blr".into());
+    }
+
+    fn finish(&mut self) {
+        if !self.need_i128_helpers {
+            return;
+        }
+        self.emit(".text".into());
+        self.emit(".balign 4".into());
+        for l in [
+            // mul128: (r3:r4) * (r5:r6) -> (r3:r4)
+            ".Lcrc_mul128:",
+            "mulld 7, 3, 5",
+            "mulhdu 8, 3, 5",
+            "mulld 9, 3, 6",
+            "mulld 10, 4, 5",
+            "add 4, 8, 9",
+            "add 4, 4, 10",
+            "mr 3, 7",
+            "blr",
+            // ashl128: (r3:r4) << (r5 & 127) -> (r3:r4)
+            ".Lcrc_ashl128:",
+            "andi. 5, 5, 127",
+            "beq 2f",
+            "cmpdi 5, 64",
+            "blt 1f",
+            "addi 7, 5, -64",
+            "sld 4, 3, 7",
+            "li 3, 0",
+            "blr",
+            "1:",
+            "subfic 7, 5, 64",
+            "sld 8, 4, 5",
+            "srd 9, 3, 7",
+            "or 4, 8, 9",
+            "sld 3, 3, 5",
+            "2:",
+            "blr",
+            // lshr128: (r3:r4) >>u (r5 & 127) -> (r3:r4)
+            ".Lcrc_lshr128:",
+            "andi. 5, 5, 127",
+            "beq 2f",
+            "cmpdi 5, 64",
+            "blt 1f",
+            "addi 7, 5, -64",
+            "srd 3, 4, 7",
+            "li 4, 0",
+            "blr",
+            "1:",
+            "subfic 7, 5, 64",
+            "srd 8, 3, 5",
+            "sld 9, 4, 7",
+            "or 3, 8, 9",
+            "srd 4, 4, 5",
+            "2:",
+            "blr",
+            // ashr128: (r3:r4) >>s (r5 & 127) -> (r3:r4)
+            ".Lcrc_ashr128:",
+            "andi. 5, 5, 127",
+            "beq 2f",
+            "cmpdi 5, 64",
+            "blt 1f",
+            "addi 7, 5, -64",
+            "srad 3, 4, 7",
+            "sradi 4, 4, 63",
+            "blr",
+            "1:",
+            "subfic 7, 5, 64",
+            "srd 8, 3, 5",
+            "sld 9, 4, 7",
+            "or 3, 8, 9",
+            "srad 4, 4, 5",
+            "2:",
+            "blr",
+            // udivmod128: (r3:r4) / (r5:r6) -> q=(r3:r4), r=(r5:r6)
+            ".Lcrc_udivmod128:",
+            "mr 7, 3",
+            "mr 8, 4",
+            "li 3, 0",
+            "li 4, 0",
+            "li 9, 0",
+            "li 10, 0",
+            "li 0, 128",
+            "mtctr 0",
+            "1:",
+            "srdi 11, 8, 63",
+            "srdi 12, 7, 63",
+            "sldi 8, 8, 1",
+            "or 8, 8, 12",
+            "sldi 7, 7, 1",
+            "srdi 12, 9, 63",
+            "sldi 10, 10, 1",
+            "or 10, 10, 12",
+            "sldi 9, 9, 1",
+            "or 9, 9, 11",
+            "srdi 11, 3, 63",
+            "sldi 4, 4, 1",
+            "or 4, 4, 11",
+            "sldi 3, 3, 1",
+            "cmpld 10, 6",
+            "blt 2f",
+            "bgt 3f",
+            "cmpld 9, 5",
+            "blt 2f",
+            "3:",
+            "subfc 9, 5, 9",
+            "subfe 10, 6, 10",
+            "ori 3, 3, 1",
+            "2:",
+            "bdnz 1b",
+            "mr 5, 9",
+            "mr 6, 10",
+            "blr",
+            ".Lcrc_udiv128:",
+            "mflr 0",
+            "std 0, 16(1)",
+            "stdu 1, -32(1)",
+            "bl .Lcrc_udivmod128",
+            "addi 1, 1, 32",
+            "ld 0, 16(1)",
+            "mtlr 0",
+            "blr",
+            ".Lcrc_umod128:",
+            "mflr 0",
+            "std 0, 16(1)",
+            "stdu 1, -32(1)",
+            "bl .Lcrc_udivmod128",
+            "mr 3, 5",
+            "mr 4, 6",
+            "addi 1, 1, 32",
+            "ld 0, 16(1)",
+            "mtlr 0",
+            "blr",
+            ".Lcrc_sdiv128:",
+            "mflr 0",
+            "std 0, 16(1)",
+            "stdu 1, -48(1)",
+            "xor 12, 4, 6",
+            "std 12, 32(1)",
+            "cmpdi 4, 0",
+            "bge 1f",
+            "subfic 3, 3, 0",
+            "subfze 4, 4",
+            "1:",
+            "cmpdi 6, 0",
+            "bge 2f",
+            "subfic 5, 5, 0",
+            "subfze 6, 6",
+            "2:",
+            "bl .Lcrc_udivmod128",
+            "ld 12, 32(1)",
+            "cmpdi 12, 0",
+            "bge 3f",
+            "subfic 3, 3, 0",
+            "subfze 4, 4",
+            "3:",
+            "addi 1, 1, 48",
+            "ld 0, 16(1)",
+            "mtlr 0",
+            "blr",
+            ".Lcrc_smod128:",
+            "mflr 0",
+            "std 0, 16(1)",
+            "stdu 1, -48(1)",
+            "std 4, 32(1)",
+            "cmpdi 4, 0",
+            "bge 1f",
+            "subfic 3, 3, 0",
+            "subfze 4, 4",
+            "1:",
+            "cmpdi 6, 0",
+            "bge 2f",
+            "subfic 5, 5, 0",
+            "subfze 6, 6",
+            "2:",
+            "bl .Lcrc_udivmod128",
+            "mr 3, 5",
+            "mr 4, 6",
+            "ld 12, 32(1)",
+            "cmpdi 12, 0",
+            "bge 3f",
+            "subfic 3, 3, 0",
+            "subfze 4, 4",
+            "3:",
+            "addi 1, 1, 48",
+            "ld 0, 16(1)",
+            "mtlr 0",
+            "blr",
+            // u128/i128 -> double
+            ".Lcrc_floatuntidf:",
+            "mtfprd 1, 3",
+            "fcfidu 1, 1",
+            "cmpdi 4, 0",
+            "beq 1f",
+            "mtfprd 2, 4",
+            "fcfidu 2, 2",
+            "lis 12, 0x43f0",
+            "sldi 12, 12, 32",
+            "mtfprd 3, 12",
+            "fmadd 1, 2, 3, 1",
+            "1:",
+            "blr",
+            ".Lcrc_floattidf:",
+            "cmpdi 4, 0",
+            "bge .Lcrc_floatuntidf",
+            "mflr 0",
+            "std 0, 16(1)",
+            "stdu 1, -32(1)",
+            "subfic 3, 3, 0",
+            "subfze 4, 4",
+            "bl .Lcrc_floatuntidf",
+            "fneg 1, 1",
+            "addi 1, 1, 32",
+            "ld 0, 16(1)",
+            "mtlr 0",
+            "blr",
+            // double -> u128/i128
+            ".Lcrc_fixunsdfti:",
+            "fctiduz 2, 1",
+            "mffprd 3, 2",
+            "li 4, 0",
+            "lis 12, 0x43f0",
+            "sldi 12, 12, 32",
+            "mtfprd 2, 12",
+            "fcmpu 0, 1, 2",
+            "blt 1f",
+            "fdiv 3, 1, 2",
+            "fctiduz 4, 3",
+            "mffprd 4, 4",
+            "mtfprd 3, 4",
+            "fcfidu 3, 3",
+            "fmsub 3, 3, 2, 1",
+            "fctiduz 3, 3",
+            "mffprd 3, 3",
+            "1:",
+            "blr",
+            ".Lcrc_fixdfti:",
+            "mffprd 12, 1",
+            "cmpdi 12, 0",
+            "bge .Lcrc_fixunsdfti",
+            "mflr 0",
+            "std 0, 16(1)",
+            "stdu 1, -32(1)",
+            "fneg 1, 1",
+            "bl .Lcrc_fixunsdfti",
+            "subfic 3, 3, 0",
+            "subfze 4, 4",
+            "addi 1, 1, 32",
+            "ld 0, 16(1)",
+            "mtlr 0",
+            "blr",
+        ] {
+            self.emit(l.into());
+        }
     }
 }

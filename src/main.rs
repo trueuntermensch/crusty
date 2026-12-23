@@ -650,6 +650,14 @@ fn run_driver() {
         pp
     };
 
+    if !target.is_enabled() {
+        eprintln!(
+            "crusty: target '{}' is not enabled in this build (rebuild with --features {})",
+            target.name(),
+            target.name()
+        );
+        exit(2);
+    }
     if shared && target != Target::X86_64 {
         eprintln!("crusty: PIC/shared libraries are not supported for the {} backend yet (absolute relocations)", target.name());
         exit(2);

@@ -90,6 +90,7 @@ fn reserved(p: &Plan) -> usize {
     align8(p.stack_bytes)
 }
 
+const ARM_CREGS: [&str; 1] = ["r10"];
 const ARM_FREGS: [&str; 4] = ["d8", "d9", "d10", "d11"];
 
 pub struct Arm {
@@ -98,9 +99,11 @@ pub struct Arm {
     va_save: usize,
     va_off: usize,
     pic: bool,
+    nregs: usize,
     nfregs: usize,
     nconst_regs: usize,
     fp_save_off: usize,
+    r10_save_off: usize,
     no_frame: bool,
     frameless: bool,
 }
@@ -120,9 +123,11 @@ impl Arm {
             va_save: 0,
             va_off: 0,
             pic,
+            nregs: 0,
             nfregs: 0,
             nconst_regs: 0,
             fp_save_off: 0,
+            r10_save_off: 0,
             no_frame: false,
             frameless: false,
         }
@@ -148,6 +153,10 @@ impl Arm {
         self.e(format!("{}:", la));
     }
     fn emit_epilogue(&mut self) {
+        if self.nregs > 0 {
+            self.sub_imm("r12", "r11", self.r10_save_off);
+            self.e("ldr r10, [r12]");
+        }
         if self.nfregs > 0 || self.nconst_regs > 0 {
             self.sub_imm("r12", "r11", self.fp_save_off);
             if self.nfregs > 0 && self.nconst_regs > 0 {
@@ -976,6 +985,37 @@ impl Backend for Arm {
         self.va_save = bytes;
     }
 
+    fn nregs(&self) -> usize {
+        ARM_CREGS.len()
+    }
+    fn set_nregs(&mut self, n: usize) {
+        self.nregs = n.min(ARM_CREGS.len());
+    }
+    fn reg_load(&mut self, i: usize) {
+        self.e(format!("mov r0, {}", ARM_CREGS[i]));
+        self.e("mov r1, #0");
+    }
+    fn reg_store(&mut self, i: usize) {
+        self.e(format!("mov {}, r0", ARM_CREGS[i]));
+    }
+    fn reg_add_const(&mut self, i: usize, delta: i64) {
+        let r = ARM_CREGS[i];
+        if delta == 0 {
+            return;
+        }
+        if delta > 0 && arm_mod_imm(delta as usize) {
+            self.e(format!("add {}, {}, #{}", r, r, delta));
+        } else if delta < 0 && arm_mod_imm((-delta) as usize) {
+            self.e(format!("sub {}, {}, #{}", r, r, -delta));
+        } else {
+            self.e(format!("movw r12, #{}", (delta as u32) & 0xffff));
+            let hi = (delta as u32) >> 16;
+            if hi != 0 {
+                self.e(format!("movt r12, #{}", hi));
+            }
+            self.e(format!("add {}, {}, r12", r, r));
+        }
+    }
     fn nfregs(&self) -> usize {
         ARM_FREGS.len()
     }
@@ -1024,7 +1064,7 @@ impl Backend for Arm {
         if !is_static { self.e(format!(".globl {}", name)); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nfregs == 0 && self.nconst_regs == 0;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
@@ -1051,16 +1091,24 @@ impl Backend for Arm {
         } else {
             0
         };
+        let gp_bytes = if self.nregs > 0 { 8 } else { 0 };
         self.fp_save_off = frame + fp_bytes;
-        if fp_bytes > 0 {
-            self.sub_sp(self.fp_save_off);
-            self.sub_imm("r12", "r11", self.fp_save_off);
-            if self.nfregs > 0 && self.nconst_regs > 0 {
-                self.e("vstmia r12, {d8-d15}");
-            } else if self.nfregs > 0 {
-                self.e("vstmia r12, {d8-d11}");
-            } else {
-                self.e("vstmia r12, {d12-d15}");
+        self.r10_save_off = self.fp_save_off + gp_bytes;
+        if fp_bytes > 0 || gp_bytes > 0 {
+            self.sub_sp(self.r10_save_off);
+            if fp_bytes > 0 {
+                self.sub_imm("r12", "r11", self.fp_save_off);
+                if self.nfregs > 0 && self.nconst_regs > 0 {
+                    self.e("vstmia r12, {d8-d15}");
+                } else if self.nfregs > 0 {
+                    self.e("vstmia r12, {d8-d11}");
+                } else {
+                    self.e("vstmia r12, {d12-d15}");
+                }
+            }
+            if gp_bytes > 0 {
+                self.sub_imm("r12", "r11", self.r10_save_off);
+                self.e("str r10, [r12]");
             }
         } else {
             self.sub_sp(frame);

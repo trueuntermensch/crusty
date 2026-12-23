@@ -3,12 +3,19 @@ use crate::ast::Type;
 
 // PIC is a per-backend setting (see `X86_64::with_pic`), not global state.
 
+#[cfg(feature = "aarch64")]
 pub mod aarch64;
+#[cfg(feature = "arm")]
 pub mod arm;
+#[cfg(feature = "i386")]
 pub mod i386;
+#[cfg(feature = "loongarch64")]
 pub mod loongarch64;
+#[cfg(feature = "ppc64le")]
 pub mod ppc64;
+#[cfg(feature = "riscv64")]
 pub mod riscv64;
+#[cfg(feature = "x86_64")]
 pub mod x86_64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,6 +51,17 @@ impl Target {
             Target::RiscV64 => "riscv64",
             Target::LoongArch64 => "loongarch64",
             Target::Ppc64 => "ppc64le",
+        }
+    }
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Target::X86_64 => cfg!(feature = "x86_64"),
+            Target::Aarch64 => cfg!(feature = "aarch64"),
+            Target::Arm => cfg!(feature = "arm"),
+            Target::X86 => cfg!(feature = "i386"),
+            Target::RiscV64 => cfg!(feature = "riscv64"),
+            Target::LoongArch64 => cfg!(feature = "loongarch64"),
+            Target::Ppc64 => cfg!(feature = "ppc64le"),
         }
     }
     pub fn default_linker(&self) -> &'static str {

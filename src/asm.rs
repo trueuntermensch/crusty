@@ -8,12 +8,19 @@ use crate::backend::Target;
 use crate::elf;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "arm")]
 pub mod arm;
+#[cfg(feature = "loongarch64")]
 pub mod loongarch64;
+#[cfg(feature = "ppc64le")]
 pub mod ppc64;
+#[cfg(feature = "riscv64")]
 pub mod riscv;
+#[cfg(any(feature = "x86_64", feature = "i386"))]
 pub mod x86;
+#[cfg(any(feature = "x86_64", feature = "i386"))]
 pub mod x86_vex;
+#[cfg(feature = "aarch64")]
 pub mod aarch64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -778,12 +785,20 @@ impl Asm {
 
     fn instruction(&mut self, mn: &str, ops: &[String], line: &str) -> Result<(), String> {
         match self.target {
+            #[cfg(feature = "riscv64")]
             Target::RiscV64 => riscv::encode(self, mn, ops, line),
+            #[cfg(feature = "loongarch64")]
             Target::LoongArch64 => loongarch64::encode(self, mn, ops, line),
+            #[cfg(feature = "ppc64le")]
             Target::Ppc64 => ppc64::encode(self, mn, ops, line),
+            #[cfg(feature = "aarch64")]
             Target::Aarch64 => aarch64::encode(self, mn, ops, line),
+            #[cfg(any(feature = "x86_64", feature = "i386"))]
             Target::X86_64 | Target::X86 => x86::encode(self, mn, ops, line),
+            #[cfg(feature = "arm")]
             Target::Arm => arm::encode(self, mn, ops, line),
+            #[allow(unreachable_patterns)]
+            _ => Err(format!("internal assembler for target '{}' is not enabled in this build", self.target.name())),
         }
     }
 }
@@ -1036,23 +1051,40 @@ fn rela_target(t: Target) -> bool {
 
 fn arch_patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String> {
     match a.target {
+        #[cfg(feature = "riscv64")]
         Target::RiscV64 => riscv::patch_local(a, f, target_off),
+        #[cfg(feature = "loongarch64")]
         Target::LoongArch64 => loongarch64::patch_local(a, f, target_off),
+        #[cfg(feature = "ppc64le")]
         Target::Ppc64 => ppc64::patch_local(a, f, target_off),
+        #[cfg(feature = "aarch64")]
         Target::Aarch64 => aarch64::patch_local(a, f, target_off),
+        #[cfg(any(feature = "x86_64", feature = "i386"))]
         Target::X86_64 | Target::X86 => x86::patch_local(a, f, target_off),
+        #[cfg(feature = "arm")]
         Target::Arm => arm::patch_local(a, f, target_off),
+        #[allow(unreachable_patterns)]
+        _ => Err(format!("internal assembler for target '{}' is not enabled in this build", a.target.name())),
     }
 }
 fn arch_reloc(a: &Asm, f: &Fix) -> (u32, i64) {
     match a.target {
+        #[cfg(feature = "riscv64")]
         Target::RiscV64 => riscv::reloc(f),
+        #[cfg(feature = "loongarch64")]
         Target::LoongArch64 => loongarch64::reloc(f),
+        #[cfg(feature = "ppc64le")]
         Target::Ppc64 => ppc64::reloc(f),
+        #[cfg(feature = "aarch64")]
         Target::Aarch64 => aarch64::reloc(f),
+        #[cfg(feature = "x86_64")]
         Target::X86_64 => x86::reloc(f, true),
+        #[cfg(feature = "i386")]
         Target::X86 => x86::reloc(f, false),
+        #[cfg(feature = "arm")]
         Target::Arm => arm::reloc(f),
+        #[allow(unreachable_patterns)]
+        _ => (0, 0),
     }
 }
 

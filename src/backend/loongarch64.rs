@@ -13,6 +13,7 @@ use crate::backend::{i128_helper_label, Arg, Backend};
 
 const LA_CREGS: [&str; 4] = ["$s2", "$s3", "$s4", "$s5"];
 const LA_FREGS: [&str; 4] = ["$fs0", "$fs1", "$fs2", "$fs3"];
+const LA_FCONST: [&str; 4] = ["$fs4", "$fs5", "$fs6", "$fs7"];
 
 pub struct LoongArch64 {
     out: Vec<String>,
@@ -22,6 +23,7 @@ pub struct LoongArch64 {
     i128_helpers: bool,
     nregs: usize,
     nfregs: usize,
+    nconst_regs: usize,
     extra_off: usize,
     no_frame: bool,
     frameless: bool,
@@ -37,6 +39,7 @@ impl LoongArch64 {
             i128_helpers: false,
             nregs: 0,
             nfregs: 0,
+            nconst_regs: 0,
             extra_off: 0,
             no_frame: false,
             frameless: false,
@@ -45,7 +48,8 @@ impl LoongArch64 {
     fn update_extra_off(&mut self) {
         let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
         let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
-        self.extra_off = g + f;
+        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        self.extra_off = g + f + c;
     }
     fn local_off(&self, slot: usize) -> isize {
         -(slot as isize) - 16 - self.extra_off as isize
@@ -54,15 +58,23 @@ impl LoongArch64 {
         for i in 0..self.nregs {
             self.emit(format!("st.d {}, $fp, {}", LA_CREGS[i], -16 - 8 * (i as isize + 1)));
         }
-        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
         for i in 0..self.nfregs {
-            self.emit(format!("fst.d {}, $fp, {}", LA_FREGS[i], -16 - base - 8 * (i as isize + 1)));
+            self.emit(format!("fst.d {}, $fp, {}", LA_FREGS[i], -16 - g - 8 * (i as isize + 1)));
+        }
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nconst_regs {
+            self.emit(format!("fst.d {}, $fp, {}", LA_FCONST[i], -16 - g - f - 8 * (i as isize + 1)));
         }
     }
     fn restore_callee_regs(&mut self) {
-        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nconst_regs {
+            self.emit(format!("fld.d {}, $fp, {}", LA_FCONST[i], -16 - g - f - 8 * (i as isize + 1)));
+        }
         for i in 0..self.nfregs {
-            self.emit(format!("fld.d {}, $fp, {}", LA_FREGS[i], -16 - base - 8 * (i as isize + 1)));
+            self.emit(format!("fld.d {}, $fp, {}", LA_FREGS[i], -16 - g - 8 * (i as isize + 1)));
         }
         for i in 0..self.nregs {
             self.emit(format!("ld.d {}, $fp, {}", LA_CREGS[i], -16 - 8 * (i as isize + 1)));
@@ -524,6 +536,16 @@ impl Backend for LoongArch64 {
         self.add_imm("$t0", "$fp", off);
         self.emit(format!("fld.d {}, $t0, 0", LA_FREGS[i]));
     }
+    fn set_nconst_regs(&mut self, n: usize) {
+        self.nconst_regs = n.min(LA_FCONST.len());
+        self.update_extra_off();
+    }
+    fn fconst_save(&mut self) {
+        // $fs4..$fs7 are callee-saved in LP64D (saved/restored in prologue/epilogue).
+    }
+    fn fconst_restore(&mut self) {
+        // $fs4..$fs7 are callee-saved in LP64D.
+    }
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -542,7 +564,7 @@ impl Backend for LoongArch64 {
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
         let mut f = (frame + self.extra_off + 16 + 15) & !15;
         if f < 16 {
             f = 16;
@@ -920,6 +942,24 @@ impl Backend for LoongArch64 {
         self.emit("st.d $a0, $sp, 0".into());
         self.emit("st.d $a1, $sp, 8".into());
         self.emit("move $a0, $sp".into());
+    }
+
+    fn i128_from_double(&mut self, signed: bool) {
+        self.i128_helpers = true;
+        self.emit("movgr2fr.d $fa0, $a0".into());
+        self.emit(format!("bl {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.emit("addi.d $sp, $sp, -16".into());
+        self.emit("st.d $a0, $sp, 0".into());
+        self.emit("st.d $a1, $sp, 8".into());
+        self.emit("move $a0, $sp".into());
+    }
+
+    fn i128_to_double(&mut self, signed: bool) {
+        self.i128_helpers = true;
+        self.emit("ld.d $a1, $a0, 8".into());
+        self.emit("ld.d $a0, $a0, 0".into());
+        self.emit(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.emit("movfr2gr.d $a0, $fa0".into());
     }
 
     fn bool_normalize(&mut self) {
@@ -1473,6 +1513,69 @@ impl Backend for LoongArch64 {
             self.emit(".text".into());
             self.emit(".balign 4".into());
             self.emit_i128_helpers();
+            for l in [
+                // u128/i128 -> double
+                ".Lcrc_floatuntidf:",
+                "movgr2fr.d $fa0, $a0",
+                "ffint.d.l $fa0, $fa0",
+                "beqz $a1, 1f",
+                "movgr2fr.d $fa1, $a1",
+                "ffint.d.l $fa1, $fa1",
+                "lu52i.d $t0, $zero, 0x43f",
+                "movgr2fr.d $fa2, $t0",
+                "fmadd.d $fa0, $fa1, $fa2, $fa0",
+                "1:",
+                "ret",
+                ".Lcrc_floattidf:",
+                "bge $a1, $zero, .Lcrc_floatuntidf",
+                "addi.d $sp, $sp, -16",
+                "st.d $ra, $sp, 0",
+                "sltui $t5, $a0, 1",
+                "nor $a0, $a0, $zero",
+                "nor $a1, $a1, $zero",
+                "addi.d $a0, $a0, 1",
+                "add.d $a1, $a1, $t5",
+                "bl .Lcrc_floatuntidf",
+                "fneg.d $fa0, $fa0",
+                "ld.d $ra, $sp, 0",
+                "addi.d $sp, $sp, 16",
+                "ret",
+                // double -> u128/i128
+                ".Lcrc_fixunsdfti:",
+                "ftintrz.l.d $fa2, $fa0",
+                "movfr2gr.d $a0, $fa2",
+                "move $a1, $zero",
+                "lu52i.d $t0, $zero, 0x43f",
+                "movgr2fr.d $fa1, $t0",
+                "fcmp.clt.d $fcc0, $fa0, $fa1",
+                "bcnez $fcc0, 1f",
+                "fdiv.d $fa2, $fa0, $fa1",
+                "ftintrz.l.d $fa3, $fa2",
+                "movfr2gr.d $a1, $fa3",
+                "ffint.d.l $fa3, $fa3",
+                "fmsub.d $fa2, $fa3, $fa1, $fa0",
+                "ftintrz.l.d $fa2, $fa2",
+                "movfr2gr.d $a0, $fa2",
+                "1:",
+                "ret",
+                ".Lcrc_fixdfti:",
+                "movfr2gr.d $t2, $fa0",
+                "bge $t2, $zero, .Lcrc_fixunsdfti",
+                "addi.d $sp, $sp, -16",
+                "st.d $ra, $sp, 0",
+                "fneg.d $fa0, $fa0",
+                "bl .Lcrc_fixunsdfti",
+                "sltui $t5, $a0, 1",
+                "nor $a0, $a0, $zero",
+                "nor $a1, $a1, $zero",
+                "addi.d $a0, $a0, 1",
+                "add.d $a1, $a1, $t5",
+                "ld.d $ra, $sp, 0",
+                "addi.d $sp, $sp, 16",
+                "ret",
+            ] {
+                self.emit(l.into());
+            }
         }
     }
 }
