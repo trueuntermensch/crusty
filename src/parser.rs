@@ -9413,6 +9413,15 @@ impl Parser {
                 let id = self.ensure_synthetic_fn(real, ret, params);
                 Ok(Some(Expr::Call { callee: Box::new(Expr::Ident(id)), args, ret_buf: None }))
             }
+            "__builtin_extract_return_addr" => {
+                self.advance();
+                let mut args = self.parse_call_args()?;
+                let vp = Type::Ptr(Rc::new(Type::Void));
+                if let Some(a) = args.drain(..).next() {
+                    return Ok(Some(a));
+                }
+                Ok(Some(Expr::Cast(vp, Box::new(Expr::Int(0)))))
+            }
             "__builtin_return_address" | "__builtin_frame_address" => {
                 self.advance();
                 let mut it = self.parse_call_args()?.into_iter();
