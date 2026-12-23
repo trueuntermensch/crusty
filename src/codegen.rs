@@ -403,6 +403,16 @@ fn asm_sym_imm_pair(target: Target, parser: &Parser, e: &Expr) -> Option<(String
                 None
             }
         }
+        Expr::Field(base, fname) => {
+            if matches!(parser.expr_type(e), Type::Array(..)) {
+                let (name, off) = asm_sym_lvalue(target, parser, base)?;
+                let bty = parser.expr_type(base);
+                let foff = parser.field_offset(&bty, fname) as i64;
+                Some((name, off + foff))
+            } else {
+                None
+            }
+        }
         Expr::BinOp(BinOp::Add, l, r) => {
             if let Some((n, off)) = asm_sym_imm_pair(target, parser, l) {
                 if let Some(d) = parser.const_eval_ice(r) {

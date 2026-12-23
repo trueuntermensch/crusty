@@ -5,6 +5,161 @@ use crate::lexer::Tok;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+fn collect_mutated_syms_expr(e: &Expr, out: &mut HashSet<SymId>) {
+    match e {
+        Expr::Assign(_, l, r) => {
+            if let Expr::Ident(s) = l.as_ref() { out.insert(*s); }
+            collect_mutated_syms_expr(l, out);
+            collect_mutated_syms_expr(r, out);
+        }
+        Expr::IncDec { e, .. } => {
+            if let Expr::Ident(s) = e.as_ref() { out.insert(*s); }
+            collect_mutated_syms_expr(e, out);
+        }
+        Expr::UnaryOp(UnOp::Addr, inner) => {
+            if let Expr::Ident(s) = inner.as_ref() { out.insert(*s); }
+            collect_mutated_syms_expr(inner, out);
+        }
+        Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) | Expr::ComplexPart { e: a, .. } => {
+            collect_mutated_syms_expr(a, out);
+        }
+        Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
+            collect_mutated_syms_expr(a, out);
+            collect_mutated_syms_expr(b, out);
+        }
+        Expr::Cond(c, a, b) => {
+            collect_mutated_syms_expr(c, out);
+            collect_mutated_syms_expr(a, out);
+            collect_mutated_syms_expr(b, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_mutated_syms_expr(callee, out);
+            for a in args { collect_mutated_syms_expr(a, out); }
+        }
+        Expr::Comma(v) => { for x in v { collect_mutated_syms_expr(x, out); } }
+        Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
+            for en in es { collect_mutated_syms_expr(&en.value, out); }
+        }
+        Expr::StmtExpr { stmts, value } => {
+            for s in stmts { collect_mutated_syms_stmt(s, out); }
+            collect_mutated_syms_expr(value, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_mutated_syms_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
+    match s {
+        Stmt::Decl(vars) => {
+            for vd in vars {
+                if let Some(i) = &vd.init { collect_mutated_syms_expr(i, out); }
+            }
+        }
+        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => collect_mutated_syms_expr(e, out),
+        Stmt::If { cond, then, els } => {
+            collect_mutated_syms_expr(cond, out);
+            collect_mutated_syms_stmt(then, out);
+            if let Some(e) = els { collect_mutated_syms_stmt(e, out); }
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            collect_mutated_syms_expr(cond, out);
+            collect_mutated_syms_stmt(body, out);
+        }
+        Stmt::For { init, cond, step, body } => {
+            if let Some(i) = init { collect_mutated_syms_stmt(i, out); }
+            if let Some(c) = cond { collect_mutated_syms_expr(c, out); }
+            if let Some(st) = step { collect_mutated_syms_expr(st, out); }
+            collect_mutated_syms_stmt(body, out);
+        }
+        Stmt::Switch { tag, cases } => {
+            collect_mutated_syms_expr(tag, out);
+            for c in cases { collect_mutated_syms_stmt(&c.body, out); }
+        }
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            for st in v { collect_mutated_syms_stmt(st, out); }
+        }
+        Stmt::Label { body, .. } => collect_mutated_syms_stmt(body, out),
+        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+            for o in outputs {
+                if let Expr::Ident(sym) = o.expr.as_ref() { out.insert(*sym); }
+                collect_mutated_syms_expr(&o.expr, out);
+            }
+            for i in inputs { collect_mutated_syms_expr(&i.expr, out); }
+        }
+        _ => {}
+    }
+}
+
+fn subst_sym_const_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
+    match e {
+        Expr::Ident(s) => map.get(&s).cloned().unwrap_or(Expr::Ident(s)),
+        Expr::UnaryOp(UnOp::Addr, inner) => match *inner {
+            Expr::UnaryOp(UnOp::Deref, ptr) => subst_sym_const_expr(*ptr, map),
+            other => Expr::UnaryOp(UnOp::Addr, Box::new(subst_sym_const_expr(other, map))),
+        },
+        Expr::Cast(to, inner) => Expr::Cast(to, Box::new(subst_sym_const_expr(*inner, map))),
+        Expr::Qual(q, inner) => Expr::Qual(q, Box::new(subst_sym_const_expr(*inner, map))),
+        other => other,
+    }
+}
+
+fn subst_sym_const_in_calls_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
+    match e {
+        Expr::Call { callee, args, ret_buf } => Expr::Call {
+            callee: Box::new(subst_sym_const_in_calls_expr(*callee, map)),
+            args: args.into_iter().map(|a| {
+                let a = subst_sym_const_in_calls_expr(a, map);
+                subst_sym_const_expr(a, map)
+            }).collect(),
+            ret_buf,
+        },
+        Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(subst_sym_const_in_calls_expr(*l, map)), Box::new(subst_sym_const_in_calls_expr(*r, map))),
+        Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(subst_sym_const_in_calls_expr(*a, map))),
+        Expr::Cast(to, a) => Expr::Cast(to, Box::new(subst_sym_const_in_calls_expr(*a, map))),
+        Expr::Qual(q, a) => Expr::Qual(q, Box::new(subst_sym_const_in_calls_expr(*a, map))),
+        Expr::Cond(c, a, b) => Expr::Cond(
+            Box::new(subst_sym_const_in_calls_expr(*c, map)),
+            Box::new(subst_sym_const_in_calls_expr(*a, map)),
+            Box::new(subst_sym_const_in_calls_expr(*b, map)),
+        ),
+        Expr::Assign(op, l, r) => Expr::Assign(op, Box::new(subst_sym_const_in_calls_expr(*l, map)), Box::new(subst_sym_const_in_calls_expr(*r, map))),
+        Expr::Index(a, b) => Expr::Index(Box::new(subst_sym_const_in_calls_expr(*a, map)), Box::new(subst_sym_const_in_calls_expr(*b, map))),
+        Expr::Field(a, n) => Expr::Field(Box::new(subst_sym_const_in_calls_expr(*a, map)), n),
+        Expr::PtrField(a, n) => Expr::PtrField(Box::new(subst_sym_const_in_calls_expr(*a, map)), n),
+        Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| subst_sym_const_in_calls_expr(x, map)).collect()),
+        Expr::InitList(es) => Expr::InitList(es.into_iter().map(|en| InitEntry { designator: en.designator, value: subst_sym_const_in_calls_expr(en.value, map) }).collect()),
+        Expr::CompoundLit { sym, entries } => Expr::CompoundLit { sym, entries: entries.into_iter().map(|en| InitEntry { designator: en.designator, value: subst_sym_const_in_calls_expr(en.value, map) }).collect() },
+        Expr::StmtExpr { stmts, value } => Expr::StmtExpr { stmts: stmts.into_iter().map(|s| subst_sym_const_in_calls_stmt(s, map)).collect(), value: Box::new(subst_sym_const_in_calls_expr(*value, map)) },
+        other => other,
+    }
+}
+
+fn subst_sym_const_in_calls_stmt(s: Stmt, map: &HashMap<SymId, Expr>) -> Stmt {
+    match s {
+        Stmt::Decl(vars) => Stmt::Decl(vars.into_iter().map(|mut vd| { vd.init = vd.init.map(|i| subst_sym_const_in_calls_expr(i, map)); vd }).collect()),
+        Stmt::Expr(e) => Stmt::Expr(subst_sym_const_in_calls_expr(e, map)),
+        Stmt::Return(e) => Stmt::Return(e.map(|x| subst_sym_const_in_calls_expr(x, map))),
+        Stmt::If { cond, then, els } => Stmt::If { cond: subst_sym_const_in_calls_expr(cond, map), then: Box::new(subst_sym_const_in_calls_stmt(*then, map)), els: els.map(|x| Box::new(subst_sym_const_in_calls_stmt(*x, map))) },
+        Stmt::While { cond, body } => Stmt::While { cond: subst_sym_const_in_calls_expr(cond, map), body: Box::new(subst_sym_const_in_calls_stmt(*body, map)) },
+        Stmt::DoWhile { body, cond } => Stmt::DoWhile { body: Box::new(subst_sym_const_in_calls_stmt(*body, map)), cond: subst_sym_const_in_calls_expr(cond, map) },
+        Stmt::For { init, cond, step, body } => Stmt::For {
+            init: init.map(|i| Box::new(subst_sym_const_in_calls_stmt(*i, map))),
+            cond: cond.map(|c| subst_sym_const_in_calls_expr(c, map)),
+            step: step.map(|st| subst_sym_const_in_calls_expr(st, map)),
+            body: Box::new(subst_sym_const_in_calls_stmt(*body, map)),
+        },
+        Stmt::Switch { tag, cases } => Stmt::Switch {
+            tag: subst_sym_const_in_calls_expr(tag, map),
+            cases: cases.into_iter().map(|c| CaseDef { exprs: c.exprs, is_default: c.is_default, body: subst_sym_const_in_calls_stmt(c.body, map) }).collect(),
+        },
+        Stmt::Block(v) => Stmt::Block(v.into_iter().map(|st| subst_sym_const_in_calls_stmt(st, map)).collect()),
+        Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|st| subst_sym_const_in_calls_stmt(st, map)).collect()),
+        Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope { sp_save, stmts: stmts.into_iter().map(|st| subst_sym_const_in_calls_stmt(st, map)).collect() },
+        Stmt::Label { name, body } => Stmt::Label { name, body: Box::new(subst_sym_const_in_calls_stmt(*body, map)) },
+        other => other,
+    }
+}
+
 fn stmt_ends_with_break_or_ret(s: &Stmt) -> bool {
     match s {
         Stmt::Break | Stmt::Return(_) | Stmt::Continue => true,
@@ -1225,6 +1380,7 @@ impl Parser {
 
     // ---------- small-function inlining (AST level, -O2) ----------
     fn inline_program(&mut self) {
+        self.propagate_local_sym_consts();
         let passes = match self.opt_level {
             0 | 4 => 1,
             1 => 1,
@@ -1251,6 +1407,33 @@ impl Parser {
                     .collect();
                 self.funcs[ci].body = body;
                 self.funcs[ci].frame_size = frame_next;
+            }
+        }
+    }
+
+    fn propagate_local_sym_consts(&mut self) {
+        for ci in 0..self.funcs.len() {
+            let mut mutated = HashSet::new();
+            for s in &self.funcs[ci].body {
+                collect_mutated_syms_stmt(s, &mut mutated);
+            }
+            let mut map: HashMap<SymId, Expr> = HashMap::new();
+            for s in &self.funcs[ci].body {
+                if let Stmt::Decl(vars) = s {
+                    for vd in vars {
+                        if !self.syms[vd.sym].is_global && !mutated.contains(&vd.sym) {
+                            if let Some(init) = &vd.init {
+                                if self.is_sym_const_expr(init) {
+                                    map.insert(vd.sym, init.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !map.is_empty() {
+                let body = std::mem::take(&mut self.funcs[ci].body);
+                self.funcs[ci].body = body.into_iter().map(|s| subst_sym_const_in_calls_stmt(s, &map)).collect();
             }
         }
     }
@@ -1361,6 +1544,9 @@ impl Parser {
             Expr::Ident(sym) => {
                 let s = &self.syms[*sym];
                 (s.is_global || s.is_func) && matches!(s.ty, Type::Array(..) | Type::Func { .. })
+            }
+            Expr::Field(base, _) => {
+                matches!(self.expr_type(e), Type::Array(..)) && self.is_sym_lvalue(base)
             }
             Expr::BinOp(BinOp::Add, l, r) => {
                 (self.is_sym_const_expr(l) && self.const_eval_ice(r).is_some())
