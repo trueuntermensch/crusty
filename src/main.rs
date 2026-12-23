@@ -282,8 +282,21 @@ fn run_driver() {
                     else if let Some(u) = p.strip_prefix("-U") { undefs.push(u.to_string()); }
                     else if p == "-I" && pi + 1 < parts.len() { pi += 1; include_dirs.push(std::path::PathBuf::from(parts[pi])); }
                     else if let Some(inc) = p.strip_prefix("-I") { include_dirs.push(std::path::PathBuf::from(inc)); }
-                    else if p == "-MD" { dep_write = true; }
-                    else if p == "-MMD" { dep_write = true; mm_mode = true; }
+                    else if p == "-MD" {
+                        dep_write = true;
+                        if pi + 1 < parts.len() && !parts[pi + 1].starts_with('-') {
+                            pi += 1;
+                            dep_file = Some(parts[pi].to_string());
+                        }
+                    }
+                    else if p == "-MMD" {
+                        dep_write = true;
+                        mm_mode = true;
+                        if pi + 1 < parts.len() && !parts[pi + 1].starts_with('-') {
+                            pi += 1;
+                            dep_file = Some(parts[pi].to_string());
+                        }
+                    }
                     else if p == "-MF" && pi + 1 < parts.len() { pi += 1; dep_file = Some(parts[pi].to_string()); }
                     else if (p == "-MT" || p == "-MQ") && pi + 1 < parts.len() { pi += 1; dep_targets.push(parts[pi].to_string()); }
                     pi += 1;
@@ -458,7 +471,14 @@ fn run_driver() {
                     || s.starts_with("-fzero-call-used-regs=")
                     || s.starts_with("-fcf-protection")
                     || s.starts_with("-ftrivial-auto-var-init=")
-                    || s == "-funsigned-char" || s == "-fsigned-char";
+                    || s == "-funsigned-char" || s == "-fsigned-char"
+                    || s == "-freg-struct-return"
+                    || s == "-fno-allow-store-data-races"
+                    || s == "-fno-stack-clash-protection"
+                    || s.starts_with("-fmin-function-alignment=")
+                    || s.starts_with("-fstrict-flex-arrays=")
+                    || s == "-fno-stack-check"
+                    || s == "-fverbose-asm";
                 if let Some(cm) = s.strip_prefix("-fdiagnostics-color") {
                     diag_color = match cm {
                         "" | "=always" | "=auto" => true,
@@ -515,6 +535,10 @@ fn run_driver() {
     }
 
     let triple = target_triple(target);
+    if asm_args.iter().any(|a| a == "-Wa,--version") {
+        let st = Command::new("as").arg("--version").status();
+        exit(st.map(|s| s.code().unwrap_or(1)).unwrap_or(1));
+    }
     if let Some(dm) = dump_mode {
         match dm.as_str() {
             "machine" => println!("{}", triple),
@@ -818,6 +842,24 @@ fn run_driver() {
             if fs::write(&asm_path, &asm_text).is_err() {
                 eprintln!("crusty: cannot write {}", asm_path);
                 exit(1);
+            }
+            if dep_write {
+                let dpath = dep_file.clone().unwrap_or_else(|| {
+                    Path::new(&asm_path).with_extension("d").to_string_lossy().to_string()
+                });
+                let tgt = if !dep_targets.is_empty() {
+                    dep_targets.join(" ")
+                } else {
+                    asm_path.clone()
+                };
+                let mut dtxt = format!("{}: {}", tgt, input);
+                for (p, sys) in &dep_list {
+                    if mm_mode && *sys { continue; }
+                    dtxt.push(' ');
+                    dtxt.push_str(&p.to_string_lossy());
+                }
+                dtxt.push('\n');
+                let _ = fs::write(&dpath, dtxt);
             }
             println!("crusty: wrote {}", asm_path);
             wrote_any = true;

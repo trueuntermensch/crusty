@@ -355,6 +355,80 @@ fn asm_pool_take(pool: &mut Vec<String>, used: &mut HashSet<String>) -> String {
     panic!("inline asm: not enough registers for operands")
 }
 
+fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Option<(String, i64)> {
+    match e {
+        Expr::Ident(sym) => {
+            let s = &parser.syms[*sym];
+            if s.is_global || s.is_func {
+                let name = s.asm_name.clone().unwrap_or_else(|| s.name.clone());
+                Some((name, 0))
+            } else {
+                None
+            }
+        }
+        Expr::Field(base, fname) => {
+            let (name, off) = asm_sym_lvalue(target, parser, base)?;
+            let bty = parser.expr_type(base);
+            let foff = parser.field_offset(&bty, fname) as i64;
+            Some((name, off + foff))
+        }
+        Expr::Index(arr, idx) => {
+            let (name, off) = asm_sym_lvalue(target, parser, arr)?;
+            let i = parser.const_eval_ice(idx)?;
+            let aty = parser.expr_type(arr);
+            let esz = match aty {
+                Type::Array(elem, _) | Type::Ptr(elem) => crate::ast::type_size_for(target, &elem) as i64,
+                _ => return None,
+            };
+            Some((name, off + i * esz))
+        }
+        Expr::UnaryOp(UnOp::Deref, inner) => asm_sym_imm_pair(target, parser, inner),
+        Expr::Qual(_, inner) => asm_sym_lvalue(target, parser, inner),
+        _ => None,
+    }
+}
+
+fn asm_sym_imm_pair(target: Target, parser: &Parser, e: &Expr) -> Option<(String, i64)> {
+    match e {
+        Expr::Cast(_, inner) | Expr::Qual(_, inner) => asm_sym_imm_pair(target, parser, inner),
+        Expr::UnaryOp(UnOp::Addr, inner) => asm_sym_lvalue(target, parser, inner),
+        Expr::Ident(sym) => {
+            let s = &parser.syms[*sym];
+            if (s.is_global || s.is_func) && matches!(s.ty, Type::Array(..) | Type::Func { .. }) {
+                let name = s.asm_name.clone().unwrap_or_else(|| s.name.clone());
+                Some((name, 0))
+            } else {
+                None
+            }
+        }
+        Expr::BinOp(BinOp::Add, l, r) => {
+            if let Some((n, off)) = asm_sym_imm_pair(target, parser, l) {
+                if let Some(d) = parser.const_eval_ice(r) {
+                    return Some((n, off + d));
+                }
+            }
+            if let Some((n, off)) = asm_sym_imm_pair(target, parser, r) {
+                if let Some(d) = parser.const_eval_ice(l) {
+                    return Some((n, off + d));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn asm_sym_imm(target: Target, parser: &Parser, e: &Expr) -> Option<String> {
+    let (name, off) = asm_sym_imm_pair(target, parser, e)?;
+    if off == 0 {
+        Some(name)
+    } else if off > 0 {
+        Some(format!("{}+{}", name, off))
+    } else {
+        Some(format!("{}{}", name, off))
+    }
+}
+
 fn asm_choose_opnd(
     target: Target,
     parser: &Parser,
@@ -531,7 +605,25 @@ fn asm_choose_opnd(
                             matching: None,
                         };
                     }
-                    None => panic!("inline asm: constraint \"{}\" requires a constant expression", op.constraint),
+                    None => {
+                        if let Some(sym_text) = asm_sym_imm(target, parser, &op.expr) {
+                            return AsmOpnd {
+                                kind: AsmKind::Imm,
+                                reg: None,
+                                text: format!("${}", sym_text),
+                                imm: None,
+                                ty,
+                                ty_size,
+                                early: c.early,
+                                inout: c.inout,
+                                matching: None,
+                            };
+                        }
+                        if op.constraint.chars().any(|x| matches!(x, 'r' | 'l' | 'q' | 'm' | 'o' | 'V' | 'g' | 'G' | 'a' | 'b' | 'c' | 'd' | 'S' | 'D' | 'x' | 'v' | 'y' | 'w' | 'f' | 'p')) {
+                            continue;
+                        }
+                        panic!("inline asm: constraint \"{}\" requires a constant expression", op.constraint);
+                    }
                 }
             }
             'g' | 'G' => {
@@ -614,6 +706,14 @@ fn asm_render_operand(target: Target, o: &AsmOpnd, modc: Option<char>) -> String
             suffix.to_string()
         }
         Some('a') if o.kind == AsmKind::Mem => o.text.clone(),
+        Some('a') if o.kind == AsmKind::Imm => {
+            let s = o.text.strip_prefix('$').unwrap_or(&o.text);
+            if target == Target::X86_64 {
+                format!("{}(%rip)", s)
+            } else {
+                s.to_string()
+            }
+        }
         Some(m @ ('b' | 'h' | 'w' | 'k' | 'q')) if matches!(o.kind, AsmKind::Reg | AsmKind::RegPair) => {
             asm_gp_name(target, o.reg.as_deref().unwrap(), o.ty_size, Some(m))
         }
@@ -821,9 +921,60 @@ impl<'a> CodeGen<'a> {
         for line in &parser.top_asm {
             cg.b.emit(line.clone());
         }
+        let mut sym_to_func: std::collections::HashMap<SymId, usize> = std::collections::HashMap::with_capacity(parser.funcs.len());
+        for (idx, f) in parser.funcs.iter().enumerate() {
+            if parser.syms[f.sym].defined {
+                sym_to_func.insert(f.sym, idx);
+            }
+        }
+        let mut used_syms: HashSet<SymId> = HashSet::new();
+        for g in &parser.globals {
+            if let Some(ref init) = g.init {
+                collect_expr_syms(init, &mut used_syms);
+            }
+        }
+        // Seed from all non-(static inline/always_inline) functions and expand transitively.
+        let mut queue: Vec<usize> = Vec::new();
+        let mut queued = vec![false; parser.funcs.len()];
+        for (idx, f) in parser.funcs.iter().enumerate() {
+            if parser.syms[f.sym].defined && !(f.is_static && (f.always_inline || f.is_inline)) {
+                queued[idx] = true;
+                queue.push(idx);
+            }
+        }
+        // Also seed from global initializers referencing static always_inline funcs.
+        let mut newly = Vec::new();
+        for &sym in &used_syms {
+            if let Some(&fi) = sym_to_func.get(&sym) {
+                if !queued[fi] {
+                    queued[fi] = true;
+                    newly.push(fi);
+                }
+            }
+        }
+        queue.extend(newly);
+        while let Some(idx) = queue.pop() {
+            let mut body_syms: HashSet<SymId> = HashSet::new();
+            for st in &parser.funcs[idx].body {
+                collect_stmt_syms(st, &mut body_syms);
+            }
+            for sym in body_syms {
+                if used_syms.insert(sym) {
+                    if let Some(&fi) = sym_to_func.get(&sym) {
+                        if !queued[fi] {
+                            queued[fi] = true;
+                            queue.push(fi);
+                        }
+                    }
+                }
+            }
+        }
         for func in &parser.funcs {
             // Prototypes have no body and no definition; empty bodies are real.
             if !parser.syms[func.sym].defined {
+                continue;
+            }
+            if func.is_static && (func.always_inline || func.is_inline) && !used_syms.contains(&func.sym) {
                 continue;
             }
             cg.gen_func(func);
@@ -3803,6 +3954,7 @@ impl<'a> CodeGen<'a> {
                     j += 1;
                 }
                 if j < chars.len() {
+                    let name = name.trim();
                     if modc == Some('l') {
                         if let Some(lbl) = labels.iter().find(|l| l.as_str() == name || l.ends_with(&format!("_{}", name))) {
                             rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, lbl));
@@ -3810,7 +3962,7 @@ impl<'a> CodeGen<'a> {
                             rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, name));
                         }
                     } else {
-                        match find_index(&name) {
+                        match find_index(name) {
                             Some(idx) => rendered.push_str(&asm_render_operand(self.target, all[idx], modc)),
                             None => panic!("inline asm: unknown operand name [{}]", name),
                         }
@@ -8474,6 +8626,87 @@ pub fn is_wide_type(ty: &Type) -> bool {
         Type::BitInt(bits, _) => *bits > 64,
         Type::Atomic(e) => is_wide_type(e),
         _ => false,
+    }
+}
+
+fn collect_expr_syms(e: &Expr, out: &mut HashSet<SymId>) {
+    match e {
+        Expr::Ident(s) => { out.insert(*s); }
+        Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
+            collect_expr_syms(a, out);
+            collect_expr_syms(b, out);
+        }
+        Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => {
+            collect_expr_syms(a, out);
+        }
+        Expr::IncDec { e, .. } | Expr::VaStart { ap: e, .. } | Expr::VaArg(e, _) | Expr::VaEnd(e) | Expr::ComplexPart { e, .. } => {
+            collect_expr_syms(e, out);
+        }
+        Expr::Cond(c, a, b) => {
+            collect_expr_syms(c, out);
+            collect_expr_syms(a, out);
+            collect_expr_syms(b, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_expr_syms(callee, out);
+            for a in args { collect_expr_syms(a, out); }
+        }
+        Expr::Comma(v) => {
+            for x in v { collect_expr_syms(x, out); }
+        }
+        Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
+            for en in es { collect_expr_syms(&en.value, out); }
+        }
+        Expr::StmtExpr { stmts, value } => {
+            for st in stmts { collect_stmt_syms(st, out); }
+            collect_expr_syms(value, out);
+        }
+        Expr::ComplexLit { re, im, .. } => {
+            collect_expr_syms(re, out);
+            collect_expr_syms(im, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_stmt_syms(s: &Stmt, out: &mut HashSet<SymId>) {
+    match s {
+        Stmt::Decl(vs) => {
+            for v in vs {
+                if let Some(ref e) = v.init { collect_expr_syms(e, out); }
+            }
+        }
+        Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) => collect_expr_syms(e, out),
+        Stmt::Return(Some(e)) => collect_expr_syms(e, out),
+        Stmt::If { cond, then, els } => {
+            collect_expr_syms(cond, out);
+            collect_stmt_syms(then, out);
+            if let Some(e) = els { collect_stmt_syms(e, out); }
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            collect_expr_syms(cond, out);
+            collect_stmt_syms(body, out);
+        }
+        Stmt::For { init, cond, step, body } => {
+            if let Some(i) = init { collect_stmt_syms(i, out); }
+            if let Some(c) = cond { collect_expr_syms(c, out); }
+            if let Some(st) = step { collect_expr_syms(st, out); }
+            collect_stmt_syms(body, out);
+        }
+        Stmt::Switch { tag, cases } => {
+            collect_expr_syms(tag, out);
+            for c in cases { collect_stmt_syms(&c.body, out); }
+        }
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            for st in v { collect_stmt_syms(st, out); }
+        }
+        Stmt::Label { body, .. } => collect_stmt_syms(body, out),
+        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+            for o in outputs { collect_expr_syms(&o.expr, out); }
+            for i in inputs { collect_expr_syms(&i.expr, out); }
+        }
+        Stmt::Vla { size, .. } => collect_expr_syms(size, out),
+        _ => {}
     }
 }
 

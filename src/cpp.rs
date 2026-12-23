@@ -568,19 +568,25 @@ fn join_commas(parts: &[Vec<Tok>]) -> Vec<Tok> {
 fn toks_to_string(toks: &[Tok]) -> String {
     let mut s = String::new();
     let mut first = true;
+    let mut prev_no_space_after = false;
     for t in toks {
         match t {
             Tok::EOF => {}
             Tok::NL => {
                 if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
                 first = true;
+                prev_no_space_after = false;
             }
             _ => {
                 let txt = t.text();
                 if !txt.is_empty() {
-                    if !first { s.push(' '); }
+                    let no_space_before = matches!(txt.as_str(), "[" | "]");
+                    if !first && !prev_no_space_after && !no_space_before {
+                        s.push(' ');
+                    }
                     s.push_str(&txt);
                     first = false;
+                    prev_no_space_after = matches!(txt.as_str(), "[" | "%");
                 }
             }
         }
@@ -1709,8 +1715,8 @@ impl Cpp {
                     }
                     "define" if act => self.do_define(arg)?,
                     "undef" if act => { if let Some(Tok::Ident(name)) = arg.first() { self.macros.remove(name); } }
-                    "include" if act => { let inc = self.do_include(arg, this_file)?; out.extend(inc); }
-                    "include_next" if act => { let inc = self.do_include_next(arg, this_file)?; out.extend(inc); }
+                    "include" if act => { let inc = self.do_include(&clean(arg.to_vec()), this_file)?; out.extend(inc); }
+                    "include_next" if act => { let inc = self.do_include_next(&clean(arg.to_vec()), this_file)?; out.extend(inc); }
                     "embed" if act => { let toks = self.read_embed(arg, this_file)?; out.extend(toks); }
                     "error" if act => return Err(format!("#error {}", toks_to_string(arg))),
                     "warning" if act => { eprintln!("#warning {}", toks_to_string(arg)); }
@@ -1858,9 +1864,14 @@ impl Cpp {
                     Tok::Ident(p) if p == "..." => { varargs = true; }
                     Tok::Punct(p) if p == "..." => { varargs = true; }
                     Tok::Ident(p) => {
-                        params.push(p.clone());
                         // GNU NAME...
-                        if arg.get(k + 1) == Some(&Tok::Punct("...".into())) { varargs = true; vararg_name = Some(p.clone()); k += 1; }
+                        if arg.get(k + 1) == Some(&Tok::Punct("...".into())) {
+                            varargs = true;
+                            vararg_name = Some(p.clone());
+                            k += 1;
+                        } else {
+                            params.push(p.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -1876,20 +1887,27 @@ impl Cpp {
     }
 
     fn do_include(&mut self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
+        self.do_include_inner(arg, this_file, true)
+    }
+
+    fn do_include_inner(&mut self, arg: &[Tok], this_file: Option<&Path>, allow_expand: bool) -> Result<Vec<Tok>, String> {
         // header name; `quoted` selects whether the including file's directory
         // is searched (for <...> it must not be: <signal.h> inside
         // sys/wait.h resolves to /usr/include/signal.h, not sys/signal.h).
         let (name, quoted) = match arg {
             [Tok::Str(s), ..] => (s.trim_matches('"').to_string(), true),
-            [Tok::Punct(p), Tok::Ident(..), ..] if p == "<" => {
+            [Tok::Punct(p), ..] if p == "<" => {
                 let mut s = String::new();
                 for t in &arg[1..] { if t == &Tok::Punct(">".into()) { break; } s.push_str(&t.text()); }
                 (s, false)
             }
             _ => {
+                if !allow_expand {
+                    return Err(format!("invalid computed #include: '{}'", toks_to_string(arg)));
+                }
                 // computed include: expand then re-read
                 let expanded = expand(self, arg, &[]);
-                return self.do_include(&expanded, this_file);
+                return self.do_include_inner(&expanded, this_file, false);
             }
         };
         if self.depth > 128 { return Err("#include recursion too deep".into()); }
@@ -1910,16 +1928,23 @@ impl Cpp {
     /// GNU `#include_next`: keep searching after the directory that provided
     /// the current file (used by FFmpeg's `compat/float/limits.h`).
     fn do_include_next(&mut self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
+        self.do_include_next_inner(arg, this_file, true)
+    }
+
+    fn do_include_next_inner(&mut self, arg: &[Tok], this_file: Option<&Path>, allow_expand: bool) -> Result<Vec<Tok>, String> {
         let (name, quoted) = match arg {
             [Tok::Str(s), ..] => (s.trim_matches('"').to_string(), true),
-            [Tok::Punct(p), Tok::Ident(..), ..] if p == "<" => {
+            [Tok::Punct(p), ..] if p == "<" => {
                 let mut s = String::new();
                 for t in &arg[1..] { if t == &Tok::Punct(">".into()) { break; } s.push_str(&t.text()); }
                 (s, false)
             }
             _ => {
+                if !allow_expand {
+                    return Err(format!("invalid computed #include_next: '{}'", toks_to_string(arg)));
+                }
                 let expanded = expand(self, arg, &[]);
-                return self.do_include_next(&expanded, this_file);
+                return self.do_include_next_inner(&expanded, this_file, false);
             }
         };
         if self.depth > 128 { return Err("#include recursion too deep".into()); }

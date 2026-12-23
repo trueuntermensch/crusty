@@ -80,7 +80,7 @@ pub enum Type {
     Func { ret: TRef, params: Vec<TRef>, varargs: bool },
     Struct {
         name: Option<String>,
-        fields: Option<Vec<StructField>>,
+        fields: Option<Rc<Vec<StructField>>>,
         is_union: bool,
         align: Option<usize>,
         packed: bool,
@@ -760,6 +760,8 @@ pub struct FuncDef {
     pub destructor: Option<Option<u32>>,
     /// `__attribute__((always_inline))`
     pub always_inline: bool,
+    /// `inline` specifier
+    pub is_inline: bool,
     /// `__attribute__((noinline))`
     pub noinline: bool,
 }
@@ -1446,7 +1448,7 @@ mod tests {
             field("x", Type::I32),
             field("d", Type::I8),
         ];
-        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None, packed: false };
+        let ty = Type::Struct { name: None, fields: Some(Rc::new(fields.clone())), is_union: false, align: None, packed: false };
         assert_eq!(type_align(&ty), 4);
         assert_eq!(type_size(&ty), 12);
         let lay = compute_layout(&fields, false);
@@ -1462,7 +1464,7 @@ mod tests {
             field("n", Type::I32),
             field("buf", Type::Array(Rc::new(Type::I32), None)),
         ];
-        let ty = Type::Struct { name: None, fields: Some(fields.clone()), is_union: false, align: None, packed: false };
+        let ty = Type::Struct { name: None, fields: Some(Rc::new(fields.clone())), is_union: false, align: None, packed: false };
         assert_eq!(type_size(&ty), 4);
         let lay = compute_layout(&fields, false);
         assert_eq!(lay[1].byte_off, 4);
@@ -1471,7 +1473,7 @@ mod tests {
     #[test]
     fn union_size_is_largest_member() {
         let fields = vec![field("c", Type::Array(Rc::new(Type::I8), Some(5))), field("x", Type::I32)];
-        let ty = Type::Struct { name: None, fields: Some(fields), is_union: true, align: None, packed: false };
+        let ty = Type::Struct { name: None, fields: Some(Rc::new(fields)), is_union: true, align: None, packed: false };
         // largest member is 5 bytes, rounded up to alignment 4 -> 8
         assert_eq!(type_size(&ty), 8);
     }
@@ -1491,7 +1493,7 @@ mod tests {
         assert_eq!(type_align_for(Target::Arm, &Type::F80), 8);
 
         let pf = vec![field("a", Type::I8), field("b", Type::I32)];
-        let packed = Type::Struct { name: None, fields: Some(pf), is_union: false, align: None, packed: true };
+        let packed = Type::Struct { name: None, fields: Some(Rc::new(pf)), is_union: false, align: None, packed: true };
         assert_eq!(type_align(&packed), 1);
         assert_eq!(type_size(&packed), 5);
     }

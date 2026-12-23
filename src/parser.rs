@@ -1664,7 +1664,9 @@ impl Parser {
             if is_static && !prev_static {
                 return Err(format!("static declaration of '{}' follows non-static declaration", name));
             }
-            if !is_static && !is_extern && prev_static {
+            if !is_static && !is_extern && prev_static
+                && !(self.std_mode.is_gnu() && matches!(ty, Type::Func { .. }))
+            {
                 return Err(format!("non-static declaration of '{}' follows static declaration", name));
             }
             if !self.decls_compatible(&prev_ty, ty) {
@@ -2073,7 +2075,7 @@ impl Parser {
                 };
                 if let Some(st) = st {
                     if self.resolve_struct(&st).is_some()
-                        && self.find_field(&st, name).is_none()
+                        && self.find_field_meta(&st, name).is_none()
                     {
                         return Err(format!(
                             "no member named '{}' in '{}'",
@@ -2170,7 +2172,7 @@ impl Parser {
         let is_weak_decl = self.last_weak;
         let spec_alias = self.last_alias.clone();
         let spec_asm_name = self.last_asm_name.clone();
-        let spec_attrs = self.last_attrs.clone();
+        let mut spec_attrs = self.last_attrs.clone();
         if self.last_auto {
             // C23 deduced declaration at file scope: plain identifier,
             // single declarator, initializer required.
@@ -2332,6 +2334,7 @@ impl Parser {
                             constructor: trial_attrs.constructor.or(spec_attrs.constructor),
                             destructor: trial_attrs.destructor.or(spec_attrs.destructor),
                             always_inline: trial_attrs.always_inline || spec_attrs.always_inline,
+                            is_inline: is_inline_decl,
                             noinline: trial_attrs.noinline || spec_attrs.noinline,
                         });
                         self.scopes.pop();
@@ -2368,6 +2371,9 @@ impl Parser {
                 } else if self.is_kw("restrict") || self.is_kw("__restrict")
                     || self.is_kw("__restrict__") || self.is_kw("__restrict_arr") {
                     pq.is_restrict = true; self.advance();
+                } else if self.is_kw("__attribute__") || self.is_kw("__attribute") {
+                    let a = self.parse_gnu_attrs()?;
+                    spec_attrs.merge(a);
                 } else {
                     break;
                 }
@@ -2624,6 +2630,7 @@ impl Parser {
                 constructor: None,
                 destructor: None,
                 always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
+                is_inline,
                 noinline: tail_attrs.noinline || spec_attrs.noinline,
             });
             self.scopes.pop();
@@ -2685,6 +2692,7 @@ impl Parser {
             constructor: tail_attrs.constructor.or(spec_attrs.constructor),
             destructor: tail_attrs.destructor.or(spec_attrs.destructor),
             always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
+            is_inline,
             noinline: tail_attrs.noinline || spec_attrs.noinline,
         });
         self.scopes.pop();
@@ -2877,8 +2885,8 @@ impl Parser {
                     saw = true;
                 }
                 // `_Bool` (C99) / `bool` (C23); stored as 1-byte int.
-                "_Bool" | "bool" => {
-                    if s == "bool" { self.require_std(5, "bool")?; }
+                "_Bool" => { ty = Some(Type::Bool); saw = true; self.advance(); }
+                "bool" if !saw && self.std_mode.allows(5) => {
                     ty = Some(Type::Bool); saw = true; self.advance();
                 }
                 "__int128" | "__int128_t" => { ty = Some(Type::I128); saw = true; self.advance(); }
@@ -3088,6 +3096,7 @@ impl Parser {
             let mut fl = vec![];
             while !self.is_punct("}") && !self.at_end() {
             self.consume_pragmas();
+            while self.is_punct(";") { self.advance(); }
             if self.is_punct("}") || self.at_end() { break; }
                 // C11 `_Static_assert` is a member declaration too.
                 if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
@@ -3199,7 +3208,8 @@ impl Parser {
             p.pending_packed = saved_packed;
         };
         let effective_align = struct_align;
-        if let (Some(n), Some(f)) = (&name, &fields) {
+        let fields_rc = fields.map(Rc::new);
+        if let (Some(n), Some(f)) = (&name, &fields_rc) {
             let (prior_align, prior_packed) = self.struct_scopes.iter().rev().find_map(|m| m.get(n))
                 .map(|t| match t {
                     Type::Struct { align, packed, .. } => (*align, *packed),
@@ -3220,7 +3230,7 @@ impl Parser {
             self.define_struct(n, ty.clone(), is_class);
             restore(self);
             Ok(ty)
-        } else if fields.is_none() {
+        } else if fields_rc.is_none() {
             if let Some(n) = &name {
                 if let Some(ty) = self.struct_scopes.iter().rev().find_map(|m| m.get(n)).cloned() {
                     restore(self);
@@ -3228,16 +3238,19 @@ impl Parser {
                 }
             }
             restore(self);
-            Ok(Type::Struct { name, fields, is_union, align: effective_align, packed: struct_packed })
+            Ok(Type::Struct { name, fields: fields_rc, is_union, align: effective_align, packed: struct_packed })
         } else {
             restore(self);
-            Ok(Type::Struct { name, fields, is_union, align: effective_align, packed: struct_packed })
+            Ok(Type::Struct { name, fields: fields_rc, is_union, align: effective_align, packed: struct_packed })
         }
     }
 
     fn parse_enum_spec(&mut self) -> Result<Type, String> {
         let saved_extern = self.last_extern;
+        let saved_packed = self.pending_packed;
+        let saved_align = self.pending_align;
         self.expect_ident()?; // "enum"
+        let head_attrs = self.parse_gnu_attrs()?;
         let tag = if matches!(self.cur(), Some(Tok::Ident(_))) && !self.is_punct("{") && !self.is_punct(":") {
             Some(self.expect_ident()?)
         } else { None };
@@ -3248,15 +3261,19 @@ impl Parser {
             self.require_std(5, "fixed underlying type of enum")?;
             fixed = Some(self.parse_type_spec()?);
         }
-        let repr = fixed.clone().unwrap_or_else(|| {
+        let mut repr = fixed.clone().unwrap_or_else(|| {
             tag.as_ref().and_then(|t| self.enum_scopes.get(t)).cloned().unwrap_or(Type::I32)
         });
         if self.is_punct("{") {
             self.expect_punct("{")?;
             let mut val: i64 = 0;
+            let mut min_val: i64 = 0;
+            let mut max_val: i64 = 0;
+            let mut saw_any = false;
+            let mut sym_ids = Vec::new();
             while !self.is_punct("}") && !self.at_end() {
-            self.consume_pragmas();
-            if self.is_punct("}") || self.at_end() { break; }
+                self.consume_pragmas();
+                if self.is_punct("}") || self.at_end() { break; }
                 let id = self.expect_ident()?;
                 if self.is_punct("=") {
                     self.advance();
@@ -3264,11 +3281,20 @@ impl Parser {
                     let e = self.parse_assign()?;
                     if let Some(v) = self.const_eval_ice(&e) { val = v; }
                 }
+                if !saw_any {
+                    min_val = val;
+                    max_val = val;
+                    saw_any = true;
+                } else {
+                    if val < min_val { min_val = val; }
+                    if val > max_val { max_val = val; }
+                }
                 let id2 = self.define(&id, repr.clone(), false);
                 if fixed.is_none() && !self.std_mode.is_gnu() && (val < i32::MIN as i64 || val > i32::MAX as i64) {
                     return Err(format!("overflow in enumeration value '{}'", id));
                 }
                 self.syms[id2].const_value = Some(val);
+                sym_ids.push(id2);
                 if self.is_punct(",") {
                     val = val.checked_add(1).ok_or_else(|| format!("overflow in enumeration value after '{}'", id))?;
                     self.advance();
@@ -3277,9 +3303,29 @@ impl Parser {
                 break;
             }
             self.expect_punct("}")?;
+            let tail_attrs = self.parse_gnu_attrs()?;
+            let is_packed = head_attrs.packed || tail_attrs.packed;
+            if fixed.is_none() && is_packed {
+                repr = if min_val >= 0 {
+                    if max_val <= u8::MAX as i64 { Type::U8 }
+                    else if max_val <= u16::MAX as i64 { Type::U16 }
+                    else if max_val <= u32::MAX as i64 { Type::U32 }
+                    else { Type::U64 }
+                } else if min_val >= i8::MIN as i64 && max_val <= i8::MAX as i64 {
+                    Type::I8
+                } else if min_val >= i16::MIN as i64 && max_val <= i16::MAX as i64 {
+                    Type::I16
+                } else if min_val >= i32::MIN as i64 && max_val <= i32::MAX as i64 {
+                    Type::I32
+                } else {
+                    Type::I64
+                };
+            }
             if let Some(t) = &tag { self.enum_scopes.insert(t.clone(), repr.clone()); }
         }
         self.last_extern = saved_extern;
+        self.pending_packed = saved_packed;
+        self.pending_align = saved_align;
         Ok(repr)
     }
 
@@ -3293,7 +3339,7 @@ impl Parser {
     fn parse_asm_body_full(&mut self) -> Result<(String, Vec<AsmOperand>, Vec<AsmOperand>, Vec<String>, Vec<String>), String> {
         self.advance(); // __asm__/__asm/asm
         let mut is_goto = false;
-        while self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") {
+        while self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") || self.is_kw("goto") || self.is_kw("inline") || self.is_kw("__inline") || self.is_kw("__inline__") {
             if self.is_kw("goto") { is_goto = true; }
             self.advance();
         }
@@ -3326,8 +3372,12 @@ impl Parser {
             } else if section == 3 {
                 // clobber list: string literals separated by commas
                 loop {
-                    match self.advance() {
-                        Some(Tok::Str(s)) => clobbers.push(String::from_utf8_lossy(&s).into_owned()),
+                    match self.cur() {
+                        Some(Tok::Str(_)) => {
+                            if let Some(Tok::Str(s)) = self.advance() {
+                                clobbers.push(String::from_utf8_lossy(&s).into_owned());
+                            }
+                        }
                         _ => break,
                     }
                     if self.is_punct(",") { self.advance(); continue; }
@@ -3646,6 +3696,9 @@ impl Parser {
                 } else if self.is_kw("_Atomic") {
                     self.advance();
                     if self.is_punct("(") { self.skip_parens()?; }
+                } else if self.is_kw("__attribute__") || self.is_kw("__attribute") {
+                    let a = self.parse_gnu_attrs()?;
+                    attrs.merge(a);
                 } else {
                     break;
                 }
@@ -5169,6 +5222,7 @@ impl Parser {
                             constructor: None,
                             destructor: None,
                             always_inline: d_attrs.always_inline,
+                            is_inline: false,
                             noinline: d_attrs.noinline,
                         });
                         self.scopes.pop();
@@ -5595,6 +5649,20 @@ impl Parser {
         let cond = self.parse_binary(0)?;
         if self.is_punct("?") {
             self.advance();
+            if self.is_punct(":") {
+                self.advance();
+                let els = self.parse_cond()?;
+                let cty = self.expr_type(&cond);
+                let tmp = self.alloc_local("", cty);
+                return Ok(Expr::StmtExpr {
+                    stmts: vec![Stmt::Decl(vec![VarDef { sym: tmp, init: Some(cond) }])],
+                    value: Box::new(Expr::Cond(
+                        Box::new(Expr::Ident(tmp)),
+                        Box::new(Expr::Ident(tmp)),
+                        Box::new(els),
+                    )),
+                });
+            }
             let then = self.parse_expr()?;
             self.expect_punct(":")?;
             let els = self.parse_cond()?;
@@ -6183,8 +6251,9 @@ impl Parser {
             return Ok(Expr::Sizeof { ty: None, e: Some(Box::new(e)) });
         }
         // C11 `_Alignof` / C23 `alignof`.
-        if self.is_kw("_Alignof") || self.is_kw("alignof") {
-            if self.is_kw("alignof") { self.require_std(5, "alignof")?; } else { self.require_std(3, "_Alignof")?; }
+        if self.is_kw("_Alignof") || self.is_kw("alignof") || self.is_kw("__alignof__") || self.is_kw("__alignof") {
+            if self.is_kw("alignof") { self.require_std(5, "alignof")?; }
+            else if self.is_kw("_Alignof") { self.require_std(3, "_Alignof")?; }
             self.advance();
             self.expect_punct("(")?;
             let save = self.pos;
@@ -9692,13 +9761,13 @@ impl Parser {
             },
             _ => return Type::I8,
         };
-        if let Some((_, l)) = self.find_field(&st, name) {
-            return l.ty.clone();
+        if let Some((fty, _)) = self.find_field_meta(&st, name) {
+            return fty;
         }
         Type::I8
     }
 
-    pub fn resolve_struct(&self, ty: &Type) -> Option<Vec<StructField>> {
+    pub fn resolve_struct(&self, ty: &Type) -> Option<Rc<Vec<StructField>>> {
         match ty {
             Type::Struct { fields: Some(f), .. } => Some(f.clone()),
             Type::Struct { name: Some(n), .. } => {
@@ -9709,6 +9778,29 @@ impl Parser {
             }
             _ => None,
         }
+    }
+
+    /// Fast field lookup returning only `(type, qnode)` without computing
+    /// full struct byte layout (`type_size_for` / `type_align_for`).
+    fn find_field_meta(&self, ty: &Type, name: &str) -> Option<(Type, QNode)> {
+        let st = match ty { Type::Ptr(e) | Type::Array(e, _) => e.as_ref(), other => other };
+        let st = self.resolve_ty(st);
+        let fields = match &st {
+            Type::Struct { fields: Some(f), .. } => f.clone(),
+            _ => return None,
+        };
+        for sf in fields.iter() {
+            if sf.name == name {
+                return Some((sf.ty.clone(), sf.qnode.clone()));
+            }
+            if sf.name.is_empty() && matches!(&sf.ty, Type::Struct { fields: Some(_), .. }) {
+                if let Some((sub_ty, mut sq)) = self.find_field_meta(&sf.ty, name) {
+                    sq.quals.merge(sf.quals);
+                    return Some((sub_ty, sq));
+                }
+            }
+        }
+        None
     }
 
     fn find_field_full(&self, ty: &Type, name: &str) -> Option<(usize, FieldLayout, QNode)> {
@@ -9748,14 +9840,14 @@ impl Parser {
             Expr::Field(base, name) => {
                 let bq = self.expr_qnode(base);
                 let bt = self.expr_type(base);
-                let mut fq = self.find_field_full(&bt, name).map(|(_, _, q)| q).unwrap_or_default();
+                let mut fq = self.find_field_meta(&bt, name).map(|(_, q)| q).unwrap_or_default();
                 fq.quals.merge(bq.quals);
                 fq
             }
             Expr::PtrField(base, name) => {
                 let pq = self.expr_qnode(base).child();
                 let bt = self.expr_type(base);
-                let mut fq = self.find_field_full(&bt, name).map(|(_, _, q)| q).unwrap_or_default();
+                let mut fq = self.find_field_meta(&bt, name).map(|(_, q)| q).unwrap_or_default();
                 fq.quals.merge(pq.quals);
                 fq
             }
@@ -9992,14 +10084,14 @@ fn subst_decl_marker(ty: Type, marker: &str, repl: Type) -> Type {
             is_union,
             align,
             packed,
-            fields: Some(
-                fs.into_iter()
+            fields: Some(Rc::new(
+                fs.iter()
                     .map(|f| StructField {
-                        ty: subst_decl_marker(f.ty, marker, repl.clone()),
-                        ..f
+                        ty: subst_decl_marker(f.ty.clone(), marker, repl.clone()),
+                        ..f.clone()
                     })
                     .collect(),
-            ),
+            )),
         },
         other => other,
     }
