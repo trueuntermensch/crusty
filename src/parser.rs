@@ -5,6 +5,16 @@ use crate::lexer::Tok;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+fn stmt_ends_with_break_or_ret(s: &Stmt) -> bool {
+    match s {
+        Stmt::Break | Stmt::Return(_) | Stmt::Continue => true,
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().rev().find(|x| !matches!(x, Stmt::Empty)).map_or(false, stmt_ends_with_break_or_ret)
+        }
+        _ => false,
+    }
+}
+
 fn stmt_has_label(s: &Stmt) -> bool {
     match s {
         Stmt::Label { .. } | Stmt::CaseLabel(_) => true,
@@ -898,15 +908,45 @@ impl Parser {
                 step: step.map(|s| self.fold_expr(s)),
                 body: Box::new(self.fold_stmt(*body)),
             },
-            Stmt::Switch { tag, cases } => Stmt::Switch {
-                tag: self.fold_expr(tag),
-                cases: cases
+            Stmt::Switch { tag, cases } => {
+                let tag = self.fold_expr(tag);
+                let cases: Vec<CaseDef> = cases
                     .into_iter()
                     .map(|c| CaseDef {
                         exprs: c.exprs.into_iter().map(|e| self.fold_expr(e)).collect(),
-                        is_default: c.is_default, body: self.fold_stmt(c.body),
+                        is_default: c.is_default,
+                        body: self.fold_stmt(c.body),
                     })
-                    .collect(),
+                    .collect();
+                if let Some(tv) = self.const_eval_ice(&tag) {
+                    if !cases.iter().any(|c| stmt_has_label(&c.body))
+                        && cases.iter().all(|c| c.exprs.iter().all(|e| self.const_eval_ice(e).is_some()))
+                    {
+                        let mut matched: Option<usize> = None;
+                        let mut default_idx: Option<usize> = None;
+                        for (i, c) in cases.iter().enumerate() {
+                            if c.is_default {
+                                default_idx = Some(i);
+                            } else if c.exprs.iter().any(|e| self.const_eval_ice(e) == Some(tv)) {
+                                matched = Some(i);
+                                break;
+                            }
+                        }
+                        match matched.or(default_idx) {
+                            None => return Stmt::Empty,
+                            Some(mi) => {
+                                let kept = if stmt_ends_with_break_or_ret(&cases[mi].body) {
+                                    vec![cases[mi].clone()]
+                                } else {
+                                    // Preserve possible fallthrough from mi onward.
+                                    cases[mi..].to_vec()
+                                };
+                                return Stmt::Switch { tag, cases: kept };
+                            }
+                        }
+                    }
+                }
+                Stmt::Switch { tag, cases }
             },
             Stmt::Return(e) => Stmt::Return(e.map(|x| self.fold_expr(x))),
             Stmt::Label { name, body } => Stmt::Label {
@@ -1194,7 +1234,7 @@ impl Parser {
         for _ in 0..passes {
             let mut targets: HashMap<SymId, usize> = HashMap::new();
             for (idx, f) in self.funcs.iter().enumerate() {
-                if self.func_inlinable(f) {
+                if self.func_inlinable(f) || self.func_asm_goto_inlinable(f) {
                     targets.insert(f.sym, idx);
                 }
             }
@@ -1285,6 +1325,147 @@ impl Parser {
         let mut ns = self.syms[old].clone();
         let slot = alloc_inline_slot(frame_next, &ns.ty.clone(), ns.align, self.target);
         ns.slot = Some(slot);
+        self.syms.push(ns);
+        self.syms.len() - 1
+    }
+
+    /// Recognise `static __always_inline` helpers whose body is an
+    /// `asm goto` followed by labelled `return <expr>;` arms (e.g. Linux's
+    /// `_static_cpu_has(u16 bit)`). When called with constant integer
+    /// arguments, we substitute them directly so `"i"` constraints fold.
+    fn func_asm_goto_inlinable(&self, f: &FuncDef) -> bool {
+        if !f.always_inline || f.noinline || !self.syms[f.sym].defined {
+            return false;
+        }
+        if f.params.is_empty() || f.params.len() > 4 || f.sret.is_some() || f.va_area.is_some() {
+            return false;
+        }
+        if !matches!(f.body.first(), Some(Stmt::InlineAsmExt { labels, .. }) if !labels.is_empty()) {
+            return false;
+        }
+        f.body[1..].iter().all(|s| matches!(s, Stmt::Label { body, .. } if matches!(body.as_ref(), Stmt::Return(Some(_)))))
+    }
+
+    fn subst_const_expr(&self, e: Expr, cmap: &HashMap<SymId, Expr>) -> Expr {
+        let e = match e {
+            Expr::Ident(s) => match cmap.get(&s) {
+                Some(c) => c.clone(),
+                None => Expr::Ident(s),
+            },
+            Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(self.subst_const_expr(*l, cmap)), Box::new(self.subst_const_expr(*r, cmap))),
+            Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.subst_const_expr(*a, cmap))),
+            Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.subst_const_expr(*a, cmap))),
+            Expr::Qual(q, a) => Expr::Qual(q, Box::new(self.subst_const_expr(*a, cmap))),
+            Expr::Cond(a, b, c) => Expr::Cond(
+                Box::new(self.subst_const_expr(*a, cmap)),
+                Box::new(self.subst_const_expr(*b, cmap)),
+                Box::new(self.subst_const_expr(*c, cmap)),
+            ),
+            Expr::Index(a, b) => Expr::Index(Box::new(self.subst_const_expr(*a, cmap)), Box::new(self.subst_const_expr(*b, cmap))),
+            Expr::Field(a, n) => Expr::Field(Box::new(self.subst_const_expr(*a, cmap)), n),
+            Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.subst_const_expr(*a, cmap)), n),
+            other => other,
+        };
+        self.fold_expr(e)
+    }
+
+    fn try_inline_asm_goto(&mut self, tidx: usize, args: &[Expr], frame_next: &mut usize) -> Option<Expr> {
+        let f = &self.funcs[tidx];
+        if !self.func_asm_goto_inlinable(f) || args.len() != f.params.len() {
+            return None;
+        }
+        let mut cmap: HashMap<SymId, Expr> = HashMap::new();
+        for (&psym, arg) in f.params.iter().zip(args.iter()) {
+            let v = self.const_eval_ice(arg)?;
+            cmap.insert(psym, Expr::Int(v));
+        }
+        let (template, outputs, inputs, clobbers, labels) = match &f.body[0] {
+            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => {
+                (template.clone(), outputs.clone(), inputs.clone(), clobbers.clone(), labels.clone())
+            }
+            _ => return None,
+        };
+        let rest: Vec<(String, Expr)> = f.body[1..]
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::Label { name, body } => match body.as_ref() {
+                    Stmt::Return(Some(e)) => Some((name.clone(), e.clone())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let ret_ty = f.ret.clone();
+        self.static_counter += 1;
+        let tag = self.static_counter;
+        let mut lmap: HashMap<String, String> = HashMap::new();
+        let new_labels: Vec<String> = labels
+            .iter()
+            .map(|l| {
+                let nl = format!("__inl_{}_{}", tag, l);
+                lmap.insert(l.clone(), nl.clone());
+                nl
+            })
+            .collect();
+        let mut new_template = template;
+        for (old, new_l) in &lmap {
+            new_template = new_template.replace(&format!("%l[{}]", old), &format!("%l[{}]", new_l));
+        }
+        let new_outputs: Vec<AsmOperand> = outputs
+            .into_iter()
+            .map(|mut o| { o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap)); o })
+            .collect();
+        let new_inputs: Vec<AsmOperand> = inputs
+            .into_iter()
+            .map(|mut o| { o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap)); o })
+            .collect();
+        let res_sym = self.alloc_sym_in_frame(ret_ty, frame_next);
+        let end_label = format!("__inl_{}_end", tag);
+        let mut stmts: Vec<Stmt> = Vec::with_capacity(rest.len() + 3);
+        stmts.push(Stmt::Decl(vec![VarDef { sym: res_sym, init: None }]));
+        stmts.push(Stmt::InlineAsmExt {
+            template: new_template,
+            outputs: new_outputs,
+            inputs: new_inputs,
+            clobbers,
+            labels: new_labels,
+        });
+        for (lname, rexpr) in rest {
+            let nl = lmap.get(&lname).cloned().unwrap_or_else(|| format!("__inl_{}_{}", tag, lname));
+            let val = self.subst_const_expr(rexpr, &cmap);
+            stmts.push(Stmt::Label {
+                name: nl,
+                body: Box::new(Stmt::Seq(vec![
+                    Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(res_sym)), Box::new(val))),
+                    Stmt::Goto { label: end_label.clone() },
+                ])),
+            });
+        }
+        stmts.push(Stmt::Label { name: end_label, body: Box::new(Stmt::Empty) });
+        Some(Expr::StmtExpr { stmts, value: Box::new(Expr::Ident(res_sym)) })
+    }
+
+    fn alloc_sym_in_frame(&mut self, ty: Type, frame_next: &mut usize) -> SymId {
+        let slot = alloc_inline_slot(frame_next, &ty, None, self.target);
+        let ns = Sym {
+            name: String::new(),
+            ty,
+            slot: Some(slot),
+            is_func: false,
+            is_typedef: false,
+            is_global: false,
+            defined: true,
+            const_value: None,
+            align: None,
+            tls: false,
+            qnode: QNode::default(),
+            asm_name: None,
+            is_vla: false,
+            is_weak: false,
+            is_noreturn: false,
+            visibility: None,
+            section: None,
+        };
         self.syms.push(ns);
         self.syms.len() - 1
     }
@@ -1567,6 +1748,9 @@ impl Parser {
                                     if let Some(done) = self.try_inline_call(tidx, args.clone(), frame_next) {
                                         return done;
                                     }
+                                    if let Some(done) = self.try_inline_asm_goto(tidx, &args, frame_next) {
+                                        return done;
+                                    }
                                 }
                             }
                         }
@@ -1709,7 +1893,7 @@ impl Parser {
             }
             let ret_ty = self.resolve_ty(&f.ret);
             for s in &f.body {
-                self.check_stmt(s, &ret_ty)?;
+                self.check_stmt(s, &ret_ty).map_err(|e| format!("in '{}': {}", f.name, e))?;
             }
             self.check_vla_gotos(&f.body)?;
         }
@@ -8323,7 +8507,7 @@ impl Parser {
         }
         // x86 intrinsics: _mm_* and __builtin_ia32_* become synthetic
         // calls intercepted in codegen.
-        if name.starts_with("_mm") || name.starts_with("__builtin_ia32_") {
+        if name.starts_with("_mm_") || name.starts_with("_mm256_") || name.starts_with("_mm512_") || name.starts_with("__builtin_ia32_") {
             // Header-provided software intrinsics (AES/SHA/BMI) are ordinary
             // static inline functions, so let normal lookup resolve them.
             if matches!(name,
@@ -9373,7 +9557,7 @@ impl Parser {
             }
         }
         if let Some(Tok::Ident(name)) = self.cur().cloned() {
-            if name.starts_with("__builtin_") || name.starts_with("__atomic_") || name.starts_with("__sync_") || name.starts_with("_mm") || name.starts_with("__riscv_") {
+            if name.starts_with("__builtin_") || name.starts_with("__atomic_") || name.starts_with("__sync_") || name.starts_with("_mm_") || name.starts_with("_mm256_") || name.starts_with("_mm512_") || name.starts_with("__riscv_") {
                 if let Some(e) = self.parse_builtin(&name)? {
                     return Ok(e);
                 }
@@ -9578,6 +9762,12 @@ impl Parser {
                         && matches!(b, Type::Ptr(_) | Type::Array(..) | Type::Vla(..)) && is_int_ty(&a)
                     {
                         return match b { Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e), t => t };
+                    }
+                    if matches!(op, BinOp::Sub)
+                        && matches!(a, Type::Ptr(_) | Type::Array(..) | Type::Vla(..))
+                        && matches!(b, Type::Ptr(_) | Type::Array(..) | Type::Vla(..))
+                    {
+                        return if crate::ast::target_ptr_size(self.target) == 4 { Type::I32 } else { Type::I64 };
                     }
                 }
                 // Comparisons/logical operators yield `int`, never the operand type.

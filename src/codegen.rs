@@ -56,6 +56,8 @@ pub struct CodeGen<'a> {
     /// Hidden register save area + named gp/fp counts for the current variadic function.
     va_info: Option<(usize, u32, u32)>,
     cur_name: String,
+    lgt_scopes: Vec<std::collections::HashMap<String, String>>,
+    lgt_seq: usize,
     pic: bool,
     /// Bytes pushed for saved callee registers mod 16 (x86-64 call alignment base).
     align_base: usize,
@@ -383,7 +385,7 @@ fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Option<(String, 
             Some((name, off + i * esz))
         }
         Expr::UnaryOp(UnOp::Deref, inner) => asm_sym_imm_pair(target, parser, inner),
-        Expr::Qual(_, inner) => asm_sym_lvalue(target, parser, inner),
+        Expr::Qual(_, inner) | Expr::Cast(Type::Ptr(_), inner) => asm_sym_lvalue(target, parser, inner),
         _ => None,
     }
 }
@@ -695,6 +697,7 @@ fn asm_render_operand(target: Target, o: &AsmOpnd, modc: Option<char>) -> String
     match modc {
         Some('c') => match o.imm {
             Some(v) => v.to_string(),
+            None if o.kind == AsmKind::Imm => o.text.strip_prefix('$').unwrap_or(&o.text).to_string(),
             None => panic!("inline asm: '%c' modifier requires an immediate operand"),
         },
         Some('n') => match o.imm {
@@ -809,6 +812,8 @@ impl<'a> CodeGen<'a> {
             fp_syms: Vec::new(),
             va_info: None,
             cur_name: String::new(),
+            lgt_scopes: Vec::new(),
+            lgt_seq: 0,
             pic,
             align_base: 0,
             opt_level: 2,
@@ -3957,9 +3962,9 @@ impl<'a> CodeGen<'a> {
                     let name = name.trim();
                     if modc == Some('l') {
                         if let Some(lbl) = labels.iter().find(|l| l.as_str() == name || l.ends_with(&format!("_{}", name))) {
-                            rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, lbl));
+                            rendered.push_str(&self.lgt_name(lbl));
                         } else {
-                            rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, name));
+                            rendered.push_str(&self.lgt_name(name));
                         }
                     } else {
                         match find_index(name) {
@@ -3978,7 +3983,7 @@ impl<'a> CodeGen<'a> {
                     j += 1;
                 }
                 if modc == Some('l') && num >= all.len() && (num - all.len()) < labels.len() {
-                    rendered.push_str(&format!(".Lgt_{}_{}", self.cur_name, labels[num - all.len()]));
+                    rendered.push_str(&self.lgt_name(&labels[num - all.len()]));
                     bi = j;
                     continue;
                 }
@@ -4505,10 +4510,10 @@ impl<'a> CodeGen<'a> {
                 let from = Type::I64;
                 self.store_var(*sym, &from);
             }
-            Stmt::Goto { label } => { self.b.jmp(&format!(".Lgt_{}_{}", self.cur_name, label)); }
+            Stmt::Goto { label } => { self.b.jmp(&self.lgt_name(label)); }
             Stmt::CaseLabel(_) => {}
             Stmt::Label { name, body } => {
-                self.b.label(&format!(".Lgt_{}_{}", self.cur_name, name));
+                self.b.label(&self.lgt_name(name));
                 self.gen_stmt(body);
             }
             Stmt::Break => {
@@ -4537,6 +4542,15 @@ impl<'a> CodeGen<'a> {
     }
 
     // ---------- expressions: value lands in the accumulator ----------
+    fn lgt_name(&self, raw: &str) -> String {
+        for m in self.lgt_scopes.iter().rev() {
+            if let Some(mapped) = m.get(raw) {
+                return format!(".Lgt_{}_{}", self.cur_name, mapped);
+            }
+        }
+        format!(".Lgt_{}_{}", self.cur_name, raw)
+    }
+
     fn eval(&mut self, e: &Expr) {
         // Array and function designators decay to pointers outside `sizeof`
         // and `&` (both handled without this path).
@@ -4670,8 +4684,20 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Qual(_, inner) => self.eval(inner),
             Expr::StmtExpr { stmts, value } => {
+                let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+                for s in stmts {
+                    if let Stmt::Label { name, .. } = s {
+                        if name.starts_with("__inl_") {
+                            self.lgt_seq += 1;
+                            map.insert(name.clone(), format!("{}_u{}", name, self.lgt_seq));
+                        }
+                    }
+                }
+                let pushed = !map.is_empty();
+                if pushed { self.lgt_scopes.push(map); }
                 for s in stmts { self.gen_stmt(s); }
                 self.eval(value);
+                if pushed { self.lgt_scopes.pop(); }
             }
             Expr::ComplexLit { .. } => { self.eval_cx(e); }
             Expr::ComplexPart { imag, e: inner } => {

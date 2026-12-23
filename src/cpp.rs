@@ -580,13 +580,42 @@ fn toks_to_string(toks: &[Tok]) -> String {
             _ => {
                 let txt = t.text();
                 if !txt.is_empty() {
-                    let no_space_before = matches!(txt.as_str(), "[" | "]");
+                    let no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/");
                     if !first && !prev_no_space_after && !no_space_before {
                         s.push(' ');
                     }
                     s.push_str(&txt);
                     first = false;
-                    prev_no_space_after = matches!(txt.as_str(), "[" | "%");
+                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/");
+                }
+            }
+        }
+    }
+    s
+}
+
+fn toks_to_string_tight(toks: &[Tok]) -> String {
+    let mut s = String::new();
+    let mut first = true;
+    let mut prev_no_space_after = false;
+    for t in toks {
+        match t {
+            Tok::EOF => {}
+            Tok::NL => {
+                if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
+                first = true;
+                prev_no_space_after = false;
+            }
+            _ => {
+                let txt = t.text();
+                if !txt.is_empty() {
+                    let no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | "-" | ".");
+                    if !first && !prev_no_space_after && !no_space_before {
+                        s.push(' ');
+                    }
+                    s.push_str(&txt);
+                    first = false;
+                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "-");
                 }
             }
         }
@@ -601,7 +630,7 @@ fn stringize(body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<Tok> {
     while i < body.len() {
         if body[i] == Tok::Punct("#".into()) {
             if let Some(Tok::Ident(name)) = body.get(i + 1) {
-                let s = rawmap.get(name).map(|t| toks_to_string(t)).unwrap_or_default();
+                let s = rawmap.get(name).map(|t| toks_to_string_tight(t)).unwrap_or_default();
                 let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
                 out.push(Tok::Str(format!("\"{}\"", esc)));
                 i += 2;
@@ -1653,7 +1682,7 @@ impl Cpp {
             let is_directive = line.first() == Some(&Tok::Punct("#".into()))
                 || line.first() == Some(&Tok::Punct("%:".into()));
             if is_directive {
-                if !pending.is_empty() {
+                if !pending.is_empty() && paren_balance(&pending) == 0 {
                     let p = clean(std::mem::take(&mut pending));
                     let mut ex = expand(self, &p, &[]);
                     substitute_builtin(&mut ex, last_line, &last_file);
@@ -2593,7 +2622,7 @@ fn ends_with_macro(pp: &Cpp, toks: &[Tok]) -> bool {
     for t in toks.iter().rev() {
         match t {
             Tok::Punct(p) if p == " " => continue,
-            Tok::Ident(name) => return pp.macros.contains_key(name),
+            Tok::Ident(name) => return pp.macros.get(name).map_or(false, |m| m.func),
             _ => return false,
         }
     }
