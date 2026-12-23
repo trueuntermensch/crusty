@@ -795,7 +795,7 @@ impl<'a> CodeGen<'a> {
     pub fn with_pic(parser: &'a Parser, target: Target, pic: bool) -> CodeGen<'a> {
         let b: Box<dyn Backend> = match target {
             Target::X86_64 => Box::new(crate::backend::x86_64::X86_64::with_pic(pic)),
-            Target::Aarch64 => Box::new(crate::backend::aarch64::Aarch64::new()),
+            Target::Aarch64 => Box::new(crate::backend::aarch64::Aarch64::with_pic(pic)),
             Target::Arm => Box::new(crate::backend::arm::Arm::new()),
             Target::X86 => Box::new(crate::backend::i386::I386::new()),
             Target::RiscV64 => Box::new(crate::backend::riscv64::RiscV64::new()),

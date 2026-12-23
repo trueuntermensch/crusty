@@ -5,26 +5,29 @@ use super::{parse_expr, split_ops, Asm, Expr, Fix, Kind};
 use crate::backend::Target;
 
 #[derive(Clone)]
-enum Op {
+pub(crate) enum Op {
     Reg(u32, u32), // code, size bytes (1,2,4,8); code 0..15 (8-bit high regs 4..7 with hi=true)
     Xmm(u32),
+    Ymm(u32),
+    Zmm(u32),
+    K(u32),
     Imm(Expr),
     Mem(Mem),
     St(u32),
 }
 
 #[derive(Clone)]
-struct Mem {
-    seg: u8, // 0, 0x64 fs, 0x65 gs
-    base: Option<u32>,
-    index: Option<u32>,
-    scale: u32, // 1,2,4,8
-    disp: Disp,
-    rip: bool,
+pub(crate) struct Mem {
+    pub(crate) seg: u8, // 0, 0x64 fs, 0x65 gs
+    pub(crate) base: Option<u32>,
+    pub(crate) index: Option<u32>,
+    pub(crate) scale: u32, // 1,2,4,8
+    pub(crate) disp: Disp,
+    pub(crate) rip: bool,
 }
 
 #[derive(Clone)]
-enum Disp {
+pub(crate) enum Disp {
     Num(i64),
     Sym(Expr, Kind), // expr + reloc kind for the disp32 field
 }
@@ -103,7 +106,10 @@ fn int_reg(name: &str) -> Option<(u32, u32, bool)> {
             return Some((n, 1, false));
         }
     }
-    if t.strip_prefix("xmm").is_some() {
+    if t.strip_prefix("xmm").is_some()
+        || t.strip_prefix("ymm").is_some()
+        || t.strip_prefix("zmm").is_some()
+    {
         return None;
     }
     gp_reg_full(t)
@@ -111,7 +117,22 @@ fn int_reg(name: &str) -> Option<(u32, u32, bool)> {
 
 fn is_xmm_reg(name: &str) -> Option<u32> {
     let t = name.trim().trim_start_matches('%');
-    t.strip_prefix("xmm").and_then(|n| n.parse().ok())
+    t.strip_prefix("xmm").and_then(|n| n.parse().ok()).filter(|&n| n < 32)
+}
+
+fn is_ymm_reg(name: &str) -> Option<u32> {
+    let t = name.trim().trim_start_matches('%');
+    t.strip_prefix("ymm").and_then(|n| n.parse().ok()).filter(|&n| n < 32)
+}
+
+fn is_zmm_reg(name: &str) -> Option<u32> {
+    let t = name.trim().trim_start_matches('%');
+    t.strip_prefix("zmm").and_then(|n| n.parse().ok()).filter(|&n| n < 32)
+}
+
+fn is_k_reg(name: &str) -> Option<u32> {
+    let t = name.trim().trim_start_matches('%');
+    t.strip_prefix('k').and_then(|n| n.parse().ok()).filter(|&n| n < 8)
 }
 
 fn parse_op_att(s: &str) -> Result<Op, String> {
@@ -124,6 +145,15 @@ fn parse_op_att(s: &str) -> Result<Op, String> {
     if s.starts_with('%') {
         if let Some(x) = is_xmm_reg(s) {
             return Ok(Op::Xmm(x));
+        }
+        if let Some(y) = is_ymm_reg(s) {
+            return Ok(Op::Ymm(y));
+        }
+        if let Some(z) = is_zmm_reg(s) {
+            return Ok(Op::Zmm(z));
+        }
+        if let Some(k) = is_k_reg(s) {
+            return Ok(Op::K(k));
         }
         if let Some((c, sz, hi)) = int_reg(s) {
             let _ = hi;
@@ -237,6 +267,15 @@ fn parse_op_intel(s: &str) -> Result<Op, String> {
     }
     if let Some(x) = is_xmm_reg(&s) {
         return Ok(Op::Xmm(x));
+    }
+    if let Some(y) = is_ymm_reg(&s) {
+        return Ok(Op::Ymm(y));
+    }
+    if let Some(z) = is_zmm_reg(&s) {
+        return Ok(Op::Zmm(z));
+    }
+    if let Some(k) = is_k_reg(&s) {
+        return Ok(Op::K(k));
     }
     if let Some((c, sz, _)) = int_reg(&s) {
         return Ok(Op::Reg(c, sz));
@@ -402,7 +441,7 @@ fn build_rm(enc: &mut Enc, rm: &Op) -> Result<(Vec<u8>, Option<(Disp, u32)>), St
             let m = 0xc0 | (((enc.reg_field & 7) as u8) << 3) | ((*code & 7) as u8);
             Ok((vec![m], None))
         }
-        Op::Xmm(code) => {
+        Op::Xmm(code) | Op::Ymm(code) | Op::Zmm(code) | Op::K(code) => {
             if *code >= 8 {
                 enc.rex_b = true;
             }
@@ -712,6 +751,11 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
     };
     let mut enc = Enc::new(mode64);
     enc.lock = lock;
+
+    // ---- VEX / EVEX (AVX, AVX2, AVX-512, FMA3, F16C, BMI1/2, AES/PCLMUL VEX) ----
+    if let Some(r) = super::x86_vex::encode_vex_evex(a, &mn, &ops, mode64, &parse) {
+        return r;
+    }
 
     // ---- SSE / x87 exact mnemonics first ----
     if let Some(r) = encode_sse(a, &mn, &ops, mode64, &parse) {

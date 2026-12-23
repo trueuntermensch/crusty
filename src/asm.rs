@@ -13,6 +13,7 @@ pub mod loongarch64;
 pub mod ppc64;
 pub mod riscv;
 pub mod x86;
+pub mod x86_vex;
 pub mod aarch64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,6 +46,8 @@ pub enum Kind {
     A64Cbz19,
     A64TlsGdAdrP,
     A64TlsGdLo12,
+    A64GotAdrP,
+    A64GotLo12,
     // ARM
     ArmMovw,
     ArmMovt,

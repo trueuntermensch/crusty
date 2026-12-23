@@ -166,6 +166,7 @@ enum Mem {
     Post(u32, i64),
     Reg(u32, u32, u32, u32), // rn, rm, option, shift(0/1 amount in bit12)
     Lo12(u32, String),       // [rn, :lo12:sym]
+    GotLo12(u32, String),    // [rn, :got_lo12:sym]
 }
 
 fn parse_mem(ops: &[String], bracket_idx: usize) -> Result<Mem, String> {
@@ -191,6 +192,9 @@ fn parse_mem(ops: &[String], bracket_idx: usize) -> Result<Mem, String> {
     let second = &parts[1];
     if let Some(sym) = second.strip_prefix(":lo12:") {
         return Ok(Mem::Lo12(rn, sym.trim().to_string()));
+    }
+    if let Some(sym) = second.strip_prefix(":got_lo12:") {
+        return Ok(Mem::GotLo12(rn, sym.trim().to_string()));
     }
     if let Ok(imm) = parse_imm(second) {
         if pre {
@@ -503,6 +507,12 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 a.add_fix(f);
                 return Ok(());
             }
+            if let Some(sym) = target.strip_prefix(":got:") {
+                let off = a.emit_u32(0x90000000 | rd);
+                let f = a.fix(off, off, 5, 21, Kind::A64GotAdrP, sym.to_string(), 0, 0);
+                a.add_fix(f);
+                return Ok(());
+            }
             let e = parse_expr(target)?;
             let sym = e.sym.ok_or("adrp needs symbol")?;
             let off = a.emit_u32(0x90000000 | rd);
@@ -804,6 +814,13 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         a.add_fix(f);
         return Ok(());
     }
+    if let Mem::GotLo12(rn, sym) = mem {
+        let w = (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b01 << 24) | (opc << 22) | (rn << 5) | rt;
+        let off = a.emit_u32(w);
+        let f = a.fix(off, off, 10, 12, Kind::A64GotLo12, sym, 0, 0);
+        a.add_fix(f);
+        return Ok(());
+    }
     let w = match mem {
         Mem::Unsigned(rn, imm) if imm >= 0 && (imm >> sz) <= 0xfff && sz < 31 => {
             // scaled unsigned: only if divisible
@@ -832,7 +849,7 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b00 << 24) | (opc << 22) | (1 << 21)
                 | (rm << 16) | (opt << 13) | (sh << 12) | (rn << 5) | rt
         }
-        Mem::Lo12(..) => unreachable!(),
+        Mem::Lo12(..) | Mem::GotLo12(..) => unreachable!(),
     };
     a.emit_u32(w);
     Ok(())
@@ -1101,6 +1118,8 @@ pub fn reloc(f: &Fix) -> (u32, i64) {
         Kind::A64Cond19 | Kind::A64Cbz19 => (280, 0),
         Kind::A64TlsGdAdrP => (513, 0),
         Kind::A64TlsGdLo12 => (514, 0),
+        Kind::A64GotAdrP => (311, 0),
+        Kind::A64GotLo12 => (312, 0),
         _ => (0, 0),
     }
 }

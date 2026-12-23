@@ -92,17 +92,54 @@ fn reserved(args: &[Arg]) -> usize {
     }
 }
 
+const CREGS: [&str; 4] = ["x19", "x20", "x21", "x22"];
+
 pub struct Aarch64 {
     pub asm: Vec<String>,
     ctr: usize,
     va_gp: u32,
     va_fp: u32,
     va_stack: usize,
+    pic: bool,
+    no_frame: bool,
+    nregs: usize,
+    extra_off: usize,
+    frameless: bool,
 }
 
 impl Aarch64 {
     pub fn new() -> Self {
-        Aarch64 { asm: vec![], ctr: 0, va_gp: 0, va_fp: 0, va_stack: 0 }
+        Self::with_pic(false)
+    }
+    pub fn with_pic(pic: bool) -> Self {
+        Aarch64 {
+            asm: vec![],
+            ctr: 0,
+            va_gp: 0,
+            va_fp: 0,
+            va_stack: 0,
+            pic,
+            no_frame: false,
+            nregs: 0,
+            extra_off: 0,
+            frameless: false,
+        }
+    }
+    fn save_callee_regs(&mut self) {
+        if self.nregs > 0 {
+            self.e("stp x19, x20, [x29, #-16]");
+        }
+        if self.nregs > 2 {
+            self.e("stp x21, x22, [x29, #-32]");
+        }
+    }
+    fn restore_callee_regs(&mut self) {
+        if self.nregs > 2 {
+            self.e("ldp x21, x22, [x29, #-32]");
+        }
+        if self.nregs > 0 {
+            self.e("ldp x19, x20, [x29, #-16]");
+        }
     }
     fn lbl(&mut self) -> String {
         self.ctr += 1;
@@ -125,6 +162,7 @@ impl Aarch64 {
         }
     }
     fn off_reg(&mut self, reg: &str, off: usize) {
+        let off = off + self.extra_off;
         if off <= 4095 {
             self.e(format!("sub {}, x29, #{}", reg, off));
         } else {
@@ -151,8 +189,8 @@ impl Aarch64 {
             BinOp::Mul => "mul x0, x1, x0".into(),
             BinOp::Div => format!("{} x0, x1, x0", if signed { "sdiv" } else { "udiv" }),
             BinOp::Mod => format!(
-                "sdiv x2, x1, x0\n    {} x0, x2, x0, x1",
-                if signed { "msub" } else { "msub" }
+                "{} x2, x1, x0\n    msub x0, x2, x0, x1",
+                if signed { "sdiv" } else { "udiv" }
             ),
             BinOp::BitAnd => "and x0, x1, x0".into(),
             BinOp::BitOr => "orr x0, x1, x0".into(),
@@ -552,14 +590,66 @@ impl Backend for Aarch64 {
         self.append_i128_helpers();
     }
 
+    fn nregs(&self) -> usize {
+        CREGS.len()
+    }
+    fn set_nregs(&mut self, n: usize) {
+        self.nregs = n.min(CREGS.len());
+        self.extra_off = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+    }
+    fn reg_load(&mut self, i: usize) {
+        self.e(format!("mov x0, {}", CREGS[i]));
+    }
+    fn reg_store(&mut self, i: usize) {
+        self.e(format!("mov {}, x0", CREGS[i]));
+    }
+    fn reg_add_const(&mut self, i: usize, delta: i64) {
+        let r = CREGS[i];
+        if delta == 0 {
+            return;
+        }
+        if delta > 0 && delta <= 4095 {
+            self.e(format!("add {}, {}, #{}", r, r, delta));
+        } else if delta < 0 && -delta <= 4095 {
+            self.e(format!("sub {}, {}, #{}", r, r, -delta));
+        } else {
+            self.load_imm_reg("x9", delta as u64);
+            self.e(format!("add {}, {}, x9", r, r));
+        }
+    }
+    fn set_no_frame(&mut self, on: bool) {
+        self.no_frame = on;
+    }
+    fn supports_tail_call(&self) -> bool {
+        true
+    }
+    fn tail_call(&mut self, name: &str) {
+        if !self.frameless {
+            self.restore_callee_regs();
+            self.e("mov sp, x29");
+            self.e("ldp x29, x30, [sp], #16");
+        }
+        self.e(format!("b {}", name));
+    }
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         if !is_static { self.e(".globl ".to_string() + name); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
+        self.frameless = self.no_frame && frame == 0 && self.nregs == 0;
+        if self.frameless {
+            return;
+        }
         self.e("stp x29, x30, [sp, #-16]!");
         self.e("mov x29, sp");
-        // locals live at x29-(16+slot); reserve the saved-pair area too
-        let frame = frame + 16;
+        // locals live at x29-(16+extra_off+slot); reserve saved-pair + callee-reg area
+        let frame = frame + 16 + self.extra_off;
         if frame > 0 {
             if frame <= 4095 {
                 self.e(format!("sub sp, sp, #{}", frame));
@@ -568,6 +658,7 @@ impl Backend for Aarch64 {
                 self.e("sub sp, sp, x9");
             }
         }
+        self.save_callee_regs();
     }
 
     fn func_end(&mut self, name: &str) {
@@ -696,8 +787,16 @@ impl Backend for Aarch64 {
         }
     }
     fn global_addr(&mut self, name: &str) {
-        self.e(format!("adrp x0, {}", name));
-        self.e(format!("add x0, x0, :lo12:{}", name));
+        if self.pic {
+            self.e(format!("adrp x0, :got:{}", name));
+            self.e(format!("ldr x0, [x0, :got_lo12:{}]", name));
+        } else {
+            self.e(format!("adrp x0, {}", name));
+            self.e(format!("add x0, x0, :lo12:{}", name));
+        }
+    }
+    fn func_addr(&mut self, name: &str) {
+        self.global_addr(name);
     }
     fn local_load(&mut self, slot: usize) {
         self.off_reg("x1", 16 + slot);
@@ -708,12 +807,24 @@ impl Backend for Aarch64 {
         self.e("str x0, [x1]");
     }
     fn global_load(&mut self, name: &str) {
-        self.e(format!("adrp x0, {}", name));
-        self.e(format!("ldr x0, [x0, :lo12:{}]", name));
+        if self.pic {
+            self.e(format!("adrp x0, :got:{}", name));
+            self.e(format!("ldr x0, [x0, :got_lo12:{}]", name));
+            self.e("ldr x0, [x0]");
+        } else {
+            self.e(format!("adrp x0, {}", name));
+            self.e(format!("ldr x0, [x0, :lo12:{}]", name));
+        }
     }
     fn global_store(&mut self, name: &str) {
-        self.e(format!("adrp x1, {}", name));
-        self.e(format!("str x0, [x1, :lo12:{}]", name));
+        if self.pic {
+            self.e(format!("adrp x1, :got:{}", name));
+            self.e(format!("ldr x1, [x1, :got_lo12:{}]", name));
+            self.e("str x0, [x1]");
+        } else {
+            self.e(format!("adrp x1, {}", name));
+            self.e(format!("str x0, [x1, :lo12:{}]", name));
+        }
     }
 
     fn add_const(&mut self, off: usize) {
@@ -1328,8 +1439,11 @@ impl Backend for Aarch64 {
             self.e("fmov d0, x0");
             self.e("fcvt s0, d0");
         }
-        self.e("mov sp, x29");
-        self.e("ldp x29, x30, [sp], #16");
+        if !self.frameless {
+            self.restore_callee_regs();
+            self.e("mov sp, x29");
+            self.e("ldp x29, x30, [sp], #16");
+        }
         self.e("ret");
     }
     fn alloca(&mut self) {

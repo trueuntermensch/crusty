@@ -1,10 +1,17 @@
-# crusty — задачи и аудит до полной замены gcc/clang (локальный файл, в git не коммитится)
+# crusty — задачи и аудит до полной замены gcc/clang
+
+> Примечание: `TODO.md` отслеживается в git (с коммита `47dfd23`).
 
 Легенда: **[P0]** блокирует корректность / замену `gcc`/`clang` на обычном C-коде, **[P1]** важное для тулчейна, оптимизаций и переносимости, **[P2]** желательно / редкие расширения, **Большие цели** — отдельные тяжёлые проекты.
 
-Сводка аудита (версия `0.10.14`, ~33k LoC, прогон `cargo test --release`: 10/10 + ~30 warning'ов; `tests/run_tests.sh`: 100/101 pass, 1 fail `t101_i128_helpers`; `fuzz.py`: 100/100; `fuzz_float.py`: 50/50):
-- В дереве есть незакоммиченные правки (`src/codegen.rs`, `src/parser.rs`, `src/backend/*`, `src/asm/aarch64.rs`, `tests/cases/t101_i128_helpers.*`), ломающие `t101_i128_helpers`.
-- Компилятор уже собирает заметный реальный код (FFmpeg 9.1, `wi`, `sqlite3.c` smoke), но до **полной замены `gcc`/`clang`** не хватает: полноценной семантической проверки типов и квалификаторов (`const`/`volatile`/`restrict`), честного 32-битного layout для `arm`/`i386`, полного драйвера/тулчейна (`-Wl,`, `@file`, `-E -dM`, `.s`/`.S`, DWARF `-g`, `.eh_frame`/CFI), SSA/IR-оптимизатора уровня `-O2`/`-O3`, полного динамического линкера, санитайзеров/PGO/LTO, C++-фронтенда и не-Linux платформ.
+Сводка актуального аудита (**2026-12-23**, версия `0.11.0`, коммит `41b97cc`, **49 960 LoC** в 27 файлах `src/`, 7 целей: `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`):
+- `cargo test --release`: **14/14 pass**, **4 compiler warnings** в `src/parser.rs` (`7051`, `7053`, `7552`, `7713`).
+- Статический срез `src/`: **141** вызов `panic!`/`unreachable!`, **138** `.unwrap()`/`.expect()`, **1 069** `.clone()` (из них **711** в `parser.rs`, **139** в `codegen.rs`).
+- Главные архитектурные долги: монолиты `src/parser.rs` (10 637 LoC) и `src/codegen.rs` (8 823 LoC, **198** упоминаний `Target::` и **484** вызова `emit(`); IR-кодогенератор `src/ir_codegen.rs` работает только для `x86_64`; динамический линкер `src/dynlink.rs` — только для `x86_64`; в `src/asm/x86.rs` нет AVX/AVX2.
+- Подробный актуальный список задач по результатам аудита см. в **§12** ниже.
+
+*(Предыдущая сводка `0.10.14`, ~33k LoC, сохранена ниже для истории:)*
+- Компилятор уже собирает заметный реальный код (FFmpeg 9.1, `wi`, `sqlite3.c` smoke, частично Linux v6.12 — 472 `.o`), но до **полной замены `gcc`/`clang`** не хватает: полного драйвера/тулчейна, SSA/IR-оптимизатора для всех целей, полного динамического линкера, санитайзеров/PGO/LTO, C++-фронтенда и не-Linux платформ.
 
 ---
 
@@ -138,7 +145,7 @@
   - `jz`/`jnz`/полная таблица `cond_code`, SSSE3/SSE4.1 (`pabs*`, `pshufb`, `pmulld`, `pmin*`/`pmax*`, `pmovsxbd`/`pmovzxbd`, `round*`, `blend*`, `pblendw`, `pinsrd`, `pextrd`, `movnt*`), `popcnt`/`lzcnt`/`tzcnt`/`bswap`/`bsf`/`bsr`.
   - Директивы `.weak`, `.local`, `.lcomm`, `.p2align`, `.set`/`.equ`, `.uleb128`/`.sleb128`, `.cfi_*`, `.file`/`.loc`, inline-комментарии `#`/`//`/`/* */` в строках.
   - Вывод `STT_TLS` и для неиспользуемых внутри файла TLS-символов в `extra`.
-  - [ ] AVX/AVX2.
+  - [x] AVX/AVX2/AVX-512 (базовый VEX/EVEX энкодер в `src/asm/x86_vex.rs`: FMA3, F16C, BMI1/2, AES/PCLMUL VEX, `k*` opmask, `%xmm/%ymm/%zmm` 0..31, `{kN}{z}`).
 - [x] **Линкер (`src/link.rs`, `src/dynlink.rs`)**:
   - Динамическая линковка на `x86_64` (`ET_EXEC` с `PT_INTERP`/`PT_DYNAMIC`/`.dynsym`/`.dynstr`/`.hash`/`.plt`/`.got.plt`/`.rela.plt`/`.rela.dyn` и `-shared` `ET_DYN`), парсер `.so` и GNU ld-скриптов `GROUP(...)`, поиск системных `crt1.o`/`crti.o`/`crtn.o`/`libc.so` и `PT_INTERP` (`ld-musl`/`ld-linux`).
   - Сохраняются/склеиваются `.init_array`, `.fini_array`, `.preinit_array`, `.note.*` + синтетические `__init_array_start`/`_end`, `__fini_array_start`/`_end`, `__preinit_array_start`/`_end`.
@@ -209,3 +216,56 @@
   - [ ] Полный прогон редких ограничений/модификаторов `asm goto` и выражений со смещениями между секциями на `arch/x86/include/asm/*`.
 - [ ] **Проверка на реальных проектах и Kbuild**:
   - Сначала `busybox`, `dwm`, `st`, `lua`, `sqlite3.c`, затем `make CC=crusty tinyconfig` → `defconfig`.
+
+---
+
+## 12. Итоги аудита 2026-12-23 (`0.11.0`, `41b97cc`)
+
+### 12.1. Баги, предупреждения и неочевидные грабли (P0/P1)
+- [ ] **[P1] Починить 4 warning'а в `src/parser.rs`**:
+  - `src/parser.rs:7713`: дубль `"srli"` в `matches!(stem, "slli" | "srli" | "srai" | "sllv" | "srli" | "srlv" | "srav")` (`unreachable_pattern`).
+  - `src/parser.rs:7552`: лишние скобки в `if (stem == "cmp" && ...)` (`unused_parens`).
+  - `src/parser.rs:7053`: неиспользуемый `mut`.
+  - `src/parser.rs:7051` (`7099`, `7175` и др.): неиспользуемые helper-методы (`dead_code`: `ix_ptr_cast`, `ix_ret_ty_for` и т.д.).
+- [ ] **[P1] Убрать реальные `panic!`/`unreachable!` в `src/` (пункт §1.4 отмечен `[x]` преждевременно)**:
+  - Всего **141** вхождение: `codegen.rs` (39), `backend/mod.rs` (23), `backend/riscv64.rs` (16), `backend/i386.rs` (13), `backend/aarch64.rs` (12), `backend/arm.rs` (11), `backend/x86_64.rs` (8), `parser.rs` (6), `ir_codegen.rs` (5), `asm/x86.rs` (3), по 1 в `ir.rs`, `cpp.rs`, `backend/loongarch64.rs`, `asm/ppc64.rs`, `asm/aarch64.rs`.
+  - Заменить паники неподдерживаемых фич (`tls_addr`, `atomic_*`, `i128_*`, `f80_*`, `complex` return, `Decimal128` return на `i386`) на нормальные диагностики с позицией (`file:line:col`).
+- [ ] **[P1] Сократить `.unwrap()`/`.expect()` (138 шт.)**:
+  - Основные зоны: `parser.rs` (52), `codegen.rs` (40), `lexer.rs` (16), `cpp.rs` (13), `ast.rs` (6), `asm/riscv.rs` (4), `asm/arm.rs` (3).
+- [ ] **[P1] `--target=x86` в `src/backend/mod.rs:28`**:
+  - Сейчас `"x86"` маппится на `Target::X86_64`, что неожиданно для пользователей, ожидающих 32-битный `i386`. Либо маппить на `Target::X86`, либо требовать явный `i386`/`x86_64` и выдавать понятную ошибку.
+- [ ] **[P1] Пробелы `ppc64le` (`src/backend/ppc64.rs`, 680 LoC) и `loongarch64` (`src/backend/loongarch64.rs`, 1 371 LoC)**:
+  - В `ppc64.rs` не реализованы `va_*`, `tls_addr`, `atomic_*`, `i128_libcall`, `f80_*`, `supports_tail_call`, `nregs`/`nfregs` — вызовы падают в дефолтные `panic!` из `backend/mod.rs`.
+  - В `loongarch64.rs` отсутствуют `f80_*`, `supports_tail_call`, `nregs`/`nfregs`.
+
+### 12.2. Архитектурный рефакторинг (P1)
+- [ ] **[P1] Разбить монолит `src/parser.rs` (10 637 LoC)** на подмодули: `types`, `expr`, `stmt`, `decl`, `sema`, `intrinsics` (x86/SSE/AVX/NEON/RVV), `inline_asm`, `attr`.
+- [ ] **[P1] Разбить монолит `src/codegen.rs` (8 823 LoC)** и убрать утечку таргетированных деталей:
+  - Сейчас в `codegen.rs` **198** упоминаний `Target::` и **484** вызова `emit(`. Вынести target-specific ассемблер и lowering обратно в реализацию `Backend` (или отдельные модули lowering по целям).
+- [ ] **[P1] Уменьшить избыточное клонирование (1 069 `.clone()` в `src/`)**:
+  - `parser.rs` — **711** `.clone()`, `codegen.rs` — **139**, `cpp.rs` — **55**, `main.rs` — **34**, `dynlink.rs` — **29**.
+  - Перевести `Type`/AST-узлы на interning (`TypeId`) или арену / `Rc<...>` для снижения аллокаций и ускорения компиляции крупных TU (в т.ч. ядра Linux и `sqlite3.c`).
+
+### 12.3. Оптимизации и совместимость с GCC (P1/P2)
+- [ ] **[P1] Расширить IR-пайплайн (`src/ir.rs`, `src/ir_codegen.rs`)**:
+  - Сейчас `ir_codegen.rs` (1 844 LoC) поддерживает **только `x86_64`** (`emit_x86_64`), а `IrBuilder::try_lower_func` возвращает `Option<IrFunc>` и при любой неподдерживаемой конструкции откатывается на AST-стековую машину в `codegen.rs`.
+  - Цели: (1) расширить покрытие `try_lower_func`, чтобы типовые функции с указателями/структурами/switch не откатывались; (2) выделить target-independent backend-интерфейс для IR и добавитьlowering хотя бы для `aarch64` и `riscv64`; (3) полноценный SSA + mem2reg + graph coloring / linear scan regalloc.
+- [ ] **[P1] Динамический линкер (`src/dynlink.rs`, 1 034 LoC) только для `x86_64`**:
+  - На строке `241` жёсткий отказ `if target != Target::X86_64`, на строке `968` захардкожен `EM_X86_64 = 62`. Расширить на `aarch64` и `riscv64`.
+- [x] **[P2] Поддержка AVX/AVX2/AVX-512 в встроенном ассемблере** (`src/asm/x86_vex.rs`, 2- и 3-байтный VEX `0xC5`/`0xC4`, 4-байтный EVEX `0x62`, `%ymm0..31`, `%zmm0..31`, `%xmm16..31`, `%k0..7`, `{kN}`/`{z}`, FMA3, F16C, BMI1/2, AES/PCLMUL VEX; побайтово сверено с GNU `as` на 67 инструкциях).
+  - [ ] При необходимости: сжатый `disp8*N` в EVEX, broadcast `{1toN}`, rounding `{rn-sae}`/`{sae}` и дополнительные редкие инструкции AVX-512 (VNNI/BF16/FP16).
+- [ ] **[P1] Прогресс по ядру Linux v6.12** (по последним коммитам: **472 `.o`**, `fs/` и `kernel/` `built-in.a`):
+  - Продолжить доводку `.S` препроцессинга в `cpp.rs`/`main.rs`, `asm goto` и оставшихся подсистем ядра до полной сборки `vmlinux`.
+
+### 12.4. Документация, CI и гигиена репозитория (P1/P2)
+- [ ] **[P1] Актуализировать документацию**:
+  - `README.md` (и переводы) указывают «~25k lines including six backends», тогда как фактически **~50k LoC** и **7 бэкендов** (`ppc64le` добавлен).
+  - Снять ложный статус в §1.1/§1.4 (или дать ссылку на §12) и синхронизировать `docs/DETAILS.md` с реальным статусом `loongarch64`/`ppc64le` и IR.
+- [ ] **[P1] Усилить CI (`.github/workflows/ci.yml`)**:
+  - Добавить `cargo clippy --all-targets -- -D warnings` и `cargo fmt --check`.
+  - Убрать `|| true` на проверке линковки `loongarch64` (строка `105`).
+  - Добавить сборку/проверку `ppc64le` (хотя бы `readelf`/объектник, если нет `qemu-ppc64le`).
+- [ ] **[P1] Гигиена и безопасность**:
+  - Удалить локальный `push_token.md` (он в `.gitignore` и в git не отслеживается, но лежит в корне `~/crusty`; при необходимости ротировать токен).
+  - Почистить `tmp/` — сейчас занимает **1.9 ГБ** (при `target/` **1.2 ГБ** и `tests/` **13 МБ**).
+  - Рассмотреть оптимизацию/сжатие `cool-logo.webp` (**999 КБ** в корне репозитория).
