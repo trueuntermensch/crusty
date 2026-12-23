@@ -571,6 +571,7 @@ fn toks_to_string(toks: &[Tok]) -> String {
     let mut prev_no_space_after = false;
     let mut prev_text = String::new();
     let mut in_sec_name = false;
+    let mut paren_depth: usize = 0;
     for (idx, t) in toks.iter().enumerate() {
         match t {
             Tok::EOF => {}
@@ -580,6 +581,7 @@ fn toks_to_string(toks: &[Tok]) -> String {
                 prev_no_space_after = false;
                 prev_text.clear();
                 in_sec_name = false;
+                paren_depth = 0;
             }
             _ => {
                 let txt = t.text();
@@ -588,16 +590,21 @@ fn toks_to_string(toks: &[Tok]) -> String {
                         in_sec_name = false;
                     }
                     let next_is_at = toks.get(idx + 1).map_or(false, |nt| nt.text() == "@");
-                    let no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | ")" | "+" | "-")
-                        || (txt == "*" && prev_text != "jmpq" && prev_text != "ljmpl" && prev_text != "callq" && prev_text != "jmp" && prev_text != "call")
+                    let in_arith_op = matches!(txt.as_str(), "+" | "-" | "*") && paren_depth > 0;
+                    let avoid_paste = (prev_text == "-" && txt == "-") || (prev_text == "+" && txt == "+");
+                    let no_space_before = !avoid_paste && (matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | ")")
+                        || in_arith_op
                         || (txt == "." && in_sec_name && prev_text != "section" && prev_text != "pushsection")
-                        || (txt == "\\" && next_is_at);
-                    if !first && !prev_no_space_after && !no_space_before {
+                        || (txt == "\\" && next_is_at));
+                    if !first && (avoid_paste || (!prev_no_space_after && !no_space_before)) {
                         s.push(' ');
                     }
                     s.push_str(&txt);
+                    if txt == "(" { paren_depth += 1; }
+                    else if txt == ")" { paren_depth = paren_depth.saturating_sub(1); }
                     first = false;
-                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "\\" | "(" | "+" | "*" | "-" | "@");
+                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "\\" | "(" | "@")
+                        || (matches!(txt.as_str(), "+" | "-" | "*") && paren_depth > 0);
                     if prev_text == "." && matches!(txt.as_str(), "section" | "pushsection") {
                         in_sec_name = true;
                     }

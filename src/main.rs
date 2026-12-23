@@ -730,6 +730,33 @@ fn run_driver() {
             }
             _ => print!("{}", out_text),
         }
+        if dep_write {
+            let dpath = dep_file.clone().or_else(|| out.as_ref().map(|o| {
+                Path::new(o).with_extension("d").to_string_lossy().to_string()
+            }));
+            if let Some(dpath) = dpath {
+                let tgt = if !dep_targets.is_empty() {
+                    dep_targets.join(" ")
+                } else {
+                    out.clone().unwrap_or_default()
+                };
+                let first_in = inputs.first().map(|s| s.as_str()).unwrap_or("");
+                let mut dtxt = format!("{}: {}", tgt, first_in);
+                let mut pp = make_pp();
+                if let Some(inp) = inputs.first() {
+                    let src = read_input_source(inp);
+                    let path_opt = if inp == "-" { None } else { Some(Path::new(inp)) };
+                    let _ = pp.run(&src, path_opt);
+                }
+                for (p, sys) in pp.deps() {
+                    if mm_mode && *sys { continue; }
+                    dtxt.push(' ');
+                    dtxt.push_str(&p.to_string_lossy());
+                }
+                dtxt.push('\n');
+                let _ = fs::write(&dpath, dtxt);
+            }
+        }
         return;
     }
 
