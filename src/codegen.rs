@@ -3627,7 +3627,7 @@ impl<'a> CodeGen<'a> {
         let sp_before = self.sp_off;
         let (gp_pool_all, xmm_pool_all, scratch_all): (Vec<&str>, Vec<&str>, Vec<&str>) = match self.target {
             Target::X86_64 => (
-                vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"],
+                vec!["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rbx"],
                 vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"],
                 vec!["r10"],
             ),

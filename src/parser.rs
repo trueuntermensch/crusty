@@ -2096,10 +2096,21 @@ impl Parser {
         if matches!(d, Type::Void) || matches!(s, Type::Void) {
             return Err(format!("incompatible types assigning '{}' to '{}'", ty_label(&s), ty_label(&d)));
         }
-        if let Type::Struct { name: dn, is_union: du, .. } = &d {
+        if let Type::Struct { name: dn, is_union: du, fields: df, .. } = &d {
             match &s {
                 Type::Struct { name: sn, is_union: su, .. } if du == su && (dn == sn || dn.is_none() || sn.is_none()) => return Ok(()),
-                _ => return Err(format!("assigning to '{}' from incompatible type '{}'", ty_label(&d), ty_label(&s))),
+                _ => {
+                    if *du {
+                        if let (Some(un), Some(fl)) = (dn, df) {
+                            if self.transparent_unions.contains(un)
+                                && fl.iter().any(|f| self.check_assign_types(&f.ty, &s, _rhs).is_ok())
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    return Err(format!("assigning to '{}' from incompatible type '{}'", ty_label(&d), ty_label(&s)));
+                }
             }
         }
         if matches!(s, Type::Struct { .. }) {
@@ -2332,8 +2343,14 @@ impl Parser {
                 (a, b) => a.or(b),
             };
             if d_attrs.transparent_union || self.last_attrs.transparent_union {
-                if let Type::Struct { name: Some(un), is_union: true, .. } = &self.syms[id].ty {
-                    self.transparent_unions.insert(un.clone());
+                if let Type::Struct { name: un, is_union: true, .. } = &mut self.syms[id].ty {
+                    if un.is_none() {
+                        self.static_counter += 1;
+                        *un = Some(format!("__anon_tu_{}", self.static_counter));
+                    }
+                    if let Some(n) = un {
+                        self.transparent_unions.insert(n.clone());
+                    }
                 }
             }
                 if self.is_punct(",") { self.advance(); continue; }
@@ -5298,8 +5315,14 @@ impl Parser {
                 (a, b) => a.or(b),
             };
             if d_attrs.transparent_union || self.last_attrs.transparent_union {
-                if let Type::Struct { name: Some(un), is_union: true, .. } = &self.syms[id].ty {
-                    self.transparent_unions.insert(un.clone());
+                if let Type::Struct { name: un, is_union: true, .. } = &mut self.syms[id].ty {
+                    if un.is_none() {
+                        self.static_counter += 1;
+                        *un = Some(format!("__anon_tu_{}", self.static_counter));
+                    }
+                    if let Some(n) = un {
+                        self.transparent_unions.insert(n.clone());
+                    }
                 }
             }
                 if self.is_punct(",") { self.advance(); continue; }
@@ -5444,9 +5467,18 @@ impl Parser {
             let mut init = None;
             let mut ty = ty;
             // Make the name visible inside its own initializer (C scope rule).
-            let pre_sym = if !is_vla_arr && !is_static {
+            let pre_sym = if !is_vla_arr {
                 name.as_ref().map(|n| {
-                    let sym = self.define(n, ty.clone(), false);
+                    let sym = self.define(n, ty.clone(), is_static);
+                    if is_static {
+                        self.static_counter += 1;
+                        self.syms[sym].name = format!(
+                            "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
+                        );
+                        self.syms[sym].defined = true;
+                        self.syms[sym].tls = is_tls;
+                        self.syms[sym].align = eff_align;
+                    }
                     sym
                 })
             } else {
@@ -5498,16 +5530,20 @@ impl Parser {
             }
             if is_static {
                 // Static locals live in `.data`, not in the stack frame.
-                let sym = self.define(name.as_deref().unwrap_or(""), ty.clone(), true);
+                let sym = pre_sym.unwrap_or_else(|| {
+                    let s = self.define(name.as_deref().unwrap_or(""), ty.clone(), true);
+                    self.static_counter += 1;
+                    self.syms[s].name = format!(
+                        "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
+                    );
+                    s
+                });
+                self.syms[sym].ty = ty.clone();
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
                     if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
                     q.quals.is_const = true;
                 }
-                self.static_counter += 1;
-                self.syms[sym].name = format!(
-                    "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
-                );
                 self.syms[sym].defined = true;
                 self.syms[sym].tls = is_tls;
                 self.syms[sym].align = eff_align;
