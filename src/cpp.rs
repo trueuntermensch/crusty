@@ -569,24 +569,39 @@ fn toks_to_string(toks: &[Tok]) -> String {
     let mut s = String::new();
     let mut first = true;
     let mut prev_no_space_after = false;
-    for t in toks {
+    let mut prev_text = String::new();
+    let mut in_sec_name = false;
+    for (idx, t) in toks.iter().enumerate() {
         match t {
             Tok::EOF => {}
             Tok::NL => {
                 if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
                 first = true;
                 prev_no_space_after = false;
+                prev_text.clear();
+                in_sec_name = false;
             }
             _ => {
                 let txt = t.text();
                 if !txt.is_empty() {
-                    let no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/");
+                    if matches!(txt.as_str(), "," | ";") {
+                        in_sec_name = false;
+                    }
+                    let next_is_at = toks.get(idx + 1).map_or(false, |nt| nt.text() == "@");
+                    let no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | ")" | "+" | "-")
+                        || (txt == "*" && prev_text != "jmpq" && prev_text != "ljmpl" && prev_text != "callq" && prev_text != "jmp" && prev_text != "call")
+                        || (txt == "." && in_sec_name && prev_text != "section" && prev_text != "pushsection")
+                        || (txt == "\\" && next_is_at);
                     if !first && !prev_no_space_after && !no_space_before {
                         s.push(' ');
                     }
                     s.push_str(&txt);
                     first = false;
-                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/");
+                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "\\" | "(" | "+" | "*" | "-" | "@");
+                    if prev_text == "." && matches!(txt.as_str(), "section" | "pushsection") {
+                        in_sec_name = true;
+                    }
+                    prev_text = txt;
                 }
             }
         }

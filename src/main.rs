@@ -765,6 +765,7 @@ fn run_driver() {
         let (asm_text, dep_list): (String, Vec<(std::path::PathBuf, bool)>) = if is_asm {
             if is_asm_cpp {
                 let mut pp = make_pp();
+                pp.define("__ASSEMBLER__", "1");
                 let text = match pp.run(&src, path_opt.as_deref()) {
                     Ok(t) => t,
                     Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
