@@ -1109,9 +1109,9 @@ impl<'a> CodeGen<'a> {
                     Sec::Data => self.data_lines.push(".section .data".into()),
                     Sec::Bss => self.data_lines.push(".section .bss".into()),
                     Sec::Rodata => self.data_lines.push(".section .rodata".into()),
-                    Sec::Tdata => self.data_lines.push(".section .tdata,\"awT\",@progbits".into()),
-                    Sec::Tbss => self.data_lines.push(".section .tbss,\"awT\",@nobits".into()),
-                    Sec::Custom(sec_name) => self.data_lines.push(format!(".section {},\"aw\",@progbits", sec_name)),
+                    Sec::Tdata => self.data_lines.push(format!(".section .tdata,\"awT\",{}progbits", if self.target == Target::Arm { '%' } else { '@' })),
+                    Sec::Tbss => self.data_lines.push(format!(".section .tbss,\"awT\",{}nobits", if self.target == Target::Arm { '%' } else { '@' })),
+                    Sec::Custom(sec_name) => self.data_lines.push(format!(".section {},\"aw\",{}progbits", sec_name, if self.target == Target::Arm { '%' } else { '@' })),
                 }
                 cur_sec = target_sec;
             }
@@ -1129,7 +1129,7 @@ impl<'a> CodeGen<'a> {
                     _ => {}
                 }
             }
-            self.data_lines.push(format!(".type {}, @object", name));
+            self.data_lines.push(format!(".type {}, {}object", name, if self.target == Target::Arm { '%' } else { '@' }));
             let obj_sz = self.type_size(&ty).max(1);
             match init {
                 Some(init) => self.emit_global_init(&name, &ty, &init),
@@ -2065,7 +2065,7 @@ impl<'a> CodeGen<'a> {
         let frame = if frameless { 0 } else { align_up(func.frame_size, self.b.frame_align()) };
         let custom_sec = self.parser.syms[func.sym].section.clone();
         if let Some(ref sec) = custom_sec {
-            self.b.emit(format!(".section {},\"ax\",@progbits", sec));
+            self.b.emit(format!(".section {},\"ax\",{}progbits", sec, if self.target == Target::Arm { '%' } else { '@' }));
         }
         self.b.func_begin(&func.name, frame, func.is_static);
         if let Some((n, _m)) = self.patchable_fn_entry {

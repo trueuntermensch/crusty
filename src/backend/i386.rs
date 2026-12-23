@@ -1416,6 +1416,12 @@ impl Backend for I386 {
         self.e("ret");
     }
 
+    fn tls_addr(&mut self, name: &str) {
+        self.e("mov eax, gs:0");
+        self.e(format!("lea eax, [eax+{}@ntpoff]", name));
+        self.e("mov edx, 0");
+    }
+
     fn atomic_load(&mut self, ty: &Type) {
         self.load_ind(ty);
     }

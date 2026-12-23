@@ -11,12 +11,18 @@
 use crate::ast::{type_align, type_size, AssignOp, BinOp, Type};
 use crate::backend::{i128_helper_label, Arg, Backend};
 
+const LA_CREGS: [&str; 4] = ["$s2", "$s3", "$s4", "$s5"];
+const LA_FREGS: [&str; 4] = ["$fs0", "$fs1", "$fs2", "$fs3"];
+
 pub struct LoongArch64 {
     out: Vec<String>,
     lbl: usize,
     va_save: usize,
     sp_save_off: isize,
     i128_helpers: bool,
+    nregs: usize,
+    nfregs: usize,
+    extra_off: usize,
     no_frame: bool,
     frameless: bool,
 }
@@ -29,8 +35,37 @@ impl LoongArch64 {
             va_save: 0,
             sp_save_off: 0,
             i128_helpers: false,
+            nregs: 0,
+            nfregs: 0,
+            extra_off: 0,
             no_frame: false,
             frameless: false,
+        }
+    }
+    fn update_extra_off(&mut self) {
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        self.extra_off = g + f;
+    }
+    fn local_off(&self, slot: usize) -> isize {
+        -(slot as isize) - 16 - self.extra_off as isize
+    }
+    fn save_callee_regs(&mut self) {
+        for i in 0..self.nregs {
+            self.emit(format!("st.d {}, $fp, {}", LA_CREGS[i], -16 - 8 * (i as isize + 1)));
+        }
+        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nfregs {
+            self.emit(format!("fst.d {}, $fp, {}", LA_FREGS[i], -16 - base - 8 * (i as isize + 1)));
+        }
+    }
+    fn restore_callee_regs(&mut self) {
+        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nfregs {
+            self.emit(format!("fld.d {}, $fp, {}", LA_FREGS[i], -16 - base - 8 * (i as isize + 1)));
+        }
+        for i in 0..self.nregs {
+            self.emit(format!("ld.d {}, $fp, {}", LA_CREGS[i], -16 - 8 * (i as isize + 1)));
         }
     }
 
@@ -446,6 +481,49 @@ impl Backend for LoongArch64 {
         self.va_save = bytes;
     }
 
+    fn nregs(&self) -> usize {
+        LA_CREGS.len()
+    }
+    fn set_nregs(&mut self, n: usize) {
+        self.nregs = n.min(LA_CREGS.len());
+        self.update_extra_off();
+    }
+    fn reg_load(&mut self, i: usize) {
+        self.emit(format!("move $a0, {}", LA_CREGS[i]));
+    }
+    fn reg_store(&mut self, i: usize) {
+        self.emit(format!("move {}, $a0", LA_CREGS[i]));
+    }
+    fn reg_add_const(&mut self, i: usize, delta: i64) {
+        let r = LA_CREGS[i];
+        if delta == 0 {
+            return;
+        }
+        self.add_imm(r, r, delta as isize);
+    }
+    fn nfregs(&self) -> usize {
+        LA_FREGS.len()
+    }
+    fn set_nfregs(&mut self, n: usize) {
+        self.nfregs = n.min(LA_FREGS.len());
+        self.update_extra_off();
+    }
+    fn freg_load(&mut self, i: usize) {
+        self.emit(format!("movfr2gr.d $a0, {}", LA_FREGS[i]));
+    }
+    fn freg_store(&mut self, i: usize) {
+        self.emit(format!("movgr2fr.d {}, $a0", LA_FREGS[i]));
+    }
+    fn freg_save(&mut self, i: usize, slot: usize) {
+        let off = self.local_off(slot);
+        self.add_imm("$t0", "$fp", off);
+        self.emit(format!("fst.d {}, $t0, 0", LA_FREGS[i]));
+    }
+    fn freg_restore(&mut self, i: usize, slot: usize) {
+        let off = self.local_off(slot);
+        self.add_imm("$t0", "$fp", off);
+        self.emit(format!("fld.d {}, $t0, 0", LA_FREGS[i]));
+    }
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -454,6 +532,7 @@ impl Backend for LoongArch64 {
     }
     fn tail_call(&mut self, name: &str) {
         if !self.frameless {
+            self.restore_callee_regs();
             self.add_imm("$sp", "$fp", -16);
             self.emit("ld.d $fp, $sp, 0".into());
             self.emit("ld.d $ra, $sp, 8".into());
@@ -463,8 +542,8 @@ impl Backend for LoongArch64 {
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
-        let mut f = (frame + 16 + 15) & !15;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0;
+        let mut f = (frame + self.extra_off + 16 + 15) & !15;
         if f < 16 {
             f = 16;
         }
@@ -484,11 +563,13 @@ impl Backend for LoongArch64 {
         self.emit("st.d $ra, $t0, 8".into());
         self.emit("st.d $fp, $t0, 0".into());
         self.add_imm("$fp", "$sp", f as isize);
+        self.save_callee_regs();
     }
 
     fn func_end(&mut self, name: &str) {
         self.emit(format!(".Lret_{}:", name));
         if !self.frameless {
+            self.restore_callee_regs();
             self.add_imm("$sp", "$fp", -16);
             self.emit("ld.d $fp, $sp, 0".into());
             self.emit("ld.d $ra, $sp, 8".into());
@@ -524,13 +605,13 @@ impl Backend for LoongArch64 {
                         self.emit("fcvt.d.s $fa0, $fa0".into());
                         self.emit("movfr2gr.d $t0, $fa0".into());
                     }
-                    self.fp_store("$t0", -(*slot as isize) - 16);
+                    self.fp_store("$t0", self.local_off(*slot));
                     st_off += 8;
                 }
             } else {
                 for k in i..end {
                     let (slot, arg) = &params[k];
-                    let off = -(*slot as isize) - 16;
+                    let off = self.local_off(*slot);
                     match &arg.ty {
                         Type::F32 => {
                             self.emit(format!("fcvt.d.s $fa0, $fa{}", fp));
@@ -604,7 +685,7 @@ impl Backend for LoongArch64 {
     }
 
     fn local_addr(&mut self, slot: usize) {
-        self.add_imm("$a0", "$fp", -(slot as isize) - 16);
+        self.add_imm("$a0", "$fp", self.local_off(slot));
     }
 
     fn global_addr(&mut self, name: &str) {
@@ -612,11 +693,11 @@ impl Backend for LoongArch64 {
     }
 
     fn local_load(&mut self, slot: usize) {
-        self.fp_load("$a0", -(slot as isize) - 16);
+        self.fp_load("$a0", self.local_off(slot));
     }
 
     fn local_store(&mut self, slot: usize) {
-        self.fp_store("$a0", -(slot as isize) - 16);
+        self.fp_store("$a0", self.local_off(slot));
     }
 
     fn global_load(&mut self, name: &str) {

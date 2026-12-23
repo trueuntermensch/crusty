@@ -90,11 +90,15 @@ fn reserved(p: &Plan) -> usize {
     align8(p.stack_bytes)
 }
 
+const ARM_FREGS: [&str; 4] = ["d8", "d9", "d10", "d11"];
+
 pub struct Arm {
     pub asm: Vec<String>,
     nlabel: usize,
     va_save: usize,
     va_off: usize,
+    nfregs: usize,
+    fp_save_off: usize,
     no_frame: bool,
     frameless: bool,
 }
@@ -110,11 +114,17 @@ impl Arm {
             nlabel: 0,
             va_save: 0,
             va_off: 0,
+            nfregs: 0,
+            fp_save_off: 0,
             no_frame: false,
             frameless: false,
         }
     }
     fn emit_epilogue(&mut self) {
+        if self.nfregs > 0 {
+            self.sub_imm("r12", "r11", self.fp_save_off);
+            self.e("vldmia r12, {d8-d11}");
+        }
         self.e("mov sp, r11");
         self.e("ldr r12, [r11, #12]");
         self.e("ldr lr, [r11, #44]");
@@ -933,6 +943,27 @@ impl Backend for Arm {
         self.va_save = bytes;
     }
 
+    fn nfregs(&self) -> usize {
+        ARM_FREGS.len()
+    }
+    fn set_nfregs(&mut self, n: usize) {
+        self.nfregs = n.min(ARM_FREGS.len());
+    }
+    fn freg_load(&mut self, i: usize) {
+        self.e(format!("vmov r0, r1, {}", ARM_FREGS[i]));
+    }
+    fn freg_store(&mut self, i: usize) {
+        self.e(format!("vmov {}, r0, r1", ARM_FREGS[i]));
+    }
+    fn freg_save(&mut self, i: usize, slot: usize) {
+        self.sub_imm("r12", "r11", slot);
+        self.e(format!("vstr {}, [r12]", ARM_FREGS[i]));
+    }
+    fn freg_restore(&mut self, i: usize, slot: usize) {
+        self.sub_imm("r12", "r11", slot);
+        self.e(format!("vldr {}, [r12]", ARM_FREGS[i]));
+    }
+
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -950,7 +981,7 @@ impl Backend for Arm {
         if !is_static { self.e(format!(".globl {}", name)); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nfregs == 0;
         if self.frameless {
             return;
         }
@@ -970,7 +1001,14 @@ impl Backend for Arm {
         self.e("str r12, [sp, #-4]!");
         self.e("sub sp, sp, #12");
         self.e("mov r11, sp");
-        self.sub_sp(frame);
+        self.fp_save_off = frame + 32;
+        if self.nfregs > 0 {
+            self.sub_sp(self.fp_save_off);
+            self.sub_imm("r12", "r11", self.fp_save_off);
+            self.e("vstmia r12, {d8-d11}");
+        } else {
+            self.sub_sp(frame);
+        }
     }
 
     fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, _area: usize) {

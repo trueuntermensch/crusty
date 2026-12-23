@@ -93,6 +93,7 @@ fn reserved(args: &[Arg]) -> usize {
 }
 
 const CREGS: [&str; 4] = ["x19", "x20", "x21", "x22"];
+const FREGS: [&str; 4] = ["d8", "d9", "d10", "d11"];
 
 pub struct Aarch64 {
     pub asm: Vec<String>,
@@ -103,6 +104,7 @@ pub struct Aarch64 {
     pic: bool,
     no_frame: bool,
     nregs: usize,
+    nfregs: usize,
     extra_off: usize,
     frameless: bool,
 }
@@ -121,6 +123,7 @@ impl Aarch64 {
             pic,
             no_frame: false,
             nregs: 0,
+            nfregs: 0,
             extra_off: 0,
             frameless: false,
         }
@@ -132,14 +135,33 @@ impl Aarch64 {
         if self.nregs > 2 {
             self.e("stp x21, x22, [x29, #-32]");
         }
+        if self.nfregs > 0 {
+            let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+            self.e(format!("stp d8, d9, [x29, #-{}]", base + 16));
+            if self.nfregs > 2 {
+                self.e(format!("stp d10, d11, [x29, #-{}]", base + 32));
+            }
+        }
     }
     fn restore_callee_regs(&mut self) {
+        if self.nfregs > 0 {
+            let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+            if self.nfregs > 2 {
+                self.e(format!("ldp d10, d11, [x29, #-{}]", base + 32));
+            }
+            self.e(format!("ldp d8, d9, [x29, #-{}]", base + 16));
+        }
         if self.nregs > 2 {
             self.e("ldp x21, x22, [x29, #-32]");
         }
         if self.nregs > 0 {
             self.e("ldp x19, x20, [x29, #-16]");
         }
+    }
+    fn update_extra_off(&mut self) {
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        self.extra_off = g + f;
     }
     fn lbl(&mut self) -> String {
         self.ctr += 1;
@@ -595,13 +617,28 @@ impl Backend for Aarch64 {
     }
     fn set_nregs(&mut self, n: usize) {
         self.nregs = n.min(CREGS.len());
-        self.extra_off = if self.nregs == 0 {
-            0
-        } else if self.nregs <= 2 {
-            16
-        } else {
-            32
-        };
+        self.update_extra_off();
+    }
+    fn nfregs(&self) -> usize {
+        FREGS.len()
+    }
+    fn set_nfregs(&mut self, n: usize) {
+        self.nfregs = n.min(FREGS.len());
+        self.update_extra_off();
+    }
+    fn freg_load(&mut self, i: usize) {
+        self.e(format!("fmov x0, {}", FREGS[i]));
+    }
+    fn freg_store(&mut self, i: usize) {
+        self.e(format!("fmov {}, x0", FREGS[i]));
+    }
+    fn freg_save(&mut self, i: usize, slot: usize) {
+        self.off_reg("x9", 16 + slot);
+        self.e(format!("str {}, [x9]", FREGS[i]));
+    }
+    fn freg_restore(&mut self, i: usize, slot: usize) {
+        self.off_reg("x9", 16 + slot);
+        self.e(format!("ldr {}, [x9]", FREGS[i]));
     }
     fn reg_load(&mut self, i: usize) {
         self.e(format!("mov x0, {}", CREGS[i]));
@@ -642,7 +679,7 @@ impl Backend for Aarch64 {
         if !is_static { self.e(".globl ".to_string() + name); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.nregs == 0;
+        self.frameless = self.no_frame && frame == 0 && self.nregs == 0 && self.nfregs == 0;
         if self.frameless {
             return;
         }

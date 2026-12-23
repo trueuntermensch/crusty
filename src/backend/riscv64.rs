@@ -11,12 +11,18 @@
 use super::{is_sse, Arg, Backend};
 use crate::ast::*;
 
+const RV_CREGS: [&str; 4] = ["s1", "s2", "s3", "s4"];
+const RV_FREGS: [&str; 4] = ["fs0", "fs1", "fs2", "fs3"];
+
 pub struct RiscV64 {
     asm: Vec<String>,
     ctr: usize,
     va_save: usize,
     va_gp: u32,
     va_stack: usize,
+    nregs: usize,
+    nfregs: usize,
+    extra_off: usize,
     no_frame: bool,
     frameless: bool,
 }
@@ -112,7 +118,41 @@ fn reserved(args: &[Arg]) -> usize {
 
 impl RiscV64 {
     pub fn new() -> RiscV64 {
-        RiscV64 { asm: Vec::new(), ctr: 0, va_save: 0, va_gp: 0, va_stack: 0, no_frame: false, frameless: false }
+        RiscV64 {
+            asm: Vec::new(),
+            ctr: 0,
+            va_save: 0,
+            va_gp: 0,
+            va_stack: 0,
+            nregs: 0,
+            nfregs: 0,
+            extra_off: 0,
+            no_frame: false,
+            frameless: false,
+        }
+    }
+    fn update_extra_off(&mut self) {
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        self.extra_off = g + f;
+    }
+    fn save_callee_regs(&mut self) {
+        for i in 0..self.nregs {
+            self.e(format!("sd {}, -{}(s0)", RV_CREGS[i], 8 * (i + 1)));
+        }
+        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nfregs {
+            self.e(format!("fsd {}, -{}(s0)", RV_FREGS[i], base + 8 * (i + 1)));
+        }
+    }
+    fn restore_callee_regs(&mut self) {
+        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nfregs {
+            self.e(format!("fld {}, -{}(s0)", RV_FREGS[i], base + 8 * (i + 1)));
+        }
+        for i in 0..self.nregs {
+            self.e(format!("ld {}, -{}(s0)", RV_CREGS[i], 8 * (i + 1)));
+        }
     }
 
     fn e(&mut self, s: impl Into<String>) {
@@ -126,6 +166,7 @@ impl RiscV64 {
 
     /// reg = s0 - off (off is a small positive frame offset).
     fn off_reg(&mut self, reg: &str, off: usize) {
+        let off = off + self.extra_off;
         if off <= 2047 {
             self.e(format!("addi {}, s0, -{}", reg, off));
         } else {
@@ -186,6 +227,52 @@ impl Backend for RiscV64 {
         self.va_save = bytes;
     }
 
+    fn nregs(&self) -> usize {
+        RV_CREGS.len()
+    }
+    fn set_nregs(&mut self, n: usize) {
+        self.nregs = n.min(RV_CREGS.len());
+        self.update_extra_off();
+    }
+    fn reg_load(&mut self, i: usize) {
+        self.e(format!("mv a0, {}", RV_CREGS[i]));
+    }
+    fn reg_store(&mut self, i: usize) {
+        self.e(format!("mv {}, a0", RV_CREGS[i]));
+    }
+    fn reg_add_const(&mut self, i: usize, delta: i64) {
+        let r = RV_CREGS[i];
+        if delta == 0 {
+            return;
+        }
+        if (-2048..=2047).contains(&delta) {
+            self.e(format!("addi {}, {}, {}", r, r, delta));
+        } else {
+            self.e(format!("li t1, {}", delta));
+            self.e(format!("add {}, {}, t1", r, r));
+        }
+    }
+    fn nfregs(&self) -> usize {
+        RV_FREGS.len()
+    }
+    fn set_nfregs(&mut self, n: usize) {
+        self.nfregs = n.min(RV_FREGS.len());
+        self.update_extra_off();
+    }
+    fn freg_load(&mut self, i: usize) {
+        self.e(format!("fmv.x.d a0, {}", RV_FREGS[i]));
+    }
+    fn freg_store(&mut self, i: usize) {
+        self.e(format!("fmv.d.x {}, a0", RV_FREGS[i]));
+    }
+    fn freg_save(&mut self, i: usize, slot: usize) {
+        self.off_reg("t0", 16 + slot);
+        self.e(format!("fsd {}, 0(t0)", RV_FREGS[i]));
+    }
+    fn freg_restore(&mut self, i: usize, slot: usize) {
+        self.off_reg("t0", 16 + slot);
+        self.e(format!("fld {}, 0(t0)", RV_FREGS[i]));
+    }
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -194,6 +281,7 @@ impl Backend for RiscV64 {
     }
     fn tail_call(&mut self, name: &str) {
         if !self.frameless {
+            self.restore_callee_regs();
             self.e("mv sp, s0");
             self.e("ld s0, 8(sp)");
             self.e("ld ra, 0(sp)");
@@ -217,7 +305,7 @@ impl Backend for RiscV64 {
         }
         self.e(format!(".type {}, @function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0;
         if self.frameless {
             return;
         }
@@ -232,7 +320,8 @@ impl Backend for RiscV64 {
         self.e("sd s0, 8(sp)");
         self.e("sd ra, 0(sp)");
         self.e("mv s0, sp");
-        self.sub_sp(frame + 16);
+        self.sub_sp(frame + 16 + self.extra_off);
+        self.save_callee_regs();
     }
 
     fn func_end(&mut self, name: &str) {
@@ -1021,6 +1110,7 @@ impl Backend for RiscV64 {
             self.e("fcvt.s.d fa0, fa0");
         }
         if !self.frameless {
+            self.restore_callee_regs();
             self.e("mv sp, s0");
             self.e("ld s0, 8(sp)");
             self.e("ld ra, 0(sp)");
