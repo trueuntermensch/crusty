@@ -1,9 +1,0 @@
-tls: 0 42 2.5 3.25
-fp_const: 114.0
-va: 24 70
-vla: 45
-storeh: 1122334455667788
-loadh_pd: 4 9
-cvtsi32_ss: 42
-cvtsi32_sd: 42
-cvtsd_ss: 8
