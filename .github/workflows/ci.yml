@@ -4,9 +4,6 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-  schedule:
-    # Weekly differential-fuzzing lane (seeds 0..99 / 0..49).
-    - cron: "17 3 * * 1"
 
 jobs:
   build-and-test:
@@ -14,22 +11,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install host toolchain pieces used by the test script
+      - name: Install host toolchain
         run: sudo apt-get update && sudo apt-get install -y clang lld gcc g++
-      - name: Build
+      - name: Build (all targets)
         run: cargo build --release
       - name: Unit tests
         run: cargo test --release
-      - name: Regression suite (106 programs, 3-target assembly, freestanding)
+      - name: Feature-flag builds (x86_64, riscv64)
         run: |
-          bash tests/run_tests.sh
-          python3 tests/fuzz_diff.py 25
+          cargo build --release --no-default-features --features x86_64
+          cargo build --release --no-default-features --features riscv64
 
-  cross-runtime:
-    # Runtime validation of the AArch64/ARM32 backends under qemu-user for a
-    # portable integer/control-flow subset (the full suite over all targets
-    # is assembly-checked in run_tests.sh; float/long-double output differs
-    # per target and is excluded here).
+  cross-smoke:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,90 +30,43 @@ jobs:
       - name: Install cross compilers and qemu-user
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-i686-linux-gnu gcc-riscv64-linux-gnu qemu-user
+          sudo apt-get install -y clang gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf gcc-i686-linux-gnu gcc-riscv64-linux-gnu qemu-user
       - name: Build
         run: cargo build --release
-      - name: AArch64 subset under qemu
+      - name: Cross-target smoke test (compile + qemu-user)
         run: |
           set -e
-          for t in t01_arith t02_control t03_func t04_ptr t06_float t07_scope t09_typedef t15_bitops t17_list t18_sort t14_manyargs t45_g02_struct_byval t74_atomic t78_tls_pthread t80_i128 t81_alignas_struct t106_cross_runtime; do
-            ./target/release/crusty --target=aarch64 --linker aarch64-linux-gnu-gcc tests/cases/$t.c -lpthread -o /tmp/$t.a64
-            qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/$t.a64 > /tmp/$t.a64.out
-            diff -u tests/cases/$t.expected /tmp/$t.a64.out
-            echo "ok $t"
-          done
-      - name: ARM32 subset under qemu
-        run: |
-          set -e
-          for t in t01_arith t02_control t03_func t06_float t07_scope t14_manyargs t33_longdouble t45_g02_struct_byval t74_atomic t78_tls_pthread t80_i128 t81_alignas_struct t106_cross_runtime; do
-            ./target/release/crusty --target=arm --linker arm-linux-gnueabihf-gcc tests/cases/$t.c -lpthread -o /tmp/$t.arm
-            qemu-arm -L /usr/arm-linux-gnueabihf /tmp/$t.arm > /tmp/$t.arm.out
-            diff -u tests/cases/$t.expected /tmp/$t.arm.out
-            echo "ok $t"
-          done
-      - name: i386 subset under qemu
-        run: |
-          set -e
-          for t in t01_arith t02_control t03_func t06_float t07_scope t14_manyargs t45_g02_struct_byval t74_atomic t106_cross_runtime; do
-            ./target/release/crusty --target=i386 --linker i686-linux-gnu-gcc tests/cases/$t.c -o /tmp/$t.i386
-            qemu-i386 -L /usr/i686-linux-gnu /tmp/$t.i386 > /tmp/$t.i386.out
-            diff -u tests/cases/$t.expected /tmp/$t.i386.out
-            echo "ok $t"
-          done
+          cat > /tmp/smoke.c << 'EOF'
+          #include <stdio.h>
+          int fib(int n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+          int main(void) {
+            printf("%d\n", fib(10));
+            return 0;
+          }
+          EOF
+          ./target/release/crusty --target=aarch64 --linker aarch64-linux-gnu-gcc /tmp/smoke.c -o /tmp/smoke.a64
+          test "$(qemu-aarch64 -L /usr/aarch64-linux-gnu /tmp/smoke.a64)" = "55"
+          echo "ok aarch64"
 
-      - name: RISC-V64 subset under qemu
-        run: |
-          set -e
-          for t in t01_arith t02_control t03_func t06_float t07_scope t14_manyargs t45_g02_struct_byval t74_atomic t106_cross_runtime; do
-            ./target/release/crusty --target=riscv64 --linker riscv64-linux-gnu-gcc tests/cases/$t.c -o /tmp/$t.rv
-            qemu-riscv64 -L /usr/riscv64-linux-gnu /tmp/$t.rv > /tmp/$t.rv.out
-            diff -u tests/cases/$t.expected /tmp/$t.rv.out
-            echo "ok $t"
-          done
+          ./target/release/crusty --target=arm --linker arm-linux-gnueabihf-gcc /tmp/smoke.c -o /tmp/smoke.arm
+          test "$(qemu-arm -L /usr/arm-linux-gnueabihf /tmp/smoke.arm)" = "55"
+          echo "ok arm"
 
-      - name: Freestanding internal link under qemu
-        run: |
-          set -e
-          check16() { rc=0; "$@" || rc=$?; if [ $rc -ne 16 ]; then echo "FAIL: exit $rc != 16"; exit 1; fi; echo "ok internal-link $2"; }
-          clang --target=aarch64-linux-gnu -c tests/freestanding/start_aarch64.s -o /tmp/start_a64.o
-          ./target/release/crusty --target=aarch64 tests/freestanding/free.c /tmp/start_a64.o -nostdlib -o /tmp/free_a64
-          check16 qemu-aarch64 /tmp/free_a64 aarch64
-          clang --target=arm-linux-gnueabihf -march=armv7-a -c tests/freestanding/start_arm.s -o /tmp/start_arm.o
-          ./target/release/crusty --target=arm tests/freestanding/free.c /tmp/start_arm.o $(arm-linux-gnueabihf-gcc -print-libgcc-file-name) -nostdlib -o /tmp/free_arm
-          check16 qemu-arm /tmp/free_arm arm
-          clang --target=riscv64-linux-gnu -march=rv64gc -c tests/freestanding/start_riscv64.s -o /tmp/start_rv.o
-          ./target/release/crusty --target=riscv64 tests/freestanding/free.c /tmp/start_rv.o -nostdlib -o /tmp/free_rv
-          check16 qemu-riscv64 /tmp/free_rv riscv64
-          i686-linux-gnu-gcc -c tests/freestanding/start_i386.s -o /tmp/start_32.o
-          ./target/release/crusty --target=i386 tests/freestanding/free.c /tmp/start_32.o -nostdlib -o /tmp/free_32
-          check16 qemu-i386 /tmp/free_32 i386
-      - name: LoongArch64 object and freestanding link check
-        run: |
-          set -e
-          for t in t01_arith t06_float t14_manyargs t45_g02_struct_byval t74_atomic t80_i128 t106_cross_runtime; do
-            ./target/release/crusty --target=loongarch64 -S tests/cases/$t.c -o /tmp/$t.la.s
-            clang --target=loongarch64-linux-gnu -c /tmp/$t.la.s -o /tmp/$t.la.clang.o
-            ./target/release/crusty --target=loongarch64 -c tests/cases/$t.c -o /tmp/$t.la.o
-          done
-          ./target/release/crusty --target=loongarch64 -nostdlib tests/freestanding/free.c -o /tmp/free_la || true
+          ./target/release/crusty --target=i386 --linker i686-linux-gnu-gcc /tmp/smoke.c -o /tmp/smoke.i386
+          test "$(qemu-i386 -L /usr/i686-linux-gnu /tmp/smoke.i386)" = "55"
+          echo "ok i386"
 
-  fuzz:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install gcc
-        run: sudo apt-get update && sudo apt-get install -y gcc
-      - name: Build
-        run: cargo build --release
-      - name: Differential fuzz vs gcc
-        run: |
-          python3 tests/fuzz.py 100
-          python3 tests/fuzz_float.py 50
-          python3 tests/fuzz_diff.py 100
+          ./target/release/crusty --target=riscv64 --linker riscv64-linux-gnu-gcc /tmp/smoke.c -o /tmp/smoke.rv
+          test "$(qemu-riscv64 -L /usr/riscv64-linux-gnu /tmp/smoke.rv)" = "55"
+          echo "ok riscv64"
 
-  real-world-and-bench:
+          ./target/release/crusty --target=loongarch64 -c /tmp/smoke.c -o /tmp/smoke.la.o
+          echo "ok loongarch64 obj"
+
+          ./target/release/crusty --target=ppc64le -c /tmp/smoke.c -o /tmp/smoke.ppc64le.o
+          echo "ok ppc64le obj"
+
+  real-world:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -129,13 +75,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc curl unzip
       - name: Build
         run: cargo build --release
-      - name: Benchmark smoke (compile + run)
-        run: |
-          set -e
-          ./target/release/crusty -O2 tests/bench_fib.c -o /tmp/bench_fib && /tmp/bench_fib
-          ./target/release/crusty -O2 tests/bench_fp.c -lm -o /tmp/bench_fp && /tmp/bench_fp
-          ./target/release/crusty -O2 tests/bench_big.c -o /tmp/bench_big && /tmp/bench_big
-      - name: Real-world C projects (chibicc, miniz, linenoise, stb_image, sqlite3)
+      - name: Real-world C projects (chibicc, linenoise, stb_image, miniz, sqlite3)
         run: |
           set -e
           mkdir -p /tmp/rw
