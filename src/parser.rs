@@ -1329,10 +1329,12 @@ impl Parser {
         self.syms.len() - 1
     }
 
-    /// Recognise `static __always_inline` helpers whose body is an
-    /// `asm goto` followed by labelled `return <expr>;` arms (e.g. Linux's
-    /// `_static_cpu_has(u16 bit)`). When called with constant integer
-    /// arguments, we substitute them directly so `"i"` constraints fold.
+    /// Recognise `static __always_inline` helpers whose body is an inline
+    /// `asm` / `asm goto` statement optionally followed by `return <expr>;`
+    /// or labelled `return <expr>;` arms (e.g. Linux's `_static_cpu_has`,
+    /// `rip_rel_ptr`, `alternative_msr_write`). When called with constant
+    /// integer or symbolic-address arguments, we substitute them directly so
+    /// `"i"` constraints fold.
     fn func_asm_goto_inlinable(&self, f: &FuncDef) -> bool {
         if !f.always_inline || f.noinline || !self.syms[f.sym].defined {
             return false;
@@ -1340,10 +1342,46 @@ impl Parser {
         if f.params.is_empty() || f.params.len() > 4 || f.sret.is_some() || f.va_area.is_some() {
             return false;
         }
-        if !matches!(f.body.first(), Some(Stmt::InlineAsmExt { labels, .. }) if !labels.is_empty()) {
-            return false;
+        let has_labels = match f.body.first() {
+            Some(Stmt::InlineAsmExt { labels, .. }) => !labels.is_empty(),
+            _ => return false,
+        };
+        if has_labels {
+            f.body[1..].iter().all(|s| matches!(s, Stmt::Label { body, .. } if matches!(body.as_ref(), Stmt::Return(Some(_)))))
+        } else {
+            f.body.len() == 1
+                || (f.body.len() == 2 && matches!(f.body[1], Stmt::Return(Some(_))))
         }
-        f.body[1..].iter().all(|s| matches!(s, Stmt::Label { body, .. } if matches!(body.as_ref(), Stmt::Return(Some(_)))))
+    }
+
+    fn is_sym_const_expr(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.is_sym_const_expr(inner),
+            Expr::UnaryOp(UnOp::Addr, inner) => self.is_sym_lvalue(inner),
+            Expr::Ident(sym) => {
+                let s = &self.syms[*sym];
+                (s.is_global || s.is_func) && matches!(s.ty, Type::Array(..) | Type::Func { .. })
+            }
+            Expr::BinOp(BinOp::Add, l, r) => {
+                (self.is_sym_const_expr(l) && self.const_eval_ice(r).is_some())
+                    || (self.is_sym_const_expr(r) && self.const_eval_ice(l).is_some())
+            }
+            _ => false,
+        }
+    }
+
+    fn is_sym_lvalue(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Ident(sym) => {
+                let s = &self.syms[*sym];
+                s.is_global || s.is_func
+            }
+            Expr::Field(base, _) => self.is_sym_lvalue(base),
+            Expr::Index(arr, idx) => self.is_sym_lvalue(arr) && self.const_eval_ice(idx).is_some(),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.is_sym_const_expr(inner),
+            Expr::Qual(_, inner) | Expr::Cast(Type::Ptr(_), inner) => self.is_sym_lvalue(inner),
+            _ => false,
+        }
     }
 
     fn subst_const_expr(&self, e: Expr, cmap: &HashMap<SymId, Expr>) -> Expr {
@@ -1370,22 +1408,91 @@ impl Parser {
     }
 
     fn try_inline_asm_goto(&mut self, tidx: usize, args: &[Expr], frame_next: &mut usize) -> Option<Expr> {
-        let f = &self.funcs[tidx];
-        if !self.func_asm_goto_inlinable(f) || args.len() != f.params.len() {
+        let (params, ret_ty, template, outputs, inputs, clobbers, labels, tail) = {
+            let f = &self.funcs[tidx];
+            if !self.func_asm_goto_inlinable(f) || args.len() != f.params.len() {
+                return None;
+            }
+            let (template, outputs, inputs, clobbers, labels) = match &f.body[0] {
+                Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => {
+                    (template.clone(), outputs.clone(), inputs.clone(), clobbers.clone(), labels.clone())
+                }
+                _ => return None,
+            };
+            (f.params.clone(), f.ret.clone(), template, outputs, inputs, clobbers, labels, f.body[1..].to_vec())
+        };
+        let mut any_const = false;
+        let mut cmap: HashMap<SymId, Expr> = HashMap::new();
+        let mut pre_stmts: Vec<Stmt> = Vec::new();
+        for (&psym, arg) in params.iter().zip(args.iter()) {
+            if let Some(v) = self.const_eval_ice(arg) {
+                any_const = true;
+                cmap.insert(psym, Expr::Int(v));
+            } else if self.is_sym_const_expr(arg) {
+                any_const = true;
+                cmap.insert(psym, arg.clone());
+            } else {
+                let pty = self.syms[psym].ty.clone();
+                let tmp = self.alloc_sym_in_frame(pty, frame_next);
+                pre_stmts.push(Stmt::Decl(vec![VarDef { sym: tmp, init: Some(arg.clone()) }]));
+                cmap.insert(psym, Expr::Ident(tmp));
+            }
+        }
+        if !any_const {
             return None;
         }
-        let mut cmap: HashMap<SymId, Expr> = HashMap::new();
-        for (&psym, arg) in f.params.iter().zip(args.iter()) {
-            let v = self.const_eval_ice(arg)?;
-            cmap.insert(psym, Expr::Int(v));
+        // Only require all-const when the body uses asm goto labels.
+        if !labels.is_empty() && !pre_stmts.is_empty() {
+            return None;
         }
-        let (template, outputs, inputs, clobbers, labels) = match &f.body[0] {
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => {
-                (template.clone(), outputs.clone(), inputs.clone(), clobbers.clone(), labels.clone())
-            }
-            _ => return None,
-        };
-        let rest: Vec<(String, Expr)> = f.body[1..]
+        // Any parameter written by an output operand gets a dedicated temp local
+        // so `inputs` can keep the substituted constant (e.g. `rip_rel_ptr`).
+        let mut out_map: HashMap<SymId, Expr> = HashMap::new();
+        let new_outputs: Vec<AsmOperand> = outputs
+            .into_iter()
+            .map(|mut o| {
+                if let Expr::Ident(psym) = o.expr.as_ref() {
+                    if params.contains(psym) {
+                        let out_sym = out_map.entry(*psym).or_insert_with(|| {
+                            let pty = self.syms[*psym].ty.clone();
+                            let tmp = self.alloc_sym_in_frame(pty, frame_next);
+                            pre_stmts.push(Stmt::Decl(vec![VarDef { sym: tmp, init: None }]));
+                            Expr::Ident(tmp)
+                        }).clone();
+                        o.expr = Box::new(out_sym);
+                        return o;
+                    }
+                }
+                o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap));
+                o
+            })
+            .collect();
+        let new_inputs: Vec<AsmOperand> = inputs
+            .into_iter()
+            .map(|mut o| { o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap)); o })
+            .collect();
+        if labels.is_empty() {
+            let mut stmts = pre_stmts;
+            stmts.push(Stmt::InlineAsmExt {
+                template,
+                outputs: new_outputs,
+                inputs: new_inputs,
+                clobbers,
+                labels: vec![],
+            });
+            let value = match tail.first() {
+                Some(Stmt::Return(Some(rexpr))) => {
+                    let mut rmap = cmap;
+                    for (k, v) in out_map {
+                        rmap.insert(k, v);
+                    }
+                    self.subst_const_expr(rexpr.clone(), &rmap)
+                }
+                _ => Expr::Int(0),
+            };
+            return Some(Expr::StmtExpr { stmts, value: Box::new(value) });
+        }
+        let rest: Vec<(String, Expr)> = tail
             .iter()
             .filter_map(|s| match s {
                 Stmt::Label { name, body } => match body.as_ref() {
@@ -1395,7 +1502,6 @@ impl Parser {
                 _ => None,
             })
             .collect();
-        let ret_ty = f.ret.clone();
         self.static_counter += 1;
         let tag = self.static_counter;
         let mut lmap: HashMap<String, String> = HashMap::new();
@@ -1411,17 +1517,9 @@ impl Parser {
         for (old, new_l) in &lmap {
             new_template = new_template.replace(&format!("%l[{}]", old), &format!("%l[{}]", new_l));
         }
-        let new_outputs: Vec<AsmOperand> = outputs
-            .into_iter()
-            .map(|mut o| { o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap)); o })
-            .collect();
-        let new_inputs: Vec<AsmOperand> = inputs
-            .into_iter()
-            .map(|mut o| { o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap)); o })
-            .collect();
         let res_sym = self.alloc_sym_in_frame(ret_ty, frame_next);
         let end_label = format!("__inl_{}_end", tag);
-        let mut stmts: Vec<Stmt> = Vec::with_capacity(rest.len() + 3);
+        let mut stmts: Vec<Stmt> = pre_stmts;
         stmts.push(Stmt::Decl(vec![VarDef { sym: res_sym, init: None }]));
         stmts.push(Stmt::InlineAsmExt {
             template: new_template,
