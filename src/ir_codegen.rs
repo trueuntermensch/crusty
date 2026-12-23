@@ -173,6 +173,13 @@ pub fn emit_x86_64(
                     *sym_uses.entry(*sym).or_insert(0) += 1;
                     use_count[*v] += 1;
                 }
+                IrOp::LoadPtr(_, p) => {
+                    use_count[*p] += 1;
+                }
+                IrOp::StorePtr(_, p, v) => {
+                    use_count[*p] += 1;
+                    use_count[*v] += 1;
+                }
                 IrOp::BinOp(_, a, b) => {
                     use_count[*a] += 1;
                     use_count[*b] += 1;
@@ -441,6 +448,17 @@ pub fn emit_x86_64(
         skip_blocks.insert(vl.body_id);
         skip_blocks.insert(vl.step_id);
     }
+    // 5e. Detect SSE2-vectorizable int32 array sum reduction loop:
+    //   for (int i = lo; i < n; i++) acc += a[i];
+    let vec_i32_sum = if no_sse || vec_xor_shift.is_some() {
+        None
+    } else {
+        detect_vec_i32_sum_loop(f, &const_vals)
+    };
+    if let Some(ref vl) = vec_i32_sum {
+        skip_blocks.insert(vl.body_id);
+        skip_blocks.insert(vl.step_id);
+    }
     if let Some(sw) = &shrink_wrap {
         let slow_lbl = format!(".Lir_{}_slow", f.name);
         let lhs_reg = if sw.cmp_ty.is_64() {
@@ -636,6 +654,12 @@ pub fn emit_x86_64(
                 continue;
             }
         }
+        if let Some(ref vl) = vec_i32_sum {
+            if blk.id == vl.hdr_id {
+                emit_vec_i32_sum_loop(&mut out, &f.name, vl, &local_homes, &pool);
+                continue;
+            }
+        }
         if bi > 0 {
             out.push(format!("{}:", lbl(&f.name, blk.id)));
         }
@@ -813,6 +837,34 @@ pub fn emit_x86_64(
                         }
                     }
                 }
+                IrOp::LoadPtr(ty, p) => {
+                    if let Some(d) = inst.dst {
+                        if let VLoc::Home(dloc) = vlocs[d] {
+                            load_val(&mut out, *p, "%rcx", "%ecx", true);
+                            let ins = match ty {
+                                crate::ir::IrTy::I8 => "movsbl (%rcx), %eax",
+                                crate::ir::IrTy::U8 => "movzbl (%rcx), %eax",
+                                crate::ir::IrTy::I16 => "movswl (%rcx), %eax",
+                                crate::ir::IrTy::U16 => "movzwl (%rcx), %eax",
+                                crate::ir::IrTy::I32 | crate::ir::IrTy::U32 => "movl (%rcx), %eax",
+                                crate::ir::IrTy::I64 | crate::ir::IrTy::U64 => "movq (%rcx), %rax",
+                            };
+                            out.push(ins.into());
+                            store_loc(&mut out, dloc, "%rax", "%eax", ty.is_64());
+                        }
+                    }
+                }
+                IrOp::StorePtr(ty, p, v) => {
+                    load_val(&mut out, *p, "%rcx", "%ecx", true);
+                    load_val(&mut out, *v, "%rax", "%eax", ty.is_64());
+                    let ins = match ty {
+                        crate::ir::IrTy::I8 | crate::ir::IrTy::U8 => "movb %al, (%rcx)",
+                        crate::ir::IrTy::I16 | crate::ir::IrTy::U16 => "movw %ax, (%rcx)",
+                        crate::ir::IrTy::I32 | crate::ir::IrTy::U32 => "movl %eax, (%rcx)",
+                        crate::ir::IrTy::I64 | crate::ir::IrTy::U64 => "movq %rax, (%rcx)",
+                    };
+                    out.push(ins.into());
+                }
                 IrOp::Copy(s) => {
                     if let Some(d) = inst.dst {
                         if let VLoc::Home(dloc) = vlocs[d] {
@@ -826,16 +878,38 @@ pub fn emit_x86_64(
                         if let VLoc::Home(dloc) = vlocs[d] {
                             let from = f.vreg_tys[*s];
                             let to64 = to.is_64();
-                            if to64 && !from.is_64() {
-                                load_val(&mut out, *s, "%rax", "%eax", false);
-                                if from.is_signed() {
-                                    out.push("movslq %eax, %rax".into());
+                            match to {
+                                crate::ir::IrTy::I8 => {
+                                    load_val(&mut out, *s, "%rax", "%eax", false);
+                                    out.push("movsbl %al, %eax".into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
                                 }
-                                // unsigned 32->64 is already zero-extended by writing %eax.
-                                store_loc(&mut out, dloc, "%rax", "%eax", true);
-                            } else {
-                                load_val(&mut out, *s, "%rax", "%eax", to64);
-                                store_loc(&mut out, dloc, "%rax", "%eax", to64);
+                                crate::ir::IrTy::U8 => {
+                                    load_val(&mut out, *s, "%rax", "%eax", false);
+                                    out.push("movzbl %al, %eax".into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                }
+                                crate::ir::IrTy::I16 => {
+                                    load_val(&mut out, *s, "%rax", "%eax", false);
+                                    out.push("movswl %ax, %eax".into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                }
+                                crate::ir::IrTy::U16 => {
+                                    load_val(&mut out, *s, "%rax", "%eax", false);
+                                    out.push("movzwl %ax, %eax".into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                }
+                                _ if to64 && !from.is_64() => {
+                                    load_val(&mut out, *s, "%rax", "%eax", false);
+                                    if from.is_signed() {
+                                        out.push("movslq %eax, %rax".into());
+                                    }
+                                    store_loc(&mut out, dloc, "%rax", "%eax", true);
+                                }
+                                _ => {
+                                    load_val(&mut out, *s, "%rax", "%eax", to64);
+                                    store_loc(&mut out, dloc, "%rax", "%eax", to64);
+                                }
                             }
                         }
                     }
@@ -1212,8 +1286,12 @@ fn is_used_in_other_block(f: &IrFunc, cur_bi: usize, v: VReg) -> bool {
 
 fn inst_uses(op: &IrOp, v: VReg) -> bool {
     match op {
-        IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::StoreLocal(_, s) => *s == v,
-        IrOp::BinOp(_, a, b) => *a == v || *b == v,
+        IrOp::Copy(s)
+        | IrOp::UnaryOp(_, s)
+        | IrOp::Cast(_, s)
+        | IrOp::StoreLocal(_, s)
+        | IrOp::LoadPtr(_, s) => *s == v,
+        IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => *a == v || *b == v,
         IrOp::Call { args, .. } => args.contains(&v),
         IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) => false,
     }
@@ -1839,6 +1917,241 @@ fn emit_vec_xor_shift_loop(
     match local_homes[&vl.iv_sym] {
         Loc::Reg64(r) => out.push(format!("movq ${}, {}", vl.hi, pool.name(r, true))),
         Loc::Spill(off) => out.push(format!("movq ${}, -{}(%rbp)", vl.hi, off)),
+    }
+    out.push(format!("jmp {}", lbl(func_name, vl.exit_id)));
+}
+
+struct VecI32SumLoop {
+    hdr_id: usize,
+    body_id: usize,
+    step_id: usize,
+    exit_id: usize,
+    iv_sym: SymId,
+    limit_sym: SymId,
+    base_sym: SymId,
+    acc_sym: SymId,
+}
+
+fn detect_vec_i32_sum_loop(
+    f: &IrFunc,
+    const_vals: &HashMap<VReg, i64>,
+) -> Option<VecI32SumLoop> {
+    if f.loops.is_empty() {
+        return None;
+    }
+    let resolve_copy = |mut v: VReg, copies: &HashMap<VReg, VReg>| -> VReg {
+        while let Some(&n) = copies.get(&v) {
+            if n == v { break; }
+            v = n;
+        }
+        v
+    };
+    for &(_pre, hdr_id) in &f.loops {
+        let hdr = &f.blocks[hdr_id];
+        let IrTerm::Branch(cond_v, body_id, exit_id) = hdr.term else {
+            continue;
+        };
+        let mut load_map: HashMap<VReg, SymId> = HashMap::new();
+        let mut copies: HashMap<VReg, VReg> = HashMap::new();
+        let mut cond_pair: Option<(SymId, SymId)> = None;
+        for inst in &hdr.insts {
+            match inst.op {
+                IrOp::LoadLocal(s) => {
+                    if let Some(d) = inst.dst { load_map.insert(d, s); }
+                }
+                IrOp::Copy(s) => {
+                    if let Some(d) = inst.dst { copies.insert(d, resolve_copy(s, &copies)); }
+                }
+                IrOp::BinOp(BinOp::Lt, a, b) if inst.dst == Some(cond_v) => {
+                    let ra = resolve_copy(a, &copies);
+                    let rb = resolve_copy(b, &copies);
+                    if let (Some(&sa), Some(&sb)) = (load_map.get(&ra), load_map.get(&rb)) {
+                        cond_pair = Some((sa, sb));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some((iv_sym, limit_sym)) = cond_pair else { continue; };
+
+        let body = &f.blocks[body_id];
+        let IrTerm::Jump(step_id) = body.term else { continue; };
+        let step = &f.blocks[step_id];
+        if !matches!(step.term, IrTerm::Jump(h) if h == hdr_id) {
+            continue;
+        }
+        // Check step is `iv = iv + 1` (single StoreLocal to iv_sym).
+        let mut step_ok = false;
+        let mut sload: HashMap<VReg, SymId> = HashMap::new();
+        let mut sops: HashMap<VReg, (BinOp, VReg, VReg)> = HashMap::new();
+        let mut sstores = 0usize;
+        for inst in &step.insts {
+            match inst.op {
+                IrOp::LoadLocal(s) => { if let Some(d) = inst.dst { sload.insert(d, s); } }
+                IrOp::BinOp(op, a, b) => { if let Some(d) = inst.dst { sops.insert(d, (op, a, b)); } }
+                IrOp::StoreLocal(s, v) => {
+                    sstores += 1;
+                    if s == iv_sym {
+                        if let Some(&(BinOp::Add, a, b)) = sops.get(&v) {
+                            if sload.get(&a) == Some(&iv_sym) && const_vals.get(&b) == Some(&1) {
+                                step_ok = true;
+                            }
+                        }
+                    }
+                }
+                IrOp::Const(_) | IrOp::Copy(_) | IrOp::Cast(..) => {}
+                _ => { sstores = 99; }
+            }
+        }
+        if !step_ok || sstores != 1 { continue; }
+
+        // Check body is `acc = acc + base[iv]` with `base[iv]` an I32/U32 LoadPtr.
+        let mut bload: HashMap<VReg, SymId> = HashMap::new();
+        let mut bcast: HashMap<VReg, VReg> = HashMap::new();
+        let mut bops: HashMap<VReg, (BinOp, VReg, VReg)> = HashMap::new();
+        let mut ptr_loads: HashMap<VReg, (IrTy, VReg)> = HashMap::new();
+        let mut acc_store: Option<(SymId, VReg)> = None;
+        let mut ok_body = true;
+        for inst in &body.insts {
+            match inst.op {
+                IrOp::Const(_) => {}
+                IrOp::LoadLocal(s) => { if let Some(d) = inst.dst { bload.insert(d, s); } }
+                IrOp::Copy(s) | IrOp::Cast(_, s) => {
+                    if let Some(d) = inst.dst {
+                        let r = *bcast.get(&s).unwrap_or(&s);
+                        bcast.insert(d, r);
+                    }
+                }
+                IrOp::BinOp(op, a, b) => { if let Some(d) = inst.dst { bops.insert(d, (op, a, b)); } }
+                IrOp::LoadPtr(ty, p) => {
+                    if matches!(ty, IrTy::I32 | IrTy::U32) {
+                        if let Some(d) = inst.dst { ptr_loads.insert(d, (ty, p)); }
+                    } else {
+                        ok_body = false;
+                    }
+                }
+                IrOp::StoreLocal(s, v) => {
+                    if acc_store.is_some() { ok_body = false; }
+                    acc_store = Some((s, v));
+                }
+                _ => { ok_body = false; }
+            }
+        }
+        if !ok_body { continue; }
+        let Some((acc_sym, acc_val)) = acc_store else { continue; };
+        if acc_sym == iv_sym || acc_sym == limit_sym { continue; }
+        if matches!(f.sym_tys.get(&acc_sym), Some(IrTy::I64 | IrTy::U64)) { continue; }
+
+        let root = |v: VReg| -> VReg { *bcast.get(&v).unwrap_or(&v) };
+        let Some(&(BinOp::Add, add_a, add_b)) = bops.get(&root(acc_val)) else { continue; };
+        let (acc_v, ld_v) = if bload.get(&root(add_a)) == Some(&acc_sym) {
+            (add_a, add_b)
+        } else if bload.get(&root(add_b)) == Some(&acc_sym) {
+            (add_b, add_a)
+        } else {
+            continue;
+        };
+        let _ = acc_v;
+        let Some(&(_ld_ty, addr_v)) = ptr_loads.get(&root(ld_v)) else { continue; };
+        let Some(&(BinOp::Add, p_a, p_b)) = bops.get(&root(addr_v)) else { continue; };
+        let check_scaled_iv = |v: VReg| -> bool {
+            let rv = root(v);
+            match bops.get(&rv) {
+                Some(&(BinOp::Mul, x, c)) => bload.get(&root(x)) == Some(&iv_sym) && const_vals.get(&c) == Some(&4),
+                Some(&(BinOp::Shl, x, c)) => bload.get(&root(x)) == Some(&iv_sym) && const_vals.get(&c) == Some(&2),
+                _ => false,
+            }
+        };
+        let base_sym = if check_scaled_iv(p_b) {
+            bload.get(&root(p_a)).copied()
+        } else if check_scaled_iv(p_a) {
+            bload.get(&root(p_b)).copied()
+        } else {
+            None
+        };
+        let Some(base_sym) = base_sym else { continue; };
+        if base_sym == acc_sym || base_sym == iv_sym { continue; }
+
+        return Some(VecI32SumLoop {
+            hdr_id,
+            body_id,
+            step_id,
+            exit_id,
+            iv_sym,
+            limit_sym,
+            base_sym,
+            acc_sym,
+        });
+    }
+    None
+}
+
+fn emit_vec_i32_sum_loop(
+    out: &mut Vec<String>,
+    func_name: &str,
+    vl: &VecI32SumLoop,
+    local_homes: &HashMap<SymId, Loc>,
+    pool: &PhysPool,
+) {
+    let load_home = |out: &mut Vec<String>, sym: SymId, r64: &str, r32: &str, is64: bool| {
+        match local_homes[&sym] {
+            Loc::Reg64(r) => {
+                if is64 {
+                    out.push(format!("movq {}, {}", pool.name(r, true), r64));
+                } else {
+                    out.push(format!("movslq {}, {}", pool.name(r, false), r64));
+                }
+            }
+            Loc::Spill(off) => {
+                if is64 {
+                    out.push(format!("movq -{}(%rbp), {}", off, r64));
+                } else {
+                    out.push(format!("movslq -{}(%rbp), {}", off, r64));
+                }
+            }
+        }
+        let _ = r32;
+    };
+    let vl_lbl = format!(".Lir_{}_vsum_vec", func_name);
+    let vr_lbl = format!(".Lir_{}_vsum_red", func_name);
+    let sc_lbl = format!(".Lir_{}_vsum_sc", func_name);
+    let dn_lbl = format!(".Lir_{}_vsum_done", func_name);
+
+    // %rax = i, %rcx = n, %rdx = base, %esi = acc
+    load_home(out, vl.iv_sym, "%rax", "%eax", false);
+    load_home(out, vl.limit_sym, "%rcx", "%ecx", false);
+    load_home(out, vl.base_sym, "%rdx", "%edx", true);
+    load_home(out, vl.acc_sym, "%rsi", "%esi", false);
+    out.push("pxor %xmm0, %xmm0".into());
+    out.push("lea -3(%rcx), %rdi".into());
+    out.push(format!("{}:", vl_lbl));
+    out.push("cmpq %rdi, %rax".into());
+    out.push(format!("jge {}", vr_lbl));
+    out.push("movdqu (%rdx, %rax, 4), %xmm1".into());
+    out.push("paddd %xmm1, %xmm0".into());
+    out.push("addq $4, %rax".into());
+    out.push(format!("jmp {}", vl_lbl));
+    out.push(format!("{}:", vr_lbl));
+    out.push("pshufd $0xee, %xmm0, %xmm1".into());
+    out.push("paddd %xmm1, %xmm0".into());
+    out.push("pshufd $0x55, %xmm0, %xmm1".into());
+    out.push("paddd %xmm1, %xmm0".into());
+    out.push("movd %xmm0, %edi".into());
+    out.push("addl %edi, %esi".into());
+    out.push(format!("{}:", sc_lbl));
+    out.push("cmpq %rcx, %rax".into());
+    out.push(format!("jge {}", dn_lbl));
+    out.push("addl (%rdx, %rax, 4), %esi".into());
+    out.push("addq $1, %rax".into());
+    out.push(format!("jmp {}", sc_lbl));
+    out.push(format!("{}:", dn_lbl));
+    match local_homes[&vl.acc_sym] {
+        Loc::Reg64(r) => out.push(format!("movl %esi, {}", pool.name(r, false))),
+        Loc::Spill(off) => out.push(format!("movl %esi, -{}(%rbp)", off)),
+    }
+    match local_homes[&vl.iv_sym] {
+        Loc::Reg64(r) => out.push(format!("movq %rax, {}", pool.name(r, true))),
+        Loc::Spill(off) => out.push(format!("movq %rax, -{}(%rbp)", off)),
     }
     out.push(format!("jmp {}", lbl(func_name, vl.exit_id)));
 }

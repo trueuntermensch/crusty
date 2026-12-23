@@ -10340,7 +10340,7 @@ impl Parser {
         None
     }
 
-    fn find_field(&self, ty: &Type, name: &str) -> Option<(usize, FieldLayout)> {
+    pub(crate) fn find_field(&self, ty: &Type, name: &str) -> Option<(usize, FieldLayout)> {
         self.find_field_full(ty, name).map(|(off, lay, _)| (off, lay))
     }
 

@@ -94,6 +94,8 @@ pub struct Cpp {
     std_mode: StdMode,
     /// Canonical paths of files already seen via `#pragma once`.
     once_files: std::collections::HashSet<PathBuf>,
+    /// Canonical path -> classic include-guard macro name (`#ifndef G / #define G ... #endif`).
+    guard_cache: HashMap<PathBuf, String>,
     /// Files from `-include`, prepended to the main source in `run`.
     forced_includes: Vec<PathBuf>,
     /// Disable standard system include paths (`-nostdinc`).
@@ -105,6 +107,7 @@ pub struct Cpp {
     /// Headers opened while preprocessing, in discovery order. The `bool` is
     /// true for system headers (searched after the `-I` directories).
     deps: Vec<(PathBuf, bool)>,
+    deps_set: std::collections::HashSet<PathBuf>,
     depth: usize,
     counter: u64,
 }
@@ -1584,11 +1587,14 @@ impl Cpp {
         Cpp {
             macros, include_dirs, target, std_mode,
             once_files: std::collections::HashSet::new(),
+            guard_cache: HashMap::new(),
             forced_includes: Vec::new(),
             no_stdinc: false,
             no_builtininc: false,
             sysroot: None,
-            deps: Vec::new(), depth: 0, counter: 0,
+            deps: Vec::new(),
+            deps_set: std::collections::HashSet::new(),
+            depth: 0, counter: 0,
         }
     }
 
@@ -1963,14 +1969,22 @@ impl Cpp {
         };
         if self.depth > 128 { return Err("#include recursion too deep".into()); }
         let (text, path, sys) = self.read_include(&name, this_file, quoted)?;
-        // `#pragma once`: a file that declared it is processed only once.
+        // `#pragma once` or classic include-guard hit (read_include skips I/O).
         let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if self.once_files.contains(&canon) { return Ok(vec![]); }
-        if !self.deps.iter().any(|(p, _)| p == &path) {
+        if let Some(g) = self.guard_cache.get(&canon) {
+            if self.macros.contains_key(g) { return Ok(vec![]); }
+        }
+        if self.deps_set.insert(path.clone()) {
             self.deps.push((path.clone(), sys));
         }
         self.depth += 1;
         let toks = tokenize(&text);
+        if !self.guard_cache.contains_key(&canon) {
+            if let Some(g) = detect_include_guard(&toks) {
+                self.guard_cache.insert(canon, g);
+            }
+        }
         let res = self.process(toks, Some(&path));
         self.depth -= 1;
         res
@@ -2509,11 +2523,82 @@ static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
             }
         }
         for (c, sys) in self.include_candidates(name, this_file, quoted) {
-            if let Ok(text) = std::fs::read_to_string(&c) { return Ok((text, c, sys)); }
+            if c.exists() {
+                if let Ok(canon) = std::fs::canonicalize(&c) {
+                    if self.once_files.contains(&canon) {
+                        return Ok((String::new(), c, sys));
+                    }
+                    if let Some(g) = self.guard_cache.get(&canon) {
+                        if self.macros.contains_key(g) {
+                            return Ok((String::new(), c, sys));
+                        }
+                    }
+                }
+                if let Ok(text) = std::fs::read_to_string(&c) { return Ok((text, c, sys)); }
+            }
         }
         Err(format!("#include: cannot open {}", name))
     }
 
+}
+
+fn detect_include_guard(toks: &[Tok]) -> Option<String> {
+    let mut i = 0;
+    while i < toks.len() && matches!(toks[i], Tok::NL) { i += 1; }
+    // Expect: `#` `ifndef` GUARD `\n`
+    if i + 3 >= toks.len() { return None; }
+    if !matches!(&toks[i], Tok::Punct(p) if p == "#") { return None; }
+    if !toks[i + 1].is_ident("ifndef") { return None; }
+    let guard = match &toks[i + 2] { Tok::Ident(s) => s.clone(), _ => return None };
+    if !matches!(toks[i + 3], Tok::NL) { return None; }
+    i += 4;
+    while i < toks.len() && matches!(toks[i], Tok::NL) { i += 1; }
+    // Expect: `#` `define` GUARD
+    if i + 2 >= toks.len() { return None; }
+    if !matches!(&toks[i], Tok::Punct(p) if p == "#") { return None; }
+    if !toks[i + 1].is_ident("define") { return None; }
+    if !matches!(&toks[i + 2], Tok::Ident(s) if s == &guard) { return None; }
+    // Walk to matching closing `#endif`; must be the last directive in the file.
+    let mut depth = 1usize;
+    let mut at_bol = false;
+    let mut j = i + 3;
+    let mut end_idx = None;
+    while j < toks.len() {
+        match &toks[j] {
+            Tok::NL => { at_bol = true; }
+            Tok::EOF => break,
+            Tok::Punct(p) if p == "#" && at_bol => {
+                at_bol = false;
+                if j + 1 < toks.len() {
+                    if let Tok::Ident(d) = &toks[j + 1] {
+                        match d.as_str() {
+                            "if" | "ifdef" | "ifndef" => depth += 1,
+                            "endif" => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end_idx = Some(j + 2);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => { at_bol = false; }
+        }
+        j += 1;
+    }
+    let after = end_idx?;
+    for t in &toks[after..] {
+        if !matches!(t, Tok::NL | Tok::EOF) {
+            return None;
+        }
+    }
+    Some(guard)
+}
+
+impl Cpp {
     fn read_include_next(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
         if self.target == crate::backend::Target::X86_64 {
             let base = name.rsplit('/').next().unwrap_or(name);

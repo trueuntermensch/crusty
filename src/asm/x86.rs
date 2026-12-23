@@ -1705,6 +1705,43 @@ fn encode_sse(
         }
     };
     match mn {
+        "movdqu" | "movdqa" => {
+            let src = match parse(&ops[0]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let dst = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let prefix = if mn == "movdqu" { 0xf3 } else { 0x66 };
+            enc.prefixes.push(prefix);
+            enc.opcode = 0x0f;
+            let (op2, reg_op, rm_op) = if let Op::Xmm(_) = &dst {
+                (0x6f, &dst, &src)
+            } else {
+                (0x7f, &src, &dst)
+            };
+            enc.opcode2 = Some(op2);
+            let Op::Xmm(rc) = reg_op else { return Some(Err("bad movdq operand".into())); };
+            set_reg_field(&mut enc, *rc);
+            let r = build_rm(&mut enc, rm_op).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &None));
+            Some(r)
+        }
+        "pshufd" => {
+            let (imm_op, src_op, dst_op) = if mode64 {
+                (&ops[0], &ops[1], &ops[2])
+            } else {
+                (&ops[2], &ops[1], &ops[0])
+            };
+            let imm = match parse(imm_op) {
+                Ok(Op::Imm(e)) if e.sym.is_none() => e.add as i64,
+                _ => return Some(Err("pshufd expects imm8".into())),
+            };
+            let src = match parse(src_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let dst = match parse(dst_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let Op::Xmm(dc) = dst else { return Some(Err("pshufd dst must be xmm".into())); };
+            enc.prefixes.push(0x66);
+            enc.opcode = 0x0f;
+            enc.opcode2 = Some(0x70);
+            set_reg_field(&mut enc, dc);
+            let r = build_rm(&mut enc, &src).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm))));
+            Some(r)
+        }
         "movsd" | "movss" => {
             // AT&T movsd src, dst : load = F2 0F 10, store = F2 0F 11
             let src = match parse(&ops[0]) {

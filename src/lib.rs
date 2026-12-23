@@ -9,6 +9,8 @@ pub mod cpp;
 pub mod dynlink;
 pub mod elf;
 pub mod ir;
+#[cfg(feature = "aarch64")]
+pub mod ir_aarch64;
 #[cfg(feature = "x86_64")]
 pub mod ir_codegen;
 pub mod lexer;

@@ -6,6 +6,7 @@
 /tests/
 /tests/testout/
 push_token.md
+*.sh
 
 # Build / compiler / editor artifacts
 *.o
