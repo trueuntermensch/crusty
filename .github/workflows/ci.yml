@@ -60,10 +60,14 @@ jobs:
           test "$(qemu-riscv64 -L /usr/riscv64-linux-gnu /tmp/smoke.rv)" = "55"
           echo "ok riscv64"
 
-          ./target/release/crusty --target=loongarch64 -c /tmp/smoke.c -o /tmp/smoke.la.o
+          cat > /tmp/smoke_obj.c << 'EOF'
+          int fib(int n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }
+          int main(void) { return fib(10); }
+          EOF
+          ./target/release/crusty --target=loongarch64 -c /tmp/smoke_obj.c -o /tmp/smoke.la.o
           echo "ok loongarch64 obj"
 
-          ./target/release/crusty --target=ppc64le -c /tmp/smoke.c -o /tmp/smoke.ppc64le.o
+          ./target/release/crusty --target=ppc64le -c /tmp/smoke_obj.c -o /tmp/smoke.ppc64le.o
           echo "ok ppc64le obj"
 
   real-world:

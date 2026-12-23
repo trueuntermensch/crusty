@@ -3627,7 +3627,7 @@ impl<'a> CodeGen<'a> {
                 }
             }
             self.pop_second();
-            self.b.store_ind(&ty);
+            self.b.assign_op(AssignOp::Set, &ty);
             return;
         }
         if matches!(ty, Type::Bool) {
@@ -3673,7 +3673,7 @@ impl<'a> CodeGen<'a> {
                 self.push();
                 self.b.local_addr_aligned(slot, a);
                 self.pop_second();
-                self.b.store_ind(&ty);
+                self.b.assign_op(AssignOp::Set, &ty);
             } else {
                 self.b.local_store(slot);
             }
@@ -3681,12 +3681,12 @@ impl<'a> CodeGen<'a> {
             self.push();
             self.b.tls_addr(&name);
             self.pop_second();
-            self.b.store_ind(&ty);
+            self.b.assign_op(AssignOp::Set, &ty);
         } else if self.type_size(&ty) < 8 {
             self.push();
             self.b.global_addr(&name);
             self.pop_second();
-            self.b.store_ind(&ty);
+            self.b.assign_op(AssignOp::Set, &ty);
         } else {
             self.b.global_store(&name);
         }
@@ -7239,10 +7239,19 @@ impl<'a> CodeGen<'a> {
         }
         let Expr::Call { callee, args, ret_buf: None } = e else { return false; };
         let Expr::Ident(csym) = callee.as_ref() else { return false; };
-        let (varargs, ptypes) = match &self.parser.syms[*csym].ty {
-            Type::Func { varargs, params, .. } => (*varargs, params.clone()),
+        let (varargs, ptypes, cret) = match &self.parser.syms[*csym].ty {
+            Type::Func { varargs, params, ret, .. } => (*varargs, params.clone(), (**ret).clone()),
             _ => return false,
         };
+        if matches!(cret, Type::Struct { .. } | Type::Complex(_) | Type::BitInt(..))
+            || is_wide_type(&cret)
+            || self.is_f80(&cret)
+            || is_double_ty(&cret)
+            || (matches!(ret_ty, Type::Bool) && !matches!(cret, Type::Bool))
+            || (is_int_ty(ret_ty) && is_int_ty(&cret) && self.type_size(ret_ty) < self.type_size(&cret))
+        {
+            return false;
+        }
         if varargs || args.len() > 6 || !self.addr_taken.is_empty() {
             return false;
         }
