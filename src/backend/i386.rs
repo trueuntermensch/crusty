@@ -16,6 +16,7 @@ pub struct I386 {
     asm: Vec<String>,
     ctr: usize,
     va_first_off: usize,
+    pic: bool,
     no_frame: bool,
     frameless: bool,
 }
@@ -65,13 +66,27 @@ fn align16(x: usize) -> usize {
 
 impl I386 {
     pub fn new() -> I386 {
+        Self::with_pic(false)
+    }
+    pub fn with_pic(pic: bool) -> I386 {
         I386 {
             asm: vec![".intel_syntax noprefix".to_string()],
             ctr: 0,
             va_first_off: 0,
+            pic,
             no_frame: false,
             frameless: false,
         }
+    }
+    fn pic_got_load(&mut self, name: &str, dst: &str) {
+        let lp = self.lbl();
+        self.e(format!("call {}", lp));
+        self.e(format!("{}:", lp));
+        self.e("pop ebx");
+        self.e(".att_syntax prefix");
+        self.e(format!("addl $_GLOBAL_OFFSET_TABLE_+(. - {}), %ebx", lp));
+        self.e(format!("movl {}@GOT(%ebx), %{}", name, dst));
+        self.e(".intel_syntax noprefix");
     }
 
     fn emit_epilogue(&mut self) {
@@ -447,8 +462,15 @@ impl Backend for I386 {
         self.e("mov edx, 0");
     }
     fn global_addr(&mut self, name: &str) {
-        self.e(format!("mov eax, OFFSET FLAT:{}", name));
+        if self.pic {
+            self.pic_got_load(name, "eax");
+        } else {
+            self.e(format!("mov eax, OFFSET FLAT:{}", name));
+        }
         self.e("mov edx, 0");
+    }
+    fn func_addr(&mut self, name: &str) {
+        self.global_addr(name);
     }
     fn local_load(&mut self, slot: usize) {
         self.lea_local("eax", slot);
@@ -461,12 +483,20 @@ impl Backend for I386 {
         self.e("mov [esi+4], edx");
     }
     fn global_load(&mut self, name: &str) {
-        self.e(format!("mov eax, OFFSET FLAT:{}", name));
+        if self.pic {
+            self.pic_got_load(name, "eax");
+        } else {
+            self.e(format!("mov eax, OFFSET FLAT:{}", name));
+        }
         self.e("mov edx, [eax+4]");
         self.e("mov eax, [eax]");
     }
     fn global_store(&mut self, name: &str) {
-        self.e(format!("mov esi, OFFSET FLAT:{}", name));
+        if self.pic {
+            self.pic_got_load(name, "esi");
+        } else {
+            self.e(format!("mov esi, OFFSET FLAT:{}", name));
+        }
         self.e("mov [esi], eax");
         self.e("mov [esi+4], edx");
     }

@@ -105,6 +105,7 @@ pub struct Aarch64 {
     no_frame: bool,
     nregs: usize,
     nfregs: usize,
+    nconst_regs: usize,
     extra_off: usize,
     frameless: bool,
 }
@@ -124,6 +125,7 @@ impl Aarch64 {
             no_frame: false,
             nregs: 0,
             nfregs: 0,
+            nconst_regs: 0,
             extra_off: 0,
             frameless: false,
         }
@@ -135,21 +137,35 @@ impl Aarch64 {
         if self.nregs > 2 {
             self.e("stp x21, x22, [x29, #-32]");
         }
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
         if self.nfregs > 0 {
-            let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-            self.e(format!("stp d8, d9, [x29, #-{}]", base + 16));
+            self.e(format!("stp d8, d9, [x29, #-{}]", g + 16));
             if self.nfregs > 2 {
-                self.e(format!("stp d10, d11, [x29, #-{}]", base + 32));
+                self.e(format!("stp d10, d11, [x29, #-{}]", g + 32));
+            }
+        }
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        if self.nconst_regs > 0 {
+            self.e(format!("stp d12, d13, [x29, #-{}]", g + f + 16));
+            if self.nconst_regs > 2 {
+                self.e(format!("stp d14, d15, [x29, #-{}]", g + f + 32));
             }
         }
     }
     fn restore_callee_regs(&mut self) {
-        if self.nfregs > 0 {
-            let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-            if self.nfregs > 2 {
-                self.e(format!("ldp d10, d11, [x29, #-{}]", base + 32));
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        if self.nconst_regs > 0 {
+            if self.nconst_regs > 2 {
+                self.e(format!("ldp d14, d15, [x29, #-{}]", g + f + 32));
             }
-            self.e(format!("ldp d8, d9, [x29, #-{}]", base + 16));
+            self.e(format!("ldp d12, d13, [x29, #-{}]", g + f + 16));
+        }
+        if self.nfregs > 0 {
+            if self.nfregs > 2 {
+                self.e(format!("ldp d10, d11, [x29, #-{}]", g + 32));
+            }
+            self.e(format!("ldp d8, d9, [x29, #-{}]", g + 16));
         }
         if self.nregs > 2 {
             self.e("ldp x21, x22, [x29, #-32]");
@@ -161,7 +177,8 @@ impl Aarch64 {
     fn update_extra_off(&mut self) {
         let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
         let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
-        self.extra_off = g + f;
+        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        self.extra_off = g + f + c;
     }
     fn lbl(&mut self) -> String {
         self.ctr += 1;
@@ -660,6 +677,16 @@ impl Backend for Aarch64 {
             self.e(format!("add {}, {}, x9", r, r));
         }
     }
+    fn set_nconst_regs(&mut self, n: usize) {
+        self.nconst_regs = n.min(4);
+        self.update_extra_off();
+    }
+    fn fconst_save(&mut self) {
+        // d12..d15 are callee-saved in AAPCS64 (saved/restored in prologue/epilogue).
+    }
+    fn fconst_restore(&mut self) {
+        // d12..d15 are callee-saved in AAPCS64.
+    }
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -679,7 +706,7 @@ impl Backend for Aarch64 {
         if !is_static { self.e(".globl ".to_string() + name); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.nregs == 0 && self.nfregs == 0;
+        self.frameless = self.no_frame && frame == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
         if self.frameless {
             return;
         }

@@ -97,7 +97,9 @@ pub struct Arm {
     nlabel: usize,
     va_save: usize,
     va_off: usize,
+    pic: bool,
     nfregs: usize,
+    nconst_regs: usize,
     fp_save_off: usize,
     no_frame: bool,
     frameless: bool,
@@ -105,6 +107,9 @@ pub struct Arm {
 
 impl Arm {
     pub fn new() -> Self {
+        Self::with_pic(false)
+    }
+    pub fn with_pic(pic: bool) -> Self {
         Arm {
             asm: vec![
                 ".arch armv7-a".into(),
@@ -114,16 +119,44 @@ impl Arm {
             nlabel: 0,
             va_save: 0,
             va_off: 0,
+            pic,
             nfregs: 0,
+            nconst_regs: 0,
             fp_save_off: 0,
             no_frame: false,
             frameless: false,
         }
     }
+    fn addr_sym_pic(&mut self, reg: &str, sym: &str) {
+        let lp = self.lbl();
+        let lg = self.lbl();
+        let ls = self.lbl();
+        let la = self.lbl();
+        self.e("push {r3}");
+        self.e(format!("ldr {}, {}", reg, lg));
+        self.e(format!("{}:", lp));
+        self.e(format!("add {}, pc, {}", reg, reg));
+        self.e(format!("ldr r3, {}", ls));
+        self.e(format!("ldr {}, [{}, r3]", reg, reg));
+        self.e("pop {r3}");
+        self.e(format!("b {}", la));
+        self.e(".align 2");
+        self.e(format!("{}:", lg));
+        self.e(format!(".word _GLOBAL_OFFSET_TABLE_ - ({} + 8)", lp));
+        self.e(format!("{}:", ls));
+        self.e(format!(".word {}(GOT)", sym));
+        self.e(format!("{}:", la));
+    }
     fn emit_epilogue(&mut self) {
-        if self.nfregs > 0 {
+        if self.nfregs > 0 || self.nconst_regs > 0 {
             self.sub_imm("r12", "r11", self.fp_save_off);
-            self.e("vldmia r12, {d8-d11}");
+            if self.nfregs > 0 && self.nconst_regs > 0 {
+                self.e("vldmia r12, {d8-d15}");
+            } else if self.nfregs > 0 {
+                self.e("vldmia r12, {d8-d11}");
+            } else {
+                self.e("vldmia r12, {d12-d15}");
+            }
         }
         self.e("mov sp, r11");
         self.e("ldr r12, [r11, #12]");
@@ -964,6 +997,16 @@ impl Backend for Arm {
         self.e(format!("vldr {}, [r12]", ARM_FREGS[i]));
     }
 
+    fn set_nconst_regs(&mut self, n: usize) {
+        self.nconst_regs = n.min(4);
+    }
+    fn fconst_save(&mut self) {
+        // d12..d15 are callee-saved in AAPCS32 (saved/restored in prologue/epilogue).
+    }
+    fn fconst_restore(&mut self) {
+        // d12..d15 are callee-saved in AAPCS32.
+    }
+
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -981,7 +1024,7 @@ impl Backend for Arm {
         if !is_static { self.e(format!(".globl {}", name)); }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nfregs == 0;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nfregs == 0 && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
@@ -1001,14 +1044,31 @@ impl Backend for Arm {
         self.e("str r12, [sp, #-4]!");
         self.e("sub sp, sp, #12");
         self.e("mov r11, sp");
-        self.fp_save_off = frame + 32;
-        if self.nfregs > 0 {
+        let fp_bytes = if self.nfregs > 0 && self.nconst_regs > 0 {
+            64
+        } else if self.nfregs > 0 || self.nconst_regs > 0 {
+            32
+        } else {
+            0
+        };
+        self.fp_save_off = frame + fp_bytes;
+        if fp_bytes > 0 {
             self.sub_sp(self.fp_save_off);
             self.sub_imm("r12", "r11", self.fp_save_off);
-            self.e("vstmia r12, {d8-d11}");
+            if self.nfregs > 0 && self.nconst_regs > 0 {
+                self.e("vstmia r12, {d8-d15}");
+            } else if self.nfregs > 0 {
+                self.e("vstmia r12, {d8-d11}");
+            } else {
+                self.e("vstmia r12, {d12-d15}");
+            }
         } else {
             self.sub_sp(frame);
         }
+    }
+
+    fn va_save_regs(&mut self, _area: usize) {
+        // r0..r3 are saved at entry in func_begin when self.va_save > 0.
     }
 
     fn va_start_state(&mut self, _state: usize, _gp: u32, _fp: u32, _area: usize) {
@@ -1135,7 +1195,14 @@ impl Backend for Arm {
         }
     }
     fn global_addr(&mut self, name: &str) {
-        self.addr_sym("r0", name);
+        if self.pic {
+            self.addr_sym_pic("r0", name);
+        } else {
+            self.addr_sym("r0", name);
+        }
+    }
+    fn func_addr(&mut self, name: &str) {
+        self.global_addr(name);
     }
     fn local_load(&mut self, slot: usize) {
         self.sub_imm("r12", "r11", slot);
@@ -1146,11 +1213,19 @@ impl Backend for Arm {
         self.e("strd r0, r1, [r12]");
     }
     fn global_load(&mut self, name: &str) {
-        self.addr_sym("r12", name);
+        if self.pic {
+            self.addr_sym_pic("r12", name);
+        } else {
+            self.addr_sym("r12", name);
+        }
         self.e("ldrd r0, r1, [r12]");
     }
     fn global_store(&mut self, name: &str) {
-        self.addr_sym("r12", name);
+        if self.pic {
+            self.addr_sym_pic("r12", name);
+        } else {
+            self.addr_sym("r12", name);
+        }
         self.e("strd r0, r1, [r12]");
     }
 

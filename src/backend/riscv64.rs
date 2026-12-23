@@ -13,6 +13,7 @@ use crate::ast::*;
 
 const RV_CREGS: [&str; 4] = ["s1", "s2", "s3", "s4"];
 const RV_FREGS: [&str; 4] = ["fs0", "fs1", "fs2", "fs3"];
+const RV_FCONST: [&str; 4] = ["fs4", "fs5", "fs6", "fs7"];
 
 pub struct RiscV64 {
     asm: Vec<String>,
@@ -22,9 +23,11 @@ pub struct RiscV64 {
     va_stack: usize,
     nregs: usize,
     nfregs: usize,
+    nconst_regs: usize,
     extra_off: usize,
     no_frame: bool,
     frameless: bool,
+    need_i128_helpers: bool,
 }
 
 #[derive(Default)]
@@ -126,29 +129,40 @@ impl RiscV64 {
             va_stack: 0,
             nregs: 0,
             nfregs: 0,
+            nconst_regs: 0,
             extra_off: 0,
             no_frame: false,
             frameless: false,
+            need_i128_helpers: false,
         }
     }
     fn update_extra_off(&mut self) {
         let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
         let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
-        self.extra_off = g + f;
+        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        self.extra_off = g + f + c;
     }
     fn save_callee_regs(&mut self) {
         for i in 0..self.nregs {
             self.e(format!("sd {}, -{}(s0)", RV_CREGS[i], 8 * (i + 1)));
         }
-        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
         for i in 0..self.nfregs {
-            self.e(format!("fsd {}, -{}(s0)", RV_FREGS[i], base + 8 * (i + 1)));
+            self.e(format!("fsd {}, -{}(s0)", RV_FREGS[i], g + 8 * (i + 1)));
+        }
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nconst_regs {
+            self.e(format!("fsd {}, -{}(s0)", RV_FCONST[i], g + f + 8 * (i + 1)));
         }
     }
     fn restore_callee_regs(&mut self) {
-        let base = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        for i in 0..self.nconst_regs {
+            self.e(format!("fld {}, -{}(s0)", RV_FCONST[i], g + f + 8 * (i + 1)));
+        }
         for i in 0..self.nfregs {
-            self.e(format!("fld {}, -{}(s0)", RV_FREGS[i], base + 8 * (i + 1)));
+            self.e(format!("fld {}, -{}(s0)", RV_FREGS[i], g + 8 * (i + 1)));
         }
         for i in 0..self.nregs {
             self.e(format!("ld {}, -{}(s0)", RV_CREGS[i], 8 * (i + 1)));
@@ -273,6 +287,19 @@ impl Backend for RiscV64 {
         self.off_reg("t0", 16 + slot);
         self.e(format!("fld {}, 0(t0)", RV_FREGS[i]));
     }
+    fn set_nconst_regs(&mut self, n: usize) {
+        self.nconst_regs = n.min(RV_FCONST.len());
+        self.update_extra_off();
+    }
+    fn fconst_save(&mut self) {
+        // fs4..fs7 are callee-saved in LP64D (saved/restored in prologue/epilogue).
+    }
+    fn fconst_restore(&mut self) {
+        // fs4..fs7 are callee-saved in LP64D.
+    }
+    fn va_save_regs(&mut self, _area: usize) {
+        // a0..a7 are saved at entry in func_begin when self.va_save > 0.
+    }
     fn set_no_frame(&mut self, on: bool) {
         self.no_frame = on;
     }
@@ -305,7 +332,7 @@ impl Backend for RiscV64 {
         }
         self.e(format!(".type {}, @function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0;
+        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
@@ -1033,7 +1060,11 @@ impl Backend for RiscV64 {
             return;
         }
         if matches!(ret, Type::I128 | Type::U128) {
-            panic!("128-bit return not supported on RISC-V yet");
+            self.e("addi sp, sp, -16");
+            self.e("sd a0, 0(sp)");
+            self.e("sd a1, 8(sp)");
+            self.e("mv a0, sp");
+            return;
         }
         if let Type::Complex(el) = ret {
             match el.as_ref() {
@@ -1081,7 +1112,8 @@ impl Backend for RiscV64 {
                 }
             }
         } else if matches!(ret, Type::I128 | Type::U128) {
-            panic!("128-bit return not supported on RISC-V yet");
+            self.e("ld a1, 8(a0)");
+            self.e("ld a0, 0(a0)");
         } else if let Type::Complex(el) = ret {
             match el.as_ref() {
                 Type::F64 => {
@@ -1123,7 +1155,298 @@ impl Backend for RiscV64 {
         self.e("ret");
     }
 
-    fn finish(&mut self) {}
+    fn i128_libcall(&mut self, name: &str, shift: bool) {
+        self.need_i128_helpers = true;
+        if shift {
+            // acc a0 = count, [sp] = addrA (consumed)
+            self.e("mv t0, a0");
+            self.e("ld t1, 0(sp)");
+            self.e("ld a0, 0(t1)");
+            self.e("ld a1, 8(t1)");
+            self.e("mv a2, t0");
+            self.e("addi sp, sp, 16");
+        } else {
+            // acc a0 = addrB (temp at [sp]), addrA slot below it at [sp, 16] (both consumed).
+            self.e("mv t0, a0");
+            self.e("ld t1, 16(sp)");
+            self.e("ld a0, 0(t1)");
+            self.e("ld a1, 8(t1)");
+            self.e("ld a2, 0(t0)");
+            self.e("ld a3, 8(t0)");
+            self.e("addi sp, sp, 32");
+        }
+        self.e(format!("call {}", super::i128_helper_label(name)));
+        self.e("addi sp, sp, -16");
+        self.e("sd a0, 0(sp)");
+        self.e("sd a1, 8(sp)");
+        self.e("mv a0, sp");
+    }
+
+    fn i128_from_double(&mut self, signed: bool) {
+        self.need_i128_helpers = true;
+        self.e("fmv.d.x fa0, a0");
+        self.e(format!("call {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.e("addi sp, sp, -16");
+        self.e("sd a0, 0(sp)");
+        self.e("sd a1, 8(sp)");
+        self.e("mv a0, sp");
+    }
+
+    fn i128_to_double(&mut self, signed: bool) {
+        self.need_i128_helpers = true;
+        self.e("ld a1, 8(a0)");
+        self.e("ld a0, 0(a0)");
+        self.e(format!("call {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.e("fmv.x.d a0, fa0");
+    }
+
+    fn finish(&mut self) {
+        if !self.need_i128_helpers {
+            return;
+        }
+        self.e(".text");
+        self.e(".balign 4");
+        let lines = [
+            // mul128: (a0:a1) * (a2:a3) -> (a0:a1)
+            ".Lcrc_mul128:",
+            "mul t0, a0, a2",
+            "mulhu t1, a0, a2",
+            "mul t2, a0, a3",
+            "mul t3, a1, a2",
+            "add a1, t1, t2",
+            "add a1, a1, t3",
+            "mv a0, t0",
+            "ret",
+            // ashl128: (a0:a1) << (a2 & 127) -> (a0:a1)
+            ".Lcrc_ashl128:",
+            "andi a2, a2, 127",
+            "beqz a2, 2f",
+            "li t0, 64",
+            "bltu a2, t0, 1f",
+            "sub t1, a2, t0",
+            "sll a1, a0, t1",
+            "li a0, 0",
+            "ret",
+            "1:",
+            "sub t1, t0, a2",
+            "sll t2, a1, a2",
+            "srl t3, a0, t1",
+            "or a1, t2, t3",
+            "sll a0, a0, a2",
+            "2:",
+            "ret",
+            // lshr128: (a0:a1) >>u (a2 & 127) -> (a0:a1)
+            ".Lcrc_lshr128:",
+            "andi a2, a2, 127",
+            "beqz a2, 2f",
+            "li t0, 64",
+            "bltu a2, t0, 1f",
+            "sub t1, a2, t0",
+            "srl a0, a1, t1",
+            "li a1, 0",
+            "ret",
+            "1:",
+            "sub t1, t0, a2",
+            "srl t2, a0, a2",
+            "sll t3, a1, t1",
+            "or a0, t2, t3",
+            "srl a1, a1, a2",
+            "2:",
+            "ret",
+            // ashr128: (a0:a1) >>s (a2 & 127) -> (a0:a1)
+            ".Lcrc_ashr128:",
+            "andi a2, a2, 127",
+            "beqz a2, 2f",
+            "li t0, 64",
+            "bltu a2, t0, 1f",
+            "sub t1, a2, t0",
+            "sra a0, a1, t1",
+            "srai a1, a1, 63",
+            "ret",
+            "1:",
+            "sub t1, t0, a2",
+            "srl t2, a0, a2",
+            "sll t3, a1, t1",
+            "or a0, t2, t3",
+            "sra a1, a1, a2",
+            "2:",
+            "ret",
+            // udivmod128: (a0:a1) / (a2:a3) -> q=(a0:a1), r=(a2:a3)
+            ".Lcrc_udivmod128:",
+            "mv t0, a0",
+            "mv t1, a1",
+            "li a0, 0",
+            "li a1, 0",
+            "li t2, 0",
+            "li t3, 0",
+            "li t4, 128",
+            "1:",
+            "srli t5, t1, 63",
+            "srli t6, t0, 63",
+            "slli t1, t1, 1",
+            "or t1, t1, t6",
+            "slli t0, t0, 1",
+            "srli t6, t2, 63",
+            "slli t3, t3, 1",
+            "or t3, t3, t6",
+            "slli t2, t2, 1",
+            "or t2, t2, t5",
+            "srli t5, a0, 63",
+            "slli a1, a1, 1",
+            "or a1, a1, t5",
+            "slli a0, a0, 1",
+            "bltu t3, a3, 2f",
+            "bgtu t3, a3, 3f",
+            "bltu t2, a2, 2f",
+            "3:",
+            "sltu t5, t2, a2",
+            "sub t2, t2, a2",
+            "sub t3, t3, a3",
+            "sub t3, t3, t5",
+            "ori a0, a0, 1",
+            "2:",
+            "addi t4, t4, -1",
+            "bnez t4, 1b",
+            "mv a2, t2",
+            "mv a3, t3",
+            "ret",
+            ".Lcrc_udiv128:",
+            "addi sp, sp, -16",
+            "sd ra, 0(sp)",
+            "call .Lcrc_udivmod128",
+            "ld ra, 0(sp)",
+            "addi sp, sp, 16",
+            "ret",
+            ".Lcrc_umod128:",
+            "addi sp, sp, -16",
+            "sd ra, 0(sp)",
+            "call .Lcrc_udivmod128",
+            "mv a0, a2",
+            "mv a1, a3",
+            "ld ra, 0(sp)",
+            "addi sp, sp, 16",
+            "ret",
+            ".Lcrc_sdiv128:",
+            "addi sp, sp, -16",
+            "sd ra, 0(sp)",
+            "xor t6, a1, a3",
+            "sd t6, 8(sp)",
+            "bgez a1, 1f",
+            "seqz t5, a0",
+            "not a0, a0",
+            "not a1, a1",
+            "addi a0, a0, 1",
+            "add a1, a1, t5",
+            "1:",
+            "bgez a3, 2f",
+            "seqz t5, a2",
+            "not a2, a2",
+            "not a3, a3",
+            "addi a2, a2, 1",
+            "add a3, a3, t5",
+            "2:",
+            "call .Lcrc_udivmod128",
+            "ld t6, 8(sp)",
+            "bgez t6, 3f",
+            "seqz t5, a0",
+            "not a0, a0",
+            "not a1, a1",
+            "addi a0, a0, 1",
+            "add a1, a1, t5",
+            "3:",
+            "ld ra, 0(sp)",
+            "addi sp, sp, 16",
+            "ret",
+            ".Lcrc_smod128:",
+            "addi sp, sp, -16",
+            "sd ra, 0(sp)",
+            "sd a1, 8(sp)",
+            "bgez a1, 1f",
+            "seqz t5, a0",
+            "not a0, a0",
+            "not a1, a1",
+            "addi a0, a0, 1",
+            "add a1, a1, t5",
+            "1:",
+            "bgez a3, 2f",
+            "seqz t5, a2",
+            "not a2, a2",
+            "not a3, a3",
+            "addi a2, a2, 1",
+            "add a3, a3, t5",
+            "2:",
+            "call .Lcrc_udivmod128",
+            "mv a0, a2",
+            "mv a1, a3",
+            "ld t6, 8(sp)",
+            "bgez t6, 3f",
+            "seqz t5, a0",
+            "not a0, a0",
+            "not a1, a1",
+            "addi a0, a0, 1",
+            "add a1, a1, t5",
+            "3:",
+            "ld ra, 0(sp)",
+            "addi sp, sp, 16",
+            "ret",
+            // double -> u128/i128 and u128/i128 -> double
+            ".Lcrc_floatuntidf:",
+            "fcvt.d.lu fa0, a0",
+            "beqz a1, 1f",
+            "fcvt.d.lu fa1, a1",
+            "li t0, 0x43f0000000000000", // 2^64
+            "fmv.d.x fa2, t0",
+            "fmadd.d fa0, fa1, fa2, fa0",
+            "1:",
+            "ret",
+            ".Lcrc_floattidf:",
+            "bgez a1, .Lcrc_floatuntidf",
+            "addi sp, sp, -16",
+            "sd ra, 0(sp)",
+            "seqz t5, a0",
+            "not a0, a0",
+            "not a1, a1",
+            "addi a0, a0, 1",
+            "add a1, a1, t5",
+            "call .Lcrc_floatuntidf",
+            "fneg.d fa0, fa0",
+            "ld ra, 0(sp)",
+            "addi sp, sp, 16",
+            "ret",
+            ".Lcrc_fixunsdfti:",
+            "fcvt.lu.d a0, fa0, rtz",
+            "li a1, 0",
+            "li t0, 0x43f0000000000000", // 2^64
+            "fmv.d.x fa1, t0",
+            "flt.d t1, fa0, fa1",
+            "bnez t1, 1f",
+            "fdiv.d fa2, fa0, fa1",
+            "fcvt.lu.d a1, fa2, rtz",
+            "fcvt.d.lu fa3, a1",
+            "fmsub.d fa2, fa3, fa1, fa0",
+            "fcvt.lu.d a0, fa2, rtz",
+            "1:",
+            "ret",
+            ".Lcrc_fixdfti:",
+            "fmv.x.d t2, fa0",
+            "bgez t2, .Lcrc_fixunsdfti",
+            "addi sp, sp, -16",
+            "sd ra, 0(sp)",
+            "fneg.d fa0, fa0",
+            "call .Lcrc_fixunsdfti",
+            "seqz t5, a0",
+            "not a0, a0",
+            "not a1, a1",
+            "addi a0, a0, 1",
+            "add a1, a1, t5",
+            "ld ra, 0(sp)",
+            "addi sp, sp, 16",
+            "ret",
+        ];
+        for l in lines {
+            self.e(l);
+        }
+    }
 
     fn alloca(&mut self) {
         self.e("addi a0, a0, 15");

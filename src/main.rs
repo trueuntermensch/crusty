@@ -650,7 +650,7 @@ fn run_driver() {
         pp
     };
 
-    if (shared || pic) && matches!(target, Target::Arm | Target::X86 | Target::RiscV64) {
+    if shared && target != Target::X86_64 {
         eprintln!("crusty: PIC/shared libraries are not supported for the {} backend yet (absolute relocations)", target.name());
         exit(2);
     }
