@@ -141,7 +141,7 @@ pub fn emit_x86_64(
     no_sse: bool,
     gen_str: &mut dyn FnMut(&[u8]) -> String,
 ) -> Vec<String> {
-    let pool = PhysPool::new(f.has_calls);
+    let pool = PhysPool::new(f.has_calls || f.params.len() > 4);
 
     // 1. Collect global constant & string definitions (vregs are single-def).
     let mut const_vals: HashMap<VReg, i64> = HashMap::new();
@@ -152,6 +152,7 @@ pub fn emit_x86_64(
     for blk in &f.blocks {
         for inst in &blk.insts {
             match &inst.op {
+                IrOp::Phi(_) => {}
                 IrOp::Const(c) => {
                     if let Some(d) = inst.dst {
                         const_vals.insert(d, *c);
@@ -765,7 +766,7 @@ pub fn emit_x86_64(
             }
 
             match &inst.op {
-                IrOp::Const(_) | IrOp::Str(_) => {}
+                IrOp::Const(_) | IrOp::Str(_) | IrOp::Phi(_) => {}
                 IrOp::LoadLocal(sym) => {
                     if let Some(d) = inst.dst {
                         if let VLoc::Home(dloc) = vlocs[d] {
@@ -1310,7 +1311,7 @@ fn inst_uses(op: &IrOp, v: VReg) -> bool {
         | IrOp::LoadPtr(_, s) => *s == v,
         IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => *a == v || *b == v,
         IrOp::Call { args, .. } => args.contains(&v),
-        IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) => false,
+        IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) | IrOp::Phi(_) => false,
     }
 }
 

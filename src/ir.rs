@@ -80,6 +80,7 @@ pub enum IrOp {
     StoreLocal(SymId, VReg),
     LoadPtr(IrTy, VReg),
     StorePtr(IrTy, VReg, VReg),
+    Phi(Vec<(BlockId, VReg)>),
     Call {
         name: String,
         args: Vec<VReg>,
@@ -138,6 +139,7 @@ pub struct IrBuilder<'a> {
     cur_block: BlockId,
     terminated: bool,
     loop_stack: Vec<(BlockId, BlockId)>, // (break_target, continue_target)
+    labels: HashMap<String, BlockId>,
     next_synth: usize,
     reject_reason: Option<&'static str>,
 }
@@ -200,13 +202,11 @@ impl<'a> IrBuilder<'a> {
             cur_block: 0,
             terminated: false,
             loop_stack: Vec::new(),
+            labels: HashMap::new(),
             next_synth: 0,
             reject_reason: None,
         };
         for st in &f.body {
-            if b.terminated {
-                break;
-            }
             if b.lower_stmt(st).is_none() {
                 return Err(b.reject_reason.unwrap_or("stmt"));
             }
@@ -294,17 +294,38 @@ impl<'a> IrBuilder<'a> {
         Some(ty)
     }
 
+    fn get_label_block(&mut self, name: &str) -> BlockId {
+        if let Some(&b) = self.labels.get(name) {
+            b
+        } else {
+            let b = self.new_block();
+            self.labels.insert(name.to_string(), b);
+            b
+        }
+    }
+
     fn lower_stmt(&mut self, s: &Stmt) -> Option<()> {
+        if let Stmt::Label { name, body } = s {
+            let lbl_b = self.get_label_block(name);
+            if !self.terminated {
+                self.func.blocks[self.cur_block].term = IrTerm::Jump(lbl_b);
+            }
+            self.cur_block = lbl_b;
+            self.terminated = false;
+            return self.lower_stmt(body);
+        }
         if self.terminated {
+            if let Stmt::Block(v) | Stmt::Seq(v) = s {
+                for st in v {
+                    self.lower_stmt(st)?;
+                }
+            }
             return Some(());
         }
         match s {
             Stmt::Empty | Stmt::Loc { .. } => Some(()),
             Stmt::Block(v) | Stmt::Seq(v) => {
                 for st in v {
-                    if self.terminated {
-                        break;
-                    }
                     self.lower_stmt(st)?;
                 }
                 Some(())
@@ -312,11 +333,13 @@ impl<'a> IrBuilder<'a> {
             Stmt::Decl(vars) => {
                 for vd in vars {
                     let sym_info = &self.parser.syms[vd.sym];
+                    if sym_info.const_value.is_some() {
+                        continue;
+                    }
                     if sym_info.is_global
                         || sym_info.tls
                         || sym_info.is_vla
                         || sym_info.is_volatile()
-                        || sym_info.const_value.is_some()
                     {
                         return None;
                     }
@@ -554,9 +577,13 @@ impl<'a> IrBuilder<'a> {
                 self.terminated = false;
                 Some(())
             }
+            Stmt::Goto { label } => {
+                let lbl_b = self.get_label_block(label);
+                self.func.blocks[self.cur_block].term = IrTerm::Jump(lbl_b);
+                self.terminated = true;
+                Some(())
+            }
             _ => self.reject(match s {
-                Stmt::Goto { .. } => "goto",
-                Stmt::Label { .. } => "label",
                 Stmt::InlineAsmExt { .. } => "asm",
                 _ => "stmt_other",
             }),
@@ -616,6 +643,12 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::Ident(sym) => {
+                if let Some(cv) = self.parser.syms[*sym].const_value {
+                    let ty = IrTy::from_type(&self.parser.syms[*sym].ty).unwrap_or(IrTy::I32);
+                    let d = self.func.fresh_vreg(ty);
+                    self.emit(Some(d), ty, IrOp::Const(cv));
+                    return Some(d);
+                }
                 let ty = self.ensure_local(*sym)?;
                 let d = self.func.fresh_vreg(ty);
                 self.emit(Some(d), ty, IrOp::LoadLocal(*sym));
@@ -671,7 +704,6 @@ impl<'a> IrBuilder<'a> {
                 if lay.bit.is_some() {
                     return self.reject_v("bitfield");
                 }
-                let ir_ft = IrTy::from_type(&lay.ty).ok_or_else(|| self.reject_v("field_ty")).ok()?;
                 let bv = self.lower_expr(base)?;
                 let bv64 = self.maybe_cast(bv, IrTy::U64);
                 let addr = if off == 0 {
@@ -683,6 +715,10 @@ impl<'a> IrBuilder<'a> {
                     self.emit(Some(a), IrTy::U64, IrOp::BinOp(BinOp::Add, bv64, oc));
                     a
                 };
+                if matches!(lay.ty, Type::Array(..)) {
+                    return Some(addr);
+                }
+                let ir_ft = IrTy::from_type(&lay.ty).ok_or_else(|| self.reject_v("field_ty")).ok()?;
                 let d = self.func.fresh_vreg(ir_ft);
                 self.emit(Some(d), ir_ft, IrOp::LoadPtr(ir_ft, addr));
                 Some(d)
@@ -1001,6 +1037,12 @@ impl<'a> IrBuilder<'a> {
                 }
                 last
             }
+            Expr::Sizeof { .. } => {
+                let sz = self.parser.const_eval(e)?;
+                let d = self.func.fresh_vreg(IrTy::U64);
+                self.emit(Some(d), IrTy::U64, IrOp::Const(sz));
+                Some(d)
+            }
             Expr::StmtExpr { stmts, value } => {
                 for st in stmts {
                     self.lower_stmt(st)?;
@@ -1025,7 +1067,259 @@ impl<'a> IrBuilder<'a> {
     }
 }
 
+/// Inline small IR functions from `pool` at direct `IrOp::Call` sites.
+/// Returns `true` if at least one call site was inlined.
+pub fn inline_ir_calls(f: &mut IrFunc, pool: &HashMap<String, IrFunc>) -> bool {
+    if pool.is_empty() || f.blocks.is_empty() {
+        return false;
+    }
+    let mut total_insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+    let mut next_sym: SymId = f
+        .locals
+        .iter()
+        .chain(f.params.iter())
+        .chain(f.sym_tys.keys())
+        .copied()
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut inlined_any = false;
+    let mut inlined_count = 0usize;
+
+    let mut bi = 0usize;
+    while bi < f.blocks.len() && inlined_count < 8 && total_insts <= 500 {
+        let mut call_idx: Option<usize> = None;
+        for (idx, inst) in f.blocks[bi].insts.iter().enumerate() {
+            if let IrOp::Call {
+                name,
+                args,
+                varargs: false,
+                ..
+            } = &inst.op
+            {
+                if name != &f.name {
+                    if let Some(callee) = pool.get(name) {
+                        if args.len() == callee.params.len()
+                            && !callee.blocks.is_empty()
+                            && callee.blocks.iter().all(|cb| {
+                                !cb.insts.iter().any(|ci| {
+                                    matches!(&ci.op, IrOp::Call { name: cn, .. } if cn == &f.name || cn == name)
+                                })
+                            })
+                        {
+                            call_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(idx) = call_idx else {
+            bi += 1;
+            continue;
+        };
+
+        let call_inst = f.blocks[bi].insts[idx].clone();
+        let IrOp::Call { name, args, .. } = call_inst.op else {
+            unreachable!();
+        };
+        let callee = &pool[&name];
+        let call_dst = call_inst.dst;
+
+        let post_insts = f.blocks[bi].insts.split_off(idx + 1);
+        f.blocks[bi].insts.pop(); // remove Call itself
+        let post_term = std::mem::replace(&mut f.blocks[bi].term, IrTerm::Unreachable);
+
+        let vreg_base = f.vreg_tys.len();
+        f.vreg_tys.extend(callee.vreg_tys.iter().copied());
+        let mut sym_map: HashMap<SymId, SymId> = HashMap::new();
+        for (&old_sym, &ty) in &callee.sym_tys {
+            let ns = next_sym;
+            next_sym += 1;
+            sym_map.insert(old_sym, ns);
+            f.locals.push(ns);
+            f.sym_tys.insert(ns, ty);
+        }
+
+        let block_base = f.blocks.len();
+        let cont_id = block_base + callee.blocks.len();
+        f.blocks[bi].term = IrTerm::Jump(block_base);
+
+        // Emit parameter stores at start of cloned entry block.
+        let mut entry_prefix = Vec::with_capacity(args.len());
+        for (pi, &param_sym) in callee.params.iter().enumerate() {
+            if let Some(&new_sym) = sym_map.get(&param_sym) {
+                let p_ty = callee.sym_tys.get(&param_sym).copied().unwrap_or(f.vreg_tys[args[pi]]);
+                let mut av = args[pi];
+                if f.vreg_tys[av] != p_ty {
+                    let cast_v = f.fresh_vreg(p_ty);
+                    entry_prefix.push(IrInst {
+                        dst: Some(cast_v),
+                        ty: p_ty,
+                        op: IrOp::Cast(p_ty, av),
+                    });
+                    av = cast_v;
+                }
+                entry_prefix.push(IrInst {
+                    dst: None,
+                    ty: p_ty,
+                    op: IrOp::StoreLocal(new_sym, av),
+                });
+            }
+        }
+
+        let remap_op = |op: &IrOp| -> IrOp {
+            match op {
+                IrOp::Const(c) => IrOp::Const(*c),
+                IrOp::Str(b) => IrOp::Str(b.clone()),
+                IrOp::Copy(v) => IrOp::Copy(v + vreg_base),
+                IrOp::BinOp(o, a, b) => IrOp::BinOp(*o, a + vreg_base, b + vreg_base),
+                IrOp::UnaryOp(o, a) => IrOp::UnaryOp(*o, a + vreg_base),
+                IrOp::Cast(t, a) => IrOp::Cast(*t, a + vreg_base),
+                IrOp::LoadLocal(s) => IrOp::LoadLocal(sym_map.get(s).copied().unwrap_or(*s)),
+                IrOp::StoreLocal(s, v) => {
+                    IrOp::StoreLocal(sym_map.get(s).copied().unwrap_or(*s), v + vreg_base)
+                }
+                IrOp::LoadPtr(t, p) => IrOp::LoadPtr(*t, p + vreg_base),
+                IrOp::StorePtr(t, p, v) => IrOp::StorePtr(*t, p + vreg_base, v + vreg_base),
+                IrOp::Phi(edges) => IrOp::Phi(
+                    edges
+                        .iter()
+                        .map(|&(eb, ev)| (eb + block_base, ev + vreg_base))
+                        .collect(),
+                ),
+                IrOp::Call {
+                    name,
+                    args,
+                    varargs,
+                    ret_void,
+                } => IrOp::Call {
+                    name: name.clone(),
+                    args: args.iter().map(|&a| a + vreg_base).collect(),
+                    varargs: *varargs,
+                    ret_void: *ret_void,
+                },
+            }
+        };
+
+        for (ci, cb) in callee.blocks.iter().enumerate() {
+            let mut insts = if ci == 0 {
+                std::mem::take(&mut entry_prefix)
+            } else {
+                Vec::new()
+            };
+            for inst in &cb.insts {
+                insts.push(IrInst {
+                    dst: inst.dst.map(|d| d + vreg_base),
+                    ty: inst.ty,
+                    op: remap_op(&inst.op),
+                });
+            }
+            let term = match cb.term {
+                IrTerm::Jump(t) => IrTerm::Jump(t + block_base),
+                IrTerm::Branch(c, t, e) => IrTerm::Branch(c + vreg_base, t + block_base, e + block_base),
+                IrTerm::Return(rv) => {
+                    if let (Some(dst), Some(r)) = (call_dst, rv) {
+                        let rv_mapped = r + vreg_base;
+                        let dst_ty = f.vreg_tys[dst];
+                        let src_op = if f.vreg_tys[rv_mapped] != dst_ty {
+                            IrOp::Cast(dst_ty, rv_mapped)
+                        } else {
+                            IrOp::Copy(rv_mapped)
+                        };
+                        insts.push(IrInst {
+                            dst: Some(dst),
+                            ty: dst_ty,
+                            op: src_op,
+                        });
+                    }
+                    IrTerm::Jump(cont_id)
+                }
+                IrTerm::Unreachable => IrTerm::Unreachable,
+            };
+            total_insts += insts.len();
+            f.blocks.push(BasicBlock {
+                id: block_base + ci,
+                insts,
+                term,
+            });
+        }
+        for &(pre, hdr) in &callee.loops {
+            f.loops.push((pre + block_base, hdr + block_base));
+        }
+        if callee.has_calls {
+            f.has_calls = true;
+        }
+        f.blocks.push(BasicBlock {
+            id: cont_id,
+            insts: post_insts,
+            term: post_term,
+        });
+        inlined_any = true;
+        inlined_count += 1;
+        // Re-scan continuation block `cont_id` (will be visited as `bi` advances),
+        // or advance `bi` if `bi` no longer has calls.
+        bi += 1;
+    }
+    if inlined_any {
+        reorder_blocks_rpo(f);
+    }
+    inlined_any
+}
+
+/// Reorder `f.blocks` into Reverse Postorder (RPO) from block 0, remapping
+/// block IDs in `term`, `Phi` edges, and `f.loops` so linear-scan liveness
+/// and `t <= bi` backedge detection stay accurate after block splitting/inlining.
+pub fn reorder_blocks_rpo(f: &mut IrFunc) {
+    let n = f.blocks.len();
+    if n <= 1 {
+        return;
+    }
+    let (_, rpo, _) = compute_rpo_and_doms(f);
+    if rpo.len() == n && rpo.iter().enumerate().all(|(i, &b)| i == b) {
+        return;
+    }
+    let mut old_to_new = vec![usize::MAX; n];
+    for (new_id, &old_id) in rpo.iter().enumerate() {
+        old_to_new[old_id] = new_id;
+    }
+    let mut new_blocks = Vec::with_capacity(rpo.len());
+    for (new_id, &old_id) in rpo.iter().enumerate() {
+        let mut blk = f.blocks[old_id].clone();
+        blk.id = new_id;
+        for inst in &mut blk.insts {
+            if let IrOp::Phi(edges) = &mut inst.op {
+                edges.retain(|&(eb, _)| eb < n && old_to_new[eb] != usize::MAX);
+                for (eb, _) in edges.iter_mut() {
+                    *eb = old_to_new[*eb];
+                }
+            }
+        }
+        blk.term = match blk.term {
+            IrTerm::Jump(t) if t < n && old_to_new[t] != usize::MAX => IrTerm::Jump(old_to_new[t]),
+            IrTerm::Branch(c, t, e) => {
+                let nt = if t < n && old_to_new[t] != usize::MAX { old_to_new[t] } else { 0 };
+                let ne = if e < n && old_to_new[e] != usize::MAX { old_to_new[e] } else { 0 };
+                IrTerm::Branch(c, nt, ne)
+            }
+            IrTerm::Return(v) => IrTerm::Return(v),
+            _ => IrTerm::Unreachable,
+        };
+        new_blocks.push(blk);
+    }
+    f.blocks = new_blocks;
+    f.loops.retain(|&(pre, hdr)| {
+        pre < n && hdr < n && old_to_new[pre] != usize::MAX && old_to_new[hdr] != usize::MAX
+    });
+    for (pre, hdr) in &mut f.loops {
+        *pre = old_to_new[*pre];
+        *hdr = old_to_new[*hdr];
+    }
+}
+
 pub fn optimize_ir(f: &mut IrFunc) {
+    reorder_blocks_rpo(f);
+    mem2reg_ssa(f);
     for _ in 0..3 {
         mem2reg_local(f);
         copy_and_const_prop(f);
@@ -1036,15 +1330,411 @@ pub fn optimize_ir(f: &mut IrFunc) {
         dse(f);
         dce(f);
     }
+    eliminate_phis(f);
     prune_unreachable_blocks(f);
+    reorder_blocks_rpo(f);
 }
 
-/// Local (per-block) load-to-value forwarding: because IR locals never have
-/// their address taken, a `StoreLocal(sym, v)` guarantees any subsequent
-/// `LoadLocal(sym)` in the same block yields `v`.
+/// Full SSA promotion (`mem2reg`) using Cooper-Harvey-Kennedy dominance
+/// frontiers: promotes non-parameter IR locals across branches and loops
+/// into `VReg`s with `IrOp::Phi`.
+pub fn mem2reg_ssa(f: &mut IrFunc) {
+    let n = f.blocks.len();
+    if n == 0 {
+        return;
+    }
+    let param_set: HashSet<SymId> = f.params.iter().copied().collect();
+    let mut has_store: HashSet<SymId> = HashSet::new();
+    let mut sym_ty_ok: HashMap<SymId, Option<IrTy>> = HashMap::new();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            match inst.op {
+                IrOp::StoreLocal(sym, _) if !param_set.contains(&sym) => {
+                    has_store.insert(sym);
+                    let entry = sym_ty_ok.entry(sym).or_insert(Some(inst.ty));
+                    if *entry != Some(inst.ty) {
+                        *entry = None;
+                    }
+                }
+                IrOp::LoadLocal(sym) if !param_set.contains(&sym) => {
+                    let entry = sym_ty_ok.entry(sym).or_insert(Some(inst.ty));
+                    if *entry != Some(inst.ty) {
+                        *entry = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let promotable: HashSet<SymId> = has_store
+        .into_iter()
+        .filter(|s| sym_ty_ok.get(s).copied().flatten().is_some())
+        .collect();
+    if promotable.is_empty() {
+        return;
+    }
+
+    let (preds, rpo, idom) = compute_rpo_and_doms(f);
+    let mut rpo_rank = vec![usize::MAX; n];
+    for (idx, &b) in rpo.iter().enumerate() {
+        rpo_rank[b] = idx;
+    }
+    let mut dom_children = vec![Vec::new(); n];
+    for &b in rpo.iter().skip(1) {
+        if let Some(p) = idom[b] {
+            if p != b {
+                dom_children[p].push(b);
+            }
+        }
+    }
+
+    // Dominance frontier DF[b].
+    let mut df: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &b in &rpo {
+        if preds[b].len() < 2 {
+            continue;
+        }
+        let Some(ib) = idom[b] else { continue };
+        for &p in &preds[b] {
+            if idom[p].is_none() {
+                continue;
+            }
+            let mut runner = p;
+            while runner != ib {
+                if !df[runner].contains(&b) {
+                    df[runner].push(b);
+                }
+                let Some(next) = idom[runner] else { break };
+                if next == runner {
+                    break;
+                }
+                runner = next;
+            }
+        }
+    }
+
+    // Collect definition blocks per promotable symbol.
+    let mut def_blocks: HashMap<SymId, Vec<usize>> = HashMap::new();
+    for &b in &rpo {
+        for inst in &f.blocks[b].insts {
+            if let IrOp::StoreLocal(sym, _) = inst.op {
+                if promotable.contains(&sym) {
+                    let v = def_blocks.entry(sym).or_default();
+                    if v.last().copied() != Some(b) {
+                        v.push(b);
+                    }
+                }
+            }
+        }
+    }
+
+    // Place Phi nodes iteratively at dominance frontiers.
+    // phi_syms[b] maps phi instruction index (at front of b) -> SymId.
+    let mut phi_syms: Vec<Vec<SymId>> = vec![Vec::new(); n];
+    for (&sym, defs) in &def_blocks {
+        let ty = sym_ty_ok[&sym].unwrap();
+        let mut has_phi = vec![false; n];
+        let mut in_work = vec![false; n];
+        let mut work = Vec::new();
+        for &db in defs {
+            in_work[db] = true;
+            work.push(db);
+        }
+        while let Some(b) = work.pop() {
+            for &y in &df[b] {
+                if !has_phi[y] {
+                    has_phi[y] = true;
+                    let pv = f.fresh_vreg(ty);
+                    let pos = phi_syms[y].len();
+                    f.blocks[y].insts.insert(
+                        pos,
+                        IrInst {
+                            dst: Some(pv),
+                            ty,
+                            op: IrOp::Phi(Vec::new()),
+                        },
+                    );
+                    phi_syms[y].push(sym);
+                    if !in_work[y] {
+                        in_work[y] = true;
+                        work.push(y);
+                    }
+                }
+            }
+        }
+    }
+
+    // Rename along the dominator tree.
+    let mut stacks: HashMap<SymId, Vec<VReg>> = HashMap::new();
+    let mut drop_insts: Vec<Vec<bool>> = f
+        .blocks
+        .iter()
+        .map(|b| vec![false; b.insts.len()])
+        .collect();
+    let mut undef_zero: HashMap<IrTy, VReg> = HashMap::new();
+    let mut zero_inits: Vec<IrInst> = Vec::new();
+
+    fn get_zero(
+        ty: IrTy,
+        f: &mut IrFunc,
+        undef_zero: &mut HashMap<IrTy, VReg>,
+        zero_inits: &mut Vec<IrInst>,
+    ) -> VReg {
+        if let Some(&zv) = undef_zero.get(&ty) {
+            return zv;
+        }
+        let zv = f.fresh_vreg(ty);
+        undef_zero.insert(ty, zv);
+        zero_inits.push(IrInst {
+            dst: Some(zv),
+            ty,
+            op: IrOp::Const(0),
+        });
+        zv
+    }
+
+    fn rename(
+        b: usize,
+        f: &mut IrFunc,
+        dom_children: &[Vec<usize>],
+        phi_syms: &[Vec<SymId>],
+        promotable: &HashSet<SymId>,
+        stacks: &mut HashMap<SymId, Vec<VReg>>,
+        drop_insts: &mut [Vec<bool>],
+        undef_zero: &mut HashMap<IrTy, VReg>,
+        zero_inits: &mut Vec<IrInst>,
+    ) {
+        let mut pushed: Vec<SymId> = Vec::new();
+        let n_phis = phi_syms[b].len();
+        for idx in 0..n_phis {
+            let sym = phi_syms[b][idx];
+            if let Some(d) = f.blocks[b].insts[idx].dst {
+                stacks.entry(sym).or_default().push(d);
+                pushed.push(sym);
+            }
+        }
+        for idx in n_phis..f.blocks[b].insts.len() {
+            let op = f.blocks[b].insts[idx].op.clone();
+            let ty = f.blocks[b].insts[idx].ty;
+            match op {
+                IrOp::StoreLocal(sym, v) if promotable.contains(&sym) => {
+                    stacks.entry(sym).or_default().push(v);
+                    pushed.push(sym);
+                    drop_insts[b][idx] = true;
+                }
+                IrOp::LoadLocal(sym) if promotable.contains(&sym) => {
+                    let src = match stacks.get(&sym).and_then(|s| s.last().copied()) {
+                        Some(v) => v,
+                        None => get_zero(ty, f, undef_zero, zero_inits),
+                    };
+                    f.blocks[b].insts[idx].op = IrOp::Copy(src);
+                }
+                _ => {}
+            }
+        }
+        let succs: Vec<usize> = match f.blocks[b].term {
+            IrTerm::Jump(t) if t < f.blocks.len() => vec![t],
+            IrTerm::Branch(_, t, e) => {
+                let mut v = Vec::new();
+                if t < f.blocks.len() {
+                    v.push(t);
+                }
+                if e < f.blocks.len() && e != t {
+                    v.push(e);
+                }
+                v
+            }
+            _ => Vec::new(),
+        };
+        for s in succs {
+            for idx in 0..phi_syms[s].len() {
+                let sym = phi_syms[s][idx];
+                let ty = f.blocks[s].insts[idx].ty;
+                let val = match stacks.get(&sym).and_then(|st| st.last().copied()) {
+                    Some(v) => v,
+                    None => get_zero(ty, f, undef_zero, zero_inits),
+                };
+                if let IrOp::Phi(ref mut edges) = f.blocks[s].insts[idx].op {
+                    edges.push((b, val));
+                }
+            }
+        }
+        for &child in &dom_children[b] {
+            rename(
+                child,
+                f,
+                dom_children,
+                phi_syms,
+                promotable,
+                stacks,
+                drop_insts,
+                undef_zero,
+                zero_inits,
+            );
+        }
+        for sym in pushed {
+            if let Some(st) = stacks.get_mut(&sym) {
+                st.pop();
+            }
+        }
+    }
+
+    rename(
+        0,
+        f,
+        &dom_children,
+        &phi_syms,
+        &promotable,
+        &mut stacks,
+        &mut drop_insts,
+        &mut undef_zero,
+        &mut zero_inits,
+    );
+
+    for b in 0..n {
+        let mut idx = 0;
+        f.blocks[b].insts.retain(|_| {
+            let keep = !drop_insts[b][idx];
+            idx += 1;
+            keep
+        });
+    }
+    if !zero_inits.is_empty() {
+        zero_inits.append(&mut f.blocks[0].insts);
+        f.blocks[0].insts = zero_inits;
+    }
+}
+
+/// Out-of-SSA conversion: splits critical edges where needed and lowers
+/// `IrOp::Phi` nodes into parallel `Copy` sequences at predecessor ends.
+pub fn eliminate_phis(f: &mut IrFunc) {
+    let has_any = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Phi(_))));
+    if !has_any {
+        return;
+    }
+
+    // Step 1: Split critical edges (predecessor with >1 distinct successors -> block with Phis).
+    let orig_n = f.blocks.len();
+    for target in 0..orig_n {
+        let has_phi = f.blocks[target]
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Phi(_)));
+        if !has_phi {
+            continue;
+        }
+        let mut crit_preds: Vec<usize> = Vec::new();
+        for inst in &f.blocks[target].insts {
+            if let IrOp::Phi(edges) = &inst.op {
+                for &(p, _) in edges {
+                    if p < f.blocks.len() && !crit_preds.contains(&p) {
+                        if let IrTerm::Branch(_, t, e) = f.blocks[p].term {
+                            if t != e {
+                                crit_preds.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for p in crit_preds {
+            let mid_id = f.blocks.len();
+            f.blocks.push(BasicBlock {
+                id: mid_id,
+                insts: Vec::new(),
+                term: IrTerm::Jump(target),
+            });
+            if let IrTerm::Branch(_, ref mut t, ref mut e) = f.blocks[p].term {
+                if *t == target {
+                    *t = mid_id;
+                }
+                if *e == target {
+                    *e = mid_id;
+                }
+            }
+            for inst in &mut f.blocks[target].insts {
+                if let IrOp::Phi(edges) = &mut inst.op {
+                    for (ep, _) in edges.iter_mut() {
+                        if *ep == p {
+                            *ep = mid_id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: Emit parallel copies into each predecessor and remove Phi nodes.
+    let n = f.blocks.len();
+    let mut copies_by_pred: Vec<Vec<(VReg, VReg, IrTy)>> = vec![Vec::new(); n];
+    for b in 0..n {
+        for inst in &f.blocks[b].insts {
+            if let IrOp::Phi(edges) = &inst.op {
+                if let Some(dst) = inst.dst {
+                    for &(pred, src) in edges {
+                        if pred < n && dst != src {
+                            copies_by_pred[pred].push((dst, src, inst.ty));
+                        }
+                    }
+                }
+            }
+        }
+        f.blocks[b].insts.retain(|i| !matches!(i.op, IrOp::Phi(_)));
+    }
+
+    for pred in 0..n {
+        let pairs = &copies_by_pred[pred];
+        if pairs.is_empty() {
+            continue;
+        }
+        let mut need_tmp = false;
+        for (i, (dst_i, _, _)) in pairs.iter().enumerate() {
+            if pairs[i + 1..].iter().any(|(_, src_j, _)| src_j == dst_i) {
+                need_tmp = true;
+                break;
+            }
+        }
+        if !need_tmp {
+            for &(dst, src, ty) in pairs {
+                f.blocks[pred].insts.push(IrInst {
+                    dst: Some(dst),
+                    ty,
+                    op: IrOp::Copy(src),
+                });
+            }
+        } else {
+            let mut tmps = Vec::with_capacity(pairs.len());
+            for &(dst, src, ty) in pairs {
+                let t = f.fresh_vreg(ty);
+                f.blocks[pred].insts.push(IrInst {
+                    dst: Some(t),
+                    ty,
+                    op: IrOp::Copy(src),
+                });
+                tmps.push((dst, t, ty));
+            }
+            for (dst, t, ty) in tmps {
+                f.blocks[pred].insts.push(IrInst {
+                    dst: Some(dst),
+                    ty,
+                    op: IrOp::Copy(t),
+                });
+            }
+        }
+    }
+}
+
+/// Local (per-block) load-to-value forwarding:
+/// 1. `StoreLocal(sym, v)` -> `LoadLocal(sym)` becomes `Copy(v)`.
+/// 2. `StorePtr(ty, p, v)` -> `LoadPtr(ty, p)` (with TBAA invalidation on aliasing
+///    stores and full invalidation on calls) becomes `Copy(v)`.
 pub fn mem2reg_local(f: &mut IrFunc) {
     for blk in &mut f.blocks {
         let mut cur: HashMap<SymId, VReg> = HashMap::new();
+        let mut ptr_cur: Vec<(VReg, IrTy, VReg)> = Vec::new();
         for inst in &mut blk.insts {
             match inst.op {
                 IrOp::StoreLocal(sym, v) => {
@@ -1056,6 +1746,20 @@ pub fn mem2reg_local(f: &mut IrFunc) {
                     } else if let Some(d) = inst.dst {
                         cur.insert(sym, d);
                     }
+                }
+                IrOp::StorePtr(ty, p, v) => {
+                    ptr_cur.retain(|&(_, st, _)| !tbaa_may_alias(ty, st));
+                    ptr_cur.push((p, ty, v));
+                }
+                IrOp::LoadPtr(ty, p) => {
+                    if let Some(&(_, _, v)) = ptr_cur.iter().rev().find(|&&(pp, pt, _)| pp == p && pt == ty) {
+                        inst.op = IrOp::Copy(v);
+                    } else if let Some(d) = inst.dst {
+                        ptr_cur.push((p, ty, d));
+                    }
+                }
+                IrOp::Call { .. } => {
+                    ptr_cur.clear();
                 }
                 _ => {}
             }
@@ -1093,11 +1797,79 @@ pub fn dse(f: &mut IrFunc) {
     }
 }
 
-/// Strength reduction for constant power-of-two multiply / unsigned div / mod.
+/// Compute Granlund-Montgomery magic multiplier `(m, sh, add_ind)` for
+/// unsigned 32-bit division by `d >= 3` (non-power-of-two).
+fn magic_u32(d: u32) -> (u64, u32, bool) {
+    let d64 = d as u64;
+    let nc = ((1u64 << 32) / d64) * d64 - 1;
+    let mut p = 32u32;
+    loop {
+        let two_p = 1u128 << p;
+        let q1 = (two_p / (nc as u128)) as u64;
+        let r1 = (two_p % (nc as u128)) as u64;
+        let q2 = (two_p / (d64 as u128)) as u64;
+        let r2 = (two_p % (d64 as u128)) as u64;
+        let delta = d64 - r2;
+        if q1 > delta || (q1 == delta && r1 != 0) {
+            let magic = q2 + 1;
+            if magic >= (1u64 << 32) {
+                return (magic - (1u64 << 32), p - 32, true);
+            }
+            return (magic, p - 32, false);
+        }
+        p += 1;
+    }
+}
+
+/// Compute Granlund-Montgomery magic multiplier `(m, sh)` for signed 32-bit
+/// division by `d >= 3`.
+fn magic_i32(d: i32) -> (i64, u32) {
+    let ad = d.unsigned_abs() as u64;
+    let t = 1u64 << 31;
+    let anc = t - 1 - (t % ad);
+    let mut p = 32u32;
+    loop {
+        let two_p = 1u128 << p;
+        let q1 = (two_p / (anc as u128)) as u64;
+        let r1 = (two_p % (anc as u128)) as u64;
+        let q2 = (two_p / (ad as u128)) as u64;
+        let r2 = (two_p % (ad as u128)) as u64;
+        let delta = ad - r2;
+        if q1 > delta || (q1 == delta && r1 != 0) {
+            let mut magic = ((q2 + 1) as i32) as i64;
+            if d < 0 {
+                magic = -magic;
+            }
+            return (magic, p - 32);
+        }
+        p += 1;
+    }
+}
+
+/// Strength reduction for constant power-of-two multiply / div / mod,
+/// plus Granlund-Montgomery multiply-shift for arbitrary 32-bit constant div/mod.
 pub fn strength_reduce(f: &mut IrFunc) {
+    // Collect globally defined SSA constants (def_count == 1).
+    let mut def_count = vec![0u32; f.vreg_tys.len()];
+    let mut global_consts: HashMap<VReg, i64> = HashMap::new();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let Some(d) = inst.dst {
+                if d < def_count.len() {
+                    def_count[d] += 1;
+                }
+                if let IrOp::Const(c) = inst.op {
+                    global_consts.insert(d, c);
+                }
+            }
+        }
+    }
+    global_consts.retain(|&v, _| v < def_count.len() && def_count[v] == 1);
+
     for bi in 0..f.blocks.len() {
-        let mut consts: HashMap<VReg, i64> = HashMap::new();
-        for i in 0..f.blocks[bi].insts.len() {
+        let mut consts = global_consts.clone();
+        let mut i = 0;
+        while i < f.blocks[bi].insts.len() {
             let op = f.blocks[bi].insts[i].op.clone();
             let ty = f.blocks[bi].insts[i].ty;
             match op {
@@ -1120,44 +1892,145 @@ pub fn strength_reduce(f: &mut IrFunc) {
                                     op: IrOp::Const(sh),
                                 },
                             );
+                            i += 1;
                         }
                     }
                 }
-                IrOp::BinOp(BinOp::Div, a, b) if !ty.is_signed() => {
+                IrOp::BinOp(kind @ (BinOp::Div | BinOp::Mod), a, b) if ty == IrTy::U32 => {
                     if let Some(&vb) = consts.get(&b) {
-                        if vb > 1 && (vb as u64).is_power_of_two() {
-                            let sh = (vb as u64).trailing_zeros() as i64;
-                            let sv = f.fresh_vreg(ty);
-                            f.blocks[bi].insts[i].op = IrOp::BinOp(BinOp::Shr, a, sv);
+                        let d = vb as u32;
+                        if d > 1 && (d as u64).is_power_of_two() {
+                            let sh = (d as u64).trailing_zeros() as i64;
+                            let cv = f.fresh_vreg(ty);
+                            let (new_op, cval) = if kind == BinOp::Div {
+                                (BinOp::Shr, sh)
+                            } else {
+                                (BinOp::BitAnd, (d - 1) as i64)
+                            };
+                            f.blocks[bi].insts[i].op = IrOp::BinOp(new_op, a, cv);
                             f.blocks[bi].insts.insert(
                                 i,
                                 IrInst {
-                                    dst: Some(sv),
+                                    dst: Some(cv),
                                     ty,
-                                    op: IrOp::Const(sh),
+                                    op: IrOp::Const(cval),
                                 },
                             );
+                            i += 1;
+                        } else if d >= 3 {
+                            let (m, sh, add_ind) = magic_u32(d);
+                            let mut seq = Vec::new();
+                            let a64 = f.fresh_vreg(IrTy::U64);
+                            let mc = f.fresh_vreg(IrTy::U64);
+                            let prod = f.fresh_vreg(IrTy::U64);
+                            seq.push(IrInst { dst: Some(a64), ty: IrTy::U64, op: IrOp::Cast(IrTy::U64, a) });
+                            seq.push(IrInst { dst: Some(mc), ty: IrTy::U64, op: IrOp::Const(m as i64) });
+                            seq.push(IrInst { dst: Some(prod), ty: IrTy::U64, op: IrOp::BinOp(BinOp::Mul, a64, mc) });
+                            let q_u32 = if !add_ind {
+                                let shc = f.fresh_vreg(IrTy::U64);
+                                let q64 = f.fresh_vreg(IrTy::U64);
+                                let q32 = f.fresh_vreg(IrTy::U32);
+                                seq.push(IrInst { dst: Some(shc), ty: IrTy::U64, op: IrOp::Const((32 + sh) as i64) });
+                                seq.push(IrInst { dst: Some(q64), ty: IrTy::U64, op: IrOp::BinOp(BinOp::Shr, prod, shc) });
+                                seq.push(IrInst { dst: Some(q32), ty: IrTy::U32, op: IrOp::Cast(IrTy::U32, q64) });
+                                q32
+                            } else {
+                                let c32 = f.fresh_vreg(IrTy::U64);
+                                let t64 = f.fresh_vreg(IrTy::U64);
+                                let t32 = f.fresh_vreg(IrTy::U32);
+                                let diff = f.fresh_vreg(IrTy::U32);
+                                let c1 = f.fresh_vreg(IrTy::U32);
+                                let half = f.fresh_vreg(IrTy::U32);
+                                let sum = f.fresh_vreg(IrTy::U32);
+                                let csh = f.fresh_vreg(IrTy::U32);
+                                let q32 = f.fresh_vreg(IrTy::U32);
+                                seq.push(IrInst { dst: Some(c32), ty: IrTy::U64, op: IrOp::Const(32) });
+                                seq.push(IrInst { dst: Some(t64), ty: IrTy::U64, op: IrOp::BinOp(BinOp::Shr, prod, c32) });
+                                seq.push(IrInst { dst: Some(t32), ty: IrTy::U32, op: IrOp::Cast(IrTy::U32, t64) });
+                                seq.push(IrInst { dst: Some(diff), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Sub, a, t32) });
+                                seq.push(IrInst { dst: Some(c1), ty: IrTy::U32, op: IrOp::Const(1) });
+                                seq.push(IrInst { dst: Some(half), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Shr, diff, c1) });
+                                seq.push(IrInst { dst: Some(sum), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Add, half, t32) });
+                                seq.push(IrInst { dst: Some(csh), ty: IrTy::U32, op: IrOp::Const((sh - 1) as i64) });
+                                seq.push(IrInst { dst: Some(q32), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Shr, sum, csh) });
+                                q32
+                            };
+                            let final_op = if kind == BinOp::Div {
+                                IrOp::Copy(q_u32)
+                            } else {
+                                let dc = f.fresh_vreg(IrTy::U32);
+                                let mul = f.fresh_vreg(IrTy::U32);
+                                seq.push(IrInst { dst: Some(dc), ty: IrTy::U32, op: IrOp::Const(d as i64) });
+                                seq.push(IrInst { dst: Some(mul), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Mul, q_u32, dc) });
+                                IrOp::BinOp(BinOp::Sub, a, mul)
+                            };
+                            f.blocks[bi].insts[i].op = final_op;
+                            let n_ins = seq.len();
+                            f.blocks[bi].insts.splice(i..i, seq);
+                            i += n_ins;
                         }
                     }
                 }
-                IrOp::BinOp(BinOp::Mod, a, b) if !ty.is_signed() => {
+                IrOp::BinOp(kind @ (BinOp::Div | BinOp::Mod), a, b) if ty == IrTy::I32 => {
                     if let Some(&vb) = consts.get(&b) {
-                        if vb > 1 && (vb as u64).is_power_of_two() {
-                            let mv = f.fresh_vreg(ty);
-                            f.blocks[bi].insts[i].op = IrOp::BinOp(BinOp::BitAnd, a, mv);
-                            f.blocks[bi].insts.insert(
-                                i,
-                                IrInst {
-                                    dst: Some(mv),
-                                    ty,
-                                    op: IrOp::Const(vb - 1),
-                                },
-                            );
+                        let d = vb as i32;
+                        if d >= 3 {
+                            let (m, sh) = magic_i32(d);
+                            let mut seq = Vec::new();
+                            let a64 = f.fresh_vreg(IrTy::I64);
+                            let mc = f.fresh_vreg(IrTy::I64);
+                            let prod = f.fresh_vreg(IrTy::I64);
+                            let c32 = f.fresh_vreg(IrTy::I64);
+                            let hi64 = f.fresh_vreg(IrTy::I64);
+                            let mut q32 = f.fresh_vreg(IrTy::I32);
+                            seq.push(IrInst { dst: Some(a64), ty: IrTy::I64, op: IrOp::Cast(IrTy::I64, a) });
+                            seq.push(IrInst { dst: Some(mc), ty: IrTy::I64, op: IrOp::Const(m as i32 as i64) });
+                            seq.push(IrInst { dst: Some(prod), ty: IrTy::I64, op: IrOp::BinOp(BinOp::Mul, a64, mc) });
+                            seq.push(IrInst { dst: Some(c32), ty: IrTy::I64, op: IrOp::Const(32) });
+                            seq.push(IrInst { dst: Some(hi64), ty: IrTy::I64, op: IrOp::BinOp(BinOp::Shr, prod, c32) });
+                            seq.push(IrInst { dst: Some(q32), ty: IrTy::I32, op: IrOp::Cast(IrTy::I32, hi64) });
+                            if m < 0 {
+                                // Unsigned m >= 2^31 treated as negative i32: add `a`.
+                                let q_add = f.fresh_vreg(IrTy::I32);
+                                seq.push(IrInst { dst: Some(q_add), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Add, q32, a) });
+                                q32 = q_add;
+                            }
+                            if sh > 0 {
+                                let csh = f.fresh_vreg(IrTy::I32);
+                                let q_sh = f.fresh_vreg(IrTy::I32);
+                                seq.push(IrInst { dst: Some(csh), ty: IrTy::I32, op: IrOp::Const(sh as i64) });
+                                seq.push(IrInst { dst: Some(q_sh), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Shr, q32, csh) });
+                                q32 = q_sh;
+                            }
+                            let qu = f.fresh_vreg(IrTy::U32);
+                            let c31 = f.fresh_vreg(IrTy::U32);
+                            let sign_bit = f.fresh_vreg(IrTy::U32);
+                            let sign_i = f.fresh_vreg(IrTy::I32);
+                            let q_final = f.fresh_vreg(IrTy::I32);
+                            seq.push(IrInst { dst: Some(qu), ty: IrTy::U32, op: IrOp::Cast(IrTy::U32, q32) });
+                            seq.push(IrInst { dst: Some(c31), ty: IrTy::U32, op: IrOp::Const(31) });
+                            seq.push(IrInst { dst: Some(sign_bit), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Shr, qu, c31) });
+                            seq.push(IrInst { dst: Some(sign_i), ty: IrTy::I32, op: IrOp::Cast(IrTy::I32, sign_bit) });
+                            seq.push(IrInst { dst: Some(q_final), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Add, q32, sign_i) });
+                            let final_op = if kind == BinOp::Div {
+                                IrOp::Copy(q_final)
+                            } else {
+                                let dc = f.fresh_vreg(IrTy::I32);
+                                let mul = f.fresh_vreg(IrTy::I32);
+                                seq.push(IrInst { dst: Some(dc), ty: IrTy::I32, op: IrOp::Const(d as i64) });
+                                seq.push(IrInst { dst: Some(mul), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Mul, q_final, dc) });
+                                IrOp::BinOp(BinOp::Sub, a, mul)
+                            };
+                            f.blocks[bi].insts[i].op = final_op;
+                            let n_ins = seq.len();
+                            f.blocks[bi].insts.splice(i..i, seq);
+                            i += n_ins;
                         }
                     }
                 }
                 _ => {}
             }
+            i += 1;
         }
     }
 }
@@ -1201,20 +2074,70 @@ pub fn prune_unreachable_blocks(f: &mut IrFunc) {
 }
 
 pub fn copy_and_const_prop(f: &mut IrFunc) {
+    let mut def_count = vec![0u32; f.vreg_tys.len()];
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let Some(d) = inst.dst {
+                if d < def_count.len() {
+                    def_count[d] += 1;
+                }
+            }
+        }
+    }
     let resolve = |mut v: VReg, copies: &HashMap<VReg, VReg>| -> VReg {
+        let mut steps = 0;
         while let Some(&next) = copies.get(&v) {
-            if next == v {
+            if next == v || steps > 64 {
                 break;
             }
             v = next;
+            steps += 1;
         }
         v
     };
-    for blk in &mut f.blocks {
-        let mut consts: HashMap<VReg, i64> = HashMap::new();
-        let mut copies: HashMap<VReg, VReg> = HashMap::new();
+    let (_, rpo, _) = compute_rpo_and_doms(f);
+    let mut consts: HashMap<VReg, i64> = HashMap::new();
+    let mut copies: HashMap<VReg, VReg> = HashMap::new();
+    for bi in rpo {
+        let blk = &mut f.blocks[bi];
+        // Clear non-SSA entries across blocks if any exist (e.g. post-Phi elimination).
+        consts.retain(|&v, _| v < def_count.len() && def_count[v] == 1);
+        copies.retain(|&v, _| v < def_count.len() && def_count[v] == 1);
         for inst in &mut blk.insts {
             match &mut inst.op {
+                IrOp::Phi(edges) => {
+                    for (_, sv) in edges.iter_mut() {
+                        *sv = resolve(*sv, &copies);
+                    }
+                    if let Some(d) = inst.dst {
+                        let mut unique: Option<VReg> = None;
+                        let mut trivial = true;
+                        for &(_, sv) in edges.iter() {
+                            if sv == d {
+                                continue;
+                            }
+                            match unique {
+                                None => unique = Some(sv),
+                                Some(u) if u == sv => {}
+                                _ => {
+                                    trivial = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if trivial {
+                            if let Some(u) = unique {
+                                if let Some(&c) = consts.get(&u) {
+                                    inst.op = IrOp::Const(c);
+                                    consts.insert(d, c);
+                                } else {
+                                    inst.op = IrOp::Copy(u);
+                                    copies.insert(d, u);
+                                }
+                            }
+                        }
+                    }
+                }
                 IrOp::Const(c) => {
                     if let Some(d) = inst.dst {
                         consts.insert(d, *c);
@@ -1224,11 +2147,13 @@ pub fn copy_and_const_prop(f: &mut IrFunc) {
                 IrOp::Copy(s) => {
                     *s = resolve(*s, &copies);
                     if let Some(d) = inst.dst {
-                        if let Some(&c) = consts.get(s) {
-                            inst.op = IrOp::Const(c);
-                            consts.insert(d, c);
-                        } else {
-                            copies.insert(d, *s);
+                        if d < def_count.len() && def_count[d] == 1 {
+                            if let Some(&c) = consts.get(s) {
+                                inst.op = IrOp::Const(c);
+                                consts.insert(d, c);
+                            } else {
+                                copies.insert(d, *s);
+                            }
                         }
                     }
                 }
@@ -1456,6 +2381,11 @@ pub fn dce(f: &mut IrFunc) {
                         used.insert(a);
                     }
                 }
+                IrOp::Phi(edges) => {
+                    for &(_, sv) in edges {
+                        used.insert(sv);
+                    }
+                }
                 IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) => {}
             }
         }
@@ -1473,6 +2403,7 @@ pub fn dce(f: &mut IrFunc) {
                 IrOp::Const(_)
                     | IrOp::Str(_)
                     | IrOp::Copy(_)
+                    | IrOp::Phi(_)
                     | IrOp::BinOp(..)
                     | IrOp::UnaryOp(..)
                     | IrOp::Cast(..)
@@ -1827,5 +2758,91 @@ mod tests {
         optimize_ir(&mut f);
         assert!(f.blocks[0].insts.iter().any(|i| matches!(i.op, IrOp::Const(30))));
         assert!(!f.blocks[0].insts.iter().any(|i| matches!(i.op, IrOp::Const(999))));
+    }
+
+    #[test]
+    fn ssa_mem2reg_and_magic_division() {
+        for d in [3u32, 5, 7, 10, 97, 251, 1000, 1_000_003] {
+            let (m, sh, add_ind) = magic_u32(d);
+            for x in [0u32, 1, 2, d - 1, d, d + 1, 1234567, u32::MAX - 1, u32::MAX] {
+                let prod = (x as u64).wrapping_mul(m);
+                let q = if !add_ind {
+                    (prod >> (32 + sh)) as u32
+                } else {
+                    let t = (prod >> 32) as u32;
+                    (((x - t) >> 1) + t) >> (sh - 1)
+                };
+                assert_eq!(q, x / d, "u32 magic failed for {x} / {d}");
+            }
+            let id = d as i32;
+            let (mi, shi) = magic_i32(id);
+            for x in [0i32, 1, -1, id, -id, 1234567, -1234567, i32::MAX, i32::MIN] {
+                let prod = (x as i64).wrapping_mul(mi as i32 as i64);
+                let mut q = (prod >> 32) as i32;
+                if mi < 0 {
+                    q = q.wrapping_add(x);
+                }
+                if shi > 0 {
+                    q >>= shi;
+                }
+                q = q.wrapping_add(((q as u32) >> 31) as i32);
+                assert_eq!(q, x / id, "i32 magic failed for {x} / {id}");
+            }
+        }
+
+        // Diamond CFG: block 0 stores x=10, branches to 1 (x=20) or 2 (x=30), merges in 3 and loads x.
+        let mut sym_tys = HashMap::new();
+        sym_tys.insert(10, IrTy::I32);
+        let mut f = IrFunc {
+            name: "ssa_diamond".into(),
+            ret_ty: Some(IrTy::I32),
+            params: vec![],
+            locals: vec![10],
+            sym_tys,
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst { dst: Some(0), ty: IrTy::I32, op: IrOp::Const(1) },
+                        IrInst { dst: Some(1), ty: IrTy::I32, op: IrOp::Const(10) },
+                        IrInst { dst: None, ty: IrTy::I32, op: IrOp::StoreLocal(10, 1) },
+                    ],
+                    term: IrTerm::Branch(0, 1, 2),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst { dst: Some(2), ty: IrTy::I32, op: IrOp::Const(20) },
+                        IrInst { dst: None, ty: IrTy::I32, op: IrOp::StoreLocal(10, 2) },
+                    ],
+                    term: IrTerm::Jump(3),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst { dst: Some(3), ty: IrTy::I32, op: IrOp::Const(30) },
+                        IrInst { dst: None, ty: IrTy::I32, op: IrOp::StoreLocal(10, 3) },
+                    ],
+                    term: IrTerm::Jump(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![
+                        IrInst { dst: Some(4), ty: IrTy::I32, op: IrOp::LoadLocal(10) },
+                    ],
+                    term: IrTerm::Return(Some(4)),
+                },
+            ],
+            vreg_tys: vec![IrTy::I32; 5],
+            loops: vec![],
+            has_calls: false,
+            is_static: false,
+        };
+        optimize_ir(&mut f);
+        // After SSA mem2reg + out-of-SSA, no StoreLocal/LoadLocal remains for sym 10!
+        for blk in &f.blocks {
+            assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::StoreLocal(..) | IrOp::LoadLocal(..))));
+            assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::Phi(_))));
+        }
     }
 }

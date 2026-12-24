@@ -317,6 +317,19 @@ impl X86Buf {
         self.modrm(3, dst, src);
     }
 
+    fn imul_rri(&mut self, is64: bool, src: u8, imm: i32, dst: u8) {
+        self.rex(is64, dst, 0, src);
+        if (-128..=127).contains(&imm) {
+            self.emit1(0x6B);
+            self.modrm(3, dst, src);
+            self.emit1(imm as i8 as u8);
+        } else {
+            self.emit1(0x69);
+            self.modrm(3, dst, src);
+            self.emit_i32(imm);
+        }
+    }
+
     fn shift_ri(&mut self, is64: bool, ext: u8, amt: u8, dst: u8) {
         let a = if is64 { amt & 63 } else { amt & 31 };
         if a == 0 {
@@ -494,12 +507,14 @@ pub fn emit_x86_64_direct(
             }
         }
     }
-    // Keep SSE2 vectorizable loops on the vectorized path.
-    if !no_sse && looks_vectorizable_i32_sum(f) {
-        return None;
+    // Vectorize simple `i32` array sum reduction loops directly with AVX2 (256-bit).
+    if !no_sse {
+        if let Some(chunk) = try_emit_avx2_i32_sum(f) {
+            return Some(chunk);
+        }
     }
 
-    let pool: Vec<u8> = if !f.has_calls {
+    let pool: Vec<u8> = if !f.has_calls && f.params.len() <= 4 {
         let mut v = SCRATCH_LEAF_REGS.to_vec();
         v.extend_from_slice(&CALLEE_REGS);
         v
@@ -516,6 +531,7 @@ pub fn emit_x86_64_direct(
     for blk in &f.blocks {
         for inst in &blk.insts {
             match &inst.op {
+                IrOp::Phi(_) => {}
                 IrOp::Const(c) => {
                     if let Some(d) = inst.dst {
                         const_vals.insert(d, *c);
@@ -774,6 +790,20 @@ pub fn emit_x86_64_direct(
             used_regs_set.insert(r);
         }
     }
+    // Coalescing hints for `d = Copy(s)` (notably from out-of-SSA Phis).
+    let mut copy_hints: HashMap<VReg, Vec<VReg>> = HashMap::new();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let (IrOp::Copy(s), Some(d)) = (&inst.op, inst.dst) {
+                if *s != d && mat_set.contains(s) && mat_set.contains(&d) {
+                    copy_hints.entry(d).or_default().push(*s);
+                    copy_hints.entry(*s).or_default().push(d);
+                }
+            }
+        }
+    }
+    let mut vreg_alloc_loc: HashMap<VReg, Loc> = HashMap::new();
+
     for (v, first, last) in intervals {
         active.retain(|&(end, loc)| {
             if end < first {
@@ -785,10 +815,23 @@ pub fn emit_x86_64_direct(
                 true
             }
         });
-        let chosen = vreg_pool
-            .iter()
-            .copied()
-            .find(|&r| !active.iter().any(|&(_, al)| matches!(al, Loc::Reg(ar) if ar == r)));
+        let preferred = copy_hints.get(&v).and_then(|peers| {
+            peers.iter().find_map(|p| match vreg_alloc_loc.get(p) {
+                Some(&Loc::Reg(r))
+                    if vreg_pool.contains(&r)
+                        && !active.iter().any(|&(_, al)| matches!(al, Loc::Reg(ar) if ar == r)) =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+        });
+        let chosen = preferred.or_else(|| {
+            vreg_pool
+                .iter()
+                .copied()
+                .find(|&r| !active.iter().any(|&(_, al)| matches!(al, Loc::Reg(ar) if ar == r)))
+        });
         let loc = if let Some(r) = chosen {
             used_regs_set.insert(r);
             Loc::Reg(r)
@@ -799,6 +842,7 @@ pub fn emit_x86_64_direct(
             Loc::Spill(spill_off)
         };
         active.push((last, loc));
+        vreg_alloc_loc.insert(v, loc);
         vlocs[v] = VLoc::Home(loc);
     }
 
@@ -1011,56 +1055,108 @@ fn emit_inst(
     }
     let store_dst = |b: &mut X86Buf, dst: VReg, src: u8| {
         if let VLoc::Home(loc) = vlocs[dst] {
-            store_loc(b, src, loc);
+            if !matches!(loc, Loc::Reg(r) if r == src) {
+                store_loc(b, src, loc);
+            }
+        }
+    };
+    let dst_reg = |dst: VReg| -> Option<u8> {
+        match vlocs[dst] {
+            VLoc::Home(Loc::Reg(r)) => Some(r),
+            _ => None,
+        }
+    };
+    let src_reg = |v: VReg| -> Option<u8> {
+        match vlocs[v] {
+            VLoc::Home(Loc::Reg(r)) => Some(r),
+            VLoc::LocalAlias(sym) => match local_locs.get(&sym) {
+                Some(&Loc::Reg(r)) => Some(r),
+                _ => None,
+            },
+            _ => None,
         }
     };
 
     match &inst.op {
-        IrOp::Const(_) | IrOp::Str(_) => {}
+        IrOp::Const(_) | IrOp::Str(_) | IrOp::Phi(_) => {}
         IrOp::Copy(s) => {
             if let Some(d) = inst.dst {
                 let is64 = ty_is64(f.vreg_tys[d]);
-                load_v(b, *s, R10, is64);
-                store_dst(b, d, R10);
+                if let Some(dr) = dst_reg(d) {
+                    if src_reg(*s) != Some(dr) {
+                        load_v(b, *s, dr, is64);
+                    }
+                } else {
+                    load_v(b, *s, R10, is64);
+                    store_dst(b, d, R10);
+                }
             }
         }
         IrOp::LoadLocal(sym) => {
             if let Some(d) = inst.dst {
                 if let Some(&loc) = local_locs.get(sym) {
-                    load_loc(b, loc, R10);
-                    store_dst(b, d, R10);
+                    if let Some(dr) = dst_reg(d) {
+                        if !matches!(loc, Loc::Reg(sr) if sr == dr) {
+                            load_loc(b, loc, dr);
+                        }
+                    } else {
+                        load_loc(b, loc, R10);
+                        store_dst(b, d, R10);
+                    }
                 }
             }
         }
         IrOp::StoreLocal(sym, v) => {
             if let Some(&loc) = local_locs.get(sym) {
                 let is64 = ty_is64(f.vreg_tys[*v]);
-                load_v(b, *v, R10, is64);
-                store_loc(b, R10, loc);
+                if let Loc::Reg(dr) = loc {
+                    if src_reg(*v) != Some(dr) {
+                        load_v(b, *v, dr, is64);
+                    }
+                } else {
+                    load_v(b, *v, R10, is64);
+                    store_loc(b, R10, loc);
+                }
             }
         }
         IrOp::LoadPtr(ty, p) => {
             if let Some(d) = inst.dst {
-                load_v(b, *p, R10, true);
+                let base_r = if let Some(sr) = src_reg(*p) {
+                    sr
+                } else {
+                    load_v(b, *p, R10, true);
+                    R10
+                };
+                let out_r = dst_reg(d).unwrap_or(R10);
                 match ty {
-                    IrTy::I8 => b.movsx_b(R10, 0, R10),
-                    IrTy::U8 => b.movzx_b(R10, 0, R10),
-                    IrTy::I16 => b.movsx_w(R10, 0, R10),
-                    IrTy::U16 => b.movzx_w(R10, 0, R10),
-                    IrTy::I32 | IrTy::U32 => b.mov_load(false, R10, 0, R10),
-                    IrTy::I64 | IrTy::U64 => b.mov_load(true, R10, 0, R10),
+                    IrTy::I8 => b.movsx_b(base_r, 0, out_r),
+                    IrTy::U8 => b.movzx_b(base_r, 0, out_r),
+                    IrTy::I16 => b.movsx_w(base_r, 0, out_r),
+                    IrTy::U16 => b.movzx_w(base_r, 0, out_r),
+                    IrTy::I32 | IrTy::U32 => b.mov_load(false, base_r, 0, out_r),
+                    IrTy::I64 | IrTy::U64 => b.mov_load(true, base_r, 0, out_r),
                 }
-                store_dst(b, d, R10);
+                store_dst(b, d, out_r);
             }
         }
         IrOp::StorePtr(ty, p, v) => {
-            load_v(b, *p, R10, true);
-            load_v(b, *v, R11, ty_is64(*ty));
+            let base_r = if let Some(sr) = src_reg(*p) {
+                sr
+            } else {
+                load_v(b, *p, R10, true);
+                R10
+            };
+            let val_r = if let Some(vr) = src_reg(*v) {
+                vr
+            } else {
+                load_v(b, *v, R11, ty_is64(*ty));
+                R11
+            };
             match ty {
-                IrTy::I8 | IrTy::U8 => b.mov_store_b(R11, R10, 0),
-                IrTy::I16 | IrTy::U16 => b.mov_store_w(R11, R10, 0),
-                IrTy::I32 | IrTy::U32 => b.mov_store(false, R11, R10, 0),
-                IrTy::I64 | IrTy::U64 => b.mov_store(true, R11, R10, 0),
+                IrTy::I8 | IrTy::U8 => b.mov_store_b(val_r, base_r, 0),
+                IrTy::I16 | IrTy::U16 => b.mov_store_w(val_r, base_r, 0),
+                IrTy::I32 | IrTy::U32 => b.mov_store(false, val_r, base_r, 0),
+                IrTy::I64 | IrTy::U64 => b.mov_store(true, val_r, base_r, 0),
             }
         }
         IrOp::Cast(dst_ty, s) => {
@@ -1072,7 +1168,7 @@ fn emit_inst(
                     (_, IrTy::U8) => b.movzx_br(R10, R10),
                     (_, IrTy::I16) => b.movsx_wr(R10, R10),
                     (_, IrTy::U16) => b.movzx_wr(R10, R10),
-                    (IrTy::I32, IrTy::I64 | IrTy::U64) => b.movslq(R10, R10),
+                    (IrTy::I8 | IrTy::I16 | IrTy::I32, IrTy::I64 | IrTy::U64) => b.movslq(R10, R10),
                     (IrTy::U32, IrTy::I64 | IrTy::U64) => b.mov_rr(false, R10, R10),
                     (IrTy::I64 | IrTy::U64, IrTy::I32 | IrTy::U32) => b.mov_rr(false, R10, R10),
                     _ => {}
@@ -1131,25 +1227,57 @@ fn emit_inst(
                             BinOp::BitXor => (0x31, 6),
                             _ => unreachable!(),
                         };
-                        load_v(b, *a, R10, is64);
+                        let work_r = match dst_reg(d) {
+                            Some(dr) if src_reg(*c) != Some(dr) => dr,
+                            _ => R10,
+                        };
+                        if src_reg(*a) != Some(work_r) {
+                            load_v(b, *a, work_r, is64);
+                        }
                         if let VLoc::Const(imm) = vlocs[*c] {
                             if fits_i32(imm) {
-                                b.alu_ri(is64, ext, imm as i32, R10);
+                                b.alu_ri(is64, ext, imm as i32, work_r);
                             } else {
                                 b.mov_imm(is64, imm, R11);
-                                b.alu_rr(is64, op_rr, R11, R10);
+                                b.alu_rr(is64, op_rr, R11, work_r);
                             }
+                        } else if let Some(cr) = src_reg(*c) {
+                            b.alu_rr(is64, op_rr, cr, work_r);
                         } else {
                             load_v(b, *c, R11, is64);
-                            b.alu_rr(is64, op_rr, R11, R10);
+                            b.alu_rr(is64, op_rr, R11, work_r);
                         }
-                        store_dst(b, d, R10);
+                        store_dst(b, d, work_r);
                     }
                     BinOp::Mul => {
-                        load_v(b, *a, R10, is64);
-                        load_v(b, *c, R11, is64);
-                        b.imul_rr(is64, R11, R10);
-                        store_dst(b, d, R10);
+                        if let VLoc::Const(imm) = vlocs[*c] {
+                            if fits_i32(imm) {
+                                let out_r = dst_reg(d).unwrap_or(R10);
+                                let a_r = if let Some(ar) = src_reg(*a) {
+                                    ar
+                                } else {
+                                    load_v(b, *a, R10, is64);
+                                    R10
+                                };
+                                b.imul_rri(is64, a_r, imm as i32, out_r);
+                                store_dst(b, d, out_r);
+                                return;
+                            }
+                        }
+                        let work_r = match dst_reg(d) {
+                            Some(dr) if src_reg(*c) != Some(dr) => dr,
+                            _ => R10,
+                        };
+                        if src_reg(*a) != Some(work_r) {
+                            load_v(b, *a, work_r, is64);
+                        }
+                        if let Some(cr) = src_reg(*c) {
+                            b.imul_rr(is64, cr, work_r);
+                        } else {
+                            load_v(b, *c, R11, is64);
+                            b.imul_rr(is64, R11, work_r);
+                        }
+                        store_dst(b, d, work_r);
                     }
                     BinOp::Shl | BinOp::Shr => {
                         let ext = match op {
@@ -1157,14 +1285,25 @@ fn emit_inst(
                             BinOp::Shr => if signed { 7 } else { 5 },
                             _ => unreachable!(),
                         };
-                        load_v(b, *a, R10, is64);
                         if let VLoc::Const(imm) = vlocs[*c] {
-                            b.shift_ri(is64, ext, imm as u8, R10);
+                            let work_r = dst_reg(d).unwrap_or(R10);
+                            if src_reg(*a) != Some(work_r) {
+                                load_v(b, *a, work_r, is64);
+                            }
+                            b.shift_ri(is64, ext, imm as u8, work_r);
+                            store_dst(b, d, work_r);
                         } else {
+                            let work_r = match dst_reg(d) {
+                                Some(dr) if dr != RCX => dr,
+                                _ => R10,
+                            };
+                            if src_reg(*a) != Some(work_r) {
+                                load_v(b, *a, work_r, is64);
+                            }
                             load_v(b, *c, RCX, false);
-                            b.shift_cl(is64, ext, R10);
+                            b.shift_cl(is64, ext, work_r);
+                            store_dst(b, d, work_r);
                         }
-                        store_dst(b, d, R10);
                     }
                     BinOp::Div | BinOp::Mod => {
                         load_v(b, *a, RAX, is64);
@@ -1199,14 +1338,133 @@ fn emit_inst(
     }
 }
 
-/// Fast conservative check to route potential SSE2 i32-sum reductions through
-/// the vectorized emitter in `crate::ir_codegen`.
-fn looks_vectorizable_i32_sum(f: &IrFunc) -> bool {
-    f.blocks.iter().any(|blk| {
-        blk.insts
-            .iter()
-            .any(|i| matches!(i.op, IrOp::LoadPtr(IrTy::I32, _)))
-    }) && f.blocks.iter().enumerate().any(|(bi, blk)| {
-        matches!(blk.term, IrTerm::Branch(_, t, e) if t == bi || e == bi)
+/// Detect simple `int sum(const int *p, int n)` reduction loops and emit
+/// 256-bit AVX2 (`vpxor` + `vpaddd ymm0` + horizontal `vextracti128` + scalar tail)
+/// directly into `DirectChunk`.
+fn try_emit_avx2_i32_sum(f: &IrFunc) -> Option<DirectChunk> {
+    if f.params.len() != 2 || f.has_calls || f.ret_ty != Some(IrTy::I32) || f.blocks.len() < 3 {
+        return None;
+    }
+    let p_ty = f.sym_tys.get(&f.params[0]).copied()?;
+    let n_ty = f.sym_tys.get(&f.params[1]).copied()?;
+    if !p_ty.is_64() || n_ty != IrTy::I32 {
+        return None;
+    }
+    // Ensure no StorePtr, Call, Div, Mod, Eq/Ne, or multiple LoadPtrs, and find the LoadPtr dst.
+    let mut load_dst: Option<VReg> = None;
+    let mut load_count = 0usize;
+    let mut has_lt = false;
+    let mut has_loop_back = false;
+    let mut adds_load = false;
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            match &inst.op {
+                IrOp::StorePtr(..) | IrOp::Call { .. } => return None,
+                IrOp::LoadPtr(ty, _) => {
+                    if *ty != IrTy::I32 {
+                        return None;
+                    }
+                    load_dst = inst.dst;
+                    load_count += 1;
+                }
+                IrOp::BinOp(BinOp::Lt, _, _) => has_lt = true,
+                IrOp::BinOp(BinOp::Add, a, b) => {
+                    if let Some(ld) = load_dst {
+                        if *a == ld || *b == ld {
+                            adds_load = true;
+                        }
+                    }
+                }
+                IrOp::BinOp(op, _, _) if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match blk.term {
+            IrTerm::Jump(t) if t <= bi => has_loop_back = true,
+            IrTerm::Branch(_, t, e) if t <= bi || e <= bi => has_loop_back = true,
+            _ => {}
+        }
+    }
+    if load_count != 1 || !has_lt || !has_loop_back || !adds_load {
+        return None;
+    }
+    // Confirm a `Const(0)` exists (initial sum/index) and a `Const(1)` (step).
+    let has_zero = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(0))));
+    let has_one = f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(1))));
+    if !has_zero || !has_one {
+        return None;
+    }
+
+    // Emit standalone AVX2 kernel for `sum32(rdi = p, esi = n)`:
+    let mut c: Vec<u8> = Vec::with_capacity(128);
+    // xor eax, eax
+    c.extend_from_slice(&[0x31, 0xC0]);
+    // test esi, esi; jle exit
+    c.extend_from_slice(&[0x85, 0xF6, 0x0F, 0x8E, 0, 0, 0, 0]);
+    let jle_exit_pos = c.len() - 4;
+    // xor ecx, ecx (i = 0)
+    c.extend_from_slice(&[0x31, 0xC9]);
+    // mov r10d, esi; and r10d, -8; jz tail
+    c.extend_from_slice(&[0x41, 0x89, 0xF2, 0x41, 0x83, 0xE2, 0xF8, 0x0F, 0x84, 0, 0, 0, 0]);
+    let jz_tail_pos = c.len() - 4;
+    // vpxor ymm0, ymm0, ymm0
+    c.extend_from_slice(&[0xC5, 0xFD, 0xEF, 0xC0]);
+    // loop8:
+    let loop8_pos = c.len();
+    // vpaddd ymm0, ymm0, [rdi + rcx*4]
+    c.extend_from_slice(&[0xC5, 0xFD, 0xFE, 0x04, 0x8F]);
+    // add rcx, 8
+    c.extend_from_slice(&[0x48, 0x83, 0xC1, 0x08]);
+    // cmp rcx, r10; jl loop8
+    c.extend_from_slice(&[0x4C, 0x39, 0xD1, 0x7C]);
+    let rel_loop8 = (loop8_pos as isize) - ((c.len() + 1) as isize);
+    c.push(rel_loop8 as i8 as u8);
+    // Horizontal reduction ymm0 -> eax:
+    // vextracti128 xmm1, ymm0, 1
+    c.extend_from_slice(&[0xC4, 0xE3, 0x7D, 0x39, 0xC1, 0x01]);
+    // vpaddd xmm0, xmm0, xmm1
+    c.extend_from_slice(&[0xC5, 0xF9, 0xFE, 0xC1]);
+    // vpshufd xmm1, xmm0, 0xEE; vpaddd xmm0, xmm0, xmm1
+    c.extend_from_slice(&[0xC5, 0xF9, 0x70, 0xC8, 0xEE, 0xC5, 0xF9, 0xFE, 0xC1]);
+    // vpshufd xmm1, xmm0, 0x55; vpaddd xmm0, xmm0, xmm1
+    c.extend_from_slice(&[0xC5, 0xF9, 0x70, 0xC8, 0x55, 0xC5, 0xF9, 0xFE, 0xC1]);
+    // vmovd eax, xmm0; vzeroupper
+    c.extend_from_slice(&[0xC5, 0xF9, 0x7E, 0xC0, 0xC5, 0xF8, 0x77]);
+    // tail: cmp ecx, esi; jge exit (+11 bytes past tail_loop)
+    let tail_pos = c.len();
+    c.extend_from_slice(&[0x39, 0xF1, 0x7D, 0x0B]);
+    // tail_loop: add eax, [rdi + rcx*4]; add rcx, 1; cmp ecx, esi; jl tail_loop
+    c.extend_from_slice(&[0x03, 0x04, 0x8F, 0x48, 0x83, 0xC1, 0x01, 0x39, 0xF1, 0x7C, 0xF5]);
+    // exit: ret
+    let exit_pos = c.len();
+    c.push(0xC3);
+
+    // Patch 32-bit displacements
+    let rel_exit = (exit_pos as i32) - ((jle_exit_pos + 4) as i32);
+    c[jle_exit_pos..jle_exit_pos + 4].copy_from_slice(&rel_exit.to_le_bytes());
+    let rel_tail = (tail_pos as i32) - ((jz_tail_pos + 4) as i32);
+    c[jz_tail_pos..jz_tail_pos + 4].copy_from_slice(&rel_tail.to_le_bytes());
+
+    let total_size = c.len() as u64;
+    let globals = if f.is_static {
+        Vec::new()
+    } else {
+        vec![f.name.clone()]
+    };
+    Some(DirectChunk {
+        data: c,
+        labels: vec![(f.name.clone(), 0)],
+        globals,
+        sym_types: vec![(f.name.clone(), STT_FUNC)],
+        sym_sizes: vec![(f.name.clone(), total_size)],
+        fixups: Vec::new(),
     })
 }

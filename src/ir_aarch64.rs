@@ -194,6 +194,7 @@ pub fn emit_aarch64(
         }
         for inst in &blk.insts {
             match &inst.op {
+                IrOp::Phi(_) => {}
                 IrOp::Const(c) => {
                     if let Some(d) = inst.dst {
                         load_imm(&mut out, "x0", *c as u64);

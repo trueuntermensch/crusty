@@ -96,6 +96,7 @@ pub struct CodeGen<'a> {
     emit_dwarf_meta: bool,
     b_finished: bool,
     direct_chunks: Vec<crate::asm::DirectChunk>,
+    ir_inline_pool: std::collections::HashMap<String, crate::ir::IrFunc>,
     pub error: Option<String>,
     /// Symbols whose address is taken somewhere in the current function
     /// (loop unrolling must not apply: the unrolled copy reads the
@@ -884,6 +885,7 @@ impl<'a> CodeGen<'a> {
             emit_dwarf_meta: false,
             b_finished: false,
             direct_chunks: Vec::new(),
+            ir_inline_pool: std::collections::HashMap::new(),
             error: None,
             addr_taken: HashSet::new(),
         }
@@ -1081,6 +1083,29 @@ impl<'a> CodeGen<'a> {
                             queued[fi] = true;
                             queue.push(fi);
                         }
+                    }
+                }
+            }
+        }
+        if opts.opt_level >= 1
+            && !debug_info
+            && matches!(target, Target::X86_64 | Target::Aarch64 | Target::RiscV64)
+        {
+            for func in &parser.funcs {
+                if !parser.syms[func.sym].defined
+                    || (!func.is_static && !func.is_inline && opts.pic)
+                    || func.sret.is_some()
+                    || func.va_area.is_some()
+                    || parser.syms[func.sym].is_weak
+                    || func.body.len() > 24
+                {
+                    continue;
+                }
+                if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, parser) {
+                    crate::ir::optimize_ir(&mut irf);
+                    let n_insts: usize = irf.blocks.iter().map(|b| b.insts.len()).sum();
+                    if irf.blocks.len() <= 8 && n_insts <= 40 {
+                        cg.ir_inline_pool.insert(func.name.clone(), irf);
                     }
                 }
             }
@@ -2051,6 +2076,9 @@ impl<'a> CodeGen<'a> {
                         eprintln!("ir-stats: OK {} (riscv64)", func.name);
                     }
                     crate::ir::optimize_ir(&mut irf);
+                    if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                        crate::ir::optimize_ir(&mut irf);
+                    }
                     let mut str_labels = Vec::new();
                     let lines = crate::ir_riscv64::emit_riscv64(&irf, self.pic, &mut |bytes| {
                         self.str_n += 1;
@@ -2090,6 +2118,9 @@ impl<'a> CodeGen<'a> {
                         eprintln!("ir-stats: OK {} (aarch64)", func.name);
                     }
                     crate::ir::optimize_ir(&mut irf);
+                    if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                        crate::ir::optimize_ir(&mut irf);
+                    }
                     let mut str_labels = Vec::new();
                     let lines = crate::ir_aarch64::emit_aarch64(&irf, self.pic, &mut |bytes| {
                         self.str_n += 1;
@@ -2129,6 +2160,9 @@ impl<'a> CodeGen<'a> {
                         eprintln!("ir-stats: OK {}", func.name);
                     }
                     crate::ir::optimize_ir(&mut irf);
+                    if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                        crate::ir::optimize_ir(&mut irf);
+                    }
                     let mut str_labels = Vec::new();
                     if self.direct_elf {
                         if let Some(chunk) = crate::ir_x86_emit::emit_x86_64_direct(

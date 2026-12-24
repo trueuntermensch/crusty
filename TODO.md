@@ -1,6 +1,6 @@
 # crusty — открытые задачи
 
-> Версия `0.11.5`, **~54k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) — все 7 на полном паритете по `Backend`-методам (`YES`/`NP`, 0 пропусков).
+> Версия `0.11.5`, **~59k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) — все 7 на полном паритете по `Backend`-методам (`YES`/`NP`, 0 пропусков).
 > Все выполненные пункты убраны; ниже только реально открытые задачи.
 
 Легенда: **[P1]** важное для корректности, тулчейна и оптимизаций, **[P2]** желательно / редкие расширения, **Большие цели** — отдельные крупные проекты.
@@ -65,7 +65,7 @@
 - [ ] **Гигиена и безопасность**:
   - Ротация GitHub-токена (в старой истории), переход на SSH-ключи; удалить локальный `push_token.md` (в `.gitignore`).
   - Почистить `tmp/` (**1.9 ГБ**), сжать `cool-logo.webp` (**999 КБ**).
-  - Актуализировать `README.ru.md`, `README.es.md` и `docs/DETAILS.md` под `0.11.5`.
+  - Актуализировать `docs/DETAILS.md` под `0.11.5` (`README.md`, `README.ru.md`, `README.es.md` уже обновлены под реальные бенчмарки и `libgcc`-независимость).
 
 ---
 
@@ -91,20 +91,21 @@
   - [ ] Добавить `loongarch64`, `ppc64le`, `arm`, `i386`.
 
 ### Фаза 2 — Настоящая SSA + быстрые проходы оптимизатора (`src/ir.rs`)
-- [ ] **SSA + `mem2reg` + SROA**:
-  - [x] Добавлены `mem2reg_local`, `dse`, `strength_reduce` (`* 2^k`, unsigned `/ 2^k`, `% 2^k`), `prune_unreachable_blocks`, расширенный const folding.
-  - [ ] Полноценные dominators / φ-функции (Braun et al.) и SROA для полей локальных структур.
-- [ ] **Слитые проходы (3–4 за один прогон)**:
-  1. `copy/const prop` + `folding` + `strength reduction` (`* 2^k`, `/ 2^k`, `% 2^k`, `x * 3/5/9 -> lea`).
-  2. `GVN / CSE` + `LICM` (вынос инвариантных вычислений и `load` из циклов).
-  3. `DCE` + `DSE` (удаление мёртвых вычислений и перезаписываемых `store`).
-  4. Базовый **alias analysis** (`restrict` + TBAA по типу указателя) для безопасного `LICM`/`DSE`.
-- [ ] **Полноценный регистровый аллокатор** (`src/ir_codegen.rs`):
-  - Заменить ограничение «4 callee-saved GPR + 4 FPR» на **linear scan** (с опциональным spill-slot coalescing) поверх **всех** свободных GPR и FP/SIMD регистров цели (`rax..r15`, `xmm0..15`, `x0..x28`, `d0..d31` и т.д.).
-  - Учитывать live-across-call: переменные, живущие через вызов, получают callee-saved; короткие временные — caller-saved без пролога/эпилога.
-- [ ] **Instruction selection и peepholes**:
-  - Свёртка сложных addressing modes (`[base + idx*scale + disp]`), замена коротких `if (c) x = a; else x = b;` на `cmov`/`csel`, устранение лишних `mov`/`push`/`pop` на границах блоков.
-  - Cost-model инлайнинг: учитывать число узлов, наличие циклов, константных аргументов и `always_inline`/`noinline`.
+- [~] **SSA + `mem2reg` + SROA**:
+  - [x] Добавлены `mem2reg_ssa` (dominance frontiers + `IrOp::Phi` + `eliminate_phis` с критическими рёбрами и `reorder_blocks_rpo`), `mem2reg_local` (вкл. TBAA store-to-load forwarding для `StorePtr`/`LoadPtr`), `dse`, `strength_reduce` (`* 2^k`, unsigned `/ 2^k`, `% 2^k`, **Granlund–Montgomery `magic_u32`/`magic_i32`** для деления/остатка на произвольную 32-битную константу), `prune_unreachable_blocks`, глобальное SSA-распространение констант.
+  - [x] Расширено покрытие `IrBuilder::try_lower_func` на `goto`/`label`, `sizeof`, локальные `const`-переменные и указатели на поля-массивы.
+  - [ ] Добавить **SROA** для полей локальных структур и дотянуть `try_lower_func` на функции с локальными массивами/структурами и `float` (главная причина оставшегося отставания в `sqlite3`/`miniz`/`stb_image`).
+- [x] **Слитые проходы (в `optimize_ir`)**:
+  1. `copy_and_const_prop` + `folding` + `strength_reduce` (вкл. `magic_u32`/`magic_i32`).
+  2. `gvn` + `licm` (вынос инвариантных вычислений и `load` из циклов).
+  3. `dce` + `dse` (удаление мёртвых вычислений и перезаписываемых `store`).
+  4. Базовый **alias analysis** (`tbaa_may_alias`) для безопасного `licm`.
+- [~] **Регистровый аллокатор** (`src/ir_x86_emit.rs`, `src/ir_codegen.rs`):
+  - [x] В `ir_x86_emit.rs` реализованы linear scan с продлением жизни через backedge циклов и `copy_hints` coalescing (`Phi`/`Copy`).
+  - [ ] Добавить live-range splitting и передачу/использование caller-saved регистров с live-across-call анализом.
+- [~] **Instruction selection, peepholes и инлайнинг**:
+  - [x] Реализованы IR-уровневый инлайнинг (`inline_ir_calls`), `imul_rri` и прямая запись в `dst_reg` (`ir_x86_emit.rs`).
+  - [ ] Свёртка сложных addressing modes (`[base + idx*scale + disp]`), замена коротких `if (c) x = a; else x = b;` на `cmov`/`csel`.
 
 ### Фаза 3 — Автовекторизация и ускорение исполнения циклов
 - [ ] **Общая векторизация простых циклов (loop + SLP)** вместо 2 захардкоженных SSE2-паттернов:
@@ -116,8 +117,8 @@
 
 ### Фаза 4 — Ускорение самой компиляции (ещё ×3–5 на больших TU)
 - [~] **Убрать текстовый round-trip через `.s`**:
-  - [x] Реализована прямая эмиссия машинного кода `x86_64` в `DirectChunk` (`src/ir_x86_emit.rs` + `Asm::emit_chunk` + `CodeGen::finish_elf`): на 2 000 функциях `-O2 -c` ускорился с `92.3 мс` до **`67.1 мс`** (быстрее, чем `-S` `76.5 мс`, и **в 38.3× быстрее `gcc -O2 -c`** `2569.6 мс`). `.rodata` строки и FP/f80-константы пишутся сырыми байтами напрямую.
-  - [ ] Перенести `LocalAlias`/коалесинг регистров, прямые `imm`/mem-операнды и SSE2-векторизацию в `src/ir_x86_emit.rs`, чтобы вернуть время исполнения `fib`/`intloop` с `10ms`/`123ms` к `5ms`/`21ms` при сохранении `67ms` компиляции; затем распространить прямой эмиттер на `aarch64` и остальные цели.
+  - [x] Реализована прямая эмиссия машинного кода `x86_64` в `DirectChunk` (`src/ir_x86_emit.rs` + `Asm::emit_chunk` + `CodeGen::finish_elf`), перенесены `LocalAlias`, linear-scan с backedge-продлением, `copy_hints` coalescing, `imul_rri`, прямая запись в `dst_reg` и прямая **256-битная AVX2**-векторизация циклов суммирования `i32` (`try_emit_avx2_i32_sum`).
+  - [ ] Распространить AVX2-векторизацию на общий loop/SLP-векторизатор в `src/ir_x86_emit.rs` и перенести прямой эмиттер на `aarch64` и остальные цели.
 - [ ] **Память и аллокации фронтенда (`src/ast.rs`, `src/parser.rs`, `src/codegen.rs`)**:
   - Ввести **type interning (`TypeId(u32)`)** вместо повсеместного `.clone()` на `Type` (сейчас >1 000 `.clone()` в `src/`).
   - Перевести AST на bump/arena-аллокатор (снижает фрагментацию и ускоряет очистку памяти после каждого TU).
@@ -137,10 +138,10 @@
 
 ### A. Драйвер и тулчейн (без делегирования системному `gcc`/`ld`)
 - [ ] **Полная собственная hosted-линковка (без `cc`/`gcc` как линкера)**: сейчас `src/link.rs` работает для `-nostdlib`/freestanding, `src/dynlink.rs` — только `x86_64`, а обычная hosted-линковка с glibc (`crt1.o`/`crti.o`/`crtn.o`, `-lc`, `-lm`, `-lpthread`, `.so`, versioned symbols, `--as-needed`, `-Wl,...`) делегируется внешнему `linker_bin` (`gcc`/`clang`).
-- [ ] **Собственный `crt*` / runtime (100% без `libgcc`)**: убрать оставшуюся зависимость от `__bid_*` для `_Decimal32/64/128`.
+- [ ] **Собственный `crt*` для hosted-режима**: сам компилятор уже **100% независим от `libgcc`** (включая `_Decimal32/64/128` через `src/decimal_rt.rs`); для полного отказа от `gcc` при hosted-линковке не хватает собственных `crt1.o`/`crti.o`/`crtn.o` (или их генерации).
 - [ ] **Динамический линкер (`src/dynlink.rs`) и `-shared` для всех 7 целей**: сейчас захардкожен `x86_64`.
 - [ ] **Реальные флаги компиляции вместо заглушек в `src/main.rs`**: сейчас часть `-W*`, `-f*` (`-fstrict-aliasing`, `-fomit-frame-pointer`, `-fwrapv`, `-fvisibility=hidden` по умолчанию), `-m*` (`-march=native`, `-mavx2`), `-fsanitize=*`, `--coverage`, `-flto`, `.gch` PCH принимаются для совместимости с Makefile, но не все реально меняют кодогенерацию/диагностики.
-- [ ] **Добить встроенный x86-ассемблер и TLS для внешнего `as`**: добавить редкие инструкции вроде `pinsrw` (упало в `stbi_simd`, ушло на fallback внешнего `as`), расширенный EVEX (`disp8*N`, `{1toN}`, `{rn-sae}`), и стандартный TLS-синтаксис на `aarch64`/`arm`.
+- [ ] **Добить встроенный x86-ассемблер и TLS для внешнего `as`**: `pinsrw`/`pextrw` уже добавлены (`stbi_simd` собирается встроенным ассемблером); остаются расширенный EVEX (`disp8*N`, `{1toN}`, `{rn-sae}`) и стандартный TLS-синтаксис на `aarch64`/`arm`.
 
 ### B. Язык C, стандарты, предупреждения и расширения GNU
 - [ ] **ABI и типы по платформам**:
@@ -152,10 +153,10 @@
 
 ### C. Производительность сгенерированного кода (`-O2`/`-O3`) и оптимизатор
 - [~] **Догнать `gcc -O2` на произвольном коде** (не только на IR-подмножестве):
-  - [x] Добавлены CFG/RPO/dominators (`compute_rpo_and_doms`), **GVN** (`gvn` с коммутативной каноникализацией), **TBAA** (`tbaa_may_alias`) и natural-loop fixed-point **LICM** (вкл. `LoadLocal` и non-aliased `LoadPtr`) в `src/ir.rs`.
-  - [x] Перенесены `LocalAlias` и linear-scan аллокатор с продлением жизни через backedge циклов в прямой эмиттер [src/ir_x86_emit.rs](src/ir_x86_emit.rs).
+  - [x] Добавлены CFG/RPO/dominators (`compute_rpo_and_doms`), **GVN**, **TBAA**, **LICM**, **полный SSA (`mem2reg_ssa` + `IrOp::Phi` + `eliminate_phis`)**, **IR-инлайнинг (`inline_ir_calls`)** и деление/остаток на произвольную константу (`magic_u32`/`magic_i32`) в `src/ir.rs`.
+  - [x] В прямом эмиттере [src/ir_x86_emit.rs](src/ir_x86_emit.rs) реализованы `LocalAlias`, linear-scan с продлением через backedge, `copy_hints` coalescing, `imul_rri` и прямая запись в `dst_reg`.
   - [x] Добавлен RISC-V64 IR-бэкенд ([src/ir_riscv64.rs](src/ir_riscv64.rs), `t3..t6` + `s1..s11`, fused branch).
-  - [ ] Полная SSA с φ-функциями и SROA, IR-бэкенды для `loongarch64`/`ppc64le`/`arm`/`i386`, общая loop/SLP-векторизация (SSE2/AVX2/AVX-512/NEON/RVV), `-Os`/`-Oz`, LTO и PGO.
+  - [ ] Расширить покрытие `try_lower_func` (локальные массивы/структуры/float/`goto`), добавить SROA, `[base + idx*scale + disp]`/`cmov`, IR-бэкенды для `loongarch64`/`ppc64le`/`arm`/`i386`, общую loop/SLP-векторизацию (SSE2/AVX2/AVX-512/NEON/RVV), `-Os`/`-Oz`, LTO и PGO.
 
 ### D. Отладка (DWARF), платформы и форматы
 - [ ] **Расширение DWARF**: по-файловые таблицы при `#include` в теле функций, детальные поля `struct`/`union`/`enum`/`typedef`, lexical blocks (`DW_TAG_lexical_block`), макросы (`-g3`), `.debug_ranges` и DWARF для IR-оптимизированных функций (сейчас при `-g` IR отключается).

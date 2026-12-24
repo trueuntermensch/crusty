@@ -88,6 +88,7 @@ pub fn emit_riscv64(
     for blk in &f.blocks {
         for inst in &blk.insts {
             match &inst.op {
+                IrOp::Phi(_) => {}
                 IrOp::Const(c) => {
                     if let Some(d) = inst.dst {
                         const_vals.insert(d, *c);
@@ -275,7 +276,7 @@ pub fn emit_riscv64(
                 }
             }
             match &inst.op {
-                IrOp::Const(_) | IrOp::Str(_) => {}
+                IrOp::Const(_) | IrOp::Str(_) | IrOp::Phi(_) => {}
                 IrOp::Copy(s) => {
                     if let Some(d) = inst.dst {
                         if let Some(loc) = vhomes[d] {
