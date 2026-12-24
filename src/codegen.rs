@@ -90,6 +90,7 @@ pub struct CodeGen<'a> {
     /// `-fpatchable-function-entry=N,M`: emit N leading NOPs before each function.
     patchable_fn_entry: Option<(u32, u32)>,
     direct_elf: bool,
+    b_finished: bool,
     direct_chunks: Vec<crate::asm::DirectChunk>,
     pub error: Option<String>,
     /// Symbols whose address is taken somewhere in the current function
@@ -853,14 +854,22 @@ impl<'a> CodeGen<'a> {
             mcmodel_kernel: false,
             patchable_fn_entry: None,
             direct_elf: false,
+            b_finished: false,
             direct_chunks: Vec::new(),
             error: None,
             addr_taken: HashSet::new(),
         }
     }
 
+    pub fn has_direct_chunks(&self) -> bool {
+        !self.direct_chunks.is_empty()
+    }
+
     pub fn finish_elf(&mut self) -> Result<Vec<u8>, String> {
-        self.b.finish();
+        if !self.b_finished {
+            self.b.finish();
+            self.b_finished = true;
+        }
         let mut a = crate::asm::Asm::new(self.target);
         let mut in_block_comment = false;
 
@@ -904,7 +913,9 @@ impl<'a> CodeGen<'a> {
 
     pub fn finish(self) -> String {
         let mut b = self.b;
-        b.finish();
+        if !self.b_finished {
+            b.finish();
+        }
         let mut out = String::new();
         out.push_str(".section .text\n");
         for line in b.asm() {
@@ -5076,14 +5087,23 @@ impl<'a> CodeGen<'a> {
                     }
                     return;
                 }
-                let ptr_scale = match op {
-                    BinOp::Add | BinOp::Sub => match &lty {
-                        Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _) if is_int_ty(&rty) => {
-                            Some(self.type_size(e))
+                let (ptr_scale_l, ptr_scale) = match op {
+                    BinOp::Add => match (&lty, &rty) {
+                        (Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _), _) if is_int_ty(&rty) => {
+                            (None, Some(self.type_size(e)))
                         }
-                        _ => None,
+                        (_, Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _)) if is_int_ty(&lty) => {
+                            (Some(self.type_size(e)), None)
+                        }
+                        _ => (None, None),
                     },
-                    _ => None,
+                    BinOp::Sub => match &lty {
+                        Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _) if is_int_ty(&rty) => {
+                            (None, Some(self.type_size(e)))
+                        }
+                        _ => (None, None),
+                    },
+                    _ => (None, None),
                 };
                 // Pointer minus pointer yields a element count, not a byte count.
                 let ptr_diff = match op {
@@ -5125,6 +5145,7 @@ impl<'a> CodeGen<'a> {
                 // `(int)-8 / (uint32_t)2` is an unsigned division).
                 let conv_ty: Option<Type> = if !want
                     && !matches!(op, BinOp::Shl | BinOp::Shr)
+                    && ptr_scale_l.is_none()
                     && ptr_scale.is_none()
                     && ptr_diff.is_none()
                     && (is_int_ty(&lty) || matches!(lty, Type::Bool))
@@ -5137,7 +5158,17 @@ impl<'a> CodeGen<'a> {
                     None
                 };
                 self.eval_num(l, want);
-                if let Some(ct) = &conv_ty {
+                if let Some(sz) = ptr_scale_l {
+                    if matches!(lty, Type::I8 | Type::I16 | Type::I32) {
+                        self.cast_conv(&lty, &Type::I64);
+                    }
+                    if sz != 1 {
+                        self.push();
+                        self.b.imm(sz as i64);
+                        self.pop_second();
+                        self.b.binop(BinOp::Mul, false, &Type::I64);
+                    }
+                } else if let Some(ct) = &conv_ty {
                     if &lty != ct {
                         self.cast_conv(&lty, ct);
                     }
@@ -5150,6 +5181,9 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 if let Some(sz) = ptr_scale {
+                    if matches!(rty, Type::I8 | Type::I16 | Type::I32) {
+                        self.cast_conv(&rty, &Type::I64);
+                    }
                     if sz != 1 {
                         self.push();
                         self.b.imm(sz as i64);
@@ -5170,6 +5204,8 @@ impl<'a> CodeGen<'a> {
                         ct.clone()
                     } else if is_double_ty(&lty) {
                         lty.clone()
+                    } else if ptr_scale_l.is_some() {
+                        rty.clone()
                     } else {
                         bitint_storage(&lty)
                     };
@@ -6298,6 +6334,9 @@ impl<'a> CodeGen<'a> {
                     }
                     if matches!(bop, BinOp::Add | BinOp::Sub) {
                         if let Type::Ptr(e) = &ty {
+                            if matches!(rty, Type::I8 | Type::I16 | Type::I32) {
+                                self.cast_conv(&rty, &Type::I64);
+                            }
                             let sz = self.type_size(e);
                             if sz != 1 {
                                 self.push();

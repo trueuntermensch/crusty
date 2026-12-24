@@ -1609,7 +1609,8 @@ impl Backend for X86_64 {
                 _ => {}
             }
         } else {
-            self.e("cmpq %rax, %rcx");
+            let is32 = matches!(ty, Type::I32 | Type::U32);
+            self.e(if is32 { "cmpl %eax, %ecx" } else { "cmpq %rax, %rcx" });
             let signed = is_signed_ty(ty);
             match op {
                 BinOp::Eq => self.e("sete %al"),
@@ -1814,6 +1815,15 @@ impl Backend for X86_64 {
                 Type::U16 => self.e("movzwq %ax, %rax"),
                 Type::I32 => self.e("movslq %eax, %rax"),
                 Type::U32 => self.e("movl %eax, %eax"),
+                Type::I64 | Type::U64 | Type::Ptr(_) => match from {
+                    Type::I8 => self.e("movsbq %al, %rax"),
+                    Type::U8 | Type::Bool => self.e("movzbq %al, %rax"),
+                    Type::I16 => self.e("movswq %ax, %rax"),
+                    Type::U16 => self.e("movzwq %ax, %rax"),
+                    Type::I32 => self.e("movslq %eax, %rax"),
+                    Type::U32 => self.e("movl %eax, %eax"),
+                    _ => {}
+                },
                 _ => {}
             },
         }

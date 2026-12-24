@@ -929,6 +929,22 @@ fn run_driver() {
                         eprintln!("crusty: direct ELF emitter: {}, falling back to external assembler", msg);
                     }
                 }
+                if cg.has_direct_chunks() {
+                    cg = codegen::CodeGen::gen_program_with_opts(
+                        &parser,
+                        target,
+                        codegen::CodeGenOpts {
+                            pic: shared || pic,
+                            opt_level,
+                            debug_info,
+                            no_sse,
+                            no_red_zone,
+                            mcmodel_kernel,
+                            patchable_fn_entry,
+                            direct_elf: false,
+                        },
+                    );
+                }
             }
             (cg.finish(), parser.deps.clone())
         };

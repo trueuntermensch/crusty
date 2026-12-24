@@ -396,10 +396,27 @@ pub fn emit_x86_64(
     used_callee.sort_unstable();
     used_callee.dedup();
 
+    // Saved callee-saved registers sit directly below %rbp at
+    // -8(%rbp) .. -(used_callee.len() * 8)(%rbp), so shift all spill
+    // slots below them to avoid clobbering saved registers.
+    let callee_bytes = used_callee.len() * 8;
+    if callee_bytes > 0 {
+        let shift = callee_bytes as i32;
+        for loc in local_homes.values_mut() {
+            if let Loc::Spill(off) = loc {
+                *off += shift;
+            }
+        }
+        for vloc in vlocs.iter_mut() {
+            if let VLoc::Home(Loc::Spill(off)) = vloc {
+                *off += shift;
+            }
+        }
+    }
+
     // 5. Compute aligned stack frame size.
     let raw_spill = (next_spill - 8).max(0) as usize;
     let use_rbp = f.has_calls || raw_spill > 0;
-    let callee_bytes = used_callee.len() * 8;
     let total = raw_spill + callee_bytes + if use_rbp { 0 } else { 8 };
     let pad = if f.has_calls || raw_spill > 0 {
         if total % 16 != 0 {

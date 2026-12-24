@@ -1809,7 +1809,7 @@ fn encode_sse(
         | "movhlps" | "movlhps" | "haddps" | "hsubps" | "haddpd" | "hsubpd"
         | "addsubps" | "addsubpd"
         | "psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq"
-        | "psraw" | "psrad"
+        | "psraw" | "psrad" | "pslldq" | "psrldq"
         | "cvtps2pd" | "cvtpd2ps" | "cvttps2dq" | "cvtps2dq" | "cvtdq2ps"
         | "cvtdq2pd" | "cvtpd2dq" | "cvttpd2dq" | "cvtss2sd" | "cvtsd2ss" => {
             let src = match parse(&ops[0]) {
@@ -1820,6 +1820,36 @@ fn encode_sse(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
+            if let Op::Imm(e) = &src {
+                if let (Op::Xmm(d), true) = (&dst, e.is_num()) {
+                    let grp = match mn {
+                        "psllw" => Some((0x71u8, 6u8)),
+                        "pslld" => Some((0x72u8, 6u8)),
+                        "psllq" => Some((0x73u8, 6u8)),
+                        "psrlw" => Some((0x71u8, 2u8)),
+                        "psrld" => Some((0x72u8, 2u8)),
+                        "psrlq" => Some((0x73u8, 2u8)),
+                        "psraw" => Some((0x71u8, 4u8)),
+                        "psrad" => Some((0x72u8, 4u8)),
+                        "pslldq" => Some((0x73u8, 7u8)),
+                        "psrldq" => Some((0x73u8, 3u8)),
+                        _ => None,
+                    };
+                    if let Some((opc, ext)) = grp {
+                        let mut buf = Vec::with_capacity(6);
+                        buf.push(0x66);
+                        if *d >= 8 {
+                            buf.push(0x41);
+                        }
+                        buf.push(0x0f);
+                        buf.push(opc);
+                        buf.push(0xc0 | (ext << 3) | (*d as u8 & 7));
+                        buf.push(e.add as u8);
+                        a.emit(&buf);
+                        return Some(Ok(()));
+                    }
+                }
+            }
             let (opc, prefix): (u8, u8) = match mn {
                 "paddb" => (0xfc, 0x66), "paddw" => (0xfd, 0x66),
                 "paddd" => (0xfe, 0x66), "paddq" => (0xd4, 0x66),

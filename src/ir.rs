@@ -886,21 +886,40 @@ impl<'a> IrBuilder<'a> {
                     };
                     let lv = self.func.fresh_vreg(lty);
                     self.emit(Some(lv), lty, IrOp::LoadLocal(*sym));
-                    let rty = self.func.vreg_tys[rv];
-                    let common = if matches!(bop, BinOp::Shl | BinOp::Shr) {
-                        lty
+                    let sym_ty = self.parser.resolve_ty(&self.parser.syms[*sym].ty);
+                    if let (BinOp::Add | BinOp::Sub, Type::Ptr(elem)) = (bop, &sym_ty) {
+                        let elem_resolved = self.parser.resolve_ty(elem);
+                        let step = crate::ast::type_size(&elem_resolved).max(1) as i64;
+                        let mut scaled = self.maybe_cast(rv, IrTy::I64);
+                        if step != 1 {
+                            let sv = self.func.fresh_vreg(IrTy::I64);
+                            self.emit(Some(sv), IrTy::I64, IrOp::Const(step));
+                            let mulv = self.func.fresh_vreg(IrTy::U64);
+                            self.emit(Some(mulv), IrTy::U64, IrOp::BinOp(BinOp::Mul, scaled, sv));
+                            scaled = mulv;
+                        } else {
+                            scaled = self.maybe_cast(scaled, IrTy::U64);
+                        }
+                        let d = self.func.fresh_vreg(IrTy::U64);
+                        self.emit(Some(d), IrTy::U64, IrOp::BinOp(bop, lv, scaled));
+                        d
                     } else {
-                        IrTy::common(lty, rty)
-                    };
-                    let lv2 = self.maybe_cast(lv, common);
-                    let rv2 = if matches!(bop, BinOp::Shl | BinOp::Shr) {
-                        rv
-                    } else {
-                        self.maybe_cast(rv, common)
-                    };
-                    let d = self.func.fresh_vreg(common);
-                    self.emit(Some(d), common, IrOp::BinOp(bop, lv2, rv2));
-                    self.maybe_cast(d, lty)
+                        let rty = self.func.vreg_tys[rv];
+                        let common = if matches!(bop, BinOp::Shl | BinOp::Shr) {
+                            lty
+                        } else {
+                            IrTy::common(lty, rty)
+                        };
+                        let lv2 = self.maybe_cast(lv, common);
+                        let rv2 = if matches!(bop, BinOp::Shl | BinOp::Shr) {
+                            rv
+                        } else {
+                            self.maybe_cast(rv, common)
+                        };
+                        let d = self.func.fresh_vreg(common);
+                        self.emit(Some(d), common, IrOp::BinOp(bop, lv2, rv2));
+                        self.maybe_cast(d, lty)
+                    }
                 };
                 self.emit(None, lty, IrOp::StoreLocal(*sym, val));
                 Some(val)
@@ -910,10 +929,17 @@ impl<'a> IrBuilder<'a> {
                     return None;
                 };
                 let ty = self.ensure_local(*sym)?;
+                let sym_ty = self.parser.resolve_ty(&self.parser.syms[*sym].ty);
+                let step = if let Type::Ptr(elem) = &sym_ty {
+                    let elem_resolved = self.parser.resolve_ty(elem);
+                    crate::ast::type_size(&elem_resolved).max(1) as i64
+                } else {
+                    1
+                };
                 let old = self.func.fresh_vreg(ty);
                 self.emit(Some(old), ty, IrOp::LoadLocal(*sym));
                 let one = self.func.fresh_vreg(ty);
-                self.emit(Some(one), ty, IrOp::Const(1));
+                self.emit(Some(one), ty, IrOp::Const(step));
                 let op = if *inc { BinOp::Add } else { BinOp::Sub };
                 let new_v = self.func.fresh_vreg(ty);
                 self.emit(Some(new_v), ty, IrOp::BinOp(op, old, one));
