@@ -1742,6 +1742,38 @@ fn encode_sse(
             let r = build_rm(&mut enc, &src).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm))));
             Some(r)
         }
+        "pinsrw" | "pextrw" => {
+            if ops.len() != 3 {
+                return Some(Err(format!("{} expects 3 operands", mn)));
+            }
+            let (imm_op, src_op, dst_op) = if mode64 {
+                (&ops[0], &ops[1], &ops[2])
+            } else {
+                (&ops[2], &ops[1], &ops[0])
+            };
+            let imm = match parse(imm_op) {
+                Ok(Op::Imm(e)) if e.sym.is_none() => e.add as i64,
+                _ => return Some(Err(format!("{} expects imm8", mn))),
+            };
+            let src = match parse(src_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let dst = match parse(dst_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            enc.prefixes.push(0x66);
+            enc.opcode = 0x0f;
+            if mn == "pinsrw" {
+                let Op::Xmm(dc) = dst else { return Some(Err("pinsrw dst must be xmm".into())); };
+                enc.opcode2 = Some(0xc4);
+                set_reg_field(&mut enc, dc);
+                let r = build_rm(&mut enc, &src).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm))));
+                Some(r)
+            } else {
+                let Op::Xmm(sc) = src else { return Some(Err("pextrw src must be xmm".into())); };
+                let Op::Reg(dc, _) = dst else { return Some(Err("pextrw dst must be reg".into())); };
+                enc.opcode2 = Some(0xc5);
+                set_reg_field(&mut enc, dc);
+                let r = build_rm(&mut enc, &Op::Xmm(sc)).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm))));
+                Some(r)
+            }
+        }
         "movsd" | "movss" => {
             // AT&T movsd src, dst : load = F2 0F 10, store = F2 0F 11
             let src = match parse(&ops[0]) {

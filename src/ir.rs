@@ -1030,6 +1030,7 @@ pub fn optimize_ir(f: &mut IrFunc) {
         mem2reg_local(f);
         copy_and_const_prop(f);
         strength_reduce(f);
+        gvn(f);
         cse(f);
         licm(f);
         dse(f);
@@ -1482,41 +1483,315 @@ pub fn dce(f: &mut IrFunc) {
     }
 }
 
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum GvnKey {
+    Bin(BinOp, VReg, VReg, IrTy),
+    Un(UnOp, VReg, IrTy),
+    Cast(IrTy, VReg),
+}
+
+#[inline]
+fn is_commutative(op: BinOp) -> bool {
+    matches!(
+        op,
+        BinOp::Add
+            | BinOp::Mul
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Eq
+            | BinOp::Ne
+    )
+}
+
+/// Compute CFG predecessors, reverse-postorder from block 0, and Cooper-Harvey-Kennedy
+/// immediate dominators (`idom[b]`, with `idom[0] = 0`).
+fn compute_rpo_and_doms(f: &IrFunc) -> (Vec<Vec<BlockId>>, Vec<BlockId>, Vec<Option<BlockId>>) {
+    let n = f.blocks.len();
+    let mut preds = vec![Vec::new(); n];
+    let mut succs = vec![Vec::new(); n];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        match blk.term {
+            IrTerm::Jump(t) if t < n => {
+                succs[bi].push(t);
+                preds[t].push(bi);
+            }
+            IrTerm::Branch(_, t, e) => {
+                if t < n {
+                    succs[bi].push(t);
+                    preds[t].push(bi);
+                }
+                if e < n && e != t {
+                    succs[bi].push(e);
+                    preds[e].push(bi);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    fn dfs(b: usize, succs: &[Vec<usize>], vis: &mut [bool], po: &mut Vec<usize>) {
+        vis[b] = true;
+        for &s in &succs[b] {
+            if !vis[s] {
+                dfs(s, succs, vis, po);
+            }
+        }
+        po.push(b);
+    }
+    if n > 0 {
+        dfs(0, &succs, &mut visited, &mut postorder);
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let mut rpo_idx = vec![usize::MAX; n];
+    for (idx, &b) in rpo.iter().enumerate() {
+        rpo_idx[b] = idx;
+    }
+    let mut idom: Vec<Option<usize>> = vec![None; n];
+    if n > 0 {
+        idom[0] = Some(0);
+    }
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[Option<usize>]| -> usize {
+        while b1 != b2 {
+            while rpo_idx[b1] > rpo_idx[b2] {
+                b1 = idom[b1].unwrap_or(0);
+            }
+            while rpo_idx[b2] > rpo_idx[b1] {
+                b2 = idom[b2].unwrap_or(0);
+            }
+        }
+        b1
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new_idom: Option<usize> = None;
+            for &p in &preds[b] {
+                if idom[p].is_some() {
+                    new_idom = Some(match new_idom {
+                        None => p,
+                        Some(cur) => intersect(p, cur, &idom),
+                    });
+                }
+            }
+            if new_idom.is_some() && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    (preds, rpo, idom)
+}
+
+/// Global Value Numbering over the dominator tree with commutative canonicalization.
+pub fn gvn(f: &mut IrFunc) {
+    if f.blocks.is_empty() {
+        return;
+    }
+    let (preds, rpo, idom) = compute_rpo_and_doms(f);
+    let n = f.blocks.len();
+    let mut dom_children = vec![Vec::new(); n];
+    for &b in rpo.iter().skip(1) {
+        if let Some(p) = idom[b] {
+            if p != b {
+                dom_children[p].push(b);
+            }
+        }
+    }
+    fn walk(
+        b: usize,
+        f: &mut IrFunc,
+        dom_children: &[Vec<usize>],
+        preds: &[Vec<usize>],
+        table: &mut HashMap<GvnKey, VReg>,
+        local_vals: &mut HashMap<SymId, VReg>,
+    ) {
+        let mut added_keys: Vec<GvnKey> = Vec::new();
+        let saved_locals = if preds[b].len() > 1 {
+            local_vals.clear();
+            None
+        } else {
+            Some(local_vals.clone())
+        };
+        for inst in &mut f.blocks[b].insts {
+            match &inst.op {
+                IrOp::StoreLocal(sym, v) => {
+                    local_vals.insert(*sym, *v);
+                }
+                IrOp::LoadLocal(sym) => {
+                    if let Some(&v) = local_vals.get(sym) {
+                        inst.op = IrOp::Copy(v);
+                    } else if let Some(d) = inst.dst {
+                        local_vals.insert(*sym, d);
+                    }
+                }
+                IrOp::BinOp(op, a, c) if !matches!(op, BinOp::Div | BinOp::Mod) => {
+                    let (lhs, rhs) = if is_commutative(*op) && a > c {
+                        (*c, *a)
+                    } else {
+                        (*a, *c)
+                    };
+                    let key = GvnKey::Bin(*op, lhs, rhs, inst.ty);
+                    if let Some(&prev) = table.get(&key) {
+                        inst.op = IrOp::Copy(prev);
+                    } else if let Some(d) = inst.dst {
+                        table.insert(key.clone(), d);
+                        added_keys.push(key);
+                    }
+                }
+                IrOp::UnaryOp(op, a) => {
+                    let key = GvnKey::Un(*op, *a, inst.ty);
+                    if let Some(&prev) = table.get(&key) {
+                        inst.op = IrOp::Copy(prev);
+                    } else if let Some(d) = inst.dst {
+                        table.insert(key.clone(), d);
+                        added_keys.push(key);
+                    }
+                }
+                IrOp::Cast(to, a) => {
+                    let key = GvnKey::Cast(*to, *a);
+                    if let Some(&prev) = table.get(&key) {
+                        inst.op = IrOp::Copy(prev);
+                    } else if let Some(d) = inst.dst {
+                        table.insert(key.clone(), d);
+                        added_keys.push(key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &child in &dom_children[b] {
+            walk(child, f, dom_children, preds, table, local_vals);
+        }
+        for k in added_keys {
+            table.remove(&k);
+        }
+        if let Some(prev) = saved_locals {
+            *local_vals = prev;
+        }
+    }
+    let mut table = HashMap::new();
+    let mut local_vals = HashMap::new();
+    walk(0, f, &dom_children, &preds, &mut table, &mut local_vals);
+}
+
+/// Basic TBAA check: two pointer accesses of distinct scalar widths/signedness
+/// (neither being char/u8/i8) cannot alias under strict C aliasing.
+#[inline]
+fn tbaa_may_alias(a: IrTy, b: IrTy) -> bool {
+    if matches!(a, IrTy::I8 | IrTy::U8) || matches!(b, IrTy::I8 | IrTy::U8) {
+        return true;
+    }
+    matches!(
+        (a, b),
+        (IrTy::I16 | IrTy::U16, IrTy::I16 | IrTy::U16)
+            | (IrTy::I32 | IrTy::U32, IrTy::I32 | IrTy::U32)
+            | (IrTy::I64 | IrTy::U64, IrTy::I64 | IrTy::U64)
+    )
+}
+
 pub fn licm(f: &mut IrFunc) {
+    let n = f.blocks.len();
+    let (preds, _, idom) = compute_rpo_and_doms(f);
+    let dominates = |a: usize, mut b: usize| -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            match idom[b] {
+                Some(p) if p != b => b = p,
+                _ => return false,
+            }
+        }
+    };
     let loops = f.loops.clone();
     for (pre, hdr) in loops {
-        if pre >= f.blocks.len() || hdr >= f.blocks.len() {
+        if pre >= n || hdr >= n {
             continue;
         }
-        let mut defined_in_hdr: HashSet<VReg> = HashSet::new();
-        for inst in &f.blocks[hdr].insts {
-            if let Some(d) = inst.dst {
-                defined_in_hdr.insert(d);
+        // Collect natural loop body blocks: all blocks dominated by `hdr`
+        // that can reach a backedge into `hdr`.
+        let mut loop_blocks: HashSet<usize> = HashSet::new();
+        loop_blocks.insert(hdr);
+        let mut work: Vec<usize> = preds[hdr]
+            .iter()
+            .copied()
+            .filter(|&p| dominates(hdr, p))
+            .collect();
+        while let Some(b) = work.pop() {
+            if loop_blocks.insert(b) {
+                for &p in &preds[b] {
+                    if !loop_blocks.contains(&p) && dominates(hdr, p) {
+                        work.push(p);
+                    }
+                }
             }
         }
-        let mut hoisted = Vec::new();
-        let mut kept = Vec::new();
-        for inst in std::mem::take(&mut f.blocks[hdr].insts) {
-            let invariant = match &inst.op {
-                IrOp::Const(_) | IrOp::Str(_) => true,
-                IrOp::BinOp(op, a, b) => {
-                    !matches!(op, BinOp::Div | BinOp::Mod)
-                        && !defined_in_hdr.contains(a)
-                        && !defined_in_hdr.contains(b)
-                }
-                IrOp::UnaryOp(_, a) | IrOp::Cast(_, a) => !defined_in_hdr.contains(a),
-                _ => false,
-            };
-            if invariant {
+        let mut defined_in_loop: HashSet<VReg> = HashSet::new();
+        let mut modified_syms: HashSet<SymId> = HashSet::new();
+        let mut has_calls = false;
+        let mut stored_tys: Vec<IrTy> = Vec::new();
+        for &b in &loop_blocks {
+            for inst in &f.blocks[b].insts {
                 if let Some(d) = inst.dst {
-                    defined_in_hdr.remove(&d);
+                    defined_in_loop.insert(d);
                 }
-                hoisted.push(inst);
-            } else {
-                kept.push(inst);
+                match &inst.op {
+                    IrOp::StoreLocal(sym, _) => {
+                        modified_syms.insert(*sym);
+                    }
+                    IrOp::StorePtr(ty, _, _) => {
+                        stored_tys.push(*ty);
+                    }
+                    IrOp::Call { .. } => {
+                        has_calls = true;
+                    }
+                    _ => {}
+                }
             }
         }
-        f.blocks[hdr].insts = kept;
+        // Iterate hoisting to fixed point from loop header so chains of
+        // invariant computations hoist together into `pre`.
+        let mut hoisted = Vec::new();
+        loop {
+            let mut changed = false;
+            let mut kept = Vec::new();
+            for inst in std::mem::take(&mut f.blocks[hdr].insts) {
+                let invariant = match &inst.op {
+                    IrOp::Const(_) | IrOp::Str(_) => true,
+                    IrOp::Copy(a) => !defined_in_loop.contains(a),
+                    IrOp::BinOp(op, a, b) => {
+                        !matches!(op, BinOp::Div | BinOp::Mod)
+                            && !defined_in_loop.contains(a)
+                            && !defined_in_loop.contains(b)
+                    }
+                    IrOp::UnaryOp(_, a) | IrOp::Cast(_, a) => !defined_in_loop.contains(a),
+                    IrOp::LoadLocal(sym) => !modified_syms.contains(sym),
+                    IrOp::LoadPtr(ty, p) => {
+                        !has_calls
+                            && !defined_in_loop.contains(p)
+                            && stored_tys.iter().all(|&st| !tbaa_may_alias(*ty, st))
+                    }
+                    _ => false,
+                };
+                if invariant {
+                    if let Some(d) = inst.dst {
+                        defined_in_loop.remove(&d);
+                    }
+                    hoisted.push(inst);
+                    changed = true;
+                } else {
+                    kept.push(inst);
+                }
+            }
+            f.blocks[hdr].insts = kept;
+            if !changed {
+                break;
+            }
+        }
         f.blocks[pre].insts.extend(hoisted);
     }
 }

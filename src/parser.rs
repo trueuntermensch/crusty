@@ -270,6 +270,8 @@ pub struct Parser {
     /// starting at this token position (function-definition reparse).
     collect_params_at: Option<usize>,
     def_params: Vec<SymId>,
+    /// Set when `_Decimal32/_Decimal64/_Decimal128` is referenced in this TU.
+    uses_decimal: bool,
 }
 
 /// Maximum nesting depth accepted by the recursive-descent parser.
@@ -585,6 +587,7 @@ impl Parser {
             param_spans: vec![],
             collect_params_at: None,
             def_params: vec![],
+            uses_decimal: false,
         })
     }
 
@@ -977,12 +980,37 @@ impl Parser {
                 self.funcs[fidx].is_static = true;
             }
         }
+        if self.uses_decimal {
+            self.inject_decimal_rt()?;
+        }
         if self.opt_level >= 1 {
             self.fold_program();
         }
         self.inline_program();
         self.check_program()?;
         Ok(())
+    }
+
+    /// Lazily parse self-contained BID runtime helpers into this TU so
+    /// `_Decimal32/64/128` programs have zero `libgcc` dependency.
+    fn inject_decimal_rt(&mut self) -> Result<(), String> {
+        let (rt_toks, rt_spans) = crate::lexer::Lexer::lex_with_spans(crate::decimal_rt::DECIMAL_RT_C)?;
+        let saved_toks = std::mem::replace(&mut self.toks, rt_toks);
+        let saved_spans = std::mem::replace(&mut self.tok_spans, rt_spans);
+        let saved_pos = std::mem::replace(&mut self.pos, 0);
+        let saved_file = std::mem::replace(&mut self.file_name, "<decimal_rt>".to_string());
+        let res = (|| {
+            while !self.at_end() {
+                if self.is_punct(";") { self.advance(); continue; }
+                self.parse_item()?;
+            }
+            Ok(())
+        })();
+        self.toks = saved_toks;
+        self.tok_spans = saved_spans;
+        self.pos = saved_pos;
+        self.file_name = saved_file;
+        res
     }
 
     pub fn collect_warnings(&self) -> Vec<String> {
@@ -2788,7 +2816,6 @@ impl Parser {
                         } else {
                             None
                         };
-                        let fn_line = self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1);
         let body = self.parse_block()?;
                         let mut body = match body {
                             Stmt::Block(v) => v,
@@ -3249,12 +3276,15 @@ impl Parser {
                 "short" => { ty = Some(Type::I16); saw = true; self.advance(); }
                 "int" => { if ty.is_none() { ty = Some(Type::I32); } saw = true; self.advance(); }
                 "_Decimal32" | "__Decimal32" => {
+                    self.uses_decimal = true;
                     ty = Some(Type::Decimal32); saw = true; self.advance();
                 }
                 "_Decimal64" | "__Decimal64" => {
+                    self.uses_decimal = true;
                     ty = Some(Type::Decimal64); saw = true; self.advance();
                 }
                 "_Decimal128" | "__Decimal128" => {
+                    self.uses_decimal = true;
                     ty = Some(Type::Decimal128); saw = true; self.advance();
                 }
                 // `_BitInt(N)`: map to the smallest storage that holds N bits.
@@ -6316,9 +6346,10 @@ impl Parser {
         }, false)
     }
 
-    /// Desugar decimal arithmetic/comparison into a libgcc BID call
+    /// Desugar decimal arithmetic/comparison into a self-contained BID call
     /// over materialized operands converted to the result width.
     fn dec_desugar_binop(&mut self, op: BinOp, l: Expr, r: Expr, lt: &Type, rt: &Type) -> Result<Expr, String> {
+        self.uses_decimal = true;
         let width = crate::ast::decimal_width(lt).unwrap_or(0)
             .max(crate::ast::decimal_width(rt).unwrap_or(0));
         let (res_ty, code) = match width {
@@ -6343,12 +6374,12 @@ impl Parser {
                     _ => "div",
                 };
                 let tres = self.alloc_local("", res_ty.clone());
-                let c = call(self, format!("__bid_{}{}3", opn, code), res_ty.clone());
+                let c = call(self, format!("__crusty_bid_{}{}3", opn, code), res_ty.clone());
                 stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(c))));
                 Expr::Ident(tres)
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                // libgcc BID compare helpers return -1/0/1 (three-way),
+                // BID compare helpers return -1/0/1 (three-way),
                 // not a boolean: map through a comparison with 0.
                 let opn = match op {
                     BinOp::Eq => "eq",
@@ -6358,7 +6389,7 @@ impl Parser {
                     BinOp::Gt => "gt",
                     _ => "ge",
                 };
-                let c = call(self, format!("__bid_{}{}2", opn, code), Type::I32);
+                let c = call(self, format!("__crusty_bid_{}{}2", opn, code), Type::I32);
                 Expr::BinOp(op, Box::new(c), Box::new(Expr::Int(0)))
             }
             _ => return Err(format!("invalid operands to binary {:?} (decimal float)", op)),
@@ -7062,25 +7093,6 @@ impl Parser {
         Ok(Expr::StmtExpr { stmts: all, value: Box::new(result) })
     }
 
-    fn ix_map_scalar<F>(&mut self, ret_ty: Type, lane: Type, n: usize, args: &[Expr], mut f: F) -> Result<Expr, String>
-    where F: FnMut(&mut Self, usize, &[Expr]) -> Result<Expr, String> {
-        let (syms, is_vec, mut stmts) = self.ix_mat_lane_vec(args, &lane, n);
-        let mut result = Expr::Int(0);
-        for i in 0..n {
-            let vals = Self::ix_lane_vals(&syms, &is_vec, i);
-            let v = f(self, i, &vals)?;
-            let v = if ret_ty == lane { v } else { Expr::Cast(ret_ty.clone(), Box::new(v)) };
-            result = if i == 0 { v } else {
-                Expr::BinOp(BinOp::BitOr, Box::new(result), Box::new(v))
-            };
-        }
-        if stmts.is_empty() {
-            Ok(result)
-        } else {
-            Ok(Expr::StmtExpr { stmts, value: Box::new(result) })
-        }
-    }
-
     fn ix_sqrt(&mut self, x: Expr, lane: &Type) -> Expr {
         let name = if matches!(lane, Type::F32) { "__crusty_sqrt_f32" } else { "__crusty_sqrt_f64" };
         let id = match self.lookup(name) {
@@ -7094,25 +7106,6 @@ impl Parser {
         Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![x], ret_buf: None }
     }
 
-    fn ix_bin(&self, op: BinOp, a: Expr, b: Expr) -> Expr {
-        Expr::BinOp(op, Box::new(a), Box::new(b))
-    }
-
-    fn ix_cond(&self, c: Expr, a: Expr, b: Expr) -> Expr {
-        Expr::Cond(Box::new(c), Box::new(a), Box::new(b))
-    }
-
-    fn ix_cast(&self, t: Type, e: Expr) -> Expr {
-        Expr::Cast(t, Box::new(e))
-    }
-
-    fn ix_un(&self, op: UnOp, e: Expr) -> Expr {
-        Expr::UnaryOp(op, Box::new(e))
-    }
-
-    fn ix_ptr_cast(&self, elem: &Type, e: Expr) -> Expr {
-        Expr::Cast(Type::Ptr(Rc::new(elem.clone())), Box::new(e))
-    }
 
     fn ix_mat_ptr(&mut self, ptr: Expr, elem: &Type) -> (SymId, Stmt) {
         let cast = Expr::Cast(Type::Ptr(Rc::new(elem.clone())), Box::new(ptr));
@@ -7186,12 +7179,6 @@ impl Parser {
         Expr::StmtExpr { stmts: all, value: Box::new(result) }
     }
 
-    fn ix_ret_ty_for(lane: &Type, bytes: usize) -> Type {
-        match lane {
-            Type::F32 | Type::F64 => Type::Vector(Rc::new(lane.clone()), Self::ix_bytes_to_lanes(lane, bytes)),
-            _ => Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1)),
-        }
-    }
 
 
     fn ix_lane_vec_ret(lane_ty: &Type, bytes: usize) -> Type {
@@ -7563,7 +7550,7 @@ impl Parser {
             return Ok(Expr::Cast(ret, Box::new(res)));
         }
         // cmp_ps/pd with predicate immediate.
-        if (stem == "cmp" && matches!(lane, Type::F32 | Type::F64)) {
+        if stem == "cmp" && matches!(lane, Type::F32 | Type::F64) {
             if args.len() < 3 { return Err(format!("{} expects 3 arguments", orig)); }
             let pred = self.const_eval_ice(&args[2]).unwrap_or(0);
             let (syms, is_vec, stmts) = self.ix_mat_lane_vec(&args[..2], &lane, n);
@@ -7724,7 +7711,7 @@ impl Parser {
             });
         }
         // Constant / variable shifts.
-        if matches!(stem, "slli" | "srli" | "srai" | "sllv" | "srli" | "srlv" | "srav") {
+        if matches!(stem, "slli" | "srli" | "srai" | "sllv" | "srlv" | "srav") {
             if args.len() < 2 { return Err(format!("{} expects 2 arguments", orig)); }
             let ty = lane.clone();
             let bits = bsize * 8;
@@ -9985,6 +9972,7 @@ impl Parser {
                 })
             }
             Some(Tok::Decimal(bits, width)) => {
+                self.uses_decimal = true;
                 self.advance();
                 Ok(Expr::DecimalLit { bits, width })
             }

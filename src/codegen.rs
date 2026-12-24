@@ -2032,6 +2032,45 @@ impl<'a> CodeGen<'a> {
 
     // ---------- functions ----------
     fn gen_func(&mut self, func: &FuncDef) {
+        #[cfg(feature = "riscv64")]
+        if self.target == Target::RiscV64
+            && self.opt_level >= 1
+            && !self.debug_info
+            && self.patchable_fn_entry.is_none()
+            && func.sret.is_none()
+            && func.va_area.is_none()
+            && self.parser.syms[func.sym].section.is_none()
+            && func.constructor.is_none()
+            && func.destructor.is_none()
+            && !self.parser.syms[func.sym].is_weak
+            && self.parser.syms[func.sym].visibility.is_none()
+        {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+                Ok(mut irf) => {
+                    if std::env::var_os("CRUSTY_IR_STATS").is_some() {
+                        eprintln!("ir-stats: OK {} (riscv64)", func.name);
+                    }
+                    crate::ir::optimize_ir(&mut irf);
+                    let mut str_labels = Vec::new();
+                    let lines = crate::ir_riscv64::emit_riscv64(&irf, self.pic, &mut |bytes| {
+                        self.str_n += 1;
+                        let label = format!(".Lstr{}", self.str_n);
+                        str_labels.push((label.clone(), bytes.to_vec()));
+                        label
+                    });
+                    self.rodata.extend(str_labels);
+                    for line in lines {
+                        self.b.emit(line);
+                    }
+                    return;
+                }
+                Err(reason) => {
+                    if std::env::var_os("CRUSTY_IR_STATS").is_some() {
+                        eprintln!("ir-stats: FALLBACK {} ({}, riscv64)", func.name, reason);
+                    }
+                }
+            }
+        }
         #[cfg(feature = "aarch64")]
         if self.target == Target::Aarch64
             && self.opt_level >= 1
@@ -8823,8 +8862,7 @@ fn dec_abi_ty(ty: &Type) -> Type {
     }
 }
 
-/// libgcc BID conversion helper name for `(from, to)`, mirroring the
-/// names GCC itself calls (`__bid_extenddfdd`, `__bid_fixdddi`, ...).
+/// Self-contained BID conversion helper name for `(from, to)`.
 fn dec_conv_name(from: &Type, to: &Type) -> Option<String> {
     let code = |t: &Type| -> &'static str {
         match t {
@@ -8838,34 +8876,34 @@ fn dec_conv_name(from: &Type, to: &Type) -> Option<String> {
     if !tc.is_empty() {
         // Convert TO decimal.
         let name = match from {
-            Type::I128 => format!("__bid_floatti{}", tc),
-            Type::U128 => format!("__bid_floatunstit{}", tc),
-            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__bid_floatunsdi{}", tc),
-            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__bid_floatdi{}", tc),
+            Type::I128 => format!("__crusty_bid_floatti{}", tc),
+            Type::U128 => format!("__crusty_bid_floatunsti{}", tc),
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__crusty_bid_floatunsdi{}", tc),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__crusty_bid_floatdi{}", tc),
             Type::BitInt(bits, signed) => {
                 if *bits > 64 {
-                    if *signed { format!("__bid_floatti{}", tc) } else { format!("__bid_floatunsti{}", tc) }
+                    if *signed { format!("__crusty_bid_floatti{}", tc) } else { format!("__crusty_bid_floatunsti{}", tc) }
                 } else if *signed {
-                    format!("__bid_floatdi{}", tc)
+                    format!("__crusty_bid_floatdi{}", tc)
                 } else {
-                    format!("__bid_floatunsdi{}", tc)
+                    format!("__crusty_bid_floatunsdi{}", tc)
                 }
             }
             Type::F32 | Type::F64 => {
                 if tc == "sd" && matches!(from, Type::F64) {
-                    "__bid_truncdfsd".to_string()
+                    "__crusty_bid_truncdfsd".to_string()
                 } else {
-                    format!("__bid_extenddf{}", tc)
+                    format!("__crusty_bid_extenddf{}", tc)
                 }
             }
             _ if !fc.is_empty() => {
                 return Some(match (fc, tc) {
-                    ("sd", "dd") => "__bid_extendsddd2".to_string(),
-                    ("sd", "td") => "__bid_extendsdtd2".to_string(),
-                    ("dd", "td") => "__bid_extendddtd2".to_string(),
-                    ("dd", "sd") => "__bid_truncddsd2".to_string(),
-                    ("td", "dd") => "__bid_trunctddd2".to_string(),
-                    ("td", "sd") => "__bid_trunctdsd2".to_string(),
+                    ("sd", "dd") => "__crusty_bid_extendsddd2".to_string(),
+                    ("sd", "td") => "__crusty_bid_extendsdtd2".to_string(),
+                    ("dd", "td") => "__crusty_bid_extendddtd2".to_string(),
+                    ("dd", "sd") => "__crusty_bid_truncddsd2".to_string(),
+                    ("td", "dd") => "__crusty_bid_trunctddd2".to_string(),
+                    ("td", "sd") => "__crusty_bid_trunctdsd2".to_string(),
                     _ => return None,
                 });
             }
@@ -8876,21 +8914,21 @@ fn dec_conv_name(from: &Type, to: &Type) -> Option<String> {
     if !fc.is_empty() {
         // Convert FROM decimal.
         let name = match to {
-            Type::I128 => format!("__bid_fix{}ti", fc),
-            Type::U128 => format!("__bid_fixuns{}ti", fc),
-            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__bid_fixuns{}di", fc),
-            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__bid_fix{}di", fc),
+            Type::I128 => format!("__crusty_bid_fix{}ti", fc),
+            Type::U128 => format!("__crusty_bid_fixuns{}ti", fc),
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__crusty_bid_fixuns{}di", fc),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__crusty_bid_fix{}di", fc),
             Type::BitInt(bits, signed) => {
                 if *bits > 64 {
-                    if *signed { format!("__bid_fix{}ti", fc) } else { format!("__bid_fixuns{}ti", fc) }
-                } else if *signed { format!("__bid_fix{}di", fc) } else { format!("__bid_fixuns{}di", fc) }
+                    if *signed { format!("__crusty_bid_fix{}ti", fc) } else { format!("__crusty_bid_fixuns{}ti", fc) }
+                } else if *signed { format!("__crusty_bid_fix{}di", fc) } else { format!("__crusty_bid_fixuns{}di", fc) }
             }
-            Type::F32 => format!("__bid_trunc{}sf", fc),
+            Type::F32 => format!("__crusty_bid_trunc{}sf", fc),
             Type::F64 => {
                 if fc == "sd" {
-                    "__bid_extendsddf".to_string()
+                    "__crusty_bid_extendsddf".to_string()
                 } else {
-                    format!("__bid_trunc{}df", fc)
+                    format!("__crusty_bid_trunc{}df", fc)
                 }
             }
             _ => return None,

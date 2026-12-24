@@ -23,17 +23,16 @@ i'll try to reach gcc's performance with a smaller codebase, but i'm still far f
 
 ## Performance snapshot
 
-Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (default `-O2`). Reproduce with `sh bench.sh`.
+Real-world C projects on Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (compile time / execution time, median):
 
-| Benchmark | `crusty` (compile / execute) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
+| Project (workload) | `crusty` (compile / exec) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
 |---|---:|---:|---:|---:|---:|
-| **`fib`** (`tests/bench_fib.c`) | **12 ms** / 10 ms | 19 ms / 13 ms | 44 ms / 3 ms | 29 ms / 12 ms | 30 ms / 6 ms |
-| **`intloop`** | **11 ms** / 123 ms | 20 ms / 106 ms | 22 ms / 38 ms | 28 ms / 52 ms | 31 ms / 19 ms |
-| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 19 ms / 40 ms | 23 ms / 10 ms | 27 ms / 40 ms | 31 ms / 20 ms |
-| **`bench_big.c`** (300 funcs, `-S`) | **16 ms** | 105 ms | 675 ms | 25 ms | 263 ms |
-| **2,000 funcs (`-O2 -c`, direct ELF)** | **67.1 ms** *(92.3 ms via `.s`)* | 567.3 ms | 2569.6 ms | — | — |
+| **`sqlite3` 3.46.1** (compile + 30k rows SQL) | **2,767 ms** / 216 ms | 3,485 ms / 167 ms | 26,358 ms / 44 ms | 859 ms / 121 ms | 12,248 ms / 50 ms |
+| **`miniz`** (4 TUs + 20×256 KB compress/decompress) | **308 ms** / 57 ms | 377 ms / 42 ms | 1,721 ms / 12 ms | 174 ms / 29 ms | 724 ms / 11 ms |
+| **`stb_image`** (512×512 PNG encode + 10× decode) | **328 ms** / 191 ms | 370 ms / 84 ms | 2,439 ms / 24 ms | 135 ms / 83 ms | 1,306 ms / 22 ms |
+| **`chibicc`** (build + full `make test` suite) | **473 ms** / **2,586 ms** | 655 ms / 3,007 ms | 2,793 ms / 2,949 ms | 405 ms / 3,231 ms | 1,371 ms / 2,857 ms |
 
-Highlights: **42.2× faster `-S`** than `gcc -O2` (`16 ms` vs `675 ms` on `bench_big.c`), **38.3× faster `-O2 -c`** via direct x86-64 ELF emission (`67.1 ms` vs `2569.6 ms` on 2,000 funcs — **27.3% faster** than text `.s` round-trip and faster than `-S` `76.5 ms`), and **2× faster** than `clang -O2` on `fp`. *(Note: `src/ir_x86_emit.rs` does not yet port `LocalAlias`/register coalescing from `src/ir_codegen.rs`, so `fib`/`intloop` execution times are temporarily slower than the text IR path.)*
+Highlights: **5.6×–9.5× faster compilation** than `gcc -O2` and **2.4×–4.4× faster** than `clang -O2` across real codebases (including 250K-LoC `sqlite3.c`), and faster than `gcc -O0` on every project above. Runtime on compute-heavy loops (`sqlite3`, `miniz`, `stb_image`) still trails `gcc -O2`/`clang -O2` by ~4–8× while SSA/regalloc passes mature (`src/ir_x86_emit.rs`).
 
 ## Build
 
@@ -83,7 +82,7 @@ deleted. Parse errors carry `file:line:column` locations.
 | Lexer | `src/lexer.rs` | tokenizer, string escapes/concatenation, literals |
 | Parser | `src/parser.rs` | recursive descent, symbol table, struct layout |
 | AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
-| IR & Opt | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_x86_emit.rs` | CFG IR, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2 vectorization, direct x86-64 machine-code emitter |
+| IR & Opt | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs` | CFG IR, GVN, TBAA, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2 vectorization, direct x86-64 machine-code emitter |
 | Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine + direct ELF writer (`finish_elf`) |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | instruction selection, ABI, peepholes |
 | Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in ELF assembler for all 7 targets (incl. `src/asm/x86_vex.rs` for AVX/AVX2/AVX-512/FMA3/BMI1/2) |
@@ -108,9 +107,9 @@ generated code close to `gcc -O0`.
 - **C standard**: C99/C11/C17/C23 core (`-std=c89|c99|c11|c17|c23|gnu*`) — scalars, pointers, arrays, structs/unions with padding, designated & compound initializers, bitfields, `goto`, VLAs, `static` locals, function pointers, variadic functions (`va_list` on all 7 targets), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic` (all 7 targets), `_Thread_local` (all 7 targets), `_Complex`, `_BitInt(<=128)`, `__int128` (all 64-bit targets + ARM32), `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
 - **Preprocessor**: full token-stream preprocessor (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
 - **Extensions**: GNU builtins (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof`, etc.), extended inline asm (incl. `.pushsection`/`.popsection`/`.previous`), x86 SSE/SSE2/AVX/AVX2/AVX-512/FMA3/BMI1/2 & `vector_size`.
-- **Optimizer & codegen**: CFG IR pipeline (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`) with `mem2reg_local`, const/copy prop, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, direct x86-64 machine-code emission (`src/ir_x86_emit.rs`, bypassing `.s` text round-trips), callee-saved GPR regalloc (`nregs`), frameless leaf functions, tail-call elimination, `f32_round`, and `alloca` on **all 7 targets**; callee-saved FP regalloc (`nfregs` & `fconst_save`) on all 6 applicable targets (excl. x87-only `i386`); 80-bit `long double` (`f80`) on `x86_64` and `i386`; 4-wide SSE2 loop vectorization; `.bss`/`.rodata` sections with `.type`/`.size` (`%` on ARM32).
+- **Optimizer & codegen**: CFG IR pipeline (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`) with `mem2reg_local`, GVN, TBAA, const/copy prop, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, direct x86-64 machine-code emission (`src/ir_x86_emit.rs`, bypassing `.s` text round-trips), callee-saved GPR regalloc (`nregs`), frameless leaf functions, tail-call elimination, `f32_round`, and `alloca` on **all 7 targets**; callee-saved FP regalloc (`nfregs` & `fconst_save`) on all 6 applicable targets (excl. x87-only `i386`); 80-bit `long double` (`f80`) on `x86_64` and `i386`; 4-wide SSE2 loop vectorization; `.bss`/`.rodata` sections with `.type`/`.size` (`%` on ARM32).
 - **Toolchain**: built-in ELF assembler for all 7 targets (incl. x86 VEX/EVEX in `src/asm/x86_vex.rs` and AArch64 GOT relocations), full DWARF v4 (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_aranges`) + `.eh_frame` across **all 7 targets** (`-g`), built-in static linker with native `--gc-sections` (`-nostdlib`), `-fPIC` on all 7 targets, x86-64 `-shared`, Cargo feature flags to strip unused targets, plus kernel/freestanding flags (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
-- **libgcc independence**: `__int128` helpers, i386 64-bit div/mod, ARM `u64->f64`, and `_Complex` division are self-contained (no `__div*c3` dependency). Only `_Decimal32/64/128` (`__bid_*`) still calls libgcc helpers.
+- **100% `libgcc`-independent**: `__int128` helpers, i386 64-bit div/mod, ARM `u64->f64`, `_Complex` division, and `_Decimal32/64/128` (`src/decimal_rt.rs`) are all self-contained — zero runtime dependency on `libgcc`.
 
 See [docs/DETAILS.md](docs/DETAILS.md) for per-target ABI notes, preprocessor details, and known limitations.
 

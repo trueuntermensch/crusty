@@ -557,9 +557,69 @@ pub fn emit_x86_64_direct(
         }
     }
 
-    // 2. Identify fused compare-for-branch.
+    // 2. Identify fused compare-for-branch and intra-block aliased LoadLocals.
     let mut fused_cmp_for_term: HashMap<VReg, (BinOp, VReg, VReg, IrTy)> = HashMap::new();
-    for blk in &f.blocks {
+    let mut aliased_loads: HashSet<VReg> = HashSet::new();
+    let mut def_block: HashMap<VReg, usize> = HashMap::new();
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if let Some(d) = inst.dst {
+                def_block.insert(d, bi);
+            }
+        }
+    }
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let mut live_loads: HashMap<VReg, SymId> = HashMap::new();
+        let mut dirty_loads: HashSet<VReg> = HashSet::new();
+        for inst in &blk.insts {
+            match &inst.op {
+                IrOp::LoadLocal(sym) => {
+                    if let Some(d) = inst.dst {
+                        live_loads.insert(d, *sym);
+                    }
+                }
+                IrOp::StoreLocal(sym, _) => {
+                    for (&lv, &lsym) in &live_loads {
+                        if lsym == *sym {
+                            dirty_loads.insert(lv);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Only alias a LoadLocal if all its uses are in this block and it is not dirty.
+        for (&lv, _) in &live_loads {
+            if !dirty_loads.contains(&lv) {
+                let mut only_here = true;
+                for (obi, oblk) in f.blocks.iter().enumerate() {
+                    if obi == bi {
+                        continue;
+                    }
+                    for oinst in &oblk.insts {
+                        let used = match &oinst.op {
+                            IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) | IrOp::StoreLocal(_, s) => *s == lv,
+                            IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => *a == lv || *b == lv,
+                            IrOp::Call { args, .. } => args.contains(&lv),
+                            _ => false,
+                        };
+                        if used {
+                            only_here = false;
+                            break;
+                        }
+                    }
+                    if matches!(oblk.term, IrTerm::Branch(c, _, _) | IrTerm::Return(Some(c)) if c == lv) {
+                        only_here = false;
+                    }
+                    if !only_here {
+                        break;
+                    }
+                }
+                if only_here {
+                    aliased_loads.insert(lv);
+                }
+            }
+        }
         if let IrTerm::Branch(c, _, _) = blk.term {
             if use_count[c] == 1 {
                 if let Some(inst) = blk.insts.iter().rev().find(|i| i.dst == Some(c)) {
@@ -604,9 +664,9 @@ pub fn emit_x86_64_direct(
         }
     }
 
-    // 4. Allocate vregs (constants/strings/single-use local loads get virtual homes).
+    // 4. Linear-scan allocation for materialized vregs.
     let mut vlocs: Vec<VLoc> = vec![VLoc::Const(0); f.vreg_tys.len()];
-    let mut live_vregs: HashSet<VReg> = HashSet::new();
+    let mut mat_vregs: Vec<VReg> = Vec::new();
     for blk in &f.blocks {
         for inst in &blk.insts {
             if let Some(d) = inst.dst {
@@ -614,33 +674,138 @@ pub fn emit_x86_64_direct(
                     vlocs[d] = VLoc::Const(c);
                 } else if let Some(l) = str_labels.get(&d) {
                     vlocs[d] = VLoc::StrLabel(l.clone());
+                } else if aliased_loads.contains(&d) {
+                    if let IrOp::LoadLocal(sym) = inst.op {
+                        vlocs[d] = VLoc::LocalAlias(sym);
+                    }
                 } else if fused_cmp_for_term.contains_key(&d) {
                     // computed directly at branch
                 } else {
-                    live_vregs.insert(d);
+                    mat_vregs.push(d);
                 }
             }
         }
     }
 
-    // Simple spill-or-reg for non-constant vregs (prefer remaining pool regs).
-    for (v, _) in f.vreg_tys.iter().enumerate() {
-        if !live_vregs.contains(&v) {
-            continue;
+    let mut pos = 0usize;
+    let mut block_start = vec![0usize; f.blocks.len()];
+    let mut block_end = vec![0usize; f.blocks.len()];
+    let mut first_pos: HashMap<VReg, usize> = HashMap::new();
+    let mut last_pos: HashMap<VReg, usize> = HashMap::new();
+    let mat_set: HashSet<VReg> = mat_vregs.iter().copied().collect();
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        block_start[bi] = pos;
+        for inst in &blk.insts {
+            if let Some(d) = inst.dst {
+                if mat_set.contains(&d) {
+                    first_pos.entry(d).or_insert(pos);
+                    last_pos.entry(d).and_modify(|e| *e = (*e).max(pos)).or_insert(pos);
+                }
+            }
+            let touch = |v: VReg, p: usize, lp: &mut HashMap<VReg, usize>| {
+                if mat_set.contains(&v) {
+                    lp.entry(v).and_modify(|e| *e = (*e).max(p)).or_insert(p);
+                }
+            };
+            match &inst.op {
+                IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) | IrOp::StoreLocal(_, s) => touch(*s, pos, &mut last_pos),
+                IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => {
+                    touch(*a, pos, &mut last_pos);
+                    touch(*b, pos, &mut last_pos);
+                }
+                IrOp::Call { args, .. } => {
+                    for &a in args {
+                        touch(a, pos, &mut last_pos);
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
         }
-        if next_reg < pool.len() {
-            vlocs[v] = VLoc::Home(Loc::Reg(pool[next_reg]));
-            next_reg += 1;
+        match blk.term {
+            IrTerm::Branch(c, _, _) | IrTerm::Return(Some(c)) if mat_set.contains(&c) => {
+                last_pos.entry(c).and_modify(|e| *e = (*e).max(pos)).or_insert(pos);
+            }
+            _ => {}
+        }
+        block_end[bi] = pos;
+        pos += 1;
+    }
+    // Extend liveness of any vreg live across a loop backedge so loop-invariant
+    // hoisted values are never overwritten by later instructions in the loop body.
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let mut back_targets = Vec::new();
+        match blk.term {
+            IrTerm::Jump(t) if t <= bi => back_targets.push(t),
+            IrTerm::Branch(_, t, e) => {
+                if t <= bi {
+                    back_targets.push(t);
+                }
+                if e <= bi {
+                    back_targets.push(e);
+                }
+            }
+            _ => {}
+        }
+        for t in back_targets {
+            let hdr_start = block_start[t];
+            let loop_end = block_end[bi];
+            for &v in &mat_vregs {
+                if let (Some(&fp), Some(&lp)) = (first_pos.get(&v), last_pos.get(&v)) {
+                    if fp < hdr_start && lp >= hdr_start && lp < loop_end {
+                        last_pos.insert(v, loop_end);
+                    }
+                }
+            }
+        }
+    }
+    let mut intervals: Vec<(VReg, usize, usize)> = mat_vregs
+        .iter()
+        .filter_map(|&v| Some((v, *first_pos.get(&v)?, *last_pos.get(&v)?)))
+        .collect();
+    intervals.sort_by_key(|&(_, f, _)| f);
+
+    let vreg_pool = &pool[next_reg.min(pool.len())..];
+    let mut active: Vec<(usize, Loc)> = Vec::new();
+    let mut free_spills: Vec<i32> = Vec::new();
+    let mut used_regs_set: HashSet<u8> = HashSet::new();
+    for &loc in local_locs.values() {
+        if let Loc::Reg(r) = loc {
+            used_regs_set.insert(r);
+        }
+    }
+    for (v, first, last) in intervals {
+        active.retain(|&(end, loc)| {
+            if end < first {
+                if let Loc::Spill(off) = loc {
+                    free_spills.push(off);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let chosen = vreg_pool
+            .iter()
+            .copied()
+            .find(|&r| !active.iter().any(|&(_, al)| matches!(al, Loc::Reg(ar) if ar == r)));
+        let loc = if let Some(r) = chosen {
+            used_regs_set.insert(r);
+            Loc::Reg(r)
+        } else if let Some(off) = free_spills.pop() {
+            Loc::Spill(off)
         } else {
             spill_off -= 8;
-            vlocs[v] = VLoc::Home(Loc::Spill(spill_off));
-        }
+            Loc::Spill(spill_off)
+        };
+        active.push((last, loc));
+        vlocs[v] = VLoc::Home(loc);
     }
 
     // Collect callee-saved regs actually used.
     let mut saved_regs: Vec<u8> = Vec::new();
-    for &r in &pool[..next_reg.min(pool.len())] {
-        if CALLEE_REGS.contains(&r) {
+    for &r in &CALLEE_REGS {
+        if used_regs_set.contains(&r) {
             saved_regs.push(r);
         }
     }
@@ -837,7 +1002,10 @@ fn emit_inst(
     load_v: &dyn Fn(&mut X86Buf, VReg, u8, bool),
 ) {
     if let Some(d) = inst.dst {
-        if matches!(inst.op, IrOp::Const(_) | IrOp::Str(_)) || fused_cmp.contains_key(&d) {
+        if matches!(inst.op, IrOp::Const(_) | IrOp::Str(_))
+            || matches!(vlocs[d], VLoc::LocalAlias(_))
+            || fused_cmp.contains_key(&d)
+        {
             return;
         }
     }

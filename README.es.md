@@ -24,17 +24,16 @@ intentaré alcanzar el rendimiento de gcc con una base de código mucho más peq
 
 ## Resumen de rendimiento
 
-Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (`-O2` por defecto). Reproducir con `sh bench.sh`.
+Proyectos reales en C sobre Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (compilación / ejecución, mediana):
 
-| Benchmark | `crusty` (compilación / ejecución) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
+| Proyecto (carga) | `crusty` (compilación / ejecución) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
 |---|---:|---:|---:|---:|---:|
-| **`fib`** (`tests/bench_fib.c`) | **12 ms** / 10 ms | 19 ms / 13 ms | 44 ms / 3 ms | 29 ms / 12 ms | 30 ms / 6 ms |
-| **`intloop`** | **11 ms** / 123 ms | 20 ms / 106 ms | 22 ms / 38 ms | 28 ms / 52 ms | 31 ms / 19 ms |
-| **`fp`** (`tests/bench_fp.c`) | **12 ms** / **10 ms** | 19 ms / 40 ms | 23 ms / 10 ms | 27 ms / 40 ms | 31 ms / 20 ms |
-| **`bench_big.c`** (300 funcs, `-S`) | **16 ms** | 105 ms | 675 ms | 25 ms | 263 ms |
-| **2,000 funcs (`-O2 -c`, ELF directo)** | **67.1 ms** *(92.3 ms vía `.s`)* | 567.3 ms | 2569.6 ms | — | — |
+| **`sqlite3` 3.46.1** (compilación + 30k filas SQL) | **2,767 ms** / 216 ms | 3,485 ms / 167 ms | 26,358 ms / 44 ms | 859 ms / 121 ms | 12,248 ms / 50 ms |
+| **`miniz`** (4 TUs + 20×256 KB compress/decompress) | **308 ms** / 57 ms | 377 ms / 42 ms | 1,721 ms / 12 ms | 174 ms / 29 ms | 724 ms / 11 ms |
+| **`stb_image`** (PNG 512×512 encode + 10× decode) | **328 ms** / 191 ms | 370 ms / 84 ms | 2,439 ms / 24 ms | 135 ms / 83 ms | 1,306 ms / 22 ms |
+| **`chibicc`** (compilación + suite `make test`) | **473 ms** / **2,586 ms** | 655 ms / 3,007 ms | 2,793 ms / 2,949 ms | 405 ms / 3,231 ms | 1,371 ms / 2,857 ms |
 
-Destacados: **`-S` 42.2× más rápido** que `gcc -O2` (`16 ms` vs `675 ms` en `bench_big.c`), **`-O2 -c` 38.3× más rápido** mediante emisión directa de ELF x86-64 (`67.1 ms` vs `2569.6 ms` en 2,000 funcs — **27.3% más rápido** que el paso por `.s` y más rápido que `-S` `76.5 ms`), y **2× más rápido** que `clang -O2` en `fp`. *(En esta primera versión, `src/ir_x86_emit.rs` aún no incluye `LocalAlias`/coalescing de registros de `src/ir_codegen.rs`, por lo que el tiempo de ejecución de `fib`/`intloop` es temporalmente más lento.)*
+Destacados: compilación **5.6×–9.5× más rápida** que `gcc -O2` y **2.4×–4.4× más rápida** que `clang -O2` en proyectos reales (incluido `sqlite3.c` de ~250k líneas), y más rápida que `gcc -O0` en los cuatro. En bucles intensivos (`sqlite3`, `miniz`, `stb_image`), el tiempo de ejecución aún está ~4–8× por detrás de `gcc -O2`/`clang -O2` mientras madura el optimizador SSA/regalloc (`src/ir_x86_emit.rs`).
 
 ## Compilación
 
@@ -77,7 +76,7 @@ siguen LP64D. Prueba rápida: `./quicktest.sh`.
 | Léxico | `src/lexer.rs` | tokenizador, escapes y concatenación de strings |
 | Parser | `src/parser.rs` | descenso recursivo, tabla de símbolos, layout de struct |
 | AST | `src/ast.rs` | tipos, expresiones, sentencias, tamaños/alineación |
-| IR y opt. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_x86_emit.rs` | CFG IR, prop. de constantes/copias, DSE, strength reduction, CSE, DCE, LICM, vectorización SSE2, emisor directo x86-64 |
+| IR y opt. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs` | CFG IR, GVN, TBAA, prop. de constantes/copias, DSE, strength reduction, CSE, DCE, LICM, vectorización SSE2, emisor directo x86-64 |
 | Codegen | `src/codegen.rs` | recorrido de AST independiente del destino + escritor ELF directo (`finish_elf`) |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | selección de instrucciones, ABI, peepholes |
 | Ensamblador | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | ensamblador ELF integrado para los 7 destinos (incl. `src/asm/x86_vex.rs` para AVX/AVX2/AVX-512/FMA3/BMI1/2) |
@@ -98,9 +97,9 @@ completa ni inlining.
 - **Estándar C**: núcleo C99/C11/C17/C23 (`-std=c89|c99|c11|c17|c23|gnu*`) — escalares, punteros, arrays, structs/unions con padding, inicializadores designados y compuestos, bitfields, `goto`, VLA, locales `static`, punteros a función, llamadas variádicas (`va_list` en definiciones en x86-64/i386), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic`, `_Thread_local`, `_Complex`, `_BitInt(<=128)`, `__int128`, `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
 - **Preprocesador**: token-stream completo (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
 - **Extensiones**: builtins GNU (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof`, etc.), asm inline extendido (incl. `.pushsection`/`.popsection`/`.previous`), intrínsecos x86 SSE/SSE2 y `vector_size`.
-- **Optimizador y codegen**: pipeline CFG IR (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`) con `mem2reg_local`, propagación de constantes/copias, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, emisión directa de código máquina x86-64 (`src/ir_x86_emit.rs`, sin paso por `.s`), GPR regalloc callee-saved (`nregs`), funciones hoja sin marco, eliminación TCO, `f32_round` y `alloca` en **los 7 destinos**; FP regalloc (`nfregs` y `fconst_save`) en los 6 destinos aplicables (excl. `i386` x87); `long double` de 80 bits (`f80`) en `x86_64` y `i386`; vectorización SSE2 de 4 vías; secciones `.bss`/`.rodata` con `.type`/`.size` (`%` en ARM32).
+- **Optimizador y codegen**: pipeline CFG IR (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`) con `mem2reg_local`, GVN, TBAA, propagación de constantes/copias, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, emisión directa de código máquina x86-64 (`src/ir_x86_emit.rs`, sin paso por `.s`), GPR regalloc callee-saved (`nregs`), funciones hoja sin marco, eliminación TCO, `f32_round` y `alloca` en **los 7 destinos**; FP regalloc (`nfregs` y `fconst_save`) en los 6 destinos aplicables (excl. `i386` x87); `long double` de 80 bits (`f80`) en `x86_64` y `i386`; vectorización SSE2 de 4 vías; secciones `.bss`/`.rodata` con `.type`/`.size` (`%` en ARM32).
 - **Toolchain**: ensamblador ELF integrado para los 7 destinos (incl. x86 VEX/EVEX en `src/asm/x86_vex.rs` y relocalizaciones GOT en AArch64), DWARF v4 completo (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_aranges`) + `.eh_frame` en **los 7 destinos** (`-g`), enlazador estático integrado con `--gc-sections` nativo (`-nostdlib`), `-fPIC` en los 7 destinos, `-shared` en x86-64, feature flags de Cargo para omitir destinos no usados, y flags del kernel Linux (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
-- **Independencia de libgcc**: los helpers `__int128`, div/mod de 64 bits en i386, `u64->f64` en ARM y división `_Complex` son autónomos (sin `__div*c3`). Solo `_Decimal32/64/128` (`__bid_*`) sigue llamando a helpers de libgcc.
+- **100% independiente de `libgcc`**: los helpers `__int128`, div/mod de 64 bits en i386, `u64->f64` en ARM, división `_Complex` y `_Decimal32/64/128` (`src/decimal_rt.rs`) son autónomos — cero dependencias de `libgcc` en tiempo de ejecución.
 
 Consulta [docs/DETAILS.md](docs/DETAILS.md) para los detalles de ABI, preprocesador y limitaciones conocidas.
 

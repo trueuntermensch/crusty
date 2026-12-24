@@ -9,17 +9,13 @@
 
 ## 1. Баги, предупреждения и безопасность (P1)
 
-- [ ] **Починить 4 warning'а в `src/parser.rs`**:
-  - `src/parser.rs:7709`: дубль `"srli"` в `matches!(stem, "slli" | "srli" | "srai" | "sllv" | "srli" | "srlv" | "srav")` (`unreachable_pattern`).
-  - `src/parser.rs:7548`: лишние скобки в `if (stem == "cmp" && ...)` (`unused_parens`).
-  - `src/parser.rs:7049`: неиспользуемый `mut`.
-  - `src/parser.rs:7047` (`7095`, `7171` и др.): неиспользуемые helper-методы (`dead_code`).
+- [x] **Починить 4 warning'а в `src/parser.rs`** (и оставшиеся warning'и в `src/ir_riscv64.rs` — `cargo build --release` собирается с **0** предупреждений).
 - [ ] **Убрать оставшиеся `panic!`/`unreachable!` и `.unwrap()`/`.expect()` в `src/`**:
   - Заменить паники на неподдерживаемых редких путях (например, `Decimal128` return на `i386`, неподдерживаемый `complex` elem type) на нормальные диагностики с `file:line:col`.
 - [ ] **Стандартный синтаксис TLS для внешнего `clang`/GNU `as`**:
   - На `aarch64` и `arm` сейчас эмитятся внутренние релокации `:tls_gd:`/`:tls_gd_lo12:` и `:tls_gd_lo16:`/`:tls_gd_hi16:`, которые принимает встроенный ассемблер `crusty`, но отклоняет `clang`.
-- [ ] **Полная независимость от `libgcc` для `_Decimal32/64/128`**:
-  - `__int128`, i386 64-bit `div`/`mod`, ARM `u64->f64` и `_Complex` division уже без `libgcc`; остались только `__bid_*` вызовы для `_Decimal32/64/128`.
+- [x] **Полная независимость от `libgcc` для `_Decimal32/64/128`**:
+  - Добавлен встроенный лениво-инъектируемый рантайм `src/decimal_rt.rs` (`__crusty_bid_*`); `__int128`, i386 64-bit `div`/`mod`, ARM `u64->f64`, `_Complex` division и `_Decimal32/64/128` полностью независимы от `libgcc`.
 
 ---
 
@@ -91,8 +87,8 @@
   - Поддержаны указатели и арифметика указателей (`LoadPtr`/`StorePtr`), массивы/индексация, поля `struct`/`union`, `switch`, `short-circuit` `&&`/`||`, тернарный `?:`, узкие типы `I8/U8/I16/U16`, `Expr::StmtExpr`.
   - Добавлен диагностический env `CRUSTY_IR_STATS=1` (`try_lower_func_with_reason`).
 - [ ] **Разделить `src/ir_codegen.rs` на target-independent часть и lowering по целям**:
-  - [x] Добавлен базовый `aarch64` IR-бэкенд (`src/ir_aarch64.rs`).
-  - [ ] Добавить `riscv64`, `loongarch64`, `ppc64le`, `arm`, `i386`.
+  - [x] Добавлены IR-бэкенды `aarch64` (`src/ir_aarch64.rs`) и `riscv64` (`src/ir_riscv64.rs`).
+  - [ ] Добавить `loongarch64`, `ppc64le`, `arm`, `i386`.
 
 ### Фаза 2 — Настоящая SSA + быстрые проходы оптимизатора (`src/ir.rs`)
 - [ ] **SSA + `mem2reg` + SROA**:
@@ -132,3 +128,36 @@
   - Распараллелить обработку независимых `.c` файлов в `src/main.rs` (и опционально кодогенерацию независимых функций в одном TU).
 - [ ] **Критерии приёмки (бенчмарки)**:
   - Прогонять `bench.sh` + `sqlite3.c` compile time после каждой фазы; фиксировать цифры (compile ms / execute ms) vs `gcc -O2` и `clang -O2`.
+
+---
+
+## 8. Чего не хватает для полной 1:1 замены `gcc`
+
+Часть пунктов пересекается с разделами 1–7 выше; здесь собрана полная картина разницы между «хорошим C-компилятором» и **drop-in заменой системного `gcc`**:
+
+### A. Драйвер и тулчейн (без делегирования системному `gcc`/`ld`)
+- [ ] **Полная собственная hosted-линковка (без `cc`/`gcc` как линкера)**: сейчас `src/link.rs` работает для `-nostdlib`/freestanding, `src/dynlink.rs` — только `x86_64`, а обычная hosted-линковка с glibc (`crt1.o`/`crti.o`/`crtn.o`, `-lc`, `-lm`, `-lpthread`, `.so`, versioned symbols, `--as-needed`, `-Wl,...`) делегируется внешнему `linker_bin` (`gcc`/`clang`).
+- [ ] **Собственный `crt*` / runtime (100% без `libgcc`)**: убрать оставшуюся зависимость от `__bid_*` для `_Decimal32/64/128`.
+- [ ] **Динамический линкер (`src/dynlink.rs`) и `-shared` для всех 7 целей**: сейчас захардкожен `x86_64`.
+- [ ] **Реальные флаги компиляции вместо заглушек в `src/main.rs`**: сейчас часть `-W*`, `-f*` (`-fstrict-aliasing`, `-fomit-frame-pointer`, `-fwrapv`, `-fvisibility=hidden` по умолчанию), `-m*` (`-march=native`, `-mavx2`), `-fsanitize=*`, `--coverage`, `-flto`, `.gch` PCH принимаются для совместимости с Makefile, но не все реально меняют кодогенерацию/диагностики.
+- [ ] **Добить встроенный x86-ассемблер и TLS для внешнего `as`**: добавить редкие инструкции вроде `pinsrw` (упало в `stbi_simd`, ушло на fallback внешнего `as`), расширенный EVEX (`disp8*N`, `{1toN}`, `{rn-sae}`), и стандартный TLS-синтаксис на `aarch64`/`arm`.
+
+### B. Язык C, стандарты, предупреждения и расширения GNU
+- [ ] **ABI и типы по платформам**:
+  - Знаковость `char` по умолчанию (`__CHAR_UNSIGNED__` на `arm`/`aarch64`/`riscv64`/`ppc64le`).
+  - Настоящий IEEE binary128 `long double` на `aarch64`, `riscv64`, `loongarch64`, `ppc64le` (сейчас `double`).
+- [ ] **Полный набор диагностик и `-W*` предупреждений**: у `gcc` сильная сторона — статические предупреждения (`-Wall -Wextra -Wformat -Wuninitialized -Wshadow -Wconversion -Wstrict-prototypes` и др.) с точным `file:line:col` без паник (`panic!`/`.unwrap()` в `src/`).
+- [ ] **Редкие GNU/ядерные расширения**: полная доводка `asm goto` и `.S` препроцессинга для сборки полного `vmlinux` Linux v6.12 (`defconfig`), редкие `__attribute__` / `__builtin_*`, GNU nested functions (если нужны для legacy-кода).
+- [ ] **Другие языки драйвера `gcc`**: `g++` (C++17/20/23), `libstdc++`-совместимый Itanium ABI — сейчас `-x` принимает только C.
+
+### C. Производительность сгенерированного кода (`-O2`/`-O3`) и оптимизатор
+- [~] **Догнать `gcc -O2` на произвольном коде** (не только на IR-подмножестве):
+  - [x] Добавлены CFG/RPO/dominators (`compute_rpo_and_doms`), **GVN** (`gvn` с коммутативной каноникализацией), **TBAA** (`tbaa_may_alias`) и natural-loop fixed-point **LICM** (вкл. `LoadLocal` и non-aliased `LoadPtr`) в `src/ir.rs`.
+  - [x] Перенесены `LocalAlias` и linear-scan аллокатор с продлением жизни через backedge циклов в прямой эмиттер [src/ir_x86_emit.rs](src/ir_x86_emit.rs).
+  - [x] Добавлен RISC-V64 IR-бэкенд ([src/ir_riscv64.rs](src/ir_riscv64.rs), `t3..t6` + `s1..s11`, fused branch).
+  - [ ] Полная SSA с φ-функциями и SROA, IR-бэкенды для `loongarch64`/`ppc64le`/`arm`/`i386`, общая loop/SLP-векторизация (SSE2/AVX2/AVX-512/NEON/RVV), `-Os`/`-Oz`, LTO и PGO.
+
+### D. Отладка (DWARF), платформы и форматы
+- [ ] **Расширение DWARF**: по-файловые таблицы при `#include` в теле функций, детальные поля `struct`/`union`/`enum`/`typedef`, lexical blocks (`DW_TAG_lexical_block`), макросы (`-g3`), `.debug_ranges` и DWARF для IR-оптимизированных функций (сейчас при `-g` IR отключается).
+- [ ] **Не-Linux ОС и форматы**: Windows (PE/COFF, MSVC/MinGW ABI, SEH), macOS (Mach-O, Apple ABI), `wasm32` / bare-metal `*-none-eabi`.
+- [ ] **Встроенный аналог сопутствующих утилит тулчейна**: `ar`, `ranlib`, `strip`, `objcopy`, `nm` (если заменять весь binutils+gcc стек).
