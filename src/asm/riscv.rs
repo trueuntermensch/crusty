@@ -685,6 +685,7 @@ pub fn reloc(f: &Fix) -> (u32, i64) {
     match f.kind {
         Kind::Abs32 => (1, 0),
         Kind::Abs64 => (2, 0),
+        Kind::PcRel32 => (57, 0), // R_RISCV_32_PCREL
         Kind::RvHi20 => (26, 0),
         Kind::RvLo12I => (27, 0),
         Kind::RvLo12S => (28, 0),

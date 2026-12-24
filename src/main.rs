@@ -868,6 +868,7 @@ fn run_driver() {
                     mcmodel_kernel,
                     patchable_fn_entry,
                     direct_elf,
+                    emit_dwarf_meta: debug_info && !emit_asm && !keep_asm && !save_temps && use_internal_pre,
                 },
             );
             if let Some(e) = &cg.error {
@@ -942,6 +943,7 @@ fn run_driver() {
                             mcmodel_kernel,
                             patchable_fn_entry,
                             direct_elf: false,
+                            emit_dwarf_meta: debug_info && !emit_asm && !keep_asm && !save_temps && use_internal_pre,
                         },
                     );
                 }

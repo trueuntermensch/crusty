@@ -891,6 +891,7 @@ pub fn patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String
 pub fn reloc(f: &Fix) -> (u32, i64) {
     match f.kind {
         Kind::Abs32 => (2, 0),
+        Kind::PcRel32 => (3, 0), // R_ARM_REL32
         Kind::ArmMovw => (43, 0),
         Kind::ArmMovt => (44, 0),
         Kind::ArmCall24 => (28, -8),

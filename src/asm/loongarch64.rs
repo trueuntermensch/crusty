@@ -363,6 +363,7 @@ pub fn reloc(f: &Fix) -> (u32, i64) {
     let typ = match f.kind {
         Kind::Abs32 => 1,        // R_LARCH_32
         Kind::Abs64 => 2,        // R_LARCH_64
+        Kind::PcRel32 => 99,     // R_LARCH_32_PCREL
         Kind::LaB26 => 66,       // R_LARCH_B26
         Kind::LaPcalaHi20 => 71, // R_LARCH_PCALA_HI20
         Kind::LaPcalaLo12 => 72, // R_LARCH_PCALA_LO12

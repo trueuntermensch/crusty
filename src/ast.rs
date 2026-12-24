@@ -649,6 +649,7 @@ pub struct VarDef {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Empty,
+    Loc { line: u32, col: u32 },
     Block(Vec<Stmt>),
     Expr(Expr),
     Decl(Vec<VarDef>),
@@ -729,6 +730,8 @@ pub struct Sym {
     pub section: Option<String>,
     /// True when declared with `noreturn` / `_Noreturn`.
     pub is_noreturn: bool,
+    /// Source declaration line (for DWARF).
+    pub decl_line: u32,
 }
 
 impl Sym {
@@ -764,6 +767,8 @@ pub struct FuncDef {
     pub is_inline: bool,
     /// `__attribute__((noinline))`
     pub noinline: bool,
+    /// Source definition line (for DWARF).
+    pub line: u32,
 }
 
 #[derive(Debug, Clone)]

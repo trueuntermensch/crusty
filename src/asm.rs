@@ -113,6 +113,29 @@ pub struct Sec {
     pub align: u64,
 }
 
+pub struct DwarfVar {
+    pub is_param: bool,
+    pub name: String,
+    pub line: u32,
+    pub ty_desc: String,
+    pub fb_off: i64,
+}
+
+pub struct DwarfFn {
+    pub name: String,
+    pub line: u32,
+    pub ret_ty: String,
+    pub is_static: bool,
+    pub vars: Vec<DwarfVar>,
+}
+
+pub struct DwarfGlobal {
+    pub name: String,
+    pub line: u32,
+    pub ty_desc: String,
+    pub is_static: bool,
+}
+
 pub struct Asm {
     pub target: Target,
     pub secs: Vec<Sec>,
@@ -131,6 +154,8 @@ pub struct Asm {
     pub fixups: Vec<Fix>,
     pub dwarf_files: Vec<(u32, String)>,
     pub dwarf_locs: Vec<(usize, u64, u32, u32, u32)>,
+    pub dwarf_fns: Vec<DwarfFn>,
+    pub dwarf_globals: Vec<DwarfGlobal>,
     pub cfi_ranges: Vec<(usize, u64, u64)>,
     cfi_open: Option<(usize, u64)>,
 }
@@ -297,6 +322,8 @@ impl Asm {
             fixups: Vec::new(),
             dwarf_files: Vec::new(),
             dwarf_locs: Vec::new(),
+            dwarf_fns: Vec::new(),
+            dwarf_globals: Vec::new(),
             cfi_ranges: Vec::new(),
             cfi_open: None,
         };
@@ -776,6 +803,46 @@ impl Asm {
                 }
                 Ok(())
             }
+            "crusty_dbg_fn" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    self.dwarf_fns.push(DwarfFn {
+                        name: parts[0].to_string(),
+                        line: parts[1].parse().unwrap_or(1),
+                        ret_ty: parts[2].to_string(),
+                        is_static: parts[3] == "1",
+                        vars: Vec::new(),
+                    });
+                }
+                Ok(())
+            }
+            "crusty_dbg_var" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 5 {
+                    if let Some(f) = self.dwarf_fns.last_mut() {
+                        f.vars.push(DwarfVar {
+                            is_param: parts[0] == "1",
+                            name: parts[1].to_string(),
+                            line: parts[2].parse().unwrap_or(1),
+                            ty_desc: parts[3].to_string(),
+                            fb_off: parts[4].parse().unwrap_or(0),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_global" => {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    self.dwarf_globals.push(DwarfGlobal {
+                        name: parts[0].to_string(),
+                        line: parts[1].parse().unwrap_or(1),
+                        ty_desc: parts[2].to_string(),
+                        is_static: parts[3] == "1",
+                    });
+                }
+                Ok(())
+            }
             "intel_syntax" | "syntax" | "arch" | "fpu" | "code" | "thumb" | "arm" | "thumb_func"
             | "eabi_attribute" | "ident" | "cfi_sections" => Ok(()),
             s if s.starts_with("cfi_") => Ok(()),
@@ -1235,21 +1302,112 @@ fn push_uleb128(out: &mut Vec<u8>, mut val: u64) {
     }
 }
 
+struct DwarfArch {
+    is64: bool,
+    data_align: u8,
+    ret_reg: u8,
+    sp_reg: u8,
+    init_cfa_off: u8,
+    has_lr_stack_slot: bool,
+    fp_reg: u8,
+}
+
+fn dwarf_arch(target: Target) -> DwarfArch {
+    match target {
+        Target::X86_64 => DwarfArch {
+            is64: true,
+            data_align: 0x78, // -8
+            ret_reg: 16,      // RIP
+            sp_reg: 7,        // RSP
+            init_cfa_off: 8,
+            has_lr_stack_slot: true,
+            fp_reg: 6,        // RBP
+        },
+        Target::X86 => DwarfArch {
+            is64: false,
+            data_align: 0x7c, // -4
+            ret_reg: 8,       // EIP
+            sp_reg: 4,        // ESP
+            init_cfa_off: 4,
+            has_lr_stack_slot: true,
+            fp_reg: 5,        // EBP
+        },
+        Target::Aarch64 => DwarfArch {
+            is64: true,
+            data_align: 0x78,
+            ret_reg: 30, // X30 (LR)
+            sp_reg: 31,  // SP
+            init_cfa_off: 0,
+            has_lr_stack_slot: false,
+            fp_reg: 29,  // X29 (FP)
+        },
+        Target::Arm => DwarfArch {
+            is64: false,
+            data_align: 0x7c,
+            ret_reg: 14, // R14 (LR)
+            sp_reg: 13,  // R13 (SP)
+            init_cfa_off: 0,
+            has_lr_stack_slot: false,
+            fp_reg: 11,  // R11 (FP)
+        },
+        Target::RiscV64 => DwarfArch {
+            is64: true,
+            data_align: 0x78,
+            ret_reg: 1, // x1 (ra)
+            sp_reg: 2,  // x2 (sp)
+            init_cfa_off: 0,
+            has_lr_stack_slot: false,
+            fp_reg: 8,  // x8 (s0/fp)
+        },
+        Target::LoongArch64 => DwarfArch {
+            is64: true,
+            data_align: 0x78,
+            ret_reg: 1, // r1 (ra)
+            sp_reg: 3,  // r3 (sp)
+            init_cfa_off: 0,
+            has_lr_stack_slot: false,
+            fp_reg: 22, // r22 (fp)
+        },
+        Target::Ppc64 => DwarfArch {
+            is64: true,
+            data_align: 0x78,
+            ret_reg: 65, // LR
+            sp_reg: 1,   // r1 (SP)
+            init_cfa_off: 0,
+            has_lr_stack_slot: false,
+            fp_reg: 31,  // r31 (FP)
+        },
+    }
+}
+
+fn push_dwarf_reg_op(buf: &mut Vec<u8>, reg: u8) {
+    if reg < 32 {
+        buf.push(1); // exprlen = 1
+        buf.push(0x50 + reg); // DW_OP_reg0..DW_OP_reg31
+    } else {
+        let mut op = vec![0x90]; // DW_OP_regx
+        push_uleb128(&mut op, reg as u64);
+        buf.push(op.len() as u8);
+        buf.extend_from_slice(&op);
+    }
+}
+
 fn emit_dwarf_and_eh(a: &mut Asm) {
     let text_sec = a.sec_index.get(".text").copied().unwrap_or(0);
     let text_len = a.secs[text_sec].data.len() as u64;
-    let is64 = !matches!(a.target, Target::Arm | Target::X86);
+    let da_info = dwarf_arch(a.target);
+    let is64 = da_info.is64;
     let ptr_sz = if is64 { 8u8 } else { 4u8 };
     let abs_kind = if is64 { Kind::Abs64 } else { Kind::Abs32 };
-    let need_base = (!a.dwarf_files.is_empty() && !a.dwarf_locs.is_empty())
-        || (!a.cfi_ranges.is_empty() && a.target == Target::X86_64);
-    if !need_base {
+    let have_debug = !a.dwarf_files.is_empty() && !a.dwarf_locs.is_empty();
+    let have_eh = !a.cfi_ranges.is_empty();
+    if !have_debug && !have_eh {
         return;
     }
     let base_sym = ".L__crusty_text_base".to_string();
     a.labels.insert(base_sym.clone(), (text_sec, 0));
 
-    if !a.dwarf_files.is_empty() && !a.dwarf_locs.is_empty() {
+    if have_debug {
         let files = a.dwarf_files.clone();
         let locs = a.dwarf_locs.clone();
         let main_name = files[0].1.clone();
@@ -1283,9 +1441,9 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         dl[hdr_len_off..hdr_len_off + 4].copy_from_slice(&hdr_len.to_le_bytes());
 
         let mut cur_line: i64 = 1;
-        for &(_sec, off, _fid, line, _col) in &locs {
-            // DW_LNE_set_address
-            dl.push(0);
+        let mut cur_file: u32 = 1;
+        for &(_sec, off, fid, line, col) in &locs {
+            dl.push(0); // DW_LNE_set_address
             push_uleb128(&mut dl, 1 + ptr_sz as u64);
             dl.push(2);
             let addr_off = dl.len() as u64;
@@ -1301,6 +1459,15 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
                 add: off as i64,
                 aux: 0,
             });
+            if fid != cur_file {
+                dl.push(4); // DW_LNS_set_file
+                push_uleb128(&mut dl, fid as u64);
+                cur_file = fid;
+            }
+            if col > 0 {
+                dl.push(5); // DW_LNS_set_column
+                push_uleb128(&mut dl, col as u64);
+            }
             let delta = line as i64 - cur_line;
             if delta != 0 {
                 dl.push(3); // DW_LNS_advance_line
@@ -1309,8 +1476,7 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
             }
             dl.push(1); // DW_LNS_copy
         }
-        // DW_LNE_end_sequence at end of .text
-        dl.push(0);
+        dl.push(0); // DW_LNE_set_address (end of .text)
         push_uleb128(&mut dl, 1 + ptr_sz as u64);
         dl.push(2);
         let end_addr_off = dl.len() as u64;
@@ -1331,34 +1497,123 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         dl[0..4].copy_from_slice(&unit_len.to_le_bytes());
         a.secs[dl_sec].data = dl;
 
-        // 2) .debug_abbrev
+        // 2) .debug_abbrev (full DWARF v4 CU + types + subprograms + vars)
         let da_sec = a.section(".debug_abbrev", Some(0), Some(elf::SHT_PROGBITS));
         a.secs[da_sec].align = 1;
         let mut da = Vec::new();
-        push_uleb128(&mut da, 1); // abbrev code 1
-        push_uleb128(&mut da, 0x11); // DW_TAG_compile_unit
-        da.push(0); // DW_CHILDREN_no
-        // DW_AT_name (0x03), DW_FORM_string (0x08)
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08);
-        // DW_AT_stmt_list (0x10), DW_FORM_sec_offset (0x17)
-        push_uleb128(&mut da, 0x10); push_uleb128(&mut da, 0x17);
-        // DW_AT_low_pc (0x11), DW_FORM_addr (0x01)
-        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01);
-        // DW_AT_high_pc (0x12), DW_FORM_data8 (0x07) or data4 (0x06)
-        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, if is64 { 0x07 } else { 0x06 });
-        da.push(0); da.push(0); // end of attrs
+        let high_pc_form = if is64 { 0x07 } else { 0x06 }; // data8 / data4
+
+        // Abbrev 1: DW_TAG_compile_unit (0x11), DW_CHILDREN_yes (1)
+        push_uleb128(&mut da, 1);
+        push_uleb128(&mut da, 0x11);
+        da.push(1);
+        push_uleb128(&mut da, 0x25); push_uleb128(&mut da, 0x08); // DW_AT_producer, string
+        push_uleb128(&mut da, 0x13); push_uleb128(&mut da, 0x05); // DW_AT_language, data2
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x10); push_uleb128(&mut da, 0x17); // DW_AT_stmt_list, sec_offset
+        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
+        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
+        da.push(0); da.push(0);
+
+        // Abbrev 2: DW_TAG_base_type (0x24), DW_CHILDREN_no (0)
+        push_uleb128(&mut da, 2);
+        push_uleb128(&mut da, 0x24);
+        da.push(0);
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3e); push_uleb128(&mut da, 0x0b); // DW_AT_encoding, data1
+        push_uleb128(&mut da, 0x0b); push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
+        da.push(0); da.push(0);
+
+        // Abbrev 3: DW_TAG_pointer_type (0x0f), DW_CHILDREN_no (0) -> typed
+        push_uleb128(&mut da, 3);
+        push_uleb128(&mut da, 0x0f);
+        da.push(0);
+        push_uleb128(&mut da, 0x0b); push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
+        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        da.push(0); da.push(0);
+
+        // Abbrev 4: DW_TAG_subprogram (0x2e), DW_CHILDREN_yes (1) -> with return type
+        push_uleb128(&mut da, 4);
+        push_uleb128(&mut da, 0x2e);
+        da.push(1);
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x3f); push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
+        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
+        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
+        push_uleb128(&mut da, 0x40); push_uleb128(&mut da, 0x18); // DW_AT_frame_base, exprloc
+        da.push(0); da.push(0);
+
+        // Abbrev 5: DW_TAG_subprogram (0x2e), DW_CHILDREN_yes (1) -> void return
+        push_uleb128(&mut da, 5);
+        push_uleb128(&mut da, 0x2e);
+        da.push(1);
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x3f); push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
+        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
+        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
+        push_uleb128(&mut da, 0x40); push_uleb128(&mut da, 0x18); // DW_AT_frame_base, exprloc
+        da.push(0); da.push(0);
+
+        // Abbrev 6: DW_TAG_formal_parameter (0x05), DW_CHILDREN_no (0)
+        push_uleb128(&mut da, 6);
+        push_uleb128(&mut da, 0x05);
+        da.push(0);
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x02); push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
+        da.push(0); da.push(0);
+
+        // Abbrev 7: DW_TAG_variable (0x34), DW_CHILDREN_no (0) -> stack local
+        push_uleb128(&mut da, 7);
+        push_uleb128(&mut da, 0x34);
+        da.push(0);
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x02); push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
+        da.push(0); da.push(0);
+
+        // Abbrev 8: DW_TAG_variable (0x34), DW_CHILDREN_no (0) -> global variable
+        push_uleb128(&mut da, 8);
+        push_uleb128(&mut da, 0x34);
+        da.push(0);
+        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x3f); push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
+        push_uleb128(&mut da, 0x02); push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
+        da.push(0); da.push(0);
+
+        // Abbrev 9: DW_TAG_pointer_type (0x0f), DW_CHILDREN_no (0) -> void* (no DW_AT_type)
+        push_uleb128(&mut da, 9);
+        push_uleb128(&mut da, 0x0f);
+        da.push(0);
+        push_uleb128(&mut da, 0x0b); push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
+        da.push(0); da.push(0);
+
         da.push(0); // end of abbrev table
         a.secs[da_sec].data = da;
 
-        // 3) .debug_info
+        // 3) .debug_info (CU + interned types + subprograms + params/locals + globals)
         let di_sec = a.section(".debug_info", Some(0), Some(elf::SHT_PROGBITS));
         a.secs[di_sec].align = 1;
         let mut di = Vec::new();
-        di.extend_from_slice(&0u32.to_le_bytes()); // unit_length
+        di.extend_from_slice(&0u32.to_le_bytes()); // unit_length placeholder
         di.extend_from_slice(&4u16.to_le_bytes()); // version = 4
         di.extend_from_slice(&0u32.to_le_bytes()); // debug_abbrev_offset = 0
         di.push(ptr_sz); // address_size
-        push_uleb128(&mut di, 1); // abbrev code 1
+        push_uleb128(&mut di, 1); // Abbrev 1 (DW_TAG_compile_unit)
+        di.extend_from_slice(b"crusty 0.11.5\0");
+        di.extend_from_slice(&0x000cu16.to_le_bytes()); // DW_LANG_C99
         di.extend_from_slice(main_name.as_bytes());
         di.push(0);
         di.extend_from_slice(&0u32.to_le_bytes()); // DW_AT_stmt_list = 0
@@ -1380,37 +1635,271 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         } else {
             di.extend_from_slice(&(text_len as u32).to_le_bytes());
         }
+
+        // Type interner inside .debug_info CU
+        let mut ty_cache: HashMap<String, u32> = HashMap::new();
+        fn intern_ty(
+            desc: &str,
+            ptr_sz: u8,
+            di: &mut Vec<u8>,
+            cache: &mut HashMap<String, u32>,
+        ) -> Option<u32> {
+            if desc == "void" {
+                return None;
+            }
+            if let Some(&off) = cache.get(desc) {
+                return Some(off);
+            }
+            if let Some(inner) = desc.strip_prefix("ptr:") {
+                let target_off = intern_ty(inner, ptr_sz, di, cache);
+                let off = di.len() as u32;
+                if let Some(t) = target_off {
+                    push_uleb128(di, 3); // typed pointer
+                    di.push(ptr_sz);
+                    di.extend_from_slice(&t.to_le_bytes());
+                } else {
+                    push_uleb128(di, 9); // void*
+                    di.push(ptr_sz);
+                }
+                cache.insert(desc.to_string(), off);
+                return Some(off);
+            }
+            let (name, enc, sz): (&str, u8, u8) = match desc {
+                "bool" => ("_Bool", 0x02, 1),          // DW_ATE_boolean
+                "i8" => ("signed char", 0x06, 1),      // DW_ATE_signed_char
+                "u8" => ("unsigned char", 0x08, 1),    // DW_ATE_unsigned_char
+                "i16" => ("short", 0x05, 2),           // DW_ATE_signed
+                "u16" => ("unsigned short", 0x07, 2),  // DW_ATE_unsigned
+                "i32" => ("int", 0x05, 4),
+                "u32" => ("unsigned int", 0x07, 4),
+                "i64" => ("long", 0x05, 8),
+                "u64" => ("unsigned long", 0x07, 8),
+                "f32" => ("float", 0x04, 4),           // DW_ATE_float
+                "f64" => ("double", 0x04, 8),
+                "f80" => ("long double", 0x04, 16),
+                _ => {
+                    if let Some(inner) = desc.strip_prefix("arr:") {
+                        if let Some((_, elem)) = inner.split_once(':') {
+                            return intern_ty(&format!("ptr:{}", elem), ptr_sz, di, cache);
+                        }
+                    }
+                    let sz = desc
+                        .strip_prefix("bytes:")
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .unwrap_or(ptr_sz)
+                        .max(1);
+                    ("aggregate", 0x07, sz)
+                }
+            };
+            let off = di.len() as u32;
+            push_uleb128(di, 2); // DW_TAG_base_type
+            di.extend_from_slice(name.as_bytes());
+            di.push(0);
+            di.push(enc);
+            di.push(sz);
+            cache.insert(desc.to_string(), off);
+            Some(off)
+        }
+
+        // Pre-intern all referenced types
+        let fns = std::mem::take(&mut a.dwarf_fns);
+        let globs = std::mem::take(&mut a.dwarf_globals);
+        for f in &fns {
+            intern_ty(&f.ret_ty, ptr_sz, &mut di, &mut ty_cache);
+            for v in &f.vars {
+                intern_ty(&v.ty_desc, ptr_sz, &mut di, &mut ty_cache);
+            }
+        }
+        for g in &globs {
+            intern_ty(&g.ty_desc, ptr_sz, &mut di, &mut ty_cache);
+        }
+
+        // Emit subprograms + formal_parameters + local variables
+        for f in &fns {
+            let Some(&(fsec, foff)) = a.labels.get(&f.name) else {
+                continue;
+            };
+            if fsec != text_sec {
+                continue;
+            }
+            let fsize = a.sym_sizes.get(&f.name).copied().unwrap_or(1).max(1);
+            let ret_off = intern_ty(&f.ret_ty, ptr_sz, &mut di, &mut ty_cache);
+            if let Some(roff) = ret_off {
+                push_uleb128(&mut di, 4);
+                di.extend_from_slice(f.name.as_bytes());
+                di.push(0);
+                di.push(1); // decl_file
+                di.extend_from_slice(&f.line.to_le_bytes());
+                di.extend_from_slice(&roff.to_le_bytes());
+            } else {
+                push_uleb128(&mut di, 5);
+                di.extend_from_slice(f.name.as_bytes());
+                di.push(0);
+                di.push(1); // decl_file
+                di.extend_from_slice(&f.line.to_le_bytes());
+            }
+            di.push(if f.is_static { 0 } else { 1 }); // DW_AT_external
+            let fn_pc_off = di.len() as u64;
+            di.resize(di.len() + ptr_sz as usize, 0);
+            a.fixups.push(Fix {
+                sec: di_sec,
+                off: fn_pc_off,
+                field_off: fn_pc_off,
+                bits: 0,
+                blen: if is64 { 64 } else { 32 },
+                kind: abs_kind,
+                sym: base_sym.clone(),
+                add: foff as i64,
+                aux: 0,
+            });
+            if is64 {
+                di.extend_from_slice(&fsize.to_le_bytes());
+            } else {
+                di.extend_from_slice(&(fsize as u32).to_le_bytes());
+            }
+            push_dwarf_reg_op(&mut di, da_info.fp_reg);
+
+            for v in &f.vars {
+                let vty = intern_ty(&v.ty_desc, ptr_sz, &mut di, &mut ty_cache)
+                    .unwrap_or_else(|| intern_ty("i64", ptr_sz, &mut di, &mut ty_cache).unwrap());
+                push_uleb128(&mut di, if v.is_param { 6 } else { 7 });
+                di.extend_from_slice(v.name.as_bytes());
+                di.push(0);
+                di.push(1); // decl_file
+                di.extend_from_slice(&v.line.to_le_bytes());
+                di.extend_from_slice(&vty.to_le_bytes());
+                let mut expr = vec![0x91]; // DW_OP_fbreg
+                push_sleb128(&mut expr, v.fb_off);
+                push_uleb128(&mut di, expr.len() as u64);
+                di.extend_from_slice(&expr);
+            }
+            di.push(0); // end of subprogram children
+        }
+
+        // Emit global variables
+        for g in &globs {
+            if !a.labels.contains_key(&g.name) {
+                continue;
+            }
+            let gty = intern_ty(&g.ty_desc, ptr_sz, &mut di, &mut ty_cache)
+                .unwrap_or_else(|| intern_ty("i64", ptr_sz, &mut di, &mut ty_cache).unwrap());
+            push_uleb128(&mut di, 8);
+            di.extend_from_slice(g.name.as_bytes());
+            di.push(0);
+            di.push(1);
+            di.extend_from_slice(&g.line.to_le_bytes());
+            di.extend_from_slice(&gty.to_le_bytes());
+            di.push(if g.is_static { 0 } else { 1 });
+            push_uleb128(&mut di, 1 + ptr_sz as u64);
+            di.push(0x03); // DW_OP_addr
+            let addr_off = di.len() as u64;
+            di.resize(di.len() + ptr_sz as usize, 0);
+            a.fixups.push(Fix {
+                sec: di_sec,
+                off: addr_off,
+                field_off: addr_off,
+                bits: 0,
+                blen: if is64 { 64 } else { 32 },
+                kind: abs_kind,
+                sym: g.name.clone(),
+                add: 0,
+                aux: 0,
+            });
+        }
+
+        di.push(0); // end of CU children
         let di_len = (di.len() - 4) as u32;
         di[0..4].copy_from_slice(&di_len.to_le_bytes());
         a.secs[di_sec].data = di;
+
+        // 4) .debug_aranges (DWARF v2)
+        let ar_sec = a.section(".debug_aranges", Some(0), Some(elf::SHT_PROGBITS));
+        a.secs[ar_sec].align = ptr_sz as u64;
+        let mut ar = Vec::new();
+        ar.extend_from_slice(&0u32.to_le_bytes()); // unit_length placeholder
+        ar.extend_from_slice(&2u16.to_le_bytes()); // version = 2
+        ar.extend_from_slice(&0u32.to_le_bytes()); // debug_info_offset = 0
+        ar.push(ptr_sz); // address_size
+        ar.push(0); // segment_size
+        while ar.len() % (2 * ptr_sz as usize) != 0 {
+            ar.push(0);
+        }
+        let ar_addr_off = ar.len() as u64;
+        ar.resize(ar.len() + ptr_sz as usize, 0);
+        a.fixups.push(Fix {
+            sec: ar_sec,
+            off: ar_addr_off,
+            field_off: ar_addr_off,
+            bits: 0,
+            blen: if is64 { 64 } else { 32 },
+            kind: abs_kind,
+            sym: base_sym.clone(),
+            add: 0,
+            aux: 0,
+        });
+        if is64 {
+            ar.extend_from_slice(&text_len.to_le_bytes());
+            ar.extend_from_slice(&0u64.to_le_bytes());
+            ar.extend_from_slice(&0u64.to_le_bytes());
+        } else {
+            ar.extend_from_slice(&(text_len as u32).to_le_bytes());
+            ar.extend_from_slice(&0u32.to_le_bytes());
+            ar.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let ar_len = (ar.len() - 4) as u32;
+        ar[0..4].copy_from_slice(&ar_len.to_le_bytes());
+        a.secs[ar_sec].data = ar;
     }
 
-    if !a.cfi_ranges.is_empty() && a.target == Target::X86_64 {
+    if have_eh {
         let ranges = a.cfi_ranges.clone();
         let eh_sec = a.section(".eh_frame", Some(elf::SHF_ALLOC), Some(elf::SHT_PROGBITS));
-        a.secs[eh_sec].align = 8;
+        a.secs[eh_sec].align = ptr_sz as u64;
         let mut eh = Vec::new();
-        // CIE (24 bytes): length=20, id=0, ver=1, aug="zR\0", code=1, data=-8(0x78), ret=16, aug_len=1, enc=0x1b
-        eh.extend_from_slice(&20u32.to_le_bytes());
+        // CIE: length placeholder, id=0, ver=1, aug="zR\0", code=1, data_align, ret_reg, aug_len=1, enc=0x1b
+        eh.extend_from_slice(&0u32.to_le_bytes());
         eh.extend_from_slice(&0u32.to_le_bytes());
         eh.push(1);
         eh.extend_from_slice(b"zR\0");
         eh.push(1);
-        eh.push(0x78); // sleb128(-8)
-        eh.push(16); // ret_addr reg = RIP (16)
-        eh.push(1); // aug data len
+        eh.push(da_info.data_align);
+        push_uleb128(&mut eh, da_info.ret_reg as u64);
+        eh.push(1);
         eh.push(0x1b); // DW_EH_PE_pcrel | DW_EH_PE_sdata4
-        // DW_CFA_def_cfa(7, 8), DW_CFA_offset(16, 1)
-        eh.extend_from_slice(&[0x0c, 7, 8, 0x80 | 16, 1]);
-        while eh.len() % 8 != 0 { eh.push(0); } // DW_CFA_nop padding
+        // Initial CFA rule: DW_CFA_def_cfa(sp_reg, init_cfa_off)
+        eh.push(0x0c);
+        push_uleb128(&mut eh, da_info.sp_reg as u64);
+        push_uleb128(&mut eh, da_info.init_cfa_off as u64);
+        if da_info.has_lr_stack_slot {
+            // DW_CFA_offset(ret_reg, 1)
+            eh.push(0x80 | da_info.ret_reg);
+            eh.push(1);
+        }
+        while eh.len() % (ptr_sz as usize) != 0 {
+            eh.push(0); // DW_CFA_nop
+        }
+        let cie_len = (eh.len() - 4) as u32;
+        eh[0..4].copy_from_slice(&cie_len.to_le_bytes());
 
+        let is_rel_target = !rela_target(a.target);
         for &(_sec, start, end) in &ranges {
             let fde_start = eh.len();
-            eh.extend_from_slice(&20u32.to_le_bytes()); // FDE length = 20
+            eh.extend_from_slice(&0u32.to_le_bytes()); // FDE length placeholder
             let cie_ptr = (fde_start + 4) as u32;
             eh.extend_from_slice(&cie_ptr.to_le_bytes());
             let pc_off = eh.len() as u64;
-            eh.extend_from_slice(&0i32.to_le_bytes()); // pc_begin (pcrel32)
+            if is_rel_target {
+                // REL targets (i386, arm) take addend in-place.
+                eh.extend_from_slice(&(start as i32).to_le_bytes());
+            } else {
+                eh.extend_from_slice(&0i32.to_le_bytes());
+            }
+            // x86_64::reloc(PcRel32) adds -4, whereas DW_EH_PE_pcrel is relative to pc_off itself.
+            let add_adj = if a.target == Target::X86_64 {
+                start as i64 + 4
+            } else {
+                start as i64
+            };
             a.fixups.push(Fix {
                 sec: eh_sec,
                 off: pc_off,
@@ -1419,13 +1908,17 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
                 blen: 32,
                 kind: Kind::PcRel32,
                 sym: base_sym.clone(),
-                add: start as i64,
+                add: add_adj,
                 aux: 0,
             });
             let range = end.saturating_sub(start) as u32;
             eh.extend_from_slice(&range.to_le_bytes());
             eh.push(0); // aug_len = 0
-            while eh.len() % 8 != 0 { eh.push(0); }
+            while eh.len() % (ptr_sz as usize) != 0 {
+                eh.push(0);
+            }
+            let fde_len = (eh.len() - fde_start - 4) as u32;
+            eh[fde_start..fde_start + 4].copy_from_slice(&fde_len.to_le_bytes());
         }
         a.secs[eh_sec].data = eh;
     }

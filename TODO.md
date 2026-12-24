@@ -77,7 +77,8 @@
 
 - [ ] **Полноценный C++ фронтенд (C++17/20/23)**: ссылки, `namespace`, перегрузка, шаблоны, классы/vtable, RAII, исключения, RTTI, Itanium ABI mangling.
 - [ ] **SSA-оптимизатор**: CFG + SSA, доминаторы, mem2reg, graph coloring / linear scan regalloc, GVN, общий LICM, loop/SLP-векторизатор, TBAA (`gcc -O2`/`-O3`).
-- [ ] **LTO** (`-flto`, thinLTO), **полный DWARF** (`.dwo`, типы, макросы, `DW_OP_*`), **Sanitizers** (ASan/UBSan/TSan/MSan) + `cargo-fuzz`, **PGO**, **самохостинг / Bootstrap**.
+- [ ] **LTO** (`-flto`, thinLTO), **Sanitizers** (ASan/UBSan/TSan/MSan) + `cargo-fuzz`, **PGO**, **самохостинг / Bootstrap**.
+  *(DWARF v4 `.debug_info`/`.debug_abbrev`/`.debug_line`/`.debug_aranges` с типами/функциями/переменными/`DW_OP_*` и `.eh_frame` для всех 7 целей уже реализованы.)*
 
 ---
 

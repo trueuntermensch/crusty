@@ -299,7 +299,7 @@ impl<'a> IrBuilder<'a> {
             return Some(());
         }
         match s {
-            Stmt::Empty => Some(()),
+            Stmt::Empty | Stmt::Loc { .. } => Some(()),
             Stmt::Block(v) | Stmt::Seq(v) => {
                 for st in v {
                     if self.terminated {

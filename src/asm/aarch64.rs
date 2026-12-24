@@ -1088,6 +1088,7 @@ pub fn reloc(f: &Fix) -> (u32, i64) {
     match f.kind {
         Kind::Abs32 => (258, 0),
         Kind::Abs64 => (257, 0),
+        Kind::PcRel32 => (261, 0), // R_AARCH64_PREL32
         Kind::A64AdrP => {
             if f.aux == 1 {
                 (274, 0)

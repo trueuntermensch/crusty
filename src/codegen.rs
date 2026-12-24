@@ -22,6 +22,8 @@ pub struct CodeGenOpts {
     /// Emit raw machine bytes directly for supported IR functions (bypassing
     /// `.s` text formatting and parsing). Used when compiling straight to `.o`.
     pub direct_elf: bool,
+    /// Emit `.crusty_dbg_*` metadata directives for the internal DWARF builder.
+    pub emit_dwarf_meta: bool,
 }
 
 impl Default for CodeGenOpts {
@@ -35,6 +37,7 @@ impl Default for CodeGenOpts {
             mcmodel_kernel: false,
             patchable_fn_entry: None,
             direct_elf: false,
+            emit_dwarf_meta: false,
         }
     }
 }
@@ -90,6 +93,7 @@ pub struct CodeGen<'a> {
     /// `-fpatchable-function-entry=N,M`: emit N leading NOPs before each function.
     patchable_fn_entry: Option<(u32, u32)>,
     direct_elf: bool,
+    emit_dwarf_meta: bool,
     b_finished: bool,
     direct_chunks: Vec<crate::asm::DirectChunk>,
     pub error: Option<String>,
@@ -794,6 +798,29 @@ fn fp_arith_ins(op: BinOp) -> Option<&'static str> {
     }
 }
 
+fn dwarf_type_desc(target: Target, ty: &Type) -> String {
+    match ty {
+        Type::Void => "void".into(),
+        Type::Bool => "bool".into(),
+        Type::I8 => "i8".into(),
+        Type::U8 => "u8".into(),
+        Type::I16 => "i16".into(),
+        Type::U16 => "u16".into(),
+        Type::I32 => "i32".into(),
+        Type::U32 => "u32".into(),
+        Type::I64 => "i64".into(),
+        Type::U64 => "u64".into(),
+        Type::F32 => "f32".into(),
+        Type::F64 => "f64".into(),
+        Type::F80 => if matches!(target, Target::X86_64 | Target::X86) { "f80".into() } else { "f64".into() },
+        Type::Ptr(e) => format!("ptr:{}", dwarf_type_desc(target, e)),
+        Type::Array(e, Some(n)) => format!("arr:{}:{}", n, dwarf_type_desc(target, e)),
+        Type::Array(e, None) | Type::Vla(e, _) => format!("ptr:{}", dwarf_type_desc(target, e)),
+        Type::Atomic(inner) => dwarf_type_desc(target, inner),
+        other => format!("bytes:{}", type_size_for(target, other).max(1)),
+    }
+}
+
 impl<'a> CodeGen<'a> {
     pub fn new(parser: &'a Parser, target: Target) -> CodeGen<'a> {
         Self::with_pic(parser, target, false)
@@ -854,6 +881,7 @@ impl<'a> CodeGen<'a> {
             mcmodel_kernel: false,
             patchable_fn_entry: None,
             direct_elf: false,
+            emit_dwarf_meta: false,
             b_finished: false,
             direct_chunks: Vec::new(),
             error: None,
@@ -1000,6 +1028,7 @@ impl<'a> CodeGen<'a> {
         cg.mcmodel_kernel = opts.mcmodel_kernel;
         cg.patchable_fn_entry = opts.patchable_fn_entry;
         cg.direct_elf = opts.direct_elf;
+        cg.emit_dwarf_meta = opts.emit_dwarf_meta;
         let debug_info = opts.debug_info;
         if debug_info && !parser.file_name.is_empty() {
             let esc = parser.file_name.replace('\\', "\\\\").replace('"', "\\\"");
@@ -1165,6 +1194,15 @@ impl<'a> CodeGen<'a> {
         enum Sec { Data, Bss, Rodata, Tdata, Tbss, Custom(String) }
         let mut cur_sec = Sec::Data;
         for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section, is_ro) in globals {
+            if self.emit_dwarf_meta && !tls && !name.is_empty() {
+                let decl_line = self.parser.globals.iter()
+                    .find(|g| self.parser.syms[g.sym].link_name() == name)
+                    .map(|g| self.parser.syms[g.sym].decl_line)
+                    .unwrap_or(1)
+                    .max(1);
+                let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&ty));
+                self.data_lines.push(format!(".crusty_dbg_global {} {} {} {}", name, decl_line, tdesc, is_static as u8));
+            }
             let target_sec = if let Some(sec_name) = section {
                 Sec::Custom(sec_name)
             } else if tls {
@@ -2214,7 +2252,33 @@ impl<'a> CodeGen<'a> {
         if self.debug_info {
             self.b.emit(".cfi_startproc".into());
             if !self.parser.file_name.is_empty() {
-                self.b.emit(".loc 1 1 0".into());
+                self.b.emit(format!(".loc 1 {} 0", func.line.max(1)));
+            }
+            if self.emit_dwarf_meta {
+                let rdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&func.ret));
+                self.b.emit(format!(".crusty_dbg_fn {} {} {} {}", func.name, func.line.max(1), rdesc, func.is_static as u8));
+                for &psym in &func.params {
+                    let s = &self.parser.syms[psym];
+                    if !s.name.is_empty() {
+                        if let Some(slot) = s.slot {
+                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&s.ty));
+                            self.b.emit(format!(".crusty_dbg_var 1 {} {} {} -{}", s.name, s.decl_line.max(1), tdesc, slot));
+                        }
+                    }
+                }
+                let mut local_syms = Vec::new();
+                for st in &func.body {
+                    collect_decls(st, &mut local_syms);
+                }
+                for lsym in local_syms {
+                    let s = &self.parser.syms[lsym];
+                    if !s.name.is_empty() {
+                        if let Some(slot) = s.slot {
+                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&s.ty));
+                            self.b.emit(format!(".crusty_dbg_var 0 {} {} {} -{}", s.name, s.decl_line.max(1), tdesc, slot));
+                        }
+                    }
+                }
             }
         }
         if !func.is_static && self.parser.syms[func.sym].is_weak {
@@ -4381,6 +4445,11 @@ impl<'a> CodeGen<'a> {
     fn gen_stmt(&mut self, s: &Stmt) {
         match s {
             Stmt::Empty => {}
+            Stmt::Loc { line, col } => {
+                if self.debug_info && !self.parser.file_name.is_empty() {
+                    self.b.emit(format!(".loc 1 {} {}", line, col));
+                }
+            }
             Stmt::InlineAsm(s) => {
                 for line in s.lines() {
                     if !line.is_empty() { self.b.emit(line.to_string()); }

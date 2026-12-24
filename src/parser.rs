@@ -680,6 +680,7 @@ impl Parser {
             visibility: None,
             section: None,
             is_noreturn: false,
+            decl_line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
         });
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
         id
@@ -789,6 +790,7 @@ impl Parser {
             visibility: None,
             section: None,
             is_noreturn: false,
+            decl_line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
         });
         let idx = self.scopes.len().saturating_sub(2);
         self.scopes[idx].insert(name.to_string(), id);
@@ -1749,6 +1751,7 @@ impl Parser {
             is_noreturn: false,
             visibility: None,
             section: None,
+            decl_line: 0,
         };
         self.syms.push(ns);
         self.syms.len() - 1
@@ -2257,7 +2260,7 @@ impl Parser {
 
     fn check_stmt(&self, s: &Stmt, ret_ty: &Type) -> Result<(), String> {
         match s {
-            Stmt::Empty | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::InlineAsm(_) => Ok(()),
+            Stmt::Empty | Stmt::Loc { .. } | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::InlineAsm(_) => Ok(()),
             Stmt::InlineAsmExt { outputs, inputs, .. } => {
                 for op in outputs.iter().chain(inputs.iter()) {
                     self.check_expr(&op.expr)?;
@@ -2785,7 +2788,8 @@ impl Parser {
                         } else {
                             None
                         };
-                        let body = self.parse_block()?;
+                        let fn_line = self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1);
+        let body = self.parse_block()?;
                         let mut body = match body {
                             Stmt::Block(v) => v,
                             other => vec![other],
@@ -2821,6 +2825,7 @@ impl Parser {
                             always_inline: trial_attrs.always_inline || spec_attrs.always_inline,
                             is_inline: is_inline_decl,
                             noinline: trial_attrs.noinline || spec_attrs.noinline,
+                            line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
                         });
                         self.scopes.pop();
                         self.in_func = false;
@@ -3117,6 +3122,7 @@ impl Parser {
                 always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
                 is_inline,
                 noinline: tail_attrs.noinline || spec_attrs.noinline,
+                line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
             });
             self.scopes.pop();
             self.in_func = false;
@@ -3144,6 +3150,7 @@ impl Parser {
             None
         };
         let param_vla = std::mem::take(&mut self.pending_vla);
+        let fn_line = self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1);
         let body = self.parse_block()?;
         let mut body = match body {
             Stmt::Block(v) => v,
@@ -3179,6 +3186,7 @@ impl Parser {
             always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
             is_inline,
             noinline: tail_attrs.noinline || spec_attrs.noinline,
+            line: fn_line,
         });
         self.scopes.pop();
         self.in_func = false;
@@ -5223,9 +5231,18 @@ impl Parser {
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         self.depth += 1;
         if self.depth > MAX_DEPTH { self.depth -= 1; return Err("statement nesting too deep".into()); }
+        let sp = self.tok_spans.get(self.pos).cloned();
         let r = self.parse_stmt_inner();
         self.depth -= 1;
-        r
+        match (r, sp) {
+            (Ok(s), Some(sp)) if sp.line > 0 && !matches!(s, Stmt::Empty | Stmt::Block(_) | Stmt::Loc { .. }) => {
+                Ok(Stmt::Seq(vec![
+                    Stmt::Loc { line: sp.line as u32, col: sp.col as u32 },
+                    s,
+                ]))
+            }
+            (other, _) => other,
+        }
     }
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
@@ -5715,6 +5732,7 @@ impl Parser {
                             always_inline: d_attrs.always_inline,
                             is_inline: false,
                             noinline: d_attrs.noinline,
+                            line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
                         });
                         self.scopes.pop();
                         self.frame_size = saved_frame;
