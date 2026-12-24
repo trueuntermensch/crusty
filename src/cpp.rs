@@ -264,7 +264,7 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
         }
         // identifier (+ string literal prefixes); `\uXXXX`/`\UXXXXXXXX`
         // universal character names may appear in identifiers too.
-        if is_id_start(c) || c >= 0x80 || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U')) {
+        if is_id_start(c) || c >= 0x80 || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U') && { let mut tmp = i; decode_ucn(b, &mut tmp).is_some() }) {
             let start = i;
             let mut word = String::new();
             let mut saw_ucn = false;
@@ -539,16 +539,16 @@ fn substitute_h(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<HTo
     let va_empty = va_raw.is_empty();
 
     let body = process_va_opt(pp, &m.body, va_empty);
-    let body = paste(pp, &body, &rawmap);
     let body = stringize(&body, &rawmap);
+    let body = paste(pp, &body, &rawmap);
 
     let mut out: Vec<HTok> = vec![];
-    for t in body {
+    for (t, from_paste) in body {
         match &t {
-            Tok::Ident(name) if map.contains_key(name) => {
+            Tok::Ident(name) if !from_paste && map.contains_key(name) => {
                 out.extend(map.get(name).cloned().unwrap_or_default());
             }
-            Tok::Ident(name) if name == "__COUNTER__" => {
+            Tok::Ident(name) if !from_paste && name == "__COUNTER__" => {
                 let c = pp.counter;
                 pp.counter += 1;
                 out.push(HTok { tok: Tok::Num(c.to_string()), hide: hidden.to_vec() });
@@ -569,12 +569,17 @@ fn join_commas(parts: &[Vec<Tok>]) -> Vec<Tok> {
 }
 
 fn toks_to_string(toks: &[Tok]) -> String {
+    toks_to_string_opts(toks, false, false)
+}
+
+fn toks_to_string_opts(toks: &[Tok], asm_eq: bool, is_lds: bool) -> String {
     let mut s = String::new();
     let mut first = true;
     let mut prev_no_space_after = false;
     let mut prev_text = String::new();
     let mut in_sec_name = false;
     let mut paren_depth: usize = 0;
+    let mut stmt_pos: usize = 0;
     for (idx, t) in toks.iter().enumerate() {
         match t {
             Tok::EOF => {}
@@ -585,6 +590,7 @@ fn toks_to_string(toks: &[Tok]) -> String {
                 prev_text.clear();
                 in_sec_name = false;
                 paren_depth = 0;
+                stmt_pos = 0;
             }
             _ => {
                 let txt = t.text();
@@ -592,13 +598,66 @@ fn toks_to_string(toks: &[Tok]) -> String {
                     if matches!(txt.as_str(), "," | ";") {
                         in_sec_name = false;
                     }
-                    let next_is_at = toks.get(idx + 1).map_or(false, |nt| nt.text() == "@");
-                    let in_arith_op = matches!(txt.as_str(), "+" | "-" | "*") && paren_depth > 0;
-                    let avoid_paste = (prev_text == "-" && txt == "-") || (prev_text == "+" && txt == "+");
+                    let next_txt = toks.get(idx + 1).map(|nt| nt.text());
+                    let next_is_at = next_txt.as_deref() == Some("@");
+                    let after_gas_empty = prev_text == ")"
+                        && idx >= 3
+                        && toks[idx - 2].text() == "("
+                        && toks[idx - 3].text() == "\\";
+                    let next_is_sec_body = txt == ":" && toks[idx + 1..]
+                        .iter()
+                        .find(|nt| !matches!(nt, Tok::NL | Tok::EOF))
+                        .map_or(false, |nt| matches!(nt.text().as_str(), "{" | "AT" | "SUBALIGN"));
+                    let eq_no_space = asm_eq
+                        && txt == "="
+                        && prev_text != "."
+                        && !prev_text.is_empty()
+                        && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !matches!(next_txt.as_deref(), Some("=" | "."));
+                    let lds_arch_dash = is_lds && (
+                        (prev_text == "x86" && txt == "-" && next_txt.as_deref() == Some("64"))
+                        || (paren_depth > 0 && matches!(txt.as_str(), "+" | "-")
+                            && !prev_text.is_empty()
+                            && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && next_txt.as_deref().map_or(false, |nt| nt == "*" || nt.chars().all(|c| c.is_ascii_alphabetic() || c == '_')))
+                    );
+                    let dollar_sign = asm_eq && prev_text == "$" && matches!(txt.as_str(), "-" | "+");
+                    let in_arith_op = dollar_sign || lds_arch_dash || (paren_depth == 0
+                        && matches!(txt.as_str(), "+" | "-" | "*")
+                        && ((prev_text.ends_with(|c: char| c.is_ascii_digit() || c == 'b' || c == 'f' || c == ')')
+                            && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '(')))
+                            || (asm_eq
+                                && stmt_pos >= 2
+                                && prev_text.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ')')
+                                && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '(' || c == '\\')))));
+                    let disp_paren = txt == "("
+                        && !prev_text.is_empty()
+                        && (prev_text == ")" || prev_text.bytes().all(|b| b.is_ascii_digit() || b == b'x' || b == b'X'));
+                    let dot_member = (is_lds || paren_depth > 0) && ((txt == "."
+                        && !prev_text.is_empty()
+                        && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !matches!(prev_text.as_str(), "section" | "pushsection" | "subsection")
+                        && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '*' || c == '.')))
+                        || (txt.starts_with('.') && txt.len() > 1
+                            && txt.as_bytes().get(1).map_or(false, |b| b.is_ascii_digit())
+                            && !prev_text.is_empty()
+                            && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')));
+                    let avoid_paste = (prev_text == "-" && txt == "-")
+                        || (prev_text == "+" && txt == "+")
+                        || (prev_text == "." && (matches!(txt.as_str(), "=" | "+=" | "-=" | "+" | "-" | "/") || (txt == "*" && paren_depth == 0)))
+                        || (prev_text == "=" && txt == "=")
+                        || (is_lds && txt == ":" && paren_depth == 0)
+                        || (is_lds && prev_text == "}" && txt == "/")
+                        || next_is_sec_body;
                     let no_space_before = !avoid_paste && (matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | ")")
+                        || eq_no_space
                         || in_arith_op
+                        || disp_paren
+                        || dot_member
+                        || after_gas_empty
                         || (txt == "." && in_sec_name && prev_text != "section" && prev_text != "pushsection")
-                        || (txt == "\\" && next_is_at));
+                        || (txt.starts_with('.') && prev_text.ends_with('_'))
+                        || (txt == "\\" && (next_is_at || prev_text.ends_with('_') || next_txt.as_deref() == Some("("))));
                     if !first && (avoid_paste || (!prev_no_space_after && !no_space_before)) {
                         s.push(' ');
                     }
@@ -607,9 +666,16 @@ fn toks_to_string(toks: &[Tok]) -> String {
                     else if txt == ")" { paren_depth = paren_depth.saturating_sub(1); }
                     first = false;
                     prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "\\" | "(" | "@")
-                        || (matches!(txt.as_str(), "+" | "-" | "*") && paren_depth > 0);
+                        || eq_no_space
+                        || in_arith_op
+                        || (is_lds && paren_depth > 0 && txt == ":");
                     if prev_text == "." && matches!(txt.as_str(), "section" | "pushsection") {
                         in_sec_name = true;
+                    }
+                    if matches!(txt.as_str(), ";" | ":") {
+                        stmt_pos = 0;
+                    } else {
+                        stmt_pos += 1;
                     }
                     prev_text = txt;
                 }
@@ -634,13 +700,16 @@ fn toks_to_string_tight(toks: &[Tok]) -> String {
             _ => {
                 let txt = t.text();
                 if !txt.is_empty() {
-                    let no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | "-" | ".");
+                    let mut no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | "-" | ".");
+                    if txt == "." && (s.ends_with(".pushsection") || s.ends_with(".section") || s.ends_with(".subsection")) {
+                        no_space_before = false;
+                    }
                     if !first && !prev_no_space_after && !no_space_before {
                         s.push(' ');
                     }
                     s.push_str(&txt);
                     first = false;
-                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "-");
+                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "-" | "\\");
                 }
             }
         }
@@ -655,9 +724,20 @@ fn stringize(body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<Tok> {
     while i < body.len() {
         if body[i] == Tok::Punct("#".into()) {
             if let Some(Tok::Ident(name)) = body.get(i + 1) {
-                let s = rawmap.get(name).map(|t| toks_to_string_tight(t)).unwrap_or_default();
-                let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
-                out.push(Tok::Str(format!("\"{}\"", esc)));
+                let s = rawmap.get(name).map(|toks| {
+                    let mut parts: Vec<Tok> = Vec::with_capacity(toks.len());
+                    for tok in toks {
+                        match tok {
+                            Tok::Str(lit) | Tok::Chr(lit) => {
+                                let esc = lit.replace('\\', "\\\\").replace('"', "\\\"");
+                                parts.push(Tok::Ident(esc));
+                            }
+                            _ => parts.push(tok.clone()),
+                        }
+                    }
+                    toks_to_string_tight(&parts)
+                }).unwrap_or_default();
+                out.push(Tok::Str(format!("\"{}\"", s)));
                 i += 2;
                 continue;
             }
@@ -668,13 +748,13 @@ fn stringize(body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<Tok> {
     out
 }
 
-// `a ## b` token paste
-fn paste(pp: &Cpp, body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<Tok> {
-    let mut out: Vec<Tok> = vec![];
+// `a ## b` token paste; returns `(Tok, from_paste)` so pasted tokens are not re-substituted as macro params.
+fn paste(pp: &Cpp, body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<(Tok, bool)> {
+    let mut out: Vec<(Tok, bool)> = vec![];
     let mut i = 0;
     while i < body.len() {
         if body[i] == Tok::Punct("##".into()) {
-            let left = out.pop();
+            let left = out.pop().map(|(t, _)| t);
             let right_toks = match body.get(i + 1) {
                 Some(Tok::Ident(name)) if rawmap.contains_key(name) => rawmap.get(name).cloned().unwrap_or_default(),
                 Some(Tok::Ident(name)) if name == "__VA_ARGS__" => rawmap.get("__VA_ARGS__").cloned().unwrap_or_default(),
@@ -700,12 +780,15 @@ fn paste(pp: &Cpp, body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<Tok>
             let joined = format!("{}{}", ls, rs);
             let retoks = clean(tokenize(&joined));
             // remove trailing EOF
-            let retoks: Vec<Tok> = retoks.into_iter().filter(|t| !matches!(t, Tok::EOF)).collect();
-            out.extend(retoks);
+            for t in retoks {
+                if !matches!(t, Tok::EOF) {
+                    out.push((t, true));
+                }
+            }
             i += 2;
             continue;
         }
-        out.push(body[i].clone());
+        out.push((body[i].clone(), false));
         i += 1;
     }
     let _ = pp;
@@ -1680,7 +1763,9 @@ impl Cpp {
         }
         let toks = tokenize(src);
         let out = self.process(toks, this_file)?;
-        Ok(toks_to_string(&out))
+        let is_lds = self.macros.contains_key("LINKER_SCRIPT");
+        let asm_eq = self.macros.contains_key("__ASSEMBLER__") && !is_lds;
+        Ok(toks_to_string_opts(&out, asm_eq, is_lds))
     }
 
     fn process(&mut self, toks: Vec<Tok>, this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
@@ -1804,6 +1889,14 @@ impl Cpp {
             }
             if active(&conds) {
                 let mut t = line.clone();
+                if self.macros.contains_key("__ASSEMBLER__")
+                    && !self.macros.contains_key("__arm__")
+                    && !self.macros.contains_key("__aarch64__")
+                {
+                    if let Some(pos) = t.iter().position(|tok| matches!(tok, Tok::Punct(p) if p == "#" || p == "##")) {
+                        t.truncate(pos);
+                    }
+                }
                 substitute_builtin(&mut t, cur_line, &cur_file);
                 pending.extend(t);
                 pending_nls += 1;
@@ -1883,7 +1976,8 @@ impl Cpp {
                         if depth == 0 { j += 1; break; }
                     } else if depth == 1 {
                         if let Tok::Str(s) = &toks[j] {
-                            let inner = s.trim_start_matches('L').trim_matches('"');
+                            let s0 = s.trim_start_matches('L');
+                            let inner = s0.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(s0);
                             let unesc = inner.replace("\\\"", "\"").replace("\\\\", "\\");
                             raw.push_str(&unesc);
                         }

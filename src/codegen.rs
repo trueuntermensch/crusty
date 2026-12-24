@@ -1,6 +1,6 @@
 // src/codegen.rs - target-independent AST walker over a stack-machine model
 use crate::ast::*;
-use crate::backend::{i128_helper_label, is_sse, Arg, Backend, Target};
+use crate::backend::{i128_helper_label_for, is_sse, Arg, Backend, Target};
 use crate::parser::Parser;
 use std::collections::{BTreeMap, HashSet};
 
@@ -646,7 +646,11 @@ fn asm_choose_opnd(
                         if op.constraint.chars().any(|x| matches!(x, 'r' | 'l' | 'q' | 'm' | 'o' | 'V' | 'g' | 'G' | 'a' | 'b' | 'c' | 'd' | 'S' | 'D' | 'x' | 'v' | 'y' | 'w' | 'f' | 'p')) {
                             continue;
                         }
-                        panic!("inline asm: constraint \"{}\" requires a constant expression", op.constraint);
+                        let extra = match &*op.expr {
+                            Expr::Ident(id) => format!("sym={}", parser.syms[*id].name),
+                            other => format!("{:?}", other),
+                        };
+                        panic!("inline asm: constraint \"{}\" requires a constant expression ({})", op.constraint, extra);
                     }
                 }
             }
@@ -1047,8 +1051,12 @@ impl<'a> CodeGen<'a> {
         }
         let mut used_syms: HashSet<SymId> = HashSet::new();
         for g in &parser.globals {
-            if let Some(ref init) = g.init {
-                collect_expr_syms(init, &mut used_syms);
+            if !parser.syms[g.sym].name.starts_with("__crusty_static_")
+                || parser.syms[g.sym].section.is_some()
+            {
+                if let Some(ref init) = g.init {
+                    collect_expr_syms(init, &mut used_syms);
+                }
             }
         }
         // Seed from all non-(static inline/always_inline) functions and expand transitively.
@@ -1071,13 +1079,35 @@ impl<'a> CodeGen<'a> {
             }
         }
         queue.extend(newly);
-        while let Some(idx) = queue.pop() {
-            let mut body_syms: HashSet<SymId> = HashSet::new();
-            for st in &parser.funcs[idx].body {
-                collect_stmt_syms(st, &mut body_syms);
+        loop {
+            while let Some(idx) = queue.pop() {
+                let mut body_syms: HashSet<SymId> = HashSet::new();
+                for st in &parser.funcs[idx].body {
+                    collect_stmt_syms(st, &mut body_syms);
+                }
+                for sym in body_syms {
+                    if used_syms.insert(sym) {
+                        if let Some(&fi) = sym_to_func.get(&sym) {
+                            if !queued[fi] {
+                                queued[fi] = true;
+                                queue.push(fi);
+                            }
+                        }
+                    }
+                }
             }
-            for sym in body_syms {
+            let mut g_added = false;
+            let mut g_syms: HashSet<SymId> = HashSet::new();
+            for g in &parser.globals {
+                if used_syms.contains(&g.sym) {
+                    if let Some(ref init) = g.init {
+                        collect_expr_syms(init, &mut g_syms);
+                    }
+                }
+            }
+            for sym in g_syms {
                 if used_syms.insert(sym) {
+                    g_added = true;
                     if let Some(&fi) = sym_to_func.get(&sym) {
                         if !queued[fi] {
                             queued[fi] = true;
@@ -1085,6 +1115,9 @@ impl<'a> CodeGen<'a> {
                         }
                     }
                 }
+            }
+            if !g_added && queue.is_empty() {
+                break;
             }
         }
         if opts.opt_level >= 1
@@ -1110,9 +1143,9 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
-        for func in &parser.funcs {
+        for (idx, func) in parser.funcs.iter().enumerate() {
             // Prototypes have no body and no definition; empty bodies are real.
-            if !parser.syms[func.sym].defined {
+            if !parser.syms[func.sym].defined || sym_to_func.get(&func.sym) != Some(&idx) {
                 continue;
             }
             if func.is_static && (func.always_inline || func.is_inline) && !used_syms.contains(&func.sym) {
@@ -1120,7 +1153,7 @@ impl<'a> CodeGen<'a> {
             }
             cg.gen_func(func);
         }
-        cg.gen_globals();
+        cg.gen_globals(&used_syms);
         cg
     }
 
@@ -1203,11 +1236,17 @@ impl<'a> CodeGen<'a> {
     }
 
     // ---------- globals ----------
-    fn gen_globals(&mut self) {
+    fn gen_globals(&mut self, used_syms: &HashSet<SymId>) {
         if self.parser.globals.is_empty() && self.parser.aliases.is_empty() && self.parser.weak_externs.is_empty() {
             return;
         }
         let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool, bool, Option<String>, Option<String>, bool)> = self.parser.globals.iter()
+            .filter(|g| {
+                let sym = &self.parser.syms[g.sym];
+                !sym.name.starts_with("__crusty_static_")
+                    || sym.section.is_some()
+                    || used_syms.contains(&g.sym)
+            })
             .map(|g| {
                 let sym = &self.parser.syms[g.sym];
                 let is_ro = sym.qnode.quals.is_const && !sym.qnode.quals.is_volatile
@@ -1517,12 +1556,20 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    fn emit_global_addr(&mut self, sym: SymId, name: &str) {
+        if matches!(self.parser.syms[sym].visibility.as_deref(), Some("hidden" | "internal")) {
+            self.b.str_addr(name);
+        } else {
+            self.b.global_addr(name);
+        }
+    }
+
     /// Address of a compound literal object: static storage goes
     /// through its global symbol, block-scope through its stack slot.
     fn compound_lit_addr(&mut self, sym: SymId) {
         if self.parser.syms[sym].is_global {
             let name = self.parser.syms[sym].link_name().to_string();
-            self.b.global_addr(&name);
+            self.emit_global_addr(sym, &name);
         } else {
             let slot = self.sym_slot(sym);
             self.b.local_addr(slot);
@@ -3446,7 +3493,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
-                None => self.b.global_addr(&name),
+                None => self.emit_global_addr(sym, &name),
             }
             match self.target {
                 Target::X86_64 => self.b.emit("movups (%rax), %xmm0".into()),
@@ -3479,7 +3526,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
-                None => self.b.global_addr(&name),
+                None => self.emit_global_addr(sym, &name),
             }
             self.b.load_ind(if matches!(vty, Type::Decimal32) { &Type::U32 } else { &Type::U64 });
             return;
@@ -3495,7 +3542,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
-                None => self.b.global_addr(&name),
+                None => self.emit_global_addr(sym, &name),
             }
             self.b.f80_copy_to_temp();
             self.sp_off += 16;
@@ -3512,7 +3559,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
-                None => self.b.global_addr(&name),
+                None => self.emit_global_addr(sym, &name),
             }
             self.cx_convert_from_acc(&Type::I64, &Type::I64);
             self.truncate_bitint(&vty);
@@ -3530,7 +3577,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
-                None => self.b.global_addr(&name),
+                None => self.emit_global_addr(sym, &name),
             }
             self.b.load_ind(&vty);
             return;
@@ -3570,6 +3617,12 @@ impl<'a> CodeGen<'a> {
                     self.b.local_load(slot);
                 }
             }
+        } else if self.parser.syms[sym].is_register {
+            if let Some(reg_name) = self.parser.syms[sym].asm_name.as_deref() {
+                let root = asm_canonical_reg(self.target, reg_name);
+                self.b.emit(asm_move_reg_to_acc(self.target, &root));
+            }
+            return;
         } else if self.parser.syms[sym].tls {
             let lty = self.parser.syms[sym].ty.clone();
             self.b.tls_addr(&name);
@@ -3577,8 +3630,10 @@ impl<'a> CodeGen<'a> {
         } else {
             let lty = self.parser.syms[sym].ty.clone();
             let base = match &lty { Type::Atomic(inner) => (**inner).clone(), _ => lty.clone() };
-            if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool) {
-                self.b.global_addr(&name);
+            if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool)
+                || matches!(self.parser.syms[sym].visibility.as_deref(), Some("hidden" | "internal"))
+            {
+                self.emit_global_addr(sym, &name);
                 self.b.load_ind(&base);
             } else {
                 self.b.global_load(&name);
@@ -3621,7 +3676,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
                 }
             }
             match self.target {
@@ -3660,7 +3715,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
                 }
             }
             self.pop_second();
@@ -3682,7 +3737,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
                 }
             }
             self.pop_second();
@@ -3702,7 +3757,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
                 }
             }
             self.pop_second();
@@ -3729,7 +3784,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
                 }
             }
             self.pop_second();
@@ -3751,7 +3806,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
                 }
             }
             self.b.f80_store_ind();
@@ -3771,7 +3826,7 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.b.global_addr(&name); }
+                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
                 }
             }
             self.pop_second();
@@ -3825,14 +3880,22 @@ impl<'a> CodeGen<'a> {
             } else {
                 self.b.local_store(slot);
             }
+        } else if self.parser.syms[sym].is_register {
+            if let Some(reg_name) = self.parser.syms[sym].asm_name.as_deref() {
+                let root = asm_canonical_reg(self.target, reg_name);
+                self.b.emit(asm_move_reg_to_acc(self.target, &root));
+            }
+            return;
         } else if self.parser.syms[sym].tls {
             self.push();
             self.b.tls_addr(&name);
             self.pop_second();
             self.b.assign_op(AssignOp::Set, &ty);
-        } else if self.type_size(&ty) < 8 {
+        } else if self.type_size(&ty) < 8
+            || matches!(self.parser.syms[sym].visibility.as_deref(), Some("hidden" | "internal"))
+        {
             self.push();
-            self.b.global_addr(&name);
+            self.emit_global_addr(sym, &name);
             self.pop_second();
             self.b.assign_op(AssignOp::Set, &ty);
         } else {
@@ -4002,13 +4065,15 @@ impl<'a> CodeGen<'a> {
         let mut out_temps: Vec<Option<usize>> = vec![None; outputs.len()];
         let mut in_temps: Vec<Option<usize>> = vec![None; inputs.len()];
         for (i, (op, o)) in outputs.iter().zip(out_opnds.iter()).enumerate() {
-            if o.inout || o.kind == AsmKind::Mem {
+            let is_reg_var = matches!(op.expr.as_ref(), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some());
+            if (o.inout || o.kind == AsmKind::Mem) && !is_reg_var {
                 let k = if o.kind == AsmKind::X87 { AsmKind::Reg } else { o.kind };
                 out_temps[i] = Some(self.gen_asm_temp(k, &op.expr, &o.ty));
             }
         }
         for (j, (op, o)) in inputs.iter().zip(in_opnds.iter()).enumerate() {
-            if o.kind == AsmKind::Imm {
+            let is_reg_var = matches!(op.expr.as_ref(), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some());
+            if o.kind == AsmKind::Imm || is_reg_var {
                 continue;
             }
             if o.kind == AsmKind::Mem && o.matching.is_some() {
@@ -4075,16 +4140,17 @@ impl<'a> CodeGen<'a> {
                 let mark = out_temps[i].expect("memory output address");
                 loads.push(LoadAct::Mem(o.reg.clone().unwrap(), mark));
             } else if o.inout {
-                let mark = out_temps[i].expect("inout temp");
-                match o.kind {
-                    AsmKind::Reg => loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark)),
-                    AsmKind::RegPair => loads.push(LoadAct::Pair(mark, is_wide_type(&o.ty))),
-                    AsmKind::XmmReg if matches!(o.ty, Type::Vector(..)) => {
-                        loads.push(LoadAct::Vec(o.reg.clone().unwrap(), mark));
+                if let Some(mark) = out_temps[i] {
+                    match o.kind {
+                        AsmKind::Reg => loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark)),
+                        AsmKind::RegPair => loads.push(LoadAct::Pair(mark, is_wide_type(&o.ty))),
+                        AsmKind::XmmReg if matches!(o.ty, Type::Vector(..)) => {
+                            loads.push(LoadAct::Vec(o.reg.clone().unwrap(), mark));
+                        }
+                        AsmKind::XmmReg => loads.push(LoadAct::Xmm(o.reg.clone().unwrap(), mark, o.ty.clone())),
+                        AsmKind::X87 => loads.push(LoadAct::X87(o.reg.clone().unwrap(), mark, o.ty.clone())),
+                        _ => {}
                     }
-                    AsmKind::XmmReg => loads.push(LoadAct::Xmm(o.reg.clone().unwrap(), mark, o.ty.clone())),
-                    AsmKind::X87 => loads.push(LoadAct::X87(o.reg.clone().unwrap(), mark, o.ty.clone())),
-                    _ => {}
                 }
             }
         }
@@ -4097,8 +4163,9 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 AsmKind::Reg => {
-                    let mark = in_temps[j].expect("register input temp");
-                    loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark));
+                    if let Some(mark) = in_temps[j] {
+                        loads.push(LoadAct::Gp(o.reg.clone().unwrap(), mark));
+                    }
                 }
                 AsmKind::RegPair => {
                     let mark = in_temps[j].expect("register pair input temp");
@@ -4323,6 +4390,9 @@ impl<'a> CodeGen<'a> {
                 continue;
             }
             if o.kind != AsmKind::Reg { continue; }
+            if matches!(outputs[i].expr.as_ref(), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some()) {
+                continue;
+            }
             let root = o.reg.as_ref().unwrap();
             if self.target == Target::X86_64 {
                 self.b.emit(format!("pushq %{}", root));
@@ -4430,9 +4500,10 @@ impl<'a> CodeGen<'a> {
                     self.gen_asm_store_output(op, &ety);
                 }
             } else if o.kind == AsmKind::Reg {
-                let mark = out_save[i].expect("register output temp");
-                self.cx_load_part(mark, 0, &Type::I64);
-                self.gen_asm_store_output(op, &ety);
+                if let Some(mark) = out_save[i] {
+                    self.cx_load_part(mark, 0, &Type::I64);
+                    self.gen_asm_store_output(op, &ety);
+                }
             } else if o.kind == AsmKind::XmmReg {
                 let mark = out_save[i].expect("xmm output temp");
                 if out_save_vec[i] {
@@ -6079,7 +6150,7 @@ impl<'a> CodeGen<'a> {
         self.b.emit("movq 8(%r10), %rsi".into());
         self.b.emit("movq (%rax), %rdx".into());
         self.b.emit("movq 8(%rax), %rcx".into());
-        self.b.emit(format!("call {}", i128_helper_label(name)));
+        self.b.emit(format!("call {}", i128_helper_label_for(self.target, name)));
         self.b.emit("pushq %rdx".into());
         self.b.emit("pushq %rax".into());
         self.b.emit("movq %rsp, %rax".into());
@@ -6103,7 +6174,7 @@ impl<'a> CodeGen<'a> {
         self.b.emit("movq %rax, %r10".into());
         self.b.emit("movq (%r10), %rdi".into());
         self.b.emit("movq 8(%r10), %rsi".into());
-        self.b.emit(format!("call {}", i128_helper_label(name)));
+        self.b.emit(format!("call {}", i128_helper_label_for(self.target, name)));
         self.b.emit("pushq %rdx".into());
         self.b.emit("pushq %rax".into());
         self.b.emit("movq %rsp, %rax".into());
@@ -8130,7 +8201,8 @@ impl<'a> CodeGen<'a> {
                 } else if s.tls {
                     self.b.tls_addr(&s.link_name().to_string());
                 } else {
-                    self.b.global_addr(s.link_name());
+                    let name = s.link_name().to_string();
+                    self.emit_global_addr(*sym, &name);
                 }
             }
             Expr::Index(base, idx) => {

@@ -55,7 +55,7 @@ impl QNode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Type {
     Void,
     Bool,
@@ -106,6 +106,66 @@ pub struct StructField {
     pub qnode: QNode,
     /// Member-level `__attribute__((packed))`.
     pub packed: bool,
+}
+
+impl PartialEq for Type {
+    fn eq(&self, other: &Self) -> bool {
+        #[inline]
+        fn tref_eq(a: &TRef, b: &TRef) -> bool {
+            Rc::ptr_eq(a, b) || **a == **b
+        }
+        match (self, other) {
+            (Type::Void, Type::Void)
+            | (Type::Bool, Type::Bool)
+            | (Type::I8, Type::I8)
+            | (Type::I16, Type::I16)
+            | (Type::I32, Type::I32)
+            | (Type::I64, Type::I64)
+            | (Type::U8, Type::U8)
+            | (Type::U16, Type::U16)
+            | (Type::U32, Type::U32)
+            | (Type::U64, Type::U64)
+            | (Type::I128, Type::I128)
+            | (Type::U128, Type::U128)
+            | (Type::F32, Type::F32)
+            | (Type::F64, Type::F64)
+            | (Type::F80, Type::F80)
+            | (Type::Decimal32, Type::Decimal32)
+            | (Type::Decimal64, Type::Decimal64)
+            | (Type::Decimal128, Type::Decimal128) => true,
+            (Type::Vector(a, n1), Type::Vector(b, n2)) => n1 == n2 && tref_eq(a, b),
+            (Type::Complex(a), Type::Complex(b))
+            | (Type::Atomic(a), Type::Atomic(b))
+            | (Type::Ptr(a), Type::Ptr(b)) => tref_eq(a, b),
+            (Type::Array(a, n1), Type::Array(b, n2)) => n1 == n2 && tref_eq(a, b),
+            (Type::Vla(a, s1), Type::Vla(b, s2)) => s1 == s2 && tref_eq(a, b),
+            (
+                Type::Func { ret: r1, params: p1, varargs: v1 },
+                Type::Func { ret: r2, params: p2, varargs: v2 },
+            ) => {
+                v1 == v2
+                    && p1.len() == p2.len()
+                    && tref_eq(r1, r2)
+                    && p1.iter().zip(p2.iter()).all(|(x, y)| tref_eq(x, y))
+            }
+            (
+                Type::Struct { name: n1, fields: f1, is_union: u1, align: a1, packed: p1 },
+                Type::Struct { name: n2, fields: f2, is_union: u2, align: a2, packed: p2 },
+            ) => {
+                u1 == u2
+                    && p1 == p2
+                    && a1 == a2
+                    && n1 == n2
+                    && match (f1, f2) {
+                        (None, None) => true,
+                        (Some(r1), Some(r2)) => Rc::ptr_eq(r1, r2) || **r1 == **r2,
+                        _ => false,
+                    }
+            }
+            (Type::BitInt(w1, s1), Type::BitInt(w2, s2)) => w1 == w2 && s1 == s2,
+            _ => false,
+        }
+    }
 }
 
 pub type SymId = usize;
@@ -730,6 +790,7 @@ pub struct Sym {
     pub section: Option<String>,
     /// True when declared with `noreturn` / `_Noreturn`.
     pub is_noreturn: bool,
+    pub is_register: bool,
     /// Source declaration line (for DWARF).
     pub decl_line: u32,
 }

@@ -217,6 +217,7 @@ pub struct Parser {
     last_constexpr: bool,
     /// `inline` seen by the most recent parse_type_spec call.
     last_inline: bool,
+    last_register: bool,
     /// `__attribute__((gnu_inline))` seen on the current declaration.
     last_gnu_inline: bool,
     last_weak: bool,
@@ -557,6 +558,7 @@ impl Parser {
             last_auto: false,
             last_constexpr: false,
             last_inline: false,
+            last_register: false,
             last_gnu_inline: false,
             last_weak: false,
             last_alias: None,
@@ -683,6 +685,7 @@ impl Parser {
             visibility: None,
             section: None,
             is_noreturn: false,
+            is_register: false,
             decl_line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
         });
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
@@ -774,6 +777,13 @@ impl Parser {
         }
     }
     fn define_outer(&mut self, name: &str, ty: Type) -> SymId {
+        let idx = self.scopes.len().saturating_sub(2);
+        if let Some(&prev_id) = self.scopes[idx].get(name) {
+            if self.syms[prev_id].is_func {
+                self.syms[prev_id].ty = ty;
+                return prev_id;
+            }
+        }
         let id = self.syms.len();
         self.syms.push(Sym {
             name: name.to_string(),
@@ -793,9 +803,9 @@ impl Parser {
             visibility: None,
             section: None,
             is_noreturn: false,
+            is_register: false,
             decl_line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
         });
-        let idx = self.scopes.len().saturating_sub(2);
         self.scopes[idx].insert(name.to_string(), id);
         id
     }
@@ -1041,10 +1051,33 @@ impl Parser {
         }
     }
 
+    fn fold_stmt_list(&self, v: Vec<Stmt>) -> Vec<Stmt> {
+        fn ends_uncond(s: &Stmt) -> bool {
+            match s {
+                Stmt::Return(..) | Stmt::Goto { .. } | Stmt::Break | Stmt::Continue => true,
+                Stmt::Block(b) | Stmt::Seq(b) => b.iter().rev().find(|x| !matches!(x, Stmt::Empty)).map_or(false, ends_uncond),
+                _ => false,
+            }
+        }
+        let mut out = Vec::with_capacity(v.len());
+        let mut terminated = false;
+        for x in v {
+            let fx = self.fold_stmt(x);
+            if terminated && !stmt_has_label(&fx) {
+                continue;
+            }
+            if !matches!(fx, Stmt::Empty) {
+                terminated = ends_uncond(&fx);
+            }
+            out.push(fx);
+        }
+        out
+    }
+
     fn fold_stmt(&self, s: Stmt) -> Stmt {
         match s {
-            Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| self.fold_stmt(x)).collect()),
-            Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| self.fold_stmt(x)).collect()),
+            Stmt::Block(v) => Stmt::Block(self.fold_stmt_list(v)),
+            Stmt::Seq(v) => Stmt::Seq(self.fold_stmt_list(v)),
             Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
                 sp_save,
                 stmts: stmts.into_iter().map(|x| self.fold_stmt(x)).collect(),
@@ -1555,15 +1588,22 @@ impl Parser {
         if f.params.is_empty() || f.params.len() > 4 || f.sret.is_some() || f.va_area.is_some() {
             return false;
         }
-        let has_labels = match f.body.first() {
-            Some(Stmt::InlineAsmExt { labels, .. }) => !labels.is_empty(),
+        let Some(asm_idx) = f.body.iter().position(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty)) else {
+            return false;
+        };
+        let has_labels = match &f.body[asm_idx] {
+            Stmt::InlineAsmExt { labels, .. } => !labels.is_empty(),
             _ => return false,
         };
         if has_labels {
-            f.body[1..].iter().all(|s| matches!(s, Stmt::Label { body, .. } if matches!(body.as_ref(), Stmt::Return(Some(_)))))
+            f.body[asm_idx + 1..].iter().all(|s| {
+                matches!(s, Stmt::Loc { .. } | Stmt::Empty)
+                    || matches!(s, Stmt::Label { body, .. } if unwrap_label_ret(body).is_some())
+            })
         } else {
-            f.body.len() == 1
-                || (f.body.len() == 2 && matches!(f.body[1], Stmt::Return(Some(_))))
+            let non_loc: Vec<&Stmt> = f.body[asm_idx..].iter().filter(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty)).collect();
+            non_loc.len() == 1
+                || (non_loc.len() == 2 && unwrap_label_ret(non_loc[1]).is_some())
         }
     }
 
@@ -1629,13 +1669,14 @@ impl Parser {
             if !self.func_asm_goto_inlinable(f) || args.len() != f.params.len() {
                 return None;
             }
-            let (template, outputs, inputs, clobbers, labels) = match &f.body[0] {
+            let asm_idx = f.body.iter().position(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty))?;
+            let (template, outputs, inputs, clobbers, labels) = match &f.body[asm_idx] {
                 Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => {
                     (template.clone(), outputs.clone(), inputs.clone(), clobbers.clone(), labels.clone())
                 }
                 _ => return None,
             };
-            (f.params.clone(), f.ret.clone(), template, outputs, inputs, clobbers, labels, f.body[1..].to_vec())
+            (f.params.clone(), f.ret.clone(), template, outputs, inputs, clobbers, labels, f.body[asm_idx + 1..].to_vec())
         };
         let mut any_const = false;
         let mut cmap: HashMap<SymId, Expr> = HashMap::new();
@@ -1711,10 +1752,7 @@ impl Parser {
         let rest: Vec<(String, Expr)> = tail
             .iter()
             .filter_map(|s| match s {
-                Stmt::Label { name, body } => match body.as_ref() {
-                    Stmt::Return(Some(e)) => Some((name.clone(), e.clone())),
-                    _ => None,
-                },
+                Stmt::Label { name, body } => unwrap_label_ret(body).map(|e| (name.clone(), e.clone())),
                 _ => None,
             })
             .collect();
@@ -1777,6 +1815,7 @@ impl Parser {
             is_vla: false,
             is_weak: false,
             is_noreturn: false,
+            is_register: false,
             visibility: None,
             section: None,
             decl_line: 0,
@@ -2684,6 +2723,7 @@ impl Parser {
         let is_tls_decl = self.last_tls;
         let is_constexpr = self.last_constexpr;
         let is_inline_decl = self.last_inline;
+        let is_register_decl = self.last_register;
         let is_gnu_inline_decl = self.last_gnu_inline;
         let is_weak_decl = self.last_weak;
         let spec_alias = self.last_alias.clone();
@@ -2721,7 +2761,7 @@ impl Parser {
             self.syms[sym].tls = is_tls_decl;
             self.syms[sym].qnode = QNode::from_quals(base_q.quals);
             self.syms[sym].asm_name = d_attrs.asm_name.or(spec_asm_name);
-            self.syms[sym].is_weak = is_weak_decl || d_attrs.weak;
+            self.syms[sym].is_weak = is_weak_decl || d_attrs.weak || spec_attrs.weak;
             self.syms[sym].visibility = d_attrs.visibility.or_else(|| spec_attrs.visibility.clone());
             self.syms[sym].section = d_attrs.section.or_else(|| spec_attrs.section.clone());
             self.syms[sym].is_noreturn = d_attrs.noreturn || spec_attrs.noreturn;
@@ -2802,7 +2842,8 @@ impl Parser {
                         self.syms[fsym].is_func = true;
                         self.syms[fsym].defined = true;
                         self.syms[fsym].asm_name = asm_name;
-                        self.syms[fsym].is_weak = is_weak_decl || trial_attrs.weak;
+                        let prior_weak = self.scopes[0].get(name).map_or(false, |&id| self.syms[id].is_weak);
+                        self.syms[fsym].is_weak = is_weak_decl || trial_attrs.weak || spec_attrs.weak || prior_weak;
                         self.syms[fsym].visibility = trial_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone());
                         self.syms[fsym].section = trial_attrs.section.clone().or_else(|| spec_attrs.section.clone());
                         self.syms[fsym].is_noreturn = trial_attrs.noreturn || spec_attrs.noreturn;
@@ -2951,13 +2992,16 @@ impl Parser {
             self.syms[sym].align = eff_align;
             self.syms[sym].tls = eff_tls;
             self.syms[sym].asm_name = asm_name;
-            self.syms[sym].is_weak = is_weak_decl || d_attrs.weak || prior.map_or(false, |pid| self.syms[pid].is_weak);
+            self.syms[sym].is_weak = is_weak_decl || d_attrs.weak || spec_attrs.weak || prior.map_or(false, |pid| self.syms[pid].is_weak);
             self.syms[sym].visibility = d_attrs.visibility.or_else(|| spec_attrs.visibility.clone())
                 .or_else(|| prior.and_then(|pid| self.syms[pid].visibility.clone()));
             self.syms[sym].section = d_attrs.section.or_else(|| spec_attrs.section.clone())
                 .or_else(|| prior.and_then(|pid| self.syms[pid].section.clone()));
             self.syms[sym].is_noreturn = d_attrs.noreturn || spec_attrs.noreturn
                 || prior.map_or(false, |pid| self.syms[pid].is_noreturn);
+            if is_register_decl {
+                self.syms[sym].is_register = true;
+            }
             if matches!(ty, Type::Func { .. }) {
                 self.syms[sym].is_func = true;
                 if let Some(pid) = prior {
@@ -2989,7 +3033,7 @@ impl Parser {
                     self.aliases.push((self.syms[sym].link_name().to_string(), target, is_w));
                 } else if is_w && (is_extern || matches!(self.syms[sym].ty, Type::Func { .. })) {
                     self.weak_externs.push(self.syms[sym].link_name().to_string());
-                } else if !is_extern && !matches!(self.syms[sym].ty, Type::Func { .. }) {
+                } else if !is_extern && !is_register_decl && !matches!(self.syms[sym].ty, Type::Func { .. }) {
                     self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: eff_tls });
                 }
             }
@@ -3099,7 +3143,7 @@ impl Parser {
             self.parse_gnu_attrs()?
         };
         let gnu_inline = gnu_inline || tail_attrs.gnu_inline;
-        let is_weak = self.last_weak || tail_attrs.weak
+        let is_weak = self.last_weak || tail_attrs.weak || spec_attrs.weak
             || self.scopes[0].get(&name).map_or(false, |&id| self.syms[id].is_weak);
         let prior_asm = self.scopes[0].get(&name).and_then(|&id| self.syms[id].asm_name.clone());
         let asm_name = tail_attrs.asm_name.or(spec_asm_name).or(prior_asm);
@@ -3119,38 +3163,43 @@ impl Parser {
             if self.is_punct(";") {
                 self.advance();
             }
-            let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types.clone(), varargs });
+            let (fsym, already_defined) = if let Some(&prev_id) = self.scopes[0].get(&name).filter(|&&id| self.syms[id].defined) {
+                (prev_id, true)
+            } else {
+                (self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types.clone(), varargs }), false)
+            };
             self.record_file_decl(&name, is_static, is_extern, &Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs })?;
             self.syms[fsym].is_func = true;
-            self.syms[fsym].defined = false;
             self.syms[fsym].asm_name = asm_name;
             self.syms[fsym].is_weak = is_weak;
-            self.syms[fsym].visibility = tail_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone());
-            self.syms[fsym].section = tail_attrs.section.clone().or_else(|| spec_attrs.section.clone());
-            self.syms[fsym].is_noreturn = tail_attrs.noreturn || spec_attrs.noreturn;
+            self.syms[fsym].visibility = tail_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone()).or_else(|| self.syms[fsym].visibility.clone());
+            self.syms[fsym].section = tail_attrs.section.clone().or_else(|| spec_attrs.section.clone()).or_else(|| self.syms[fsym].section.clone());
+            self.syms[fsym].is_noreturn = self.syms[fsym].is_noreturn || tail_attrs.noreturn || spec_attrs.noreturn;
             if is_weak {
                 self.weak_externs.push(link_name.clone());
             }
             if !is_static && (!is_inline || (is_extern && !gnu_inline)) {
                 self.non_inline_decls.insert(link_name.clone());
             }
-            self.funcs.push(FuncDef {
-                name: link_name,
-                sym: fsym,
-                ret,
-                params,
-                body: vec![],
-                frame_size: 0,
-                sret: None,
-                va_area: None,
-                is_static,
-                constructor: None,
-                destructor: None,
-                always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
-                is_inline,
-                noinline: tail_attrs.noinline || spec_attrs.noinline,
-                line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
-            });
+            if !already_defined {
+                self.funcs.push(FuncDef {
+                    name: link_name,
+                    sym: fsym,
+                    ret,
+                    params,
+                    body: vec![],
+                    frame_size: 0,
+                    sret: None,
+                    va_area: None,
+                    is_static,
+                    constructor: None,
+                    destructor: None,
+                    always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
+                    is_inline,
+                    noinline: tail_attrs.noinline || spec_attrs.noinline,
+                    line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
+                });
+            }
             self.scopes.pop();
             self.in_func = false;
             return Ok(());
@@ -3233,6 +3282,7 @@ impl Parser {
         self.last_auto = false;
         self.last_constexpr = false;
         self.last_inline = false;
+        self.last_register = false;
         self.last_gnu_inline = false;
         self.last_weak = false;
         self.last_alias = None;
@@ -3446,7 +3496,7 @@ impl Parser {
                     saw_storage = true;
                     self.advance();
                 }
-                "register" => { saw_storage = true; self.advance(); }
+                "register" => { self.last_register = true; saw_storage = true; self.advance(); }
                 "const" | "__const" | "__const__" => {
                     quals.is_const = true;
                     saw_storage = true;
@@ -4348,9 +4398,42 @@ impl Parser {
     }
 
     fn parse_type_name_q(&mut self) -> Result<(Type, QNode, GnuAttrs), String> {
-        let (base, base_q) = self.parse_type_spec_q()?;
-        let (_name, ty, q, attrs) = self.parse_declarator_q(base, base_q)?;
-        Ok((ty, q, attrs))
+        let saved = (
+            self.last_static,
+            self.last_tls,
+            self.pending_align,
+            self.last_extern,
+            self.last_auto,
+            self.last_constexpr,
+            self.last_inline,
+            self.last_gnu_inline,
+            self.last_register,
+            self.last_weak,
+            self.last_alias.clone(),
+            self.last_asm_name.clone(),
+            self.pending_packed,
+            self.last_attrs.clone(),
+        );
+        let res = (|| {
+            let (base, base_q) = self.parse_type_spec_q()?;
+            let (_name, ty, q, attrs) = self.parse_declarator_q(base, base_q)?;
+            Ok((ty, q, attrs))
+        })();
+        self.last_static = saved.0;
+        self.last_tls = saved.1;
+        self.pending_align = saved.2;
+        self.last_extern = saved.3;
+        self.last_auto = saved.4;
+        self.last_constexpr = saved.5;
+        self.last_inline = saved.6;
+        self.last_gnu_inline = saved.7;
+        self.last_register = saved.8;
+        self.last_weak = saved.9;
+        self.last_alias = saved.10;
+        self.last_asm_name = saved.11;
+        self.pending_packed = saved.12;
+        self.last_attrs = saved.13;
+        res
     }
 
     fn parse_func_params(&mut self) -> Result<ParamList, String> {
@@ -4415,6 +4498,21 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Stmt, String> {
+        let (mut stmts, cleanups) = self.parse_block_raw()?;
+        if !cleanups.is_empty()
+            && !matches!(stmts.last(), Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. }))
+        {
+            stmts.extend(self.emit_cleanup_calls(&cleanups));
+        }
+        if stmts.iter().any(|s| matches!(s, Stmt::Vla { .. })) {
+            let sp_save = self.alloc_local("", Type::I64);
+            Ok(Stmt::VlaScope { sp_save, stmts })
+        } else {
+            Ok(Stmt::Block(stmts))
+        }
+    }
+
+    fn parse_block_raw(&mut self) -> Result<(Vec<Stmt>, Vec<(SymId, SymId)>), String> {
         self.expect_punct("{")?;
         let mut stmts = vec![];
         self.scopes.push(HashMap::new());
@@ -4446,17 +4544,7 @@ impl Parser {
         self.scopes.pop();
         self.local_label_scopes.pop();
         let cleanups = self.cleanup_scopes.pop().unwrap_or_default();
-        if !cleanups.is_empty()
-            && !matches!(stmts.last(), Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. }))
-        {
-            stmts.extend(self.emit_cleanup_calls(&cleanups));
-        }
-        if stmts.iter().any(|s| matches!(s, Stmt::Vla { .. })) {
-            let sp_save = self.alloc_local("", Type::I64);
-            Ok(Stmt::VlaScope { sp_save, stmts })
-        } else {
-            Ok(Stmt::Block(stmts))
-        }
+        Ok((stmts, cleanups))
     }
 
     // C23 `[[...]]` attribute: parse standard and `gnu::...` attributes.
@@ -6679,12 +6767,26 @@ impl Parser {
         // GNU statement expression `({ stmts; expr; })`.
         if self.is_punct("(") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "{") {
             self.advance();
-            let block = self.parse_block()?;
-            let mut stmts = match block { Stmt::Block(v) => v, _ => vec![] };
+            let (mut stmts, cleanups) = self.parse_block_raw()?;
             self.expect_punct(")")?;
-            let value = if matches!(stmts.last(), Some(Stmt::Expr(_))) {
+            let mut value = if matches!(stmts.last(), Some(Stmt::Expr(_))) {
                 match stmts.pop().unwrap() { Stmt::Expr(e) => e, _ => unreachable!() }
             } else { Expr::Int(0) };
+            if !cleanups.is_empty()
+                && !matches!(stmts.last(), Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. }))
+            {
+                let vty = self.expr_type(&value);
+                if !matches!(vty, Type::Void) {
+                    let tmp = self.alloc_local("", vty);
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tmp)), Box::new(value))));
+                    stmts.extend(self.emit_cleanup_calls(&cleanups));
+                    value = Expr::Ident(tmp);
+                } else {
+                    stmts.push(Stmt::Expr(value));
+                    stmts.extend(self.emit_cleanup_calls(&cleanups));
+                    value = Expr::Int(0);
+                }
+            }
             return self.parse_postfix_from(Expr::StmtExpr { stmts, value: Box::new(value) });
         }
         if self.is_punct("(") {
@@ -8964,7 +9066,18 @@ impl Parser {
                 self.expect_punct(",")?;
                 let b = self.parse_type_name()?;
                 self.expect_punct(")")?;
-                Ok(Some(Expr::Int(if match_ty(&a) == match_ty(&b) { 1 } else { 0 })))
+                fn compat(x: &Type, y: &Type) -> bool {
+                    match (x, y) {
+                        (Type::Atomic(ex), _) => compat(ex, y),
+                        (_, Type::Atomic(ey)) => compat(x, ey),
+                        (Type::Array(ex, sx), Type::Array(ey, sy)) => {
+                            compat(ex, ey) && (sx == sy || sx.is_none() || sy.is_none())
+                        }
+                        (Type::Ptr(px), Type::Ptr(py)) => compat(px, py),
+                        _ => x == y,
+                    }
+                }
+                Ok(Some(Expr::Int(if compat(&a, &b) { 1 } else { 0 })))
             }
             "__builtin_offsetof" => {
                 self.advance();
@@ -9693,6 +9806,67 @@ impl Parser {
                 let vp = Type::Ptr(Rc::new(Type::Void));
                 let cp = Type::Ptr(Rc::new(Type::I8));
                 let sz = if self.long_size == 4 { Type::U32 } else { Type::U64 };
+                if name == "__builtin_strlen" && args.len() == 1 {
+                    fn str_lit_bytes(e: &Expr) -> Option<&[u8]> {
+                        match e {
+                            Expr::Str(b) => Some(b),
+                            Expr::Cast(_, inner) | Expr::Qual(_, inner) => str_lit_bytes(inner),
+                            _ => None,
+                        }
+                    }
+                    if let Some(bytes) = str_lit_bytes(&args[0]) {
+                        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()) as u64;
+                        return Ok(Some(Expr::Cast(sz, Box::new(Expr::UInt(len)))));
+                    }
+                }
+                if name == "__builtin_memcpy" && args.len() == 3 && self.in_func {
+                    if let Some(n) = self.const_eval_ice(&args[2]) {
+                        if matches!(n, 0 | 1 | 2 | 4 | 8 | 16) {
+                            let d_sym = self.define(&format!("__mc_d_{}", self.syms.len()), vp.clone(), false);
+                            self.frame_size = (self.frame_size + 7) & !7;
+                            self.frame_size += 8;
+                            self.syms[d_sym].slot = Some(self.frame_size);
+                            let s_sym = self.define(&format!("__mc_s_{}", self.syms.len()), vp.clone(), false);
+                            self.frame_size += 8;
+                            self.syms[s_sym].slot = Some(self.frame_size);
+                            let mut args = args;
+                            let src_e = args.remove(1);
+                            let dst_e = args.remove(0);
+                            let mut stmts = vec![
+                                Stmt::Decl(vec![
+                                    VarDef { sym: d_sym, init: Some(dst_e) },
+                                    VarDef { sym: s_sym, init: Some(src_e) },
+                                ]),
+                            ];
+                            if n == 16 {
+                                let u64p = Type::Ptr(Rc::new(Type::U64));
+                                for idx in 0..2i64 {
+                                    let lhs = Expr::Index(
+                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(d_sym)))),
+                                        Box::new(Expr::Int(idx)),
+                                    );
+                                    let rhs = Expr::Index(
+                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(s_sym)))),
+                                        Box::new(Expr::Int(idx)),
+                                    );
+                                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
+                                }
+                            } else if n > 0 {
+                                let elem = match n {
+                                    1 => Type::U8,
+                                    2 => Type::U16,
+                                    4 => Type::U32,
+                                    _ => Type::U64,
+                                };
+                                let ep = Type::Ptr(Rc::new(elem));
+                                let lhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep.clone(), Box::new(Expr::Ident(d_sym)))));
+                                let rhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep, Box::new(Expr::Ident(s_sym)))));
+                                stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
+                            }
+                            return Ok(Some(Expr::StmtExpr { stmts, value: Box::new(Expr::Ident(d_sym)) }));
+                        }
+                    }
+                }
                 let (ret, params) = match real {
                     "memcpy" | "memmove" => (vp.clone(), vec![vp.clone(), vp, sz]),
                     "memset" => (vp.clone(), vec![vp, Type::I32, sz]),
@@ -9714,6 +9888,67 @@ impl Parser {
                 let vp = Type::Ptr(Rc::new(Type::Void));
                 let cp = Type::Ptr(Rc::new(Type::I8));
                 let sz = if self.long_size == 4 { Type::U32 } else { Type::U64 };
+                if name == "__builtin_strlen" && args.len() == 1 {
+                    fn str_lit_bytes(e: &Expr) -> Option<&[u8]> {
+                        match e {
+                            Expr::Str(b) => Some(b),
+                            Expr::Cast(_, inner) | Expr::Qual(_, inner) => str_lit_bytes(inner),
+                            _ => None,
+                        }
+                    }
+                    if let Some(bytes) = str_lit_bytes(&args[0]) {
+                        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()) as u64;
+                        return Ok(Some(Expr::Cast(sz, Box::new(Expr::UInt(len)))));
+                    }
+                }
+                if name == "__builtin_memcpy" && args.len() == 3 && self.in_func {
+                    if let Some(n) = self.const_eval_ice(&args[2]) {
+                        if matches!(n, 0 | 1 | 2 | 4 | 8 | 16) {
+                            let d_sym = self.define(&format!("__mc_d_{}", self.syms.len()), vp.clone(), false);
+                            self.frame_size = (self.frame_size + 7) & !7;
+                            self.frame_size += 8;
+                            self.syms[d_sym].slot = Some(self.frame_size);
+                            let s_sym = self.define(&format!("__mc_s_{}", self.syms.len()), vp.clone(), false);
+                            self.frame_size += 8;
+                            self.syms[s_sym].slot = Some(self.frame_size);
+                            let mut args = args;
+                            let src_e = args.remove(1);
+                            let dst_e = args.remove(0);
+                            let mut stmts = vec![
+                                Stmt::Decl(vec![
+                                    VarDef { sym: d_sym, init: Some(dst_e) },
+                                    VarDef { sym: s_sym, init: Some(src_e) },
+                                ]),
+                            ];
+                            if n == 16 {
+                                let u64p = Type::Ptr(Rc::new(Type::U64));
+                                for idx in 0..2i64 {
+                                    let lhs = Expr::Index(
+                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(d_sym)))),
+                                        Box::new(Expr::Int(idx)),
+                                    );
+                                    let rhs = Expr::Index(
+                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(s_sym)))),
+                                        Box::new(Expr::Int(idx)),
+                                    );
+                                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
+                                }
+                            } else if n > 0 {
+                                let elem = match n {
+                                    1 => Type::U8,
+                                    2 => Type::U16,
+                                    4 => Type::U32,
+                                    _ => Type::U64,
+                                };
+                                let ep = Type::Ptr(Rc::new(elem));
+                                let lhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep.clone(), Box::new(Expr::Ident(d_sym)))));
+                                let rhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep, Box::new(Expr::Ident(s_sym)))));
+                                stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
+                            }
+                            return Ok(Some(Expr::StmtExpr { stmts, value: Box::new(Expr::Ident(d_sym)) }));
+                        }
+                    }
+                }
                 let (ret, params) = match real {
                     "memcpy" | "memmove" => (vp.clone(), vec![vp.clone(), vp, sz]),
                     "memset" => (vp.clone(), vec![vp, Type::I32, sz]),
@@ -10503,47 +10738,61 @@ impl Parser {
 }
 
 
-fn match_ty(ty: &Type) -> Type {
-    match ty {
-        Type::Atomic(e) => match_ty(e),
-        Type::Array(e, _) => Type::Ptr(e.clone()),
-        Type::Func { ret, params, varargs } => Type::Ptr(Rc::new(Type::Func {
-            ret: ret.clone(),
-            params: params.clone(),
-            varargs: *varargs,
-        })),
-        t => t.clone(),
+fn unwrap_label_ret(s: &Stmt) -> Option<&Expr> {
+    match s {
+        Stmt::Return(Some(e)) => Some(e),
+        Stmt::Seq(v) | Stmt::Block(v) => {
+            let mut it = v.iter().filter(|x| !matches!(x, Stmt::Loc { .. } | Stmt::Empty));
+            match (it.next(), it.next()) {
+                (Some(Stmt::Return(Some(e))), None) => Some(e),
+                _ => None,
+            }
+        }
+        _ => None,
     }
+}
+
+fn qnode_normalize(mut q: QNode) -> QNode {
+    if let Some(inner) = q.inner.take() {
+        let ni = qnode_normalize(*inner);
+        if !ni.quals.any() && ni.inner.is_none() && ni.params.is_empty() {
+            q.inner = None;
+        } else {
+            q.inner = Some(Box::new(ni));
+        }
+    }
+    q.params = q.params.into_iter().map(qnode_normalize).collect();
+    q
 }
 
 fn match_q_ctrl(ty: &Type, q: &QNode) -> (Type, QNode) {
     match ty {
         Type::Atomic(e) => match_q_ctrl(e, &q.child()),
-        Type::Array(e, _) => (Type::Ptr(e.clone()), QNode::wrap(Quals::default(), q.child())),
+        Type::Array(e, _) => (Type::Ptr(e.clone()), qnode_normalize(QNode::wrap(Quals::default(), q.child()))),
         Type::Func { ret, params, varargs } => (
             Type::Ptr(Rc::new(Type::Func {
                 ret: ret.clone(),
                 params: params.clone(),
                 varargs: *varargs,
             })),
-            QNode::wrap(Quals::default(), q.clone()),
+            qnode_normalize(QNode::wrap(Quals::default(), q.clone())),
         ),
-        t => (t.clone(), q.clone().strip_top(t)),
+        t => (t.clone(), qnode_normalize(q.clone().strip_top(t))),
     }
 }
 
 fn match_q_assoc(ty: &Type, q: &QNode) -> (Type, QNode) {
     match ty {
-        Type::Array(e, _) => (Type::Ptr(e.clone()), QNode::wrap(q.quals, q.child())),
+        Type::Array(e, _) => (Type::Ptr(e.clone()), qnode_normalize(QNode::wrap(q.quals, q.child()))),
         Type::Func { ret, params, varargs } => (
             Type::Ptr(Rc::new(Type::Func {
                 ret: ret.clone(),
                 params: params.clone(),
                 varargs: *varargs,
             })),
-            QNode::wrap(Quals::default(), q.clone()),
+            qnode_normalize(QNode::wrap(Quals::default(), q.clone())),
         ),
-        t => (t.clone(), q.clone()),
+        t => (t.clone(), qnode_normalize(q.clone())),
     }
 }
 

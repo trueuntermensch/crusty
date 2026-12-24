@@ -108,6 +108,26 @@ pub fn i128_helper_label(name: &str) -> &str {
     }
 }
 
+/// Target-aware variant: on x86_64 uses non-`.L` local ELF function symbols
+/// with `.type @function` / `.size` so `objtool` recognises them as functions.
+pub fn i128_helper_label_for(target: Target, name: &str) -> &str {
+    if target == Target::X86_64 {
+        match name {
+            "__multi3" => "__crc_mul128",
+            "__divti3" => "__crc_sdiv128",
+            "__udivti3" => "__crc_udiv128",
+            "__modti3" => "__crc_smod128",
+            "__umodti3" => "__crc_umod128",
+            "__ashlti3" => "__crc_ashl128",
+            "__lshrti3" => "__crc_lshr128",
+            "__ashrti3" => "__crc_ashr128",
+            other => other,
+        }
+    } else {
+        i128_helper_label(name)
+    }
+}
+
 pub trait Backend {
     fn emit(&mut self, s: String);
     fn asm(&self) -> &Vec<String>;

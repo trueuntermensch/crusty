@@ -604,14 +604,18 @@ impl Asm {
                 Ok(())
             }
             "type" => {
-                let parts = split_ops(rest);
+                let mut parts = split_ops(rest);
+                if parts.len() < 2 {
+                    let ws: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
+                    if ws.len() >= 2 { parts = ws; }
+                }
                 if parts.len() >= 2 {
                     let t = parts[1].trim().trim_start_matches('@').trim_start_matches('%');
                     let v = match t {
-                        "function" => elf::STT_FUNC,
-                        "object" => elf::STT_OBJECT,
-                        "notype" => elf::STT_NOTYPE,
-                        "tls_object" => 6,
+                        "function" | "STT_FUNC" => elf::STT_FUNC,
+                        "object" | "STT_OBJECT" => elf::STT_OBJECT,
+                        "notype" | "STT_NOTYPE" => elf::STT_NOTYPE,
+                        "tls_object" | "STT_TLS" => 6,
                         _ => elf::STT_NOTYPE,
                     };
                     self.sym_types.insert(parts[0].trim().to_string(), v);
@@ -624,8 +628,8 @@ impl Asm {
                     let nm = parts[0].trim().to_string();
                     let e = parts[1].trim();
                     let v = if let Some(rest2) = e.strip_prefix('.') {
-                        if let Some(sym) = rest2.strip_prefix('-') {
-                            let so = self.labels.get(sym).map(|&(_, o)| o).unwrap_or(0);
+                        if let Some(sym) = rest2.trim_start().strip_prefix('-') {
+                            let so = self.labels.get(sym.trim()).map(|&(_, o)| o).unwrap_or(0);
                             self.off().saturating_sub(so)
                         } else if let Some(n) = parse_num(e) {
                             n as u64
@@ -1136,6 +1140,37 @@ impl Asm {
         if trimmed.is_empty() {
             return Ok(());
         }
+        if !trimmed.contains(';') {
+            return self.feed_stmt(trimmed);
+        }
+        let bytes = trimmed.as_bytes();
+        let mut start = 0usize;
+        let mut in_str = false;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if in_str {
+                if c == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
+                if c == b'"' { in_str = false; }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b';' {
+                let s = trimmed[start..i].trim();
+                if !s.is_empty() {
+                    self.feed_stmt(s)?;
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        let tail = trimmed[start..].trim();
+        if !tail.is_empty() {
+            self.feed_stmt(tail)?;
+        }
+        Ok(())
+    }
+
+    fn feed_stmt(&mut self, trimmed: &str) -> Result<(), String> {
         let mut line = trimmed;
         // labels (possibly several, possibly followed by an instruction)
         while let Some((lab, rest)) = is_label_start(line) {
@@ -1993,6 +2028,38 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
                     size: *a.sym_sizes.get(&f.sym).unwrap_or(&0),
                 });
             }
+        }
+    }
+    // Emit non-.L local symbols explicitly typed (e.g. `.type foo, @function`)
+    // even when referenced only by intra-section calls without fixups (required by objtool).
+    let mut extra_locals: Vec<String> = a
+        .sym_types
+        .keys()
+        .filter(|name| {
+            !name.starts_with(".L")
+                && !a.globals.contains(*name)
+                && !local_index.contains_key(*name)
+                && a.labels.contains_key(*name)
+        })
+        .cloned()
+        .collect();
+    extra_locals.sort();
+    for name in extra_locals {
+        if let Some(&(sec, off)) = a.labels.get(&name) {
+            let mut typ = *a.sym_types.get(&name).unwrap_or(&elf::STT_NOTYPE);
+            if typ == elf::STT_NOTYPE && a.secs[sec].flags & elf::SHF_TLS != 0 {
+                typ = 6;
+            }
+            local_index.insert(name.clone(), local_syms.len());
+            local_syms.push(elf::Symbol {
+                name: name.clone(),
+                bind: elf::STB_LOCAL,
+                typ,
+                other: 0,
+                sec: Some(sec),
+                value: off,
+                size: *a.sym_sizes.get(&name).unwrap_or(&0),
+            });
         }
     }
     let nlocals = local_syms.len();

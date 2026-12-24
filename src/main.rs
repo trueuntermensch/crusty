@@ -374,9 +374,9 @@ fn run_driver() {
                         }
                     };
                 }
-                if s == "-m32" {
-                    if target_explicit && target != Target::X86 {
-                        eprintln!("crusty: -m32 conflicts with --target={}", target.name());
+                if s == "-m32" || s == "-m16" {
+                    if target_explicit && !matches!(target, Target::X86 | Target::X86_64) {
+                        eprintln!("crusty: {} conflicts with --target={}", s, target.name());
                         exit(2);
                     }
                     target = Target::X86;
@@ -443,7 +443,7 @@ fn run_driver() {
                     || s.starts_with("-mregparm=") || s == "-mskip-rax-setup"
                     || s == "-mretpoline" || s.starts_with("-mharden-sls=")
                     || s == "-mmitigate-rop" || s == "-mtls-direct-seg-refs"
-                    || s == "-m32" || s == "-m64"
+                    || s == "-m32" || s == "-m16" || s == "-m64"
                     || s.starts_with("-fpatchable-function-entry=")
                     || s == "-fno-delete-null-pointer-checks"
                     || s == "-fconserve-stack"
@@ -683,13 +683,16 @@ fn run_driver() {
             };
             let src = read_input_source(input);
             let mut pp = make_pp();
+            if ext == "S" || ext == "s" {
+                pp.define("__ASSEMBLER__", "1");
+            }
             let path_opt = if input == "-" { None } else { Some(Path::new(input)) };
             let text = match pp.run(&src, path_opt) {
                 Ok(t) => t,
                 Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
             };
             let _ = text;
-            let mut line = format!("{}: {}", tgt, input);
+            let mut line = if input == "-" { format!("{}:", tgt) } else { format!("{}: {}", tgt, input) };
             for (path, sys) in pp.deps() {
                 if mm_mode && *sys { continue; }
                 line.push(' ');
@@ -716,6 +719,9 @@ fn run_driver() {
             if ext == "o" || ext == "a" || ext == "so" { continue; }
             let src = read_input_source(input);
             let mut pp = make_pp();
+            if ext == "S" || ext == "s" {
+                pp.define("__ASSEMBLER__", "1");
+            }
             let path_opt = if input == "-" { None } else { Some(Path::new(input)) };
             let text = match pp.run(&src, path_opt) {
                 Ok(t) => t,
@@ -749,7 +755,7 @@ fn run_driver() {
                     out.clone().unwrap_or_default()
                 };
                 let first_in = inputs.first().map(|s| s.as_str()).unwrap_or("");
-                let mut dtxt = format!("{}: {}", tgt, first_in);
+                let mut dtxt = if first_in == "-" { format!("{}:", tgt) } else { format!("{}: {}", tgt, first_in) };
                 let mut pp = make_pp();
                 if let Some(inp) = inputs.first() {
                     let src = read_input_source(inp);
@@ -896,7 +902,7 @@ fn run_driver() {
                     } else {
                         obj_path.clone()
                     };
-                    let mut line = format!("{}: {}", tgt, input);
+                    let mut line = if input == "-" { format!("{}:", tgt) } else { format!("{}: {}", tgt, input) };
                     for (path, sys) in &parser.deps {
                         if mm_mode && *sys { continue; }
                         line.push(' ');
@@ -966,7 +972,7 @@ fn run_driver() {
                 } else {
                     asm_path.clone()
                 };
-                let mut dtxt = format!("{}: {}", tgt, input);
+                let mut dtxt = if input == "-" { format!("{}:", tgt) } else { format!("{}: {}", tgt, input) };
                 for (p, sys) in &dep_list {
                     if mm_mode && *sys { continue; }
                     dtxt.push(' ');
@@ -1001,7 +1007,7 @@ fn run_driver() {
             } else {
                 obj_path.clone()
             };
-            let mut line = format!("{}: {}", tgt, input);
+            let mut line = if input == "-" { format!("{}:", tgt) } else { format!("{}: {}", tgt, input) };
             for (path, sys) in &dep_list {
                 if mm_mode && *sys { continue; }
                 line.push(' ');

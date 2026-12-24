@@ -530,38 +530,59 @@ fn inv_cc(cc: &str) -> Option<&'static str> {
 impl X86_64 {
     fn append_i128_helpers(&mut self) {
         self.emit_i128_mul();
-        self.emit_i128_divmod(".Lcrc_udivmod128", false);
-        self.emit_i128_divmod(".Lcrc_sdivmod128", true);
-        self.e(".Lcrc_udiv128:");
-        self.e("jmp .Lcrc_udivmod128");
-        self.e(".Lcrc_umod128:");
+        self.emit_i128_divmod("__crc_udivmod128", false);
+        self.e(".type __crc_udivmod128, @function");
+        self.e(".size __crc_udivmod128, .-__crc_udivmod128");
+        self.emit_i128_divmod("__crc_sdivmod128", true);
+        self.e(".type __crc_sdivmod128, @function");
+        self.e(".size __crc_sdivmod128, .-__crc_sdivmod128");
+        self.e(".type __crc_udiv128, @function");
+        self.e("__crc_udiv128:");
+        self.e("jmp __crc_udivmod128");
+        self.e(".size __crc_udiv128, .-__crc_udiv128");
+        self.e(".type __crc_umod128, @function");
+        self.e("__crc_umod128:");
         self.e("subq $8, %rsp");
-        self.e("call .Lcrc_udivmod128");
+        self.e("call __crc_udivmod128");
         self.e("addq $8, %rsp");
         self.e("movq %r8, %rax");
         self.e("movq %r9, %rdx");
         self.e("ret");
-        self.e(".Lcrc_sdiv128:");
-        self.e("jmp .Lcrc_sdivmod128");
-        self.e(".Lcrc_smod128:");
+        self.e(".size __crc_umod128, .-__crc_umod128");
+        self.e(".type __crc_sdiv128, @function");
+        self.e("__crc_sdiv128:");
+        self.e("jmp __crc_sdivmod128");
+        self.e(".size __crc_sdiv128, .-__crc_sdiv128");
+        self.e(".type __crc_smod128, @function");
+        self.e("__crc_smod128:");
         self.e("subq $8, %rsp");
-        self.e("call .Lcrc_sdivmod128");
+        self.e("call __crc_sdivmod128");
         self.e("addq $8, %rsp");
         self.e("movq %r8, %rax");
         self.e("movq %r9, %rdx");
         self.e("ret");
-        self.emit_i128_shift(".Lcrc_ashl128", 0);
-        self.emit_i128_shift(".Lcrc_lshr128", 1);
-        self.emit_i128_shift(".Lcrc_ashr128", 2);
-        self.emit_i128_fix_double(".Lcrc_fixdfti", true);
-        self.emit_i128_fix_double(".Lcrc_fixunsdfti", false);
-        self.emit_i128_float_i128(".Lcrc_floattidf", true);
-        self.emit_i128_float_i128(".Lcrc_floatuntidf", false);
+        self.e(".size __crc_smod128, .-__crc_smod128");
+        for (lbl, kind) in [("__crc_ashl128", 0), ("__crc_lshr128", 1), ("__crc_ashr128", 2)] {
+            self.emit_i128_shift(lbl, kind);
+            self.e(format!(".type {}, @function", lbl));
+            self.e(format!(".size {}, .-{}", lbl, lbl));
+        }
+        for (lbl, signed) in [("__crc_fixdfti", true), ("__crc_fixunsdfti", false)] {
+            self.emit_i128_fix_double(lbl, signed);
+            self.e(format!(".type {}, @function", lbl));
+            self.e(format!(".size {}, .-{}", lbl, lbl));
+        }
+        for (lbl, signed) in [("__crc_floattidf", true), ("__crc_floatuntidf", false)] {
+            self.emit_i128_float_i128(lbl, signed);
+            self.e(format!(".type {}, @function", lbl));
+            self.e(format!(".size {}, .-{}", lbl, lbl));
+        }
     }
 
     fn emit_i128_mul(&mut self) {
         // rdi:rsi * rdx:rcx -> low 128 bits in rax:rdx (signedness irrelevant).
-        self.e(".Lcrc_mul128:");
+        self.e(".type __crc_mul128, @function");
+        self.e("__crc_mul128:");
         self.e("movq %rdx, %r8");
         self.e("movq %rdi, %rax");
         self.e("mulq %r8");
@@ -576,6 +597,7 @@ impl X86_64 {
         self.e("movq %r9, %rax");
         self.e("movq %r10, %rdx");
         self.e("ret");
+        self.e(".size __crc_mul128, .-__crc_mul128");
     }
 
     fn emit_i128_divmod(&mut self, label: &str, signed: bool) {
@@ -1349,7 +1371,7 @@ impl Backend for X86_64 {
 
     fn i128_from_double(&mut self, signed: bool) {
         self.e("movq %rax, %xmm0");
-        self.e(format!("call {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.e(format!("call {}", if signed { "__crc_fixdfti" } else { "__crc_fixunsdfti" }));
         self.e("movq %rax, %r10");
         self.e("movq %rdx, %rax");
         self.e("pushq %rax");
@@ -1361,7 +1383,7 @@ impl Backend for X86_64 {
     fn i128_to_double(&mut self, signed: bool) {
         self.e("movq 8(%rax), %rsi");
         self.e("movq (%rax), %rdi");
-        self.e(format!("call {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.e(format!("call {}", if signed { "__crc_floattidf" } else { "__crc_floatuntidf" }));
         self.e("movq %xmm0, %rax");
     }
 
