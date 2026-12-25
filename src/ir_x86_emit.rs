@@ -877,13 +877,11 @@ pub fn emit_x86_64_direct(
             }
         });
         let crosses_call = f.has_calls
-            && call_positions.iter().any(|&cp| first <= cp && cp <= last);
-        let avail_regs: &[u8] = if !crosses_call && !f.has_calls {
-            vreg_pool
-        } else if !crosses_call {
+            && call_positions.iter().any(|&cp| first < cp && cp <= last);
+        let avail_regs: &[u8] = if !crosses_call && f.has_calls {
             &SCRATCH_LEAF_REGS
         } else {
-            &CALLEE_REGS
+            vreg_pool
         };
         let preferred = copy_hints.get(&v).and_then(|peers| {
             peers.iter().find_map(|p| match vreg_alloc_loc.get(p) {
