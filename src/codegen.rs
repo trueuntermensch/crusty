@@ -2435,7 +2435,15 @@ impl<'a> CodeGen<'a> {
                         crate::ir::optimize_ir(&mut irf);
                     }
                     if !crate::ir::has_alloca(&irf) {
+                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
+                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
                         let mut str_labels = Vec::new();
+                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                            if let Some(chunk) = crate::ir_direct::emit_riscv64_direct(&irf) {
+                                self.direct_chunks.push(chunk);
+                                return;
+                            }
+                        }
                         let lines = crate::ir_riscv64::emit_riscv64(&irf, self.pic, &mut |bytes| {
                             self.str_n += 1;
                             let label = format!(".Lstr{}", self.str_n);
@@ -2479,7 +2487,15 @@ impl<'a> CodeGen<'a> {
                         crate::ir::optimize_ir(&mut irf);
                     }
                     if !crate::ir::has_alloca(&irf) {
+                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
+                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
                         let mut str_labels = Vec::new();
+                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                            if let Some(chunk) = crate::ir_direct::emit_aarch64_direct(&irf) {
+                                self.direct_chunks.push(chunk);
+                                return;
+                            }
+                        }
                         let lines = crate::ir_aarch64::emit_aarch64(&irf, self.pic, &mut |bytes| {
                             self.str_n += 1;
                             let label = format!(".Lstr{}", self.str_n);

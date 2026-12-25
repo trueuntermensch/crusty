@@ -109,7 +109,7 @@ fn run_driver() {
     let mut diag_color = std::env::var_os("NO_COLOR").is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut werror = false;
-    let mut wall = false;
+    let mut warn_opts = crusty::parser::WarnOpts::default();
     let mut debug_info = false;
 
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -415,7 +415,7 @@ fn run_driver() {
                     target_explicit = true;
                 }
                 if s == "-Werror" { werror = true; }
-                if s == "-Wall" || s == "-Wextra" { wall = true; }
+                if s == "-w" || s.starts_with("-W") { warn_opts.apply_flag(s); }
                 // Kernel / freestanding machine & codegen flags
                 match s {
                     "-mno-sse" | "-mno-sse2" | "-mno-sse3" | "-mno-ssse3"
@@ -837,11 +837,31 @@ fn run_driver() {
     let mut obj_dir: Option<std::path::PathBuf> = None;
     let mut wrote_any = false;
 
-    for (idx, (input, lang_opt)) in input_langs.iter().enumerate() {
+    let need_temp_dir = !compile_only && !parse_only && !emit_asm && input_langs.iter().any(|(inp, _)| {
+        let ext = Path::new(inp).extension().and_then(|e| e.to_str()).unwrap_or("");
+        !matches!(ext, "o" | "a" | "so")
+    });
+    if need_temp_dir {
+        obj_dir = Some(make_temp_dir());
+    }
+    let tu_obj_paths: Vec<Option<String>> = input_langs.iter().enumerate().map(|(idx, (input, _))| {
+        let ext = Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
+        if matches!(ext, "o" | "a" | "so") || parse_only || emit_asm {
+            None
+        } else if compile_only {
+            let stem = if input == "-" { "a".to_string() } else {
+                Path::new(input).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into())
+            };
+            Some(match &out { Some(o) if inputs.len() == 1 => o.clone(), _ => format!("{}.o", stem) })
+        } else {
+            Some(obj_dir.as_ref().unwrap().join(format!("obj{}.o", idx)).to_string_lossy().to_string())
+        }
+    }).collect();
+
+    let process_tu = |idx: usize, input: &str, lang_opt: &Option<String>, pre_obj_path: Option<&str>| -> bool {
         let ext = Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext == "o" || ext == "a" || ext == "so" {
-            objects.push(input.clone());
-            continue;
+            return false;
         }
         let src = read_input_source(input);
         let is_asm = matches!(lang_opt.as_deref(), Some("assembler" | "assembler-with-cpp"))
@@ -897,8 +917,8 @@ fn run_driver() {
                     exit(1);
                 }
             }
-            if wall {
-                let warns = parser.collect_warnings();
+            if warn_opts.any_enabled() {
+                let warns = parser.collect_warnings_with(warn_opts);
                 let wtag = if diag_color { "\x1b[1;35mwarning:\x1b[0m" } else { "warning:" };
                 for w in &warns {
                     eprintln!("crusty: {} {}", wtag, w);
@@ -911,13 +931,13 @@ fn run_driver() {
             }
             if parse_only {
                 eprintln!("crusty: parse ok ({} functions, {} globals)", parser.funcs.len(), parser.globals.len());
-                continue;
+                return false;
             }
 
             let internal_default = matches!(target, Target::RiscV64 | Target::LoongArch64 | Target::Ppc64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
             let use_internal_pre = env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
                 && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
-            let direct_elf = !emit_asm && !keep_asm && !save_temps && use_internal_pre && target == Target::X86_64 && pgo_gen.is_none();
+            let direct_elf = !emit_asm && !keep_asm && !save_temps && use_internal_pre && matches!(target, Target::X86_64 | Target::Aarch64 | Target::RiscV64) && pgo_gen.is_none();
             let pgo_use = pgo_use_path.as_deref().and_then(|p| crusty::lto_pgo::PgoProfile::load(Path::new(p)));
             let mut cg = codegen::CodeGen::gen_program_with_opts(
                 &parser,
@@ -945,12 +965,7 @@ fn run_driver() {
                 exit(1);
             }
             if direct_elf {
-                let obj_path = if compile_only {
-                    match &out { Some(o) if inputs.len() == 1 => o.clone(), _ => format!("{}.o", stem) }
-                } else {
-                    let dir = obj_dir.get_or_insert_with(make_temp_dir);
-                    dir.join(format!("obj{}.o", idx)).to_string_lossy().to_string()
-                };
+                let obj_path = pre_obj_path.unwrap().to_string();
                 if dep_write {
                     let dpath = dep_file.clone().unwrap_or_else(|| {
                         if compile_only {
@@ -984,12 +999,8 @@ fn run_driver() {
                         }
                         if compile_only {
                             eprintln!("crusty: compiled {} -> {}", input, obj_path);
-                            wrote_any = true;
-                        } else {
-                            temp_objects.push(obj_path.clone());
-                            objects.push(obj_path);
                         }
-                        continue;
+                        return true;
                     }
                     Ok(Err(e)) => {
                         eprintln!("crusty: direct ELF emitter: {}, falling back to external assembler", e);
@@ -1049,16 +1060,10 @@ fn run_driver() {
                 let _ = fs::write(&dpath, dtxt);
             }
             println!("crusty: wrote {}", asm_path);
-            wrote_any = true;
-            continue;
+            return true;
         }
 
-        let obj_path = if compile_only {
-            match &out { Some(o) if inputs.len() == 1 => o.clone(), _ => format!("{}.o", stem) }
-        } else {
-            let dir = obj_dir.get_or_insert_with(make_temp_dir);
-            dir.join(format!("obj{}.o", idx)).to_string_lossy().to_string()
-        };
+        let obj_path = pre_obj_path.unwrap().to_string();
         // `-MD`/`-MMD`: write a make-style dependency file listing the
         // source and every header the preprocessor opened.
         if dep_write {
@@ -1133,10 +1138,65 @@ fn run_driver() {
 
         if compile_only {
             eprintln!("crusty: compiled {} -> {}", input, obj_path);
+        }
+        true
+    };
+
+    let tu_count = input_langs.iter().filter(|(inp, _)| {
+        let ext = Path::new(inp).extension().and_then(|e| e.to_str()).unwrap_or("");
+        !matches!(ext, "o" | "a" | "so")
+    }).count();
+    let can_parallel = tu_count > 1
+        && !parse_only
+        && !emit_asm
+        && env::var_os("CRUSTY_NO_PARALLEL_TU").is_none()
+        && input_langs.iter().all(|(inp, _)| inp != "-");
+
+    let mut tu_wrote = vec![false; input_langs.len()];
+    if can_parallel {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(input_langs.len());
+        let tu_wrote_ref: Vec<std::sync::atomic::AtomicBool> = (0..input_langs.len())
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                std::thread::Builder::new()
+                    .stack_size(64 << 20)
+                    .spawn_scoped(s, || {
+                        loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= input_langs.len() { break; }
+                            let (ref input, ref lang_opt) = input_langs[idx];
+                            if process_tu(idx, input, lang_opt, tu_obj_paths[idx].as_deref()) {
+                                tu_wrote_ref[idx].store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    })
+                    .expect("failed to spawn TU worker thread");
+            }
+        });
+        for (i, b) in tu_wrote_ref.iter().enumerate() {
+            tu_wrote[i] = b.load(std::sync::atomic::Ordering::Relaxed);
+        }
+    } else {
+        for (idx, (input, lang_opt)) in input_langs.iter().enumerate() {
+            tu_wrote[idx] = process_tu(idx, input, lang_opt, tu_obj_paths[idx].as_deref());
+        }
+    }
+
+    for (idx, (input, _)) in input_langs.iter().enumerate() {
+        let ext = Path::new(input).extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext == "o" || ext == "a" || ext == "so" {
+            objects.push(input.clone());
+        } else if tu_wrote[idx] {
             wrote_any = true;
-        } else {
-            temp_objects.push(obj_path.clone());
-            objects.push(obj_path);
+            if !compile_only {
+                if let Some(ref obj_path) = tu_obj_paths[idx] {
+                    temp_objects.push(obj_path.clone());
+                    objects.push(obj_path.clone());
+                }
+            }
         }
     }
 

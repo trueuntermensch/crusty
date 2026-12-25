@@ -90,6 +90,119 @@ fn collect_mutated_syms_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
     }
 }
 
+fn collect_used_syms_expr(e: &Expr, out: &mut HashSet<SymId>) {
+    match e {
+        Expr::Ident(s) => { out.insert(*s); }
+        Expr::Assign(op, l, r) => {
+            if *op != AssignOp::Set {
+                collect_used_syms_expr(l, out);
+            } else if !matches!(l.as_ref(), Expr::Ident(_)) {
+                collect_used_syms_expr(l, out);
+            }
+            collect_used_syms_expr(r, out);
+        }
+        Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
+            collect_used_syms_expr(a, out);
+            collect_used_syms_expr(b, out);
+        }
+        Expr::UnaryOp(_, a)
+        | Expr::Cast(_, a)
+        | Expr::Qual(_, a)
+        | Expr::Field(a, _)
+        | Expr::PtrField(a, _)
+        | Expr::IncDec { e: a, .. }
+        | Expr::ComplexPart { e: a, .. } => collect_used_syms_expr(a, out),
+        Expr::Cond(c, a, b) => {
+            collect_used_syms_expr(c, out);
+            collect_used_syms_expr(a, out);
+            collect_used_syms_expr(b, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_used_syms_expr(callee, out);
+            for a in args { collect_used_syms_expr(a, out); }
+        }
+        Expr::Comma(v) => {
+            for x in v { collect_used_syms_expr(x, out); }
+        }
+        Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
+            for en in es { collect_used_syms_expr(&en.value, out); }
+        }
+        Expr::StmtExpr { stmts, value } => {
+            for s in stmts { collect_used_syms_stmt(s, out); }
+            collect_used_syms_expr(value, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_used_syms_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
+    match s {
+        Stmt::Decl(vars) => {
+            for vd in vars {
+                if let Some(i) = &vd.init { collect_used_syms_expr(i, out); }
+            }
+        }
+        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => collect_used_syms_expr(e, out),
+        Stmt::If { cond, then, els } => {
+            collect_used_syms_expr(cond, out);
+            collect_used_syms_stmt(then, out);
+            if let Some(e) = els { collect_used_syms_stmt(e, out); }
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            collect_used_syms_expr(cond, out);
+            collect_used_syms_stmt(body, out);
+        }
+        Stmt::For { init, cond, step, body } => {
+            if let Some(i) = init { collect_used_syms_stmt(i, out); }
+            if let Some(c) = cond { collect_used_syms_expr(c, out); }
+            if let Some(st) = step { collect_used_syms_expr(st, out); }
+            collect_used_syms_stmt(body, out);
+        }
+        Stmt::Switch { tag, cases } => {
+            collect_used_syms_expr(tag, out);
+            for c in cases { collect_used_syms_stmt(&c.body, out); }
+        }
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            for st in v { collect_used_syms_stmt(st, out); }
+        }
+        Stmt::Label { body, .. } => collect_used_syms_stmt(body, out),
+        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+            for o in outputs { collect_used_syms_expr(&o.expr, out); }
+            for i in inputs { collect_used_syms_expr(&i.expr, out); }
+        }
+        _ => {}
+    }
+}
+
+fn collect_local_decls_stmt(s: &Stmt, out: &mut Vec<(SymId, u32)>) {
+    let mut line = 1u32;
+    fn rec(s: &Stmt, line: &mut u32, out: &mut Vec<(SymId, u32)>) {
+        match s {
+            Stmt::Loc { line: l, .. } => *line = *l,
+            Stmt::Decl(vars) => {
+                for vd in vars { out.push((vd.sym, *line)); }
+            }
+            Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                for st in v { rec(st, line, out); }
+            }
+            Stmt::If { then, els, .. } => {
+                rec(then, line, out);
+                if let Some(e) = els { rec(e, line, out); }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Label { body, .. } => rec(body, line, out),
+            Stmt::For { init, body, .. } => {
+                if let Some(i) = init { rec(i, line, out); }
+                rec(body, line, out);
+            }
+            Stmt::Switch { cases, .. } => {
+                for c in cases { rec(&c.body, line, out); }
+            }
+            _ => {}
+        }
+    }
+    rec(s, &mut line, out);
+}
+
 fn subst_sym_const_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
     match e {
         Expr::Ident(s) => map.get(&s).cloned().unwrap_or(Expr::Ident(s)),
@@ -361,12 +474,95 @@ pub struct Parser {
     def_params: Vec<SymId>,
     /// Set when `_Decimal32/_Decimal64/_Decimal128` is referenced in this TU.
     uses_decimal: bool,
+    /// Recorded local shadowing events: `(file, line, col, name, shadowed_line)`.
+    shadow_warnings: Vec<(String, u32, u32, String, u32)>,
+    /// Recorded function declarations/definitions with `()` instead of `(void)`.
+    unprototyped_funcs: Vec<(String, u32, u32, String)>,
+}
+
+/// Compiler warning configuration (`-Wall`, `-Wextra`, `-Wformat`, `-Wuninitialized`,
+/// `-Wshadow`, `-Wconversion`, `-Wstrict-prototypes`, `-w`, `-Wno-*`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WarnOpts {
+    pub return_type: bool,
+    pub format: bool,
+    pub uninitialized: bool,
+    pub unused_var: bool,
+    pub unused_param: bool,
+    pub shadow: bool,
+    pub conversion: bool,
+    pub strict_prototypes: bool,
+    pub suppress_all: bool,
+}
+
+impl WarnOpts {
+    pub fn wall() -> Self {
+        Self {
+            return_type: true,
+            format: true,
+            uninitialized: true,
+            unused_var: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn any_enabled(self) -> bool {
+        !self.suppress_all
+            && (self.return_type
+                || self.format
+                || self.uninitialized
+                || self.unused_var
+                || self.unused_param
+                || self.shadow
+                || self.conversion
+                || self.strict_prototypes)
+    }
+
+    pub fn apply_flag(&mut self, flag: &str) {
+        match flag {
+            "-w" => self.suppress_all = true,
+            "-Wall" => {
+                self.return_type = true;
+                self.format = true;
+                self.uninitialized = true;
+                self.unused_var = true;
+            }
+            "-Wextra" => {
+                self.unused_param = true;
+            }
+            "-Wreturn-type" => self.return_type = true,
+            "-Wno-return-type" => self.return_type = false,
+            "-Wformat" => self.format = true,
+            "-Wno-format" => self.format = false,
+            "-Wuninitialized" | "-Wmaybe-uninitialized" => self.uninitialized = true,
+            "-Wno-uninitialized" | "-Wno-maybe-uninitialized" => self.uninitialized = false,
+            "-Wunused" => {
+                self.unused_var = true;
+                self.unused_param = true;
+            }
+            "-Wno-unused" => {
+                self.unused_var = false;
+                self.unused_param = false;
+            }
+            "-Wunused-variable" => self.unused_var = true,
+            "-Wno-unused-variable" => self.unused_var = false,
+            "-Wunused-parameter" => self.unused_param = true,
+            "-Wno-unused-parameter" => self.unused_param = false,
+            "-Wshadow" => self.shadow = true,
+            "-Wno-shadow" => self.shadow = false,
+            "-Wconversion" | "-Wsign-conversion" => self.conversion = true,
+            "-Wno-conversion" | "-Wno-sign-conversion" => self.conversion = false,
+            "-Wstrict-prototypes" => self.strict_prototypes = true,
+            "-Wno-strict-prototypes" => self.strict_prototypes = false,
+            _ => {}
+        }
+    }
 }
 
 /// Maximum nesting depth accepted by the recursive-descent parser.
 /// Anything deeper is rejected with an error instead of overflowing
 /// the host stack.
-const MAX_DEPTH: usize = 512;
+const MAX_DEPTH: usize = 8192;
 
 #[derive(Default, Clone)]
 struct GnuAttrs {
@@ -760,6 +956,8 @@ impl Parser {
             collect_params_at: None,
             def_params: vec![],
             uses_decimal: false,
+            shadow_warnings: vec![],
+            unprototyped_funcs: vec![],
         })
     }
 
@@ -863,6 +1061,27 @@ impl Parser {
             is_register: false,
             decl_line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
         });
+        let (dline, dcol) = self
+            .tok_spans
+            .get(self.pos)
+            .map(|s| (s.line as u32, s.col as u32))
+            .unwrap_or((1, 1));
+        if !name.is_empty() && !is_global && self.scopes.len() > 1 {
+            for scope in self.scopes[..self.scopes.len() - 1].iter().rev() {
+                if let Some(&old_id) = scope.get(name) {
+                    if !self.syms[old_id].is_typedef && !self.syms[old_id].is_func {
+                        self.shadow_warnings.push((
+                            self.file_name.clone(),
+                            dline,
+                            dcol,
+                            name.to_string(),
+                            self.syms[old_id].decl_line,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
         id
     }
@@ -1203,18 +1422,535 @@ impl Parser {
     }
 
     pub fn collect_warnings(&self) -> Vec<String> {
+        self.collect_warnings_with(WarnOpts::wall())
+    }
+
+    pub fn collect_warnings_with(&self, opts: WarnOpts) -> Vec<String> {
         let mut out = Vec::new();
+        if !opts.any_enabled() {
+            return out;
+        }
+        if opts.shadow {
+            for (file, line, col, name, old_line) in &self.shadow_warnings {
+                out.push(format!(
+                    "{}:{}:{}: declaration of '{}' shadows a previous local (line {}) [-Wshadow]",
+                    file, line, col, name, old_line
+                ));
+            }
+        }
+        if opts.strict_prototypes {
+            for (file, line, col, name) in &self.unprototyped_funcs {
+                out.push(format!(
+                    "{}:{}:{}: function declaration '{}' isn't a prototype [-Wstrict-prototypes]",
+                    file, line, col, name
+                ));
+            }
+        }
         for f in &self.funcs {
             let fs = &self.syms[f.sym];
             if !fs.defined || f.body.is_empty() { continue; }
-            if !matches!(f.ret, Type::Void) && !fs.is_noreturn && f.name != "main" {
+            if opts.return_type && !matches!(f.ret, Type::Void) && !fs.is_noreturn && f.name != "main" {
                 let ends_ret = matches!(f.body.last(), Some(Stmt::Return(_)));
                 if !ends_ret {
-                    out.push(format!("in function '{}': control may reach end of non-void function [-Wreturn-type]", f.name));
+                    out.push(format!(
+                        "{}:{}:1: in function '{}': control may reach end of non-void function [-Wreturn-type]",
+                        self.file_name, f.line, f.name
+                    ));
+                }
+            }
+            if opts.unused_var || opts.unused_param {
+                let mut used = HashSet::new();
+                for st in &f.body {
+                    collect_used_syms_stmt(st, &mut used);
+                }
+                if opts.unused_param {
+                    for &p in &f.params {
+                        let ps = &self.syms[p];
+                        if !ps.name.is_empty() && !used.contains(&p) {
+                            out.push(format!(
+                                "{}:{}:1: in function '{}': unused parameter '{}' [-Wunused-parameter]",
+                                self.file_name, ps.decl_line, f.name, ps.name
+                            ));
+                        }
+                    }
+                }
+                if opts.unused_var {
+                    let mut locals = Vec::new();
+                    for st in &f.body {
+                        collect_local_decls_stmt(st, &mut locals);
+                    }
+                    for (sym, line) in locals {
+                        let ls = &self.syms[sym];
+                        if !ls.name.is_empty() && !ls.is_global && !used.contains(&sym) {
+                            out.push(format!(
+                                "{}:{}:1: in function '{}': unused variable '{}' [-Wunused-variable]",
+                                self.file_name, line, f.name, ls.name
+                            ));
+                        }
+                    }
+                }
+            }
+            if opts.uninitialized {
+                let mut uninit: HashSet<SymId> = HashSet::new();
+                let mut cur_loc = (f.line, 1u32);
+                for st in &f.body {
+                    self.check_uninit_stmt(st, &mut uninit, &mut cur_loc, &mut out);
+                }
+            }
+            if opts.format || opts.conversion {
+                let mut cur_loc = (f.line, 1u32);
+                for st in &f.body {
+                    self.check_expr_warnings_stmt(st, &f.ret, opts, &mut cur_loc, &mut out);
                 }
             }
         }
         out
+    }
+
+    fn check_uninit_stmt(
+        &self,
+        s: &Stmt,
+        uninit: &mut HashSet<SymId>,
+        loc: &mut (u32, u32),
+        out: &mut Vec<String>,
+    ) {
+        match s {
+            Stmt::Loc { line, col } => *loc = (*line, *col),
+            Stmt::Decl(vars) => {
+                for vd in vars {
+                    if let Some(ref init) = vd.init {
+                        self.check_uninit_expr(init, uninit, *loc, out);
+                        uninit.remove(&vd.sym);
+                    } else {
+                        let sym = &self.syms[vd.sym];
+                        let rty = self.resolve_ty(&sym.ty);
+                        if !sym.is_global
+                            && !sym.is_volatile()
+                            && !matches!(rty, Type::Array(..) | Type::Struct { .. })
+                        {
+                            uninit.insert(vd.sym);
+                        }
+                    }
+                }
+            }
+            Stmt::Expr(e) => self.check_uninit_expr(e, uninit, *loc, out),
+            Stmt::Return(Some(e)) => self.check_uninit_expr(e, uninit, *loc, out),
+            Stmt::Block(v) | Stmt::Seq(v) => {
+                for x in v {
+                    self.check_uninit_stmt(x, uninit, loc, out);
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                self.check_uninit_expr(cond, uninit, *loc, out);
+                let mut mutated = HashSet::new();
+                collect_mutated_syms_stmt(then, &mut mutated);
+                if let Some(el) = els {
+                    collect_mutated_syms_stmt(el, &mut mutated);
+                }
+                for m in &mutated {
+                    uninit.remove(m);
+                }
+            }
+            Stmt::While { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::For { .. }
+            | Stmt::Switch { .. }
+            | Stmt::Label { .. } => {
+                let mut mutated = HashSet::new();
+                collect_mutated_syms_stmt(s, &mut mutated);
+                for m in &mutated {
+                    uninit.remove(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_uninit_expr(
+        &self,
+        e: &Expr,
+        uninit: &mut HashSet<SymId>,
+        loc: (u32, u32),
+        out: &mut Vec<String>,
+    ) {
+        match e {
+            Expr::Ident(sym) => {
+                if uninit.contains(sym) {
+                    out.push(format!(
+                        "{}:{}:{}: '{}' is used uninitialized [-Wuninitialized]",
+                        self.file_name, loc.0, loc.1, self.syms[*sym].name
+                    ));
+                    uninit.remove(sym);
+                }
+            }
+            Expr::Assign(AssignOp::Set, lhs, rhs) => {
+                self.check_uninit_expr(rhs, uninit, loc, out);
+                if let Expr::Ident(sym) = lhs.as_ref() {
+                    uninit.remove(sym);
+                } else {
+                    self.check_uninit_expr(lhs, uninit, loc, out);
+                }
+            }
+            Expr::Assign(_, lhs, rhs) | Expr::BinOp(_, lhs, rhs) | Expr::Index(lhs, rhs) => {
+                self.check_uninit_expr(lhs, uninit, loc, out);
+                self.check_uninit_expr(rhs, uninit, loc, out);
+            }
+            Expr::UnaryOp(UnOp::Addr, inner) => {
+                if let Expr::Ident(sym) = inner.as_ref() {
+                    uninit.remove(sym);
+                } else {
+                    self.check_uninit_expr(inner, uninit, loc, out);
+                }
+            }
+            Expr::IncDec { e: inner, .. } => {
+                if let Expr::Ident(sym) = inner.as_ref() {
+                    if uninit.contains(sym) {
+                        out.push(format!(
+                            "{}:{}:{}: '{}' is used uninitialized [-Wuninitialized]",
+                            self.file_name, loc.0, loc.1, self.syms[*sym].name
+                        ));
+                        uninit.remove(sym);
+                    }
+                } else {
+                    self.check_uninit_expr(inner, uninit, loc, out);
+                }
+            }
+            Expr::UnaryOp(_, a)
+            | Expr::Cast(_, a)
+            | Expr::Qual(_, a)
+            | Expr::Field(a, _)
+            | Expr::PtrField(a, _) => self.check_uninit_expr(a, uninit, loc, out),
+            Expr::Cond(c, t, f) => {
+                self.check_uninit_expr(c, uninit, loc, out);
+                let mut ut = uninit.clone();
+                let mut uf = uninit.clone();
+                self.check_uninit_expr(t, &mut ut, loc, out);
+                self.check_uninit_expr(f, &mut uf, loc, out);
+                uninit.retain(|s| ut.contains(s) && uf.contains(s));
+            }
+            Expr::Call { callee, args, .. } => {
+                self.check_uninit_expr(callee, uninit, loc, out);
+                for a in args {
+                    self.check_uninit_expr(a, uninit, loc, out);
+                }
+            }
+            Expr::Comma(v) => {
+                for x in v {
+                    self.check_uninit_expr(x, uninit, loc, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_expr_warnings_stmt(
+        &self,
+        s: &Stmt,
+        fn_ret: &Type,
+        opts: WarnOpts,
+        loc: &mut (u32, u32),
+        out: &mut Vec<String>,
+    ) {
+        match s {
+            Stmt::Loc { line, col } => *loc = (*line, *col),
+            Stmt::Decl(vars) => {
+                for vd in vars {
+                    if let Some(ref init) = vd.init {
+                        self.check_expr_warnings_expr(init, opts, *loc, out);
+                        if opts.conversion {
+                            self.check_narrowing(&self.syms[vd.sym].ty, init, *loc, out);
+                        }
+                    }
+                }
+            }
+            Stmt::Expr(e) => self.check_expr_warnings_expr(e, opts, *loc, out),
+            Stmt::Return(Some(e)) => {
+                self.check_expr_warnings_expr(e, opts, *loc, out);
+                if opts.conversion {
+                    self.check_narrowing(fn_ret, e, *loc, out);
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                self.check_expr_warnings_expr(cond, opts, *loc, out);
+                self.check_expr_warnings_stmt(then, fn_ret, opts, loc, out);
+                if let Some(el) = els {
+                    self.check_expr_warnings_stmt(el, fn_ret, opts, loc, out);
+                }
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                self.check_expr_warnings_expr(cond, opts, *loc, out);
+                self.check_expr_warnings_stmt(body, fn_ret, opts, loc, out);
+            }
+            Stmt::For { init, cond, step, body } => {
+                if let Some(i) = init {
+                    self.check_expr_warnings_stmt(i, fn_ret, opts, loc, out);
+                }
+                if let Some(c) = cond {
+                    self.check_expr_warnings_expr(c, opts, *loc, out);
+                }
+                if let Some(st) = step {
+                    self.check_expr_warnings_expr(st, opts, *loc, out);
+                }
+                self.check_expr_warnings_stmt(body, fn_ret, opts, loc, out);
+            }
+            Stmt::Block(v) | Stmt::Seq(v) => {
+                for x in v {
+                    self.check_expr_warnings_stmt(x, fn_ret, opts, loc, out);
+                }
+            }
+            Stmt::Switch { tag, cases } => {
+                self.check_expr_warnings_expr(tag, opts, *loc, out);
+                for c in cases {
+                    self.check_expr_warnings_stmt(&c.body, fn_ret, opts, loc, out);
+                }
+            }
+            Stmt::Label { body, .. } => self.check_expr_warnings_stmt(body, fn_ret, opts, loc, out),
+            _ => {}
+        }
+    }
+
+    fn check_expr_warnings_expr(
+        &self,
+        e: &Expr,
+        opts: WarnOpts,
+        loc: (u32, u32),
+        out: &mut Vec<String>,
+    ) {
+        match e {
+            Expr::Assign(op, lhs, rhs) => {
+                self.check_expr_warnings_expr(lhs, opts, loc, out);
+                self.check_expr_warnings_expr(rhs, opts, loc, out);
+                if opts.conversion && *op == AssignOp::Set {
+                    let lty = self.expr_type(lhs);
+                    self.check_narrowing(&lty, rhs, loc, out);
+                }
+            }
+            Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
+                self.check_expr_warnings_expr(a, opts, loc, out);
+                self.check_expr_warnings_expr(b, opts, loc, out);
+            }
+            Expr::UnaryOp(_, a)
+            | Expr::Cast(_, a)
+            | Expr::Qual(_, a)
+            | Expr::Field(a, _)
+            | Expr::PtrField(a, _)
+            | Expr::IncDec { e: a, .. } => self.check_expr_warnings_expr(a, opts, loc, out),
+            Expr::Cond(c, t, f) => {
+                self.check_expr_warnings_expr(c, opts, loc, out);
+                self.check_expr_warnings_expr(t, opts, loc, out);
+                self.check_expr_warnings_expr(f, opts, loc, out);
+            }
+            Expr::Comma(v) => {
+                for x in v {
+                    self.check_expr_warnings_expr(x, opts, loc, out);
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                self.check_expr_warnings_expr(callee, opts, loc, out);
+                for a in args {
+                    self.check_expr_warnings_expr(a, opts, loc, out);
+                }
+                if opts.format {
+                    if let Expr::Ident(fsym) = callee.as_ref() {
+                        let fname = self.syms[*fsym].name.as_str();
+                        let fmt_idx = match fname {
+                            "printf" | "scanf" => Some(0usize),
+                            "fprintf" | "sprintf" | "fscanf" | "sscanf" => Some(1usize),
+                            "snprintf" => Some(2usize),
+                            _ => None,
+                        };
+                        if let Some(fi) = fmt_idx {
+                            if let Some(Expr::Str(bytes)) = args.get(fi) {
+                                self.check_format_args(fname, bytes, &args[fi + 1..], loc, out);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ty_spelling(ty: &Type) -> String {
+        match ty {
+            Type::Void => "void".into(),
+            Type::Bool => "_Bool".into(),
+            Type::I8 => "signed char".into(),
+            Type::U8 => "unsigned char".into(),
+            Type::I16 => "short".into(),
+            Type::U16 => "unsigned short".into(),
+            Type::I32 => "int".into(),
+            Type::U32 => "unsigned int".into(),
+            Type::I64 => "long".into(),
+            Type::U64 => "unsigned long".into(),
+            Type::F32 => "float".into(),
+            Type::F64 => "double".into(),
+            Type::F80 => "long double".into(),
+            Type::Ptr(p) => format!("{} *", Self::ty_spelling(p)),
+            Type::Array(e, _) => format!("{} []", Self::ty_spelling(e)),
+            Type::Struct { name: Some(n), .. } => format!("struct {}", n),
+            _ => "type".into(),
+        }
+    }
+
+    fn check_narrowing(&self, dst: &Type, rhs: &Expr, loc: (u32, u32), out: &mut Vec<String>) {
+        if matches!(rhs, Expr::Cast(..)) {
+            return;
+        }
+        let d = self.resolve_ty(dst);
+        if let Some(iv) = match rhs {
+            Expr::Int(v) => Some(*v as i128),
+            Expr::UInt(v) => Some(*v as i128),
+            Expr::Char(v) => Some(*v as i128),
+            _ => None,
+        } {
+            let fits = match d {
+                Type::Bool => iv == 0 || iv == 1,
+                Type::I8 => (-128..=127).contains(&iv),
+                Type::U8 => (0..=255).contains(&iv),
+                Type::I16 => (-32768..=32767).contains(&iv),
+                Type::U16 => (0..=65535).contains(&iv),
+                Type::I32 => (i32::MIN as i128..=i32::MAX as i128).contains(&iv),
+                Type::U32 => (0..=u32::MAX as i128).contains(&iv),
+                _ => true,
+            };
+            if fits {
+                return;
+            }
+        }
+        let s = self.resolve_ty(&self.expr_type(rhs));
+        let rank = |t: &Type| -> Option<u8> {
+            match t {
+                Type::Bool => Some(0),
+                Type::I8 | Type::U8 => Some(1),
+                Type::I16 | Type::U16 => Some(2),
+                Type::I32 | Type::U32 => Some(3),
+                Type::I64 | Type::U64 => Some(4),
+                Type::F32 => Some(5),
+                Type::F64 => Some(6),
+                Type::F80 => Some(7),
+                _ => None,
+            }
+        };
+        let is_float = |t: &Type| matches!(t, Type::F32 | Type::F64 | Type::F80);
+        if let (Some(dr), Some(sr)) = (rank(&d), rank(&s)) {
+            if sr > dr || (is_float(&s) && !is_float(&d)) {
+                out.push(format!(
+                    "{}:{}:{}: conversion from '{}' to '{}' may alter value [-Wconversion]",
+                    self.file_name,
+                    loc.0,
+                    loc.1,
+                    Self::ty_spelling(&s),
+                    Self::ty_spelling(&d)
+                ));
+            }
+        }
+    }
+
+    fn check_format_args(
+        &self,
+        fname: &str,
+        fmt_bytes: &[u8],
+        vargs: &[Expr],
+        loc: (u32, u32),
+        out: &mut Vec<String>,
+    ) {
+        let mut specs: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < fmt_bytes.len() {
+            if fmt_bytes[i] != b'%' {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i >= fmt_bytes.len() {
+                break;
+            }
+            if fmt_bytes[i] == b'%' {
+                i += 1;
+                continue;
+            }
+            while i < fmt_bytes.len() && matches!(fmt_bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+                i += 1;
+            }
+            if i < fmt_bytes.len() && fmt_bytes[i] == b'*' {
+                specs.push(b'd');
+                i += 1;
+            } else {
+                while i < fmt_bytes.len() && fmt_bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < fmt_bytes.len() && fmt_bytes[i] == b'.' {
+                i += 1;
+                if i < fmt_bytes.len() && fmt_bytes[i] == b'*' {
+                    specs.push(b'd');
+                    i += 1;
+                } else {
+                    while i < fmt_bytes.len() && fmt_bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            while i < fmt_bytes.len() && matches!(fmt_bytes[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L') {
+                i += 1;
+            }
+            if i < fmt_bytes.len() {
+                specs.push(fmt_bytes[i]);
+                i += 1;
+            }
+        }
+        if vargs.len() < specs.len() {
+            out.push(format!(
+                "{}:{}:{}: too few arguments for format '{}' (expected {}, got {}) [-Wformat]",
+                self.file_name, loc.0, loc.1, fname, specs.len(), vargs.len()
+            ));
+        } else if vargs.len() > specs.len() {
+            out.push(format!(
+                "{}:{}:{}: too many arguments for format '{}' (expected {}, got {}) [-Wformat]",
+                self.file_name, loc.0, loc.1, fname, specs.len(), vargs.len()
+            ));
+        }
+        let is_scanf = matches!(fname, "scanf" | "fscanf" | "sscanf");
+        for (sp, arg) in specs.iter().zip(vargs.iter()) {
+            let aty = self.resolve_ty(&self.expr_type(arg));
+            if is_scanf {
+                if !matches!(aty, Type::Ptr(_) | Type::Array(..)) {
+                    out.push(format!(
+                        "{}:{}:{}: format '%{}' in '{}' expects pointer argument, got '{}' [-Wformat]",
+                        self.file_name, loc.0, loc.1, *sp as char, fname, Self::ty_spelling(&aty)
+                    ));
+                }
+                continue;
+            }
+            match sp {
+                b's' => {
+                    if !matches!(aty, Type::Ptr(_) | Type::Array(..)) {
+                        out.push(format!(
+                            "{}:{}:{}: format '%s' expects 'char *', got '{}' [-Wformat]",
+                            self.file_name, loc.0, loc.1, Self::ty_spelling(&aty)
+                        ));
+                    }
+                }
+                b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'c' => {
+                    if !is_int_ty(&aty) {
+                        out.push(format!(
+                            "{}:{}:{}: format '%{}' expects integer argument, got '{}' [-Wformat]",
+                            self.file_name, loc.0, loc.1, *sp as char, Self::ty_spelling(&aty)
+                        ));
+                    }
+                }
+                b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                    if !matches!(aty, Type::F32 | Type::F64 | Type::F80) {
+                        out.push(format!(
+                            "{}:{}:{}: format '%{}' expects floating-point argument, got '{}' [-Wformat]",
+                            self.file_name, loc.0, loc.1, *sp as char, Self::ty_spelling(&aty)
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // ---------- constant folding / algebraic simplification ----------
@@ -4907,6 +5643,15 @@ impl Parser {
         let asm_name = tail_attrs.asm_name.or(spec_asm_name).or(prior_asm);
         let link_name = asm_name.clone().unwrap_or_else(|| name.clone());
         self.cur_func = link_name.clone();
+        if params.is_empty() {
+            let (ul, uc) = self
+                .tok_spans
+                .get(self.pos)
+                .map(|s| (s.line as u32, s.col as u32))
+                .unwrap_or((1, 1));
+            self.unprototyped_funcs
+                .push((self.file_name.clone(), ul, uc, name.clone()));
+        }
         let visible: Vec<SymId> = params
             .iter()
             .cloned()

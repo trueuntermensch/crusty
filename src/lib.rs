@@ -26,6 +26,8 @@ pub mod ir_riscv64;
 pub mod ir_codegen;
 #[cfg(feature = "x86_64")]
 pub mod ir_x86_emit;
+#[cfg(any(feature = "aarch64", feature = "riscv64"))]
+pub mod ir_direct;
 pub mod lexer;
 pub mod link;
 pub mod lto_pgo;

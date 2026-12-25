@@ -760,10 +760,14 @@ pub fn emit_x86_64_direct(
     let mut block_end = vec![0usize; f.blocks.len()];
     let mut first_pos: HashMap<VReg, usize> = HashMap::new();
     let mut last_pos: HashMap<VReg, usize> = HashMap::new();
+    let mut call_positions: Vec<usize> = Vec::new();
     let mat_set: HashSet<VReg> = mat_vregs.iter().copied().collect();
     for (bi, blk) in f.blocks.iter().enumerate() {
         block_start[bi] = pos;
         for inst in &blk.insts {
+            if matches!(inst.op, IrOp::Call { .. }) {
+                call_positions.push(pos);
+            }
             if let Some(d) = inst.dst {
                 if mat_set.contains(&d) {
                     first_pos.entry(d).or_insert(pos);
@@ -872,10 +876,19 @@ pub fn emit_x86_64_direct(
                 true
             }
         });
+        let crosses_call = f.has_calls
+            && call_positions.iter().any(|&cp| first <= cp && cp <= last);
+        let avail_regs: &[u8] = if !crosses_call && !f.has_calls {
+            vreg_pool
+        } else if !crosses_call {
+            &SCRATCH_LEAF_REGS
+        } else {
+            &CALLEE_REGS
+        };
         let preferred = copy_hints.get(&v).and_then(|peers| {
             peers.iter().find_map(|p| match vreg_alloc_loc.get(p) {
                 Some(&Loc::Reg(r))
-                    if vreg_pool.contains(&r)
+                    if avail_regs.contains(&r)
                         && !active.iter().any(|&(_, al)| matches!(al, Loc::Reg(ar) if ar == r)) =>
                 {
                     Some(r)
@@ -884,10 +897,19 @@ pub fn emit_x86_64_direct(
             })
         });
         let chosen = preferred.or_else(|| {
-            vreg_pool
+            avail_regs
                 .iter()
                 .copied()
                 .find(|&r| !active.iter().any(|&(_, al)| matches!(al, Loc::Reg(ar) if ar == r)))
+        }).or_else(|| {
+            if !crosses_call && f.has_calls {
+                vreg_pool
+                    .iter()
+                    .copied()
+                    .find(|&r| !active.iter().any(|&(_, al)| matches!(al, Loc::Reg(ar) if ar == r)))
+            } else {
+                None
+            }
         });
         let loc = if let Some(r) = chosen {
             used_regs_set.insert(r);

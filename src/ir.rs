@@ -1,7 +1,7 @@
 //! CFG Intermediate Representation and optimization passes
 //! (Constant/Copy Propagation, CSE, DCE, Loop-Invariant Code Motion).
 
-use crate::ast::{AssignOp, BinOp, Expr, FuncDef, Stmt, SymId, Type, UnOp};
+use crate::ast::{AssignOp, BinOp, DesignatorStep, Expr, FuncDef, InitEntry, Stmt, SymId, Type, UnOp};
 use crate::parser::Parser;
 use std::collections::{HashMap, HashSet};
 
@@ -307,6 +307,105 @@ impl<'a> IrBuilder<'a> {
         Some(ty)
     }
 
+    fn lower_agg_init_entries(
+        &mut self,
+        base_pv: VReg,
+        pty: IrTy,
+        rty: &Type,
+        entries: &[InitEntry],
+    ) -> bool {
+        if entries.is_empty() {
+            return true;
+        }
+        let tgt = self.parser.target;
+        match rty {
+            Type::Array(elem_rc, _) => {
+                let elem = self.parser.resolve_ty(elem_rc);
+                let Some(ir_elem) = IrTy::from_type_ptr(&elem, self.func.ptr_is_64) else {
+                    return false;
+                };
+                let esz = crate::ast::type_size_for(tgt, &elem).max(1);
+                let mut cur_idx = 0usize;
+                for en in entries {
+                    if en.designator.len() > 1 {
+                        return false;
+                    }
+                    if let Some(step) = en.designator.first() {
+                        match step {
+                            DesignatorStep::Index(i) => cur_idx = *i,
+                            DesignatorStep::Field(_) => return false,
+                        }
+                    }
+                    let off = (cur_idx * esz) as i64;
+                    let Some(val) = self.lower_expr(&en.value) else {
+                        return false;
+                    };
+                    let val = self.maybe_cast(val, ir_elem);
+                    let ptr = if off == 0 {
+                        base_pv
+                    } else {
+                        let oc = self.func.fresh_vreg(pty);
+                        self.emit(Some(oc), pty, IrOp::Const(off));
+                        let a = self.func.fresh_vreg(pty);
+                        self.emit(Some(a), pty, IrOp::BinOp(BinOp::Add, base_pv, oc));
+                        a
+                    };
+                    self.emit(None, ir_elem, IrOp::StorePtr(ir_elem, ptr, val));
+                    cur_idx += 1;
+                }
+                true
+            }
+            Type::Struct { fields: Some(fields), .. } => {
+                let mut cur_fi = 0usize;
+                for en in entries {
+                    if en.designator.len() > 1 {
+                        return false;
+                    }
+                    if let Some(step) = en.designator.first() {
+                        match step {
+                            DesignatorStep::Field(fname) => {
+                                let Some(pos) = fields.iter().position(|f| &f.name == fname) else {
+                                    return false;
+                                };
+                                cur_fi = pos;
+                            }
+                            DesignatorStep::Index(_) => return false,
+                        }
+                    }
+                    let Some(fld) = fields.get(cur_fi) else {
+                        return false;
+                    };
+                    let Some((off, lay)) = self.parser.find_field(rty, &fld.name) else {
+                        return false;
+                    };
+                    if lay.bit.is_some() {
+                        return false;
+                    }
+                    let Some(ir_ft) = IrTy::from_type_ptr(&lay.ty, self.func.ptr_is_64) else {
+                        return false;
+                    };
+                    let Some(val) = self.lower_expr(&en.value) else {
+                        return false;
+                    };
+                    let val = self.maybe_cast(val, ir_ft);
+                    let ptr = if off == 0 {
+                        base_pv
+                    } else {
+                        let oc = self.func.fresh_vreg(pty);
+                        self.emit(Some(oc), pty, IrOp::Const(off as i64));
+                        let a = self.func.fresh_vreg(pty);
+                        self.emit(Some(a), pty, IrOp::BinOp(BinOp::Add, base_pv, oc));
+                        a
+                    };
+                    self.emit(None, ir_ft, IrOp::StorePtr(ir_ft, ptr, val));
+                    cur_fi += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn get_label_block(&mut self, name: &str) -> BlockId {
         if let Some(&b) = self.labels.get(name) {
             b
@@ -358,9 +457,6 @@ impl<'a> IrBuilder<'a> {
                     }
                     let rty = self.parser.resolve_ty(&sym_info.ty);
                     if matches!(rty, Type::Array(..) | Type::Struct { .. }) {
-                        if vd.init.is_some() {
-                            return self.reject("agg_init");
-                        }
                         let tgt = self.parser.target;
                         let sz = crate::ast::type_size_for(tgt, &rty).max(1) as u32;
                         if sz > 4096 {
@@ -370,6 +466,56 @@ impl<'a> IrBuilder<'a> {
                         let pv = self.func.fresh_vreg(pty);
                         self.emit(Some(pv), pty, IrOp::Alloca(sz));
                         self.alloca_locals.insert(vd.sym, pv);
+                        if let Some(init) = &vd.init {
+                            let Expr::InitList(entries) = init else {
+                                return self.reject("agg_init");
+                            };
+                            if sz <= 64 {
+                                // Zero-init small aggregates with scalar StorePtrs so SROA can still scalarize.
+                                let mut zoff = 0u32;
+                                while zoff < sz {
+                                    let (step, zty) = if zoff + 8 <= sz {
+                                        (8u32, IrTy::U64)
+                                    } else if zoff + 4 <= sz {
+                                        (4u32, IrTy::U32)
+                                    } else {
+                                        (1u32, IrTy::U8)
+                                    };
+                                    let zv = self.func.fresh_vreg(zty);
+                                    self.emit(Some(zv), zty, IrOp::Const(0));
+                                    let ptr = if zoff == 0 {
+                                        pv
+                                    } else {
+                                        let oc = self.func.fresh_vreg(pty);
+                                        self.emit(Some(oc), pty, IrOp::Const(zoff as i64));
+                                        let a = self.func.fresh_vreg(pty);
+                                        self.emit(Some(a), pty, IrOp::BinOp(BinOp::Add, pv, oc));
+                                        a
+                                    };
+                                    self.emit(None, zty, IrOp::StorePtr(zty, ptr, zv));
+                                    zoff += step;
+                                }
+                            } else {
+                                let zv = self.func.fresh_vreg(IrTy::I32);
+                                self.emit(Some(zv), IrTy::I32, IrOp::Const(0));
+                                let sv = self.func.fresh_vreg(pty);
+                                self.emit(Some(sv), pty, IrOp::Const(sz as i64));
+                                self.func.has_calls = true;
+                                self.emit(
+                                    None,
+                                    pty,
+                                    IrOp::Call {
+                                        name: "memset".into(),
+                                        args: vec![pv, zv, sv],
+                                        varargs: false,
+                                        ret_void: true,
+                                    },
+                                );
+                            }
+                            if !self.lower_agg_init_entries(pv, pty, &rty, entries) {
+                                return self.reject("agg_init");
+                            }
+                        }
                         continue;
                     }
                     let ty = self.ensure_local(vd.sym)?;

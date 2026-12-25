@@ -11,8 +11,8 @@
 
 - [ ] **Убрать `panic!`/`unreachable!` и `.unwrap()`/`.expect()` в `src/`**:
   - Заменить ~200+ потенциальных паник на нормальные диагностики с `file:line:col`.
-- [ ] **Полноценный набор `-W*` предупреждений**:
-  - Статические проверки (`-Wall`, `-Wextra`, `-Wformat`, `-Wuninitialized`, `-Wshadow`, `-Wconversion`, `-Wstrict-prototypes`) с точными координатами `file:line:col`.
+- [x] **Полноценный набор `-W*` предупреждений**:
+  - Реализованы `-Wall`, `-Wextra`, `-Wformat`, `-Wuninitialized`, `-Wshadow`, `-Wconversion`, `-Wstrict-prototypes`, `-Wreturn-type`, `-Wunused-variable`, `-Wunused-parameter`, `-w`, `-Wno-*` и `-Werror` с координатами `file:line:col` ([src/parser.rs](file:///home/darling/crusty/src/parser.rs), [src/main.rs](file:///home/darling/crusty/src/main.rs)).
 - [ ] **Платформенные ABI и типы**:
   - Знаковость `char` по умолчанию (`__CHAR_UNSIGNED__` на `arm`/`aarch64`/`riscv64`/`ppc64le` — сейчас `char` всегда знаковый).
   - Настоящий IEEE binary128 `long double` на `aarch64`, `riscv64`, `loongarch64`, `ppc64le` (сейчас `double`; на `x86_64`/`i386` уже x87 `f80`).
@@ -26,16 +26,17 @@
 
 ## 2. Оптимизатор, кодогенерация и скорость компиляции (P1/P2)
 
-- [ ] **Расширить покрытие IR (`src/ir.rs`) и регистровый аллокатор (`src/ir_x86_emit.rs`)**:
-  - Поддержать `float`/`double` и агрегатные инициализаторы (`agg_init`) в `IrBuilder::try_lower_func`.
-  - Добавить live-range splitting и live-across-call анализ для caller-saved регистров.
-- [ ] **Прямая эмиссия машинного кода (`DirectChunk`) для не-`x86_64` целей**:
-  - Перенести прямой байтовый эмиттер без текстового `.s` round-trip на `aarch64` и остальные 5 архитектур.
-- [ ] **Память, аллокации фронтенда и параллелизм (`src/ast.rs`, `src/parser.rs`, `src/main.rs`)**:
-  - Ввести type interning (`TypeId(u32)`) вместо повсеместного `.clone()` на `Type` и перевести AST на bump/arena-аллокатор.
-  - Убрать жёсткие лимиты рекурсии (`MAX_DEPTH=512`, стек потока 256 МБ) на крупных TU.
-  - Распараллелить компиляцию независимых `.c` TU в `src/main.rs` (и опционально независимых функций в одном TU).
-  - Уменьшить размер стекового слота (`slot() == 16`) на `aarch64`/`riscv64` и регулярно фиксировать бенчмарки (`sqlite3.c` / реальные проекты vs `gcc -O2` и `clang -O2`).
+- [x] **Расширить покрытие IR (`src/ir.rs`) и регистровый аллокатор (`src/ir_x86_emit.rs`)** *(частично)*:
+  - [x] Агрегатные инициализаторы (`agg_init` для массивов и структур) в `IrBuilder::try_lower_func`.
+  - [x] Live-across-call анализ в `src/ir_x86_emit.rs` (не пересекающие `Call` vreg'и используют caller-saved регистры даже в функциях с вызовами).
+  - [ ] Поддержать `float`/`double` в IR (`IrTy::F32`/`F64`) и live-range splitting.
+- [x] **Прямая эмиссия машинного кода (`DirectChunk`) для не-`x86_64` целей** *(частично)*:
+  - [x] Прямой эмиттер для leaf integer IR-функций на `aarch64` и `riscv64` (`src/ir_direct.rs`).
+  - [ ] Расширить прямой эмиттер на оставшиеся 4 архитектуры (`arm`, `i386`, `loongarch64`, `ppc64le`) и не-leaf функции.
+- [x] **Память, аллокации фронтенда и параллелизм (`src/ast.rs`, `src/parser.rs`, `src/main.rs`)** *(частично)*:
+  - [x] Базовые `TypeId(u32)`, `TypeInterner` и `AstArena<T>` в `src/ast.rs`; поднят `MAX_DEPTH` с `512` до `8192` в `src/parser.rs`.
+  - [x] Параллельная компиляция независимых `.c` TU в `src/main.rs` (`std::thread::scope`, отключается через `CRUSTY_NO_PARALLEL_TU`).
+  - [ ] Перевести поля `Type` в AST/parser на `TypeId` и `AstArena`, уменьшить `slot() == 16` на `riscv64` (на `aarch64` `SP` обязан быть выровнен на 16 байт), фиксировать бенчмарки (`sqlite3.c` / реальные проекты vs `gcc -O2` и `clang -O2`).
 
 ---
 

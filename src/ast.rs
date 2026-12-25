@@ -1565,3 +1565,80 @@ mod tests {
         assert_eq!(type_size(&packed), 5);
     }
 }
+
+/// Interned type handle (`TypeId(u32)`) for O(1) equality and compact storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u32);
+
+/// Deduplicating type interner avoiding repeated deep `Type` clones.
+#[derive(Default)]
+pub struct TypeInterner {
+    types: Vec<TRef>,
+    by_key: std::collections::HashMap<String, TypeId>,
+}
+
+impl TypeInterner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn intern(&mut self, ty: Type) -> TypeId {
+        let key = format!("{:?}", ty);
+        if let Some(&id) = self.by_key.get(&key) {
+            return id;
+        }
+        let id = TypeId(self.types.len() as u32);
+        self.types.push(Rc::new(ty));
+        self.by_key.insert(key, id);
+        id
+    }
+
+    pub fn get(&self, id: TypeId) -> &TRef {
+        &self.types[id.0 as usize]
+    }
+}
+
+/// Chunked bump/arena allocator for frontend AST nodes.
+pub struct AstArena<T> {
+    chunks: Vec<Vec<T>>,
+    chunk_cap: usize,
+}
+
+impl<T> Default for AstArena<T> {
+    fn default() -> Self {
+        Self::with_chunk_cap(256)
+    }
+}
+
+impl<T> AstArena<T> {
+    pub fn with_chunk_cap(chunk_cap: usize) -> Self {
+        Self {
+            chunks: Vec::new(),
+            chunk_cap: chunk_cap.max(16),
+        }
+    }
+
+    pub fn alloc(&mut self, val: T) -> u32 {
+        if self.chunks.is_empty() || self.chunks.last().unwrap().len() >= self.chunk_cap {
+            self.chunks.push(Vec::with_capacity(self.chunk_cap));
+        }
+        let idx: usize = self.chunks[..self.chunks.len() - 1]
+            .iter()
+            .map(|c| c.len())
+            .sum::<usize>()
+            + self.chunks.last().unwrap().len();
+        self.chunks.last_mut().unwrap().push(val);
+        idx as u32
+    }
+
+    pub fn get(&self, idx: u32) -> &T {
+        let mut rem = idx as usize;
+        for ch in &self.chunks {
+            if rem < ch.len() {
+                return &ch[rem];
+            }
+            rem -= ch.len();
+        }
+        panic!("AstArena index {} out of bounds", idx);
+    }
+}
