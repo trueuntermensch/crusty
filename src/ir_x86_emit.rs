@@ -204,6 +204,47 @@ impl X86Buf {
         self.mem_disp(dst, base, disp);
     }
 
+    fn mem_sib(&mut self, reg: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        let ss = match scale {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            _ => 3,
+        };
+        let sib = (ss << 6) | ((idx & 7) << 3) | (base & 7);
+        if disp == 0 && (base & 7) != 5 {
+            self.modrm(0, reg, 4);
+            self.emit1(sib);
+        } else if (-128..=127).contains(&disp) {
+            self.modrm(1, reg, 4);
+            self.emit1(sib);
+            self.emit1(disp as i8 as u8);
+        } else {
+            self.modrm(2, reg, 4);
+            self.emit1(sib);
+            self.emit_u32(disp as u32);
+        }
+    }
+
+    fn mov_load_sib(&mut self, is64: bool, base: u8, idx: u8, scale: u8, disp: i32, dst: u8) {
+        self.rex(is64, dst, idx, base);
+        self.emit1(0x8B);
+        self.mem_sib(dst, base, idx, scale, disp);
+    }
+
+    fn mov_store_sib(&mut self, is64: bool, src: u8, base: u8, idx: u8, scale: u8, disp: i32) {
+        self.rex(is64, src, idx, base);
+        self.emit1(0x89);
+        self.mem_sib(src, base, idx, scale, disp);
+    }
+
+    fn cmovne_rr(&mut self, is64: bool, dst: u8, src: u8) {
+        self.rex(is64, dst, 0, src);
+        self.emit1(0x0F);
+        self.emit1(0x45);
+        self.modrm(3, dst, src);
+    }
+
     fn mov_store(&mut self, is64: bool, src: u8, base: u8, disp: i32) {
         self.rex(is64, src, 0, base);
         self.emit1(0x89);
@@ -507,9 +548,13 @@ pub fn emit_x86_64_direct(
             }
         }
     }
-    // Vectorize simple `i32` array sum reduction loops directly with AVX2 (256-bit).
+    // Vectorize unit-stride `i32`/`u32` reduction & elementwise array loops directly with AVX2 (256-bit),
+    // and straight-line 4-wide i32/u32 vectorizable blocks with SSE2 SLP (128-bit).
     if !no_sse {
-        if let Some(chunk) = try_emit_avx2_i32_sum(f) {
+        if let Some(chunk) = try_emit_avx2_loop(f) {
+            return Some(chunk);
+        }
+        if let Some(chunk) = try_emit_slp_sse2(f) {
             return Some(chunk);
         }
     }
@@ -541,6 +586,12 @@ pub fn emit_x86_64_direct(
                     if let Some(d) = inst.dst {
                         str_labels.insert(d, gen_str(bytes));
                     }
+                }
+                IrOp::Alloca(_) => return None,
+                IrOp::Select(c, t, e) => {
+                    use_count[*c] += 1;
+                    use_count[*t] += 1;
+                    use_count[*e] += 1;
                 }
                 IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) => {
                     use_count[*s] += 1;
@@ -615,6 +666,7 @@ pub fn emit_x86_64_direct(
                     for oinst in &oblk.insts {
                         let used = match &oinst.op {
                             IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) | IrOp::StoreLocal(_, s) => *s == lv,
+                            IrOp::Select(c, t, e) => *c == lv || *t == lv || *e == lv,
                             IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => *a == lv || *b == lv,
                             IrOp::Call { args, .. } => args.contains(&lv),
                             _ => false,
@@ -725,6 +777,11 @@ pub fn emit_x86_64_direct(
             };
             match &inst.op {
                 IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) | IrOp::StoreLocal(_, s) => touch(*s, pos, &mut last_pos),
+                IrOp::Select(c, t, e) => {
+                    touch(*c, pos, &mut last_pos);
+                    touch(*t, pos, &mut last_pos);
+                    touch(*e, pos, &mut last_pos);
+                }
                 IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => {
                     touch(*a, pos, &mut last_pos);
                     touch(*b, pos, &mut last_pos);
@@ -948,6 +1005,7 @@ pub fn emit_x86_64_direct(
         for inst in &blk.insts {
             emit_inst(
                 &mut b,
+                bi,
                 inst,
                 f,
                 &vlocs,
@@ -1033,9 +1091,55 @@ pub fn emit_x86_64_direct(
     })
 }
 
+fn match_sib_direct(f: &IrFunc, bi: usize, ptr: VReg) -> Option<(VReg, Option<(VReg, u8)>, i64)> {
+    let blk = &f.blocks[bi];
+    let find_def = |v: VReg| blk.insts.iter().rev().find(|i| i.dst == Some(v));
+    let get_const = |v: VReg| -> Option<i64> {
+        match find_def(v)?.op {
+            IrOp::Const(c) => Some(c),
+            _ => None,
+        }
+    };
+    let get_scaled = |v: VReg| -> Option<(VReg, u8)> {
+        let inst = find_def(v)?;
+        match inst.op {
+            IrOp::BinOp(BinOp::Shl, idx, sh) => {
+                let s = get_const(sh)?;
+                if (0..=3).contains(&s) { Some((idx, 1u8 << s)) } else { None }
+            }
+            IrOp::BinOp(BinOp::Mul, idx, sc) => {
+                let s = get_const(sc)?;
+                if matches!(s, 1 | 2 | 4 | 8) { Some((idx, s as u8)) } else { None }
+            }
+            _ => None,
+        }
+    };
+    let inst = find_def(ptr)?;
+    let IrOp::BinOp(BinOp::Add, a, b) = inst.op else { return None; };
+    if let Some(c) = get_const(b) {
+        if get_scaled(a).is_some() { return None; }
+        if let Some(inner) = find_def(a) {
+            if let IrOp::BinOp(BinOp::Add, ia, ib) = inner.op {
+                if let Some(sc) = get_scaled(ib) {
+                    return Some((ia, Some(sc), c));
+                }
+            }
+        }
+        return Some((a, None, c));
+    }
+    if let Some(sc) = get_scaled(b) {
+        return Some((a, Some(sc), 0));
+    }
+    if let Some(sc) = get_scaled(a) {
+        return Some((b, Some(sc), 0));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_inst(
     b: &mut X86Buf,
+    bi: usize,
     inst: &IrInst,
     f: &IrFunc,
     vlocs: &[VLoc],
@@ -1119,27 +1223,86 @@ fn emit_inst(
                 }
             }
         }
-        IrOp::LoadPtr(ty, p) => {
+        IrOp::Alloca(_) => {}
+        IrOp::Select(c, t, e) => {
             if let Some(d) = inst.dst {
-                let base_r = if let Some(sr) = src_reg(*p) {
-                    sr
-                } else {
-                    load_v(b, *p, R10, true);
-                    R10
-                };
-                let out_r = dst_reg(d).unwrap_or(R10);
-                match ty {
-                    IrTy::I8 => b.movsx_b(base_r, 0, out_r),
-                    IrTy::U8 => b.movzx_b(base_r, 0, out_r),
-                    IrTy::I16 => b.movsx_w(base_r, 0, out_r),
-                    IrTy::U16 => b.movzx_w(base_r, 0, out_r),
-                    IrTy::I32 | IrTy::U32 => b.mov_load(false, base_r, 0, out_r),
-                    IrTy::I64 | IrTy::U64 => b.mov_load(true, base_r, 0, out_r),
-                }
+                let is64 = ty_is64(inst.ty);
+                let c64 = ty_is64(f.vreg_tys[*c]);
+                let cr = if let Some(sr) = src_reg(*c) { sr } else { load_v(b, *c, R10, c64); R10 };
+                let out_r = dst_reg(d).unwrap_or(RAX);
+                load_v(b, *e, out_r, is64);
+                let tr = if let Some(sr) = src_reg(*t) { sr } else { load_v(b, *t, R11, is64); R11 };
+                b.test_rr(c64, cr, cr);
+                b.cmovne_rr(is64, out_r, tr);
                 store_dst(b, d, out_r);
             }
         }
+        IrOp::LoadPtr(ty, p) => {
+            if let Some(d) = inst.dst {
+                let out_r = dst_reg(d).unwrap_or(R10);
+                let mut sib_done = false;
+                if matches!(ty, IrTy::I32 | IrTy::U32 | IrTy::I64 | IrTy::U64) {
+                    if let Some((bv, idx_sc, disp)) = match_sib_direct(f, bi, *p) {
+                        if let (Some(br), true) = (src_reg(bv), (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
+                            if let Some((iv, sc)) = idx_sc {
+                                if let Some(ir) = src_reg(iv) {
+                                    if (ir & 7) != 4 {
+                                        b.mov_load_sib(ty_is64(*ty), br, ir, sc, disp as i32, out_r);
+                                        store_dst(b, d, out_r);
+                                        sib_done = true;
+                                    }
+                                }
+                            } else {
+                                b.mov_load(ty_is64(*ty), br, disp as i32, out_r);
+                                store_dst(b, d, out_r);
+                                sib_done = true;
+                            }
+                        }
+                    }
+                }
+                if !sib_done {
+                    let base_r = if let Some(sr) = src_reg(*p) {
+                        sr
+                    } else {
+                        load_v(b, *p, R10, true);
+                        R10
+                    };
+                    match ty {
+                        IrTy::I8 => b.movsx_b(base_r, 0, out_r),
+                        IrTy::U8 => b.movzx_b(base_r, 0, out_r),
+                        IrTy::I16 => b.movsx_w(base_r, 0, out_r),
+                        IrTy::U16 => b.movzx_w(base_r, 0, out_r),
+                        IrTy::I32 | IrTy::U32 => b.mov_load(false, base_r, 0, out_r),
+                        IrTy::I64 | IrTy::U64 => b.mov_load(true, base_r, 0, out_r),
+                    }
+                    store_dst(b, d, out_r);
+                }
+            }
+        }
         IrOp::StorePtr(ty, p, v) => {
+            if matches!(ty, IrTy::I32 | IrTy::U32 | IrTy::I64 | IrTy::U64) {
+                if let Some((bv, idx_sc, disp)) = match_sib_direct(f, bi, *p) {
+                    if let (Some(br), true) = (src_reg(bv), (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
+                        let val_r = if let Some(vr) = src_reg(*v) {
+                            vr
+                        } else {
+                            load_v(b, *v, R11, ty_is64(*ty));
+                            R11
+                        };
+                        if let Some((iv, sc)) = idx_sc {
+                            if let Some(ir) = src_reg(iv) {
+                                if (ir & 7) != 4 && ir != val_r {
+                                    b.mov_store_sib(ty_is64(*ty), val_r, br, ir, sc, disp as i32);
+                                    return;
+                                }
+                            }
+                        } else {
+                            b.mov_store(ty_is64(*ty), val_r, br, disp as i32);
+                            return;
+                        }
+                    }
+                }
+            }
             let base_r = if let Some(sr) = src_reg(*p) {
                 sr
             } else {
@@ -1338,11 +1501,204 @@ fn emit_inst(
     }
 }
 
-/// Detect simple `int sum(const int *p, int n)` reduction loops and emit
-/// 256-bit AVX2 (`vpxor` + `vpaddd ymm0` + horizontal `vextracti128` + scalar tail)
-/// directly into `DirectChunk`.
-fn try_emit_avx2_i32_sum(f: &IrFunc) -> Option<DirectChunk> {
-    if f.params.len() != 2 || f.has_calls || f.ret_ty != Some(IrTy::I32) || f.blocks.len() < 3 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VecRedOp {
+    Add,
+    BitXor,
+    BitAnd,
+    BitOr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VecElemOp {
+    Add,
+    Sub,
+    Mul,
+    BitAnd,
+    BitOr,
+    BitXor,
+}
+
+/// General unit-stride AVX2 (256-bit) loop vectorizer for:
+/// 1) `i32`/`u32` reduction loops (`+`, `^`, `&`, `|`, 2x unrolled 16 elements/iter + scalar tail)
+/// 2) `i32`/`u32` elementwise array loops (`c[i] = a[i] op b[i]` with runtime alias check + scalar tail)
+/// Straight-line 4-wide SSE2 SLP vectorizer for `void f(int *c, int *a, int *b)`
+/// performing 4 consecutive `c[k] = a[k] op b[k]` (`k = 0..4`) with `op` in `+|-|^|&||`
+/// and runtime non-overlap check (`|c-a| >= 16 && |c-b| >= 16`) falling back to scalar.
+fn try_emit_slp_sse2(f: &IrFunc) -> Option<DirectChunk> {
+    if f.has_calls || f.blocks.len() != 1 || f.params.len() != 3 || f.ret_ty.is_some() {
+        return None;
+    }
+    if !matches!(f.blocks[0].term, IrTerm::Return(None)) {
+        return None;
+    }
+    let blk = &f.blocks[0];
+    let c_sym = f.params[0];
+    let a_sym = f.params[1];
+    let b_sym = f.params[2];
+    if !f.sym_tys.get(&c_sym)?.is_64()
+        || !f.sym_tys.get(&a_sym)?.is_64()
+        || !f.sym_tys.get(&b_sym)?.is_64()
+    {
+        return None;
+    }
+    let mut base_sym_of: HashMap<VReg, (SymId, i64)> = HashMap::new();
+    let mut consts: HashMap<VReg, i64> = HashMap::new();
+    let mut loads: HashMap<VReg, (SymId, i64)> = HashMap::new();
+    let mut bops: HashMap<VReg, (BinOp, VReg, VReg)> = HashMap::new();
+    let mut stores: [Option<(BinOp, bool, bool)>; 4] = [None, None, None, None];
+    let mut store_cnt = 0usize;
+    for inst in &blk.insts {
+        match &inst.op {
+            IrOp::Const(v) => {
+                if let Some(d) = inst.dst { consts.insert(d, *v); }
+            }
+            IrOp::LoadLocal(s) => {
+                if let Some(d) = inst.dst { base_sym_of.insert(d, (*s, 0)); }
+            }
+            IrOp::Copy(s) | IrOp::Cast(_, s) => {
+                if let (Some(d), Some(&bs)) = (inst.dst, base_sym_of.get(s)) {
+                    base_sym_of.insert(d, bs);
+                }
+            }
+            IrOp::BinOp(BinOp::Add, x, y) => {
+                if let Some(d) = inst.dst {
+                    if let (Some(&(s, off)), Some(&c)) = (base_sym_of.get(x), consts.get(y)) {
+                        base_sym_of.insert(d, (s, off + c));
+                    } else if let (Some(&c), Some(&(s, off))) = (consts.get(x), base_sym_of.get(y)) {
+                        base_sym_of.insert(d, (s, off + c));
+                    } else {
+                        bops.insert(d, (BinOp::Add, *x, *y));
+                    }
+                }
+            }
+            IrOp::BinOp(op @ (BinOp::Sub | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr), x, y) => {
+                if let Some(d) = inst.dst {
+                    bops.insert(d, (*op, *x, *y));
+                }
+            }
+            IrOp::LoadPtr(ty, p) => {
+                if !matches!(ty, IrTy::I32 | IrTy::U32) {
+                    return None;
+                }
+                if let (Some(d), Some(&(s, off))) = (inst.dst, base_sym_of.get(p)) {
+                    loads.insert(d, (s, off));
+                } else {
+                    return None;
+                }
+            }
+            IrOp::StorePtr(ty, p, v) => {
+                if !matches!(ty, IrTy::I32 | IrTy::U32) {
+                    return None;
+                }
+                let &(cs, coff) = base_sym_of.get(p)?;
+                if cs != c_sym || coff < 0 || coff % 4 != 0 || coff >= 16 {
+                    return None;
+                }
+                let lane = (coff / 4) as usize;
+                let &(op, x, y) = bops.get(v)?;
+                let &(ls1, lo1) = loads.get(&x)?;
+                let &(ls2, lo2) = loads.get(&y)?;
+                if lo1 != coff || lo2 != coff {
+                    return None;
+                }
+                let order_ab = ls1 == a_sym && ls2 == b_sym;
+                let order_ba = ls1 == b_sym && ls2 == a_sym;
+                if !order_ab && !order_ba {
+                    return None;
+                }
+                stores[lane] = Some((op, order_ab, true));
+                store_cnt += 1;
+            }
+            _ => return None,
+        }
+    }
+    if store_cnt != 4 {
+        return None;
+    }
+    let (op0, ord0, _) = stores[0]?;
+    for lane in 1..4 {
+        let (opk, ordk, _) = stores[lane]?;
+        if opk != op0 || ordk != ord0 {
+            return None;
+        }
+    }
+    let mut b = X86Buf::new(2);
+    b.block_offs[0] = Some(0);
+    b.labels.push((f.name.clone(), 0));
+    let (src_a, src_b) = if ord0 { (RSI, RDX) } else { (RDX, RSI) };
+    // Non-overlap check: (rdi + 15 - src) <= 31 unsigned -> overlap, jump to scalar fallback.
+    b.mov_rr(true, RDI, R10);
+    b.alu_ri(true, 0, 15, R10); // add r10, 15
+    b.alu_rr(true, 0x29, RSI, R10); // sub r10, rsi
+    b.cmp_ri(true, 31, R10);
+    b.jcc_block(0x6, 1); // jbe scalar
+    b.mov_rr(true, RDI, R10);
+    b.alu_ri(true, 0, 15, R10);
+    b.alu_rr(true, 0x29, RDX, R10);
+    b.cmp_ri(true, 31, R10);
+    b.jcc_block(0x6, 1); // jbe scalar
+
+    // Vectorized 128-bit SSE2 path:
+    // movdqu xmm0, [src_a] -> F3 0F 6F 00+reg
+    b.emit1(0xF3); b.emit1(0x0F); b.emit1(0x6F); b.modrm(0, 0, src_a);
+    // movdqu xmm1, [src_b]
+    b.emit1(0xF3); b.emit1(0x0F); b.emit1(0x6F); b.modrm(0, 1, src_b);
+    let sse_op = match op0 {
+        BinOp::Add => 0xFE, // paddd
+        BinOp::Sub => 0xFA, // psubd
+        BinOp::BitAnd => 0xDB, // pand
+        BinOp::BitOr => 0xEB, // por
+        BinOp::BitXor => 0xEF, // pxor
+        _ => return None,
+    };
+    b.emit1(0x66); b.emit1(0x0F); b.emit1(sse_op); b.modrm(3, 0, 1);
+    // movdqu [rdi], xmm0 -> F3 0F 7F 07
+    b.emit1(0xF3); b.emit1(0x0F); b.emit1(0x7F); b.modrm(0, 0, RDI);
+    b.ret();
+
+    // Scalar fallback block (block 1)
+    b.block_offs[1] = Some(b.pos());
+    for lane in 0..4i32 {
+        let off = lane * 4;
+        b.mov_load(false, src_a, off, RAX);
+        b.mov_load(false, src_b, off, R10);
+        match op0 {
+            BinOp::Add => b.alu_rr(false, 0x01, R10, RAX),
+            BinOp::Sub => b.alu_rr(false, 0x29, R10, RAX),
+            BinOp::BitAnd => b.alu_rr(false, 0x21, R10, RAX),
+            BinOp::BitOr => b.alu_rr(false, 0x09, R10, RAX),
+            BinOp::BitXor => b.alu_rr(false, 0x31, R10, RAX),
+            _ => unreachable!(),
+        }
+        b.mov_store(false, RAX, RDI, off);
+    }
+    b.ret();
+    b.patch_local_branches();
+    let total_size = b.code.len() as u64;
+    let globals = if f.is_static { Vec::new() } else { vec![f.name.clone()] };
+    Some(DirectChunk {
+        data: b.code,
+        labels: b.labels,
+        globals,
+        sym_types: vec![(f.name.clone(), STT_FUNC)],
+        sym_sizes: vec![(f.name.clone(), total_size)],
+        fixups: b.fixups,
+    })
+}
+
+fn try_emit_avx2_loop(f: &IrFunc) -> Option<DirectChunk> {
+    if f.has_calls || f.blocks.len() < 3 {
+        return None;
+    }
+    if let Some(chunk) = try_emit_avx2_reduction(f) {
+        return Some(chunk);
+    }
+    try_emit_avx2_elementwise(f)
+}
+
+fn try_emit_avx2_reduction(f: &IrFunc) -> Option<DirectChunk> {
+    if f.params.len() != 2 || !matches!(f.ret_ty, Some(IrTy::I32 | IrTy::U32)) {
         return None;
     }
     let p_ty = f.sym_tys.get(&f.params[0]).copied()?;
@@ -1350,28 +1706,33 @@ fn try_emit_avx2_i32_sum(f: &IrFunc) -> Option<DirectChunk> {
     if !p_ty.is_64() || n_ty != IrTy::I32 {
         return None;
     }
-    // Ensure no StorePtr, Call, Div, Mod, Eq/Ne, or multiple LoadPtrs, and find the LoadPtr dst.
     let mut load_dst: Option<VReg> = None;
     let mut load_count = 0usize;
     let mut has_lt = false;
     let mut has_loop_back = false;
-    let mut adds_load = false;
+    let mut red_op: Option<VecRedOp> = None;
     for (bi, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
             match &inst.op {
                 IrOp::StorePtr(..) | IrOp::Call { .. } => return None,
                 IrOp::LoadPtr(ty, _) => {
-                    if *ty != IrTy::I32 {
+                    if !matches!(ty, IrTy::I32 | IrTy::U32) {
                         return None;
                     }
                     load_dst = inst.dst;
                     load_count += 1;
                 }
                 IrOp::BinOp(BinOp::Lt, _, _) => has_lt = true,
-                IrOp::BinOp(BinOp::Add, a, b) => {
+                IrOp::BinOp(op @ (BinOp::Add | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr), a, b) => {
                     if let Some(ld) = load_dst {
                         if *a == ld || *b == ld {
-                            adds_load = true;
+                            red_op = Some(match op {
+                                BinOp::Add => VecRedOp::Add,
+                                BinOp::BitXor => VecRedOp::BitXor,
+                                BinOp::BitAnd => VecRedOp::BitAnd,
+                                BinOp::BitOr => VecRedOp::BitOr,
+                                _ => unreachable!(),
+                            });
                         }
                     }
                 }
@@ -1387,78 +1748,261 @@ fn try_emit_avx2_i32_sum(f: &IrFunc) -> Option<DirectChunk> {
             _ => {}
         }
     }
-    if load_count != 1 || !has_lt || !has_loop_back || !adds_load {
+    let red_op = red_op?;
+    if load_count != 1 || !has_lt || !has_loop_back {
         return None;
     }
-    // Confirm a `Const(0)` exists (initial sum/index) and a `Const(1)` (step).
-    let has_zero = f
+    let init_val = match red_op {
+        VecRedOp::Add | VecRedOp::BitXor | VecRedOp::BitOr => 0i64,
+        VecRedOp::BitAnd => -1i64,
+    };
+    let has_init = f
         .blocks
         .iter()
-        .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(0))));
+        .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(v) if v == init_val)));
     let has_one = f
         .blocks
         .iter()
         .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(1))));
-    if !has_zero || !has_one {
+    if !has_init || !has_one {
         return None;
     }
 
-    // Emit standalone AVX2 kernel for `sum32(rdi = p, esi = n)`:
-    let mut c: Vec<u8> = Vec::with_capacity(128);
-    // xor eax, eax
-    c.extend_from_slice(&[0x31, 0xC0]);
+    // Emit 2x unrolled 256-bit AVX2 reduction kernel for `f(rdi = p, esi = n)`:
+    let mut c: Vec<u8> = Vec::with_capacity(192);
+    if init_val == 0 {
+        // xor eax, eax
+        c.extend_from_slice(&[0x31, 0xC0]);
+    } else {
+        // mov eax, -1
+        c.extend_from_slice(&[0xB8, 0xFF, 0xFF, 0xFF, 0xFF]);
+    }
     // test esi, esi; jle exit
     c.extend_from_slice(&[0x85, 0xF6, 0x0F, 0x8E, 0, 0, 0, 0]);
     let jle_exit_pos = c.len() - 4;
     // xor ecx, ecx (i = 0)
     c.extend_from_slice(&[0x31, 0xC9]);
-    // mov r10d, esi; and r10d, -8; jz tail
-    c.extend_from_slice(&[0x41, 0x89, 0xF2, 0x41, 0x83, 0xE2, 0xF8, 0x0F, 0x84, 0, 0, 0, 0]);
+    // mov r10d, esi; and r10d, -16; jz tail
+    c.extend_from_slice(&[0x41, 0x89, 0xF2, 0x41, 0x83, 0xE2, 0xF0, 0x0F, 0x84, 0, 0, 0, 0]);
     let jz_tail_pos = c.len() - 4;
-    // vpxor ymm0, ymm0, ymm0
-    c.extend_from_slice(&[0xC5, 0xFD, 0xEF, 0xC0]);
-    // loop8:
-    let loop8_pos = c.len();
-    // vpaddd ymm0, ymm0, [rdi + rcx*4]
-    c.extend_from_slice(&[0xC5, 0xFD, 0xFE, 0x04, 0x8F]);
-    // add rcx, 8
-    c.extend_from_slice(&[0x48, 0x83, 0xC1, 0x08]);
-    // cmp rcx, r10; jl loop8
+    if init_val == 0 {
+        // vpxor ymm0, ymm0, ymm0; vpxor ymm1, ymm1, ymm1
+        c.extend_from_slice(&[0xC5, 0xFD, 0xEF, 0xC0, 0xC5, 0xF5, 0xEF, 0xC9]);
+    } else {
+        // vpcmpeqd ymm0, ymm0, ymm0; vpcmpeqd ymm1, ymm1, ymm1
+        c.extend_from_slice(&[0xC5, 0xFD, 0x76, 0xC0, 0xC5, 0xF5, 0x76, 0xC9]);
+    }
+    let op_byte = match red_op {
+        VecRedOp::Add => 0xFE,
+        VecRedOp::BitXor => 0xEF,
+        VecRedOp::BitAnd => 0xDB,
+        VecRedOp::BitOr => 0xEB,
+    };
+    // loop16:
+    let loop16_pos = c.len();
+    // vp<op> ymm0, ymm0, [rdi + rcx*4]
+    c.extend_from_slice(&[0xC5, 0xFD, op_byte, 0x04, 0x8F]);
+    // vp<op> ymm1, ymm1, [rdi + rcx*4 + 32]
+    c.extend_from_slice(&[0xC5, 0xF5, op_byte, 0x4C, 0x8F, 0x20]);
+    // add rcx, 16
+    c.extend_from_slice(&[0x48, 0x83, 0xC1, 0x10]);
+    // cmp rcx, r10; jl loop16
     c.extend_from_slice(&[0x4C, 0x39, 0xD1, 0x7C]);
-    let rel_loop8 = (loop8_pos as isize) - ((c.len() + 1) as isize);
-    c.push(rel_loop8 as i8 as u8);
-    // Horizontal reduction ymm0 -> eax:
+    let rel_loop16 = (loop16_pos as isize) - ((c.len() + 1) as isize);
+    c.push(rel_loop16 as i8 as u8);
+    // Combine ymm0 and ymm1: vp<op> ymm0, ymm0, ymm1
+    c.extend_from_slice(&[0xC5, 0xFD, op_byte, 0xC1]);
     // vextracti128 xmm1, ymm0, 1
     c.extend_from_slice(&[0xC4, 0xE3, 0x7D, 0x39, 0xC1, 0x01]);
-    // vpaddd xmm0, xmm0, xmm1
-    c.extend_from_slice(&[0xC5, 0xF9, 0xFE, 0xC1]);
-    // vpshufd xmm1, xmm0, 0xEE; vpaddd xmm0, xmm0, xmm1
-    c.extend_from_slice(&[0xC5, 0xF9, 0x70, 0xC8, 0xEE, 0xC5, 0xF9, 0xFE, 0xC1]);
-    // vpshufd xmm1, xmm0, 0x55; vpaddd xmm0, xmm0, xmm1
-    c.extend_from_slice(&[0xC5, 0xF9, 0x70, 0xC8, 0x55, 0xC5, 0xF9, 0xFE, 0xC1]);
+    // vp<op> xmm0, xmm0, xmm1
+    c.extend_from_slice(&[0xC5, 0xF9, op_byte, 0xC1]);
+    // vpshufd xmm1, xmm0, 0xEE; vp<op> xmm0, xmm0, xmm1
+    c.extend_from_slice(&[0xC5, 0xF9, 0x70, 0xC8, 0xEE, 0xC5, 0xF9, op_byte, 0xC1]);
+    // vpshufd xmm1, xmm0, 0x55; vp<op> xmm0, xmm0, xmm1
+    c.extend_from_slice(&[0xC5, 0xF9, 0x70, 0xC8, 0x55, 0xC5, 0xF9, op_byte, 0xC1]);
     // vmovd eax, xmm0; vzeroupper
     c.extend_from_slice(&[0xC5, 0xF9, 0x7E, 0xC0, 0xC5, 0xF8, 0x77]);
     // tail: cmp ecx, esi; jge exit (+11 bytes past tail_loop)
     let tail_pos = c.len();
     c.extend_from_slice(&[0x39, 0xF1, 0x7D, 0x0B]);
-    // tail_loop: add eax, [rdi + rcx*4]; add rcx, 1; cmp ecx, esi; jl tail_loop
-    c.extend_from_slice(&[0x03, 0x04, 0x8F, 0x48, 0x83, 0xC1, 0x01, 0x39, 0xF1, 0x7C, 0xF5]);
+    let scalar_op = match red_op {
+        VecRedOp::Add => 0x03,
+        VecRedOp::BitXor => 0x33,
+        VecRedOp::BitAnd => 0x23,
+        VecRedOp::BitOr => 0x0B,
+    };
+    // tail_loop: <op> eax, [rdi + rcx*4]; add rcx, 1; cmp ecx, esi; jl tail_loop
+    c.extend_from_slice(&[scalar_op, 0x04, 0x8F, 0x48, 0x83, 0xC1, 0x01, 0x39, 0xF1, 0x7C, 0xF5]);
     // exit: ret
     let exit_pos = c.len();
     c.push(0xC3);
 
-    // Patch 32-bit displacements
     let rel_exit = (exit_pos as i32) - ((jle_exit_pos + 4) as i32);
     c[jle_exit_pos..jle_exit_pos + 4].copy_from_slice(&rel_exit.to_le_bytes());
     let rel_tail = (tail_pos as i32) - ((jz_tail_pos + 4) as i32);
     c[jz_tail_pos..jz_tail_pos + 4].copy_from_slice(&rel_tail.to_le_bytes());
 
     let total_size = c.len() as u64;
-    let globals = if f.is_static {
-        Vec::new()
-    } else {
-        vec![f.name.clone()]
+    let globals = if f.is_static { Vec::new() } else { vec![f.name.clone()] };
+    Some(DirectChunk {
+        data: c,
+        labels: vec![(f.name.clone(), 0)],
+        globals,
+        sym_types: vec![(f.name.clone(), STT_FUNC)],
+        sym_sizes: vec![(f.name.clone(), total_size)],
+        fixups: Vec::new(),
+    })
+}
+
+fn try_emit_avx2_elementwise(f: &IrFunc) -> Option<DirectChunk> {
+    // Match `void f(int *c, const int *a, const int *b, int n)` with `c[i] = a[i] op b[i]`
+    if f.params.len() != 4 || f.ret_ty.is_some() {
+        return None;
+    }
+    let c_ty = f.sym_tys.get(&f.params[0]).copied()?;
+    let a_ty = f.sym_tys.get(&f.params[1]).copied()?;
+    let b_ty = f.sym_tys.get(&f.params[2]).copied()?;
+    let n_ty = f.sym_tys.get(&f.params[3]).copied()?;
+    if !c_ty.is_64() || !a_ty.is_64() || !b_ty.is_64() || n_ty != IrTy::I32 {
+        return None;
+    }
+    let mut loads: Vec<VReg> = Vec::new();
+    let mut store_val: Option<VReg> = None;
+    let mut store_count = 0usize;
+    let mut has_lt = false;
+    let mut has_loop_back = false;
+    let mut elem_op: Option<VecElemOp> = None;
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            match &inst.op {
+                IrOp::Call { .. } => return None,
+                IrOp::LoadPtr(ty, _) => {
+                    if !matches!(ty, IrTy::I32 | IrTy::U32) {
+                        return None;
+                    }
+                    if let Some(d) = inst.dst {
+                        loads.push(d);
+                    }
+                }
+                IrOp::StorePtr(ty, _, v) => {
+                    if !matches!(ty, IrTy::I32 | IrTy::U32) {
+                        return None;
+                    }
+                    store_val = Some(*v);
+                    store_count += 1;
+                }
+                IrOp::BinOp(BinOp::Lt, _, _) => has_lt = true,
+                IrOp::BinOp(
+                    op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor),
+                    x,
+                    y,
+                ) => {
+                    if loads.len() == 2 && ((*x == loads[0] && *y == loads[1]) || (*x == loads[1] && *y == loads[0])) {
+                        elem_op = Some(match op {
+                            BinOp::Add => VecElemOp::Add,
+                            BinOp::Sub => VecElemOp::Sub,
+                            BinOp::Mul => VecElemOp::Mul,
+                            BinOp::BitAnd => VecElemOp::BitAnd,
+                            BinOp::BitOr => VecElemOp::BitOr,
+                            BinOp::BitXor => VecElemOp::BitXor,
+                            _ => unreachable!(),
+                        });
+                    }
+                }
+                IrOp::BinOp(op, _, _) if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match blk.term {
+            IrTerm::Jump(t) if t <= bi => has_loop_back = true,
+            IrTerm::Branch(_, t, e) if t <= bi || e <= bi => has_loop_back = true,
+            _ => {}
+        }
+    }
+    let elem_op = elem_op?;
+    if loads.len() != 2 || store_count != 1 || !has_lt || !has_loop_back || store_val.is_none() {
+        return None;
+    }
+
+    // Emit `void f(rdi = c, rsi = a, rdx = b, ecx = n)` with runtime alias check + AVX2 + scalar tail.
+    let mut c: Vec<u8> = Vec::with_capacity(192);
+    // test ecx, ecx; jle exit
+    c.extend_from_slice(&[0x85, 0xC9, 0x0F, 0x8E, 0, 0, 0, 0]);
+    let jle_exit_pos = c.len() - 4;
+    // xor eax, eax (i = 0)
+    c.extend_from_slice(&[0x31, 0xC0]);
+    // Runtime alias check: r8 = n * 4
+    // movsxd r8, ecx; shl r8, 2
+    c.extend_from_slice(&[0x4C, 0x63, 0xC1, 0x49, 0xC1, 0xE0, 0x02]);
+    // Check c vs a: lea r9, [rsi + r8]; cmp rdi, r9; jae ok_a; lea r9, [rdi + r8]; cmp rsi, r9; jb scalar
+    c.extend_from_slice(&[0x4E, 0x8D, 0x0C, 0x06, 0x4C, 0x39, 0xCF, 0x73, 0x0D]);
+    c.extend_from_slice(&[0x4E, 0x8D, 0x0C, 0x07, 0x4C, 0x39, 0xCE, 0x0F, 0x82, 0, 0, 0, 0]);
+    let jb_scalar_a = c.len() - 4;
+    // Check c vs b: lea r9, [rdx + r8]; cmp rdi, r9; jae ok_b; lea r9, [rdi + r8]; cmp rdx, r9; jb scalar
+    c.extend_from_slice(&[0x4E, 0x8D, 0x0C, 0x02, 0x4C, 0x39, 0xCF, 0x73, 0x0D]);
+    c.extend_from_slice(&[0x4E, 0x8D, 0x0C, 0x07, 0x4C, 0x39, 0xCA, 0x0F, 0x82, 0, 0, 0, 0]);
+    let jb_scalar_b = c.len() - 4;
+    // mov r10d, ecx; and r10d, -8; jz scalar
+    c.extend_from_slice(&[0x41, 0x89, 0xCA, 0x41, 0x83, 0xE2, 0xF8, 0x0F, 0x84, 0, 0, 0, 0]);
+    let jz_scalar_pos = c.len() - 4;
+    // vec_loop:
+    let vec_pos = c.len();
+    // vmovdqu ymm0, [rsi + rax*4]
+    c.extend_from_slice(&[0xC5, 0xFE, 0x6F, 0x04, 0x86]);
+    match elem_op {
+        VecElemOp::Add => c.extend_from_slice(&[0xC5, 0xFD, 0xFE, 0x04, 0x82]),
+        VecElemOp::Sub => c.extend_from_slice(&[0xC5, 0xFD, 0xFA, 0x04, 0x82]),
+        VecElemOp::Mul => c.extend_from_slice(&[0xC4, 0xE2, 0x7D, 0x40, 0x04, 0x82]),
+        VecElemOp::BitAnd => c.extend_from_slice(&[0xC5, 0xFD, 0xDB, 0x04, 0x82]),
+        VecElemOp::BitOr => c.extend_from_slice(&[0xC5, 0xFD, 0xEB, 0x04, 0x82]),
+        VecElemOp::BitXor => c.extend_from_slice(&[0xC5, 0xFD, 0xEF, 0x04, 0x82]),
+    }
+    // vmovdqu [rdi + rax*4], ymm0
+    c.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x04, 0x87]);
+    // add rax, 8; cmp rax, r10; jl vec_loop
+    c.extend_from_slice(&[0x48, 0x83, 0xC0, 0x08, 0x4C, 0x39, 0xD0, 0x7C]);
+    let rel_vec = (vec_pos as isize) - ((c.len() + 1) as isize);
+    c.push(rel_vec as i8 as u8);
+    // vzeroupper
+    c.extend_from_slice(&[0xC5, 0xF8, 0x77]);
+
+    // scalar: cmp eax, ecx; jge exit
+    let scalar_pos = c.len();
+    c.extend_from_slice(&[0x39, 0xC8, 0x0F, 0x8D, 0, 0, 0, 0]);
+    let jge_exit_pos = c.len() - 4;
+    // scalar_loop: mov r8d, [rsi + rax*4]
+    let sc_loop = c.len();
+    c.extend_from_slice(&[0x44, 0x8B, 0x04, 0x86]);
+    match elem_op {
+        VecElemOp::Add => c.extend_from_slice(&[0x44, 0x03, 0x04, 0x82]),
+        VecElemOp::Sub => c.extend_from_slice(&[0x44, 0x2B, 0x04, 0x82]),
+        VecElemOp::Mul => c.extend_from_slice(&[0x44, 0x0F, 0xAF, 0x04, 0x82]),
+        VecElemOp::BitAnd => c.extend_from_slice(&[0x44, 0x23, 0x04, 0x82]),
+        VecElemOp::BitOr => c.extend_from_slice(&[0x44, 0x0B, 0x04, 0x82]),
+        VecElemOp::BitXor => c.extend_from_slice(&[0x44, 0x33, 0x04, 0x82]),
+    }
+    // mov [rdi + rax*4], r8d; add rax, 1; cmp eax, ecx; jl sc_loop
+    c.extend_from_slice(&[0x44, 0x89, 0x04, 0x87, 0x48, 0x83, 0xC0, 0x01, 0x39, 0xC8, 0x7C]);
+    let rel_sc = (sc_loop as isize) - ((c.len() + 1) as isize);
+    c.push(rel_sc as i8 as u8);
+    // exit: ret
+    let exit_pos = c.len();
+    c.push(0xC3);
+
+    let patch = |buf: &mut [u8], pos: usize, target: usize| {
+        let rel = (target as i32) - ((pos + 4) as i32);
+        buf[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
     };
+    patch(&mut c, jle_exit_pos, exit_pos);
+    patch(&mut c, jb_scalar_a, scalar_pos);
+    patch(&mut c, jb_scalar_b, scalar_pos);
+    patch(&mut c, jz_scalar_pos, scalar_pos);
+    patch(&mut c, jge_exit_pos, exit_pos);
+
+    let total_size = c.len() as u64;
+    let globals = if f.is_static { Vec::new() } else { vec![f.name.clone()] };
     Some(DirectChunk {
         data: c,
         labels: vec![(f.name.clone(), 0)],

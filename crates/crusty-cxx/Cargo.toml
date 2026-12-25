@@ -1,0 +1,5 @@
+[package]
+name = "crusty-cxx"
+version = "0.12.0"
+edition = "2021"
+license = "ISC"

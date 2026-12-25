@@ -80,6 +80,18 @@ pub(crate) fn rd64(b: &[u8], o: usize) -> u64 {
     }).unwrap_or(0)
 }
 
+pub fn collect_undef_syms(data: &[u8]) -> Vec<String> {
+    match parse_object(data) {
+        Ok(obj) => obj
+            .syms
+            .into_iter()
+            .filter(|s| s.shndx == 0 && !s.name.is_empty())
+            .map(|s| s.name)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub(crate) fn parse_object(data: &[u8]) -> Result<Obj, String> {
     if data.len() < 52 || &data[0..4] != b"\x7fELF" {
         return Err("not an ELF object".into());

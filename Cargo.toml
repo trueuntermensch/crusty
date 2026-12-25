@@ -11,9 +11,17 @@ path = "src/main.rs"
 [profile.release]
 opt-level = 3
 
+[workspace]
+members = [".", "crates/crusty-cxx"]
+
+[dependencies]
+crusty-cxx = { path = "crates/crusty-cxx", optional = true }
+
 [features]
-default = ["all-targets"]
+default = ["all-targets", "cxx", "dwarf"]
 all-targets = ["x86_64", "aarch64", "arm", "i386", "riscv64", "loongarch64", "ppc64le"]
+cxx = ["dep:crusty-cxx"]
+dwarf = []
 x86_64 = []
 aarch64 = []
 arm = []

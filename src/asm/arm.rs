@@ -281,13 +281,13 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             a.add_fix(f);
             return Ok(());
         }
-        if let Some(sym) = target.strip_prefix("#:tls_gd_lo16:") {
+        if let Some(sym) = target.strip_prefix("#:tls_gd_lo16:").or_else(|| target.strip_prefix("#:tprel_lo16:")) {
             let off = a.emit_u32(base | (rd << 12));
             let f = a.fix(off, off, 0, 16, Kind::ArmTlsGd, sym.trim().to_string(), 0, 0);
             a.add_fix(f);
             return Ok(());
         }
-        if let Some(sym) = target.strip_prefix("#:tls_gd_hi16:") {
+        if let Some(sym) = target.strip_prefix("#:tls_gd_hi16:").or_else(|| target.strip_prefix("#:tprel_hi16:")) {
             let off = a.emit_u32(base | (rd << 12));
             let f = a.fix(off, off, 0, 16, Kind::ArmTlsGd, sym.trim().to_string(), 0, 1);
             a.add_fix(f);

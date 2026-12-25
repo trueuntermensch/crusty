@@ -844,6 +844,10 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
             a.emit(&[0x90]);
             return Ok(());
         }
+        "hlt" => {
+            a.emit(&[0xf4]);
+            return Ok(());
+        }
         "mfence" => {
             a.emit(&[0x0f, 0xae, 0xf0]);
             return Ok(());

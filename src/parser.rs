@@ -811,9 +811,14 @@ impl Parser {
     fn at_end(&self) -> bool { self.pos >= self.toks.len() }
 
     fn is_cpp(&self) -> bool {
-        self.file_name.ends_with(".cpp")
-            || self.file_name.ends_with(".cc")
-            || self.file_name.ends_with(".cxx")
+        #[cfg(feature = "cxx")]
+        {
+            crusty_cxx::is_cxx_filename(&self.file_name)
+        }
+        #[cfg(not(feature = "cxx"))]
+        {
+            false
+        }
     }
     pub fn type_size(&self, ty: &Type) -> usize {
         type_size_for(self.target, ty)
@@ -2035,19 +2040,14 @@ impl Parser {
                 let body = Box::new(self.fold_stmt_with(*body, &body_gotos));
                 // If `cond` is `s.field != C` and `body` doesn't mutate `s` or take `&s`,
                 // then `s.field != C` holds on entry to `step`; prune `case C:` from switches on `s.field` in `step`.
-                if let (Some(Expr::BinOp(BinOp::Ne, l, r)), Some(st)) = (&cond, step.take()) {
+                if let (Some(Expr::BinOp(BinOp::Ne, l, r)), Some(st)) = (&cond, step.as_mut()) {
                     if let (Expr::Field(base, fname), Some(cval)) = (l.as_ref(), self.const_eval_ice(r)) {
                         if let Expr::Ident(s_sym) = base.as_ref() {
                             if !self.syms[*s_sym].is_global && !self.syms[*s_sym].is_volatile() && !stmt_uses_sym(&body, *s_sym) {
-                                step = Some(self.prune_switch_case_in_expr(st, *s_sym, fname, cval));
-                            } else {
-                                step = Some(st);
+                                let taken = std::mem::replace(st, Expr::Int(0));
+                                *st = self.prune_switch_case_in_expr(taken, *s_sym, fname, cval);
                             }
-                        } else {
-                            step = Some(st);
                         }
-                    } else {
-                        step = Some(st);
                     }
                 }
                 Stmt::For { init, cond, step, body }

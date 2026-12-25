@@ -66,12 +66,103 @@ fn lbl(name: &str, id: usize) -> String {
     format!(".Lir_{}_{}", name, id)
 }
 
+fn try_emit_rvv_reduction(f: &IrFunc) -> Option<Vec<String>> {
+    if f.has_calls || f.blocks.len() < 3 || f.params.len() != 2 || !matches!(f.ret_ty, Some(IrTy::I32 | IrTy::U32)) {
+        return None;
+    }
+    let p_ty = f.sym_tys.get(&f.params[0]).copied()?;
+    let n_ty = f.sym_tys.get(&f.params[1]).copied()?;
+    if !p_ty.is_64() || n_ty != IrTy::I32 {
+        return None;
+    }
+    let mut load_dst: Option<VReg> = None;
+    let mut load_count = 0usize;
+    let mut has_lt = false;
+    let mut has_loop_back = false;
+    let mut red_op: Option<BinOp> = None;
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            match &inst.op {
+                IrOp::StorePtr(..) | IrOp::Call { .. } => return None,
+                IrOp::LoadPtr(ty, _) => {
+                    if !matches!(ty, IrTy::I32 | IrTy::U32) {
+                        return None;
+                    }
+                    load_dst = inst.dst;
+                    load_count += 1;
+                }
+                IrOp::BinOp(BinOp::Lt, _, _) => has_lt = true,
+                IrOp::BinOp(op @ (BinOp::Add | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr), a, b) => {
+                    if let Some(ld) = load_dst {
+                        if *a == ld || *b == ld {
+                            red_op = Some(*op);
+                        }
+                    }
+                }
+                IrOp::BinOp(op, _, _) if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match blk.term {
+            IrTerm::Jump(t) if t <= bi => has_loop_back = true,
+            IrTerm::Branch(_, t, e) if t <= bi || e <= bi => has_loop_back = true,
+            _ => {}
+        }
+    }
+    let op = red_op?;
+    if !has_lt || !has_loop_back || load_count != 1 {
+        return None;
+    }
+    let init_val = match op {
+        BinOp::BitAnd => -1i64,
+        _ => 0i64,
+    };
+    let vred_ins = match op {
+        BinOp::Add => "vredsum.vs",
+        BinOp::BitXor => "vredxor.vs",
+        BinOp::BitAnd => "vredand.vs",
+        BinOp::BitOr => "vredor.vs",
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    if !f.is_static {
+        out.push(format!(".globl {}", f.name));
+    }
+    out.push(format!(".type {}, @function", f.name));
+    out.push(format!("{}:", f.name));
+    out.push(format!("li t0, {}", init_val));
+    out.push("vsetvli t1, a1, e32, m1, ta, ma".into());
+    out.push("vmv.s.x v0, t0".into());
+    out.push(format!("blez a1, .Lrvv_done_{}", f.name));
+    out.push(format!(".Lrvv_loop_{}:", f.name));
+    out.push("vsetvli t1, a1, e32, m1, ta, ma".into());
+    out.push("vle32.v v1, (a0)".into());
+    out.push(format!("{} v0, v1, v0", vred_ins));
+    out.push("slli t2, t1, 2".into());
+    out.push("add a0, a0, t2".into());
+    out.push("sub a1, a1, t1".into());
+    out.push(format!("bnez a1, .Lrvv_loop_{}", f.name));
+    out.push(format!(".Lrvv_done_{}:", f.name));
+    out.push("vmv.x.s a0, v0".into());
+    out.push("sext.w a0, a0".into());
+    out.push("ret".into());
+    out.push(format!(".size {}, .-{}", f.name, f.name));
+    Some(out)
+}
+
 pub fn emit_riscv64(
     f: &IrFunc,
     _pic: bool,
     gen_str: &mut dyn FnMut(&[u8]) -> String,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    if std::env::var_os("CRUSTY_RVV").is_some() {
+        if let Some(rvv) = try_emit_rvv_reduction(f) {
+            return rvv;
+        }
+    }
     let pool: Vec<(&'static str, bool)> = if !f.has_calls {
         let mut v: Vec<(&'static str, bool)> = LEAF_REGS.iter().map(|&r| (r, false)).collect();
         v.extend(CALLEE_REGS.iter().map(|&r| (r, true)));
@@ -109,6 +200,12 @@ pub fn emit_riscv64(
                         local_syms.push(*sym);
                     }
                     use_count[*v] += 1;
+                }
+                IrOp::Alloca(_) => {}
+                IrOp::Select(c, t, e) => {
+                    use_count[*c] += 1;
+                    use_count[*t] += 1;
+                    use_count[*e] += 1;
                 }
                 IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) => {
                     use_count[*s] += 1;
@@ -299,6 +396,23 @@ pub fn emit_riscv64(
                         store_loc(&mut out, loc, "t0", spill_base);
                     }
                 }
+                IrOp::Select(c, t, e) => {
+                    if let Some(d) = inst.dst {
+                        if let Some(dloc) = vhomes[d] {
+                            load_v(&mut out, *c, "t0");
+                            load_v(&mut out, *t, "t1");
+                            load_v(&mut out, *e, "t2");
+                            out.push("snez t0, t0".into());
+                            out.push("neg t0, t0".into());
+                            out.push("and t1, t1, t0".into());
+                            out.push("not t0, t0".into());
+                            out.push("and t2, t2, t0".into());
+                            out.push("or t0, t1, t2".into());
+                            store_loc(&mut out, dloc, "t0", spill_base);
+                        }
+                    }
+                }
+                IrOp::Alloca(_) => {}
                 IrOp::LoadPtr(ty, p) => {
                     if let Some(d) = inst.dst {
                         if let Some(dloc) = vhomes[d] {

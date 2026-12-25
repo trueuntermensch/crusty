@@ -66,6 +66,7 @@ fn run_driver() {
     let mut include_dirs: Vec<std::path::PathBuf> = Vec::new();
     let mut link_args: Vec<String> = Vec::new();
     let mut nostdlib = false;
+    let mut static_link = false;
     let mut opt_level: u8 = 2;
     let mut opt_explicit = false;
     let mut inputs: Vec<String> = Vec::new();
@@ -101,6 +102,10 @@ fn run_driver() {
     let mut no_red_zone = false;
     let mut mcmodel_kernel = false;
     let mut patchable_fn_entry: Option<(u32, u32)> = None;
+    let mut lto = false;
+    let mut pgo_gen: Option<String> = None;
+    let mut pgo_use_path: Option<String> = None;
+    let mut default_visibility: Option<String> = None;
     let mut diag_color = std::env::var_os("NO_COLOR").is_none()
         && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut werror = false;
@@ -143,6 +148,7 @@ fn run_driver() {
                 }
             }
             "-c" => compile_only = true,
+            "-static" => { static_link = true; link_args.push("-static".into()); }
             "-shared" => shared = true,
             "-fPIC" | "-fpic" => pic = true,
             "-fPIE" | "-fpie" => { pic = true; pie = true; }
@@ -173,7 +179,16 @@ fn run_driver() {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: -x requires a value"); exit(2); }
                 match args[i].as_str() {
-                    "c" | "c++" | "c-header" | "assembler" | "assembler-with-cpp" => {
+                    "c++" => {
+                        #[cfg(feature = "cxx")]
+                        { lang_override = Some(args[i].clone()); }
+                        #[cfg(not(feature = "cxx"))]
+                        {
+                            eprintln!("crusty: C++ support is disabled (rebuild with `--features cxx`)");
+                            exit(2);
+                        }
+                    }
+                    "c" | "c-header" | "assembler" | "assembler-with-cpp" => {
                         lang_override = Some(args[i].clone());
                     }
                     "none" => lang_override = None,
@@ -183,7 +198,16 @@ fn run_driver() {
             s if s.starts_with("-x") && s.len() > 2 => {
                 let lang = s[2..].trim_start_matches('=');
                 match lang {
-                    "c" | "c++" | "c-header" | "assembler" | "assembler-with-cpp" => {
+                    "c++" => {
+                        #[cfg(feature = "cxx")]
+                        { lang_override = Some(lang.to_string()); }
+                        #[cfg(not(feature = "cxx"))]
+                        {
+                            eprintln!("crusty: C++ support is disabled (rebuild with `--features cxx`)");
+                            exit(2);
+                        }
+                    }
+                    "c" | "c-header" | "assembler" | "assembler-with-cpp" => {
                         lang_override = Some(lang.to_string());
                     }
                     "none" => lang_override = None,
@@ -321,7 +345,6 @@ fn run_driver() {
             "--gc-sections" => {
                 link_args.push("-Wl,--gc-sections".into());
             }
-            "-static" => link_args.push("-static".into()),
             "-D" => {
                 i += 1;
                 if i >= args.len() { eprintln!("crusty: -D requires a value"); exit(2); }
@@ -366,7 +389,8 @@ fn run_driver() {
                         "" | "1" => 1,
                         "2" => 2,
                         "3" | "fast" => 3,
-                        "s" | "z" => 4,
+                        "s" => 4,
+                        "z" => 5,
                         "g" => 1,
                         _ => {
                             eprintln!("crusty: unknown optimisation level: {}", s);
@@ -478,7 +502,39 @@ fn run_driver() {
                     || s.starts_with("-fmin-function-alignment=")
                     || s.starts_with("-fstrict-flex-arrays=")
                     || s == "-fno-stack-check"
-                    || s == "-fverbose-asm";
+                    || s == "-fverbose-asm"
+                    || s == "-flto" || s.starts_with("-flto=")
+                    || s == "-fprofile-generate" || s.starts_with("-fprofile-generate=")
+                    || s == "-fprofile-use" || s.starts_with("-fprofile-use=");
+                if s == "-flto" || s.starts_with("-flto=") {
+                    lto = true;
+                } else if s == "-fprofile-generate" {
+                    pgo_gen = Some("crusty_pgo.profraw".to_string());
+                } else if let Some(p) = s.strip_prefix("-fprofile-generate=") {
+                    let p = if Path::new(p).is_dir() || p.ends_with('/') {
+                        format!("{}/crusty_pgo.profraw", p.trim_end_matches('/'))
+                    } else {
+                        p.to_string()
+                    };
+                    pgo_gen = Some(p);
+                } else if s == "-fprofile-use" {
+                    pgo_use_path = Some("crusty_pgo.profraw".to_string());
+                } else if let Some(p) = s.strip_prefix("-fprofile-use=") {
+                    let p = if Path::new(p).is_dir() {
+                        format!("{}/crusty_pgo.profraw", p.trim_end_matches('/'))
+                    } else {
+                        p.to_string()
+                    };
+                    pgo_use_path = Some(p);
+                } else if let Some(v) = s.strip_prefix("-fvisibility=") {
+                    default_visibility = match v {
+                        "default" => None,
+                        "hidden" | "protected" | "internal" => Some(v.to_string()),
+                        _ => default_visibility,
+                    };
+                } else if s == "-mavx2" || s == "-march=native" {
+                    no_sse = false;
+                }
                 if let Some(cm) = s.strip_prefix("-fdiagnostics-color") {
                     diag_color = match cm {
                         "" | "=always" | "=auto" => true,
@@ -861,7 +917,8 @@ fn run_driver() {
             let internal_default = matches!(target, Target::RiscV64 | Target::LoongArch64 | Target::Ppc64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
             let use_internal_pre = env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
                 && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
-            let direct_elf = !emit_asm && !keep_asm && !save_temps && use_internal_pre && target == Target::X86_64;
+            let direct_elf = !emit_asm && !keep_asm && !save_temps && use_internal_pre && target == Target::X86_64 && pgo_gen.is_none();
+            let pgo_use = pgo_use_path.as_deref().and_then(|p| crusty::lto_pgo::PgoProfile::load(Path::new(p)));
             let mut cg = codegen::CodeGen::gen_program_with_opts(
                 &parser,
                 target,
@@ -874,7 +931,12 @@ fn run_driver() {
                     mcmodel_kernel,
                     patchable_fn_entry,
                     direct_elf,
-                    emit_dwarf_meta: debug_info && !emit_asm && !keep_asm && !save_temps && use_internal_pre,
+                    emit_dwarf_meta: cfg!(feature = "dwarf") && debug_info && !emit_asm && !keep_asm && !save_temps && use_internal_pre,
+                    lto,
+                    pgo_gen: pgo_gen.clone(),
+                    pgo_use,
+                    tu_id: idx,
+                    default_visibility: default_visibility.clone(),
                 },
             );
             if let Some(e) = &cg.error {
@@ -949,7 +1011,12 @@ fn run_driver() {
                             mcmodel_kernel,
                             patchable_fn_entry,
                             direct_elf: false,
-                            emit_dwarf_meta: debug_info && !emit_asm && !keep_asm && !save_temps && use_internal_pre,
+                            emit_dwarf_meta: cfg!(feature = "dwarf") && debug_info && !emit_asm && !keep_asm && !save_temps && use_internal_pre,
+                            lto,
+                            pgo_gen: pgo_gen.clone(),
+                            pgo_use: pgo_use_path.as_deref().and_then(|p| crusty::lto_pgo::PgoProfile::load(Path::new(p))),
+                            tu_id: idx,
+                            default_visibility: default_visibility.clone(),
                         },
                     );
                 }
@@ -1080,6 +1147,45 @@ fn run_driver() {
         return;
     }
 
+    if lto && !objects.is_empty() {
+        let mut lto_pool: std::collections::HashMap<String, crusty::ir::IrFunc> = std::collections::HashMap::new();
+        let mut parsed_objs: Vec<(usize, Vec<crusty::ir::IrFunc>, bool)> = Vec::new();
+        for (oi, opath) in objects.iter().enumerate() {
+            if let Ok(bytes) = fs::read(opath) {
+                if let Some((funcs, can_replace)) = crusty::lto_pgo::extract_crusty_ir_from_elf(&bytes) {
+                    for f in &funcs {
+                        if !f.is_static {
+                            lto_pool.insert(f.name.clone(), f.clone());
+                        }
+                    }
+                    parsed_objs.push((oi, funcs, can_replace));
+                }
+            }
+        }
+        if !lto_pool.is_empty() {
+            for (oi, mut funcs, can_replace) in parsed_objs {
+                if !can_replace { continue; }
+                let mut changed = false;
+                for irf in &mut funcs {
+                    if crusty::ir::inline_ir_calls(irf, &lto_pool) {
+                        crusty::ir::optimize_ir(irf);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Ok(new_obj) = codegen::CodeGen::emit_lto_object(target, &funcs, shared || pic, no_sse) {
+                        let dir = obj_dir.get_or_insert_with(make_temp_dir);
+                        let lto_path = dir.join(format!("lto_{}.o", oi)).to_string_lossy().to_string();
+                        if fs::write(&lto_path, &new_obj).is_ok() {
+                            temp_objects.push(lto_path.clone());
+                            objects[oi] = lto_path;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let out_exe = out.clone().unwrap_or_else(|| {
         let stem = Path::new(&inputs[0]).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "a".into());
         if stem.is_empty() || stem == inputs[0] { "a.out".into() } else { format!("{}.out", stem) }
@@ -1100,7 +1206,7 @@ fn run_driver() {
         && !has_ext_link_feat
         && env::var_os("CRUSTY_NO_INTERNAL_LINK").is_none()
         && (nostdlib
-            || env::var_os("CRUSTY_INTERNAL_LINK").is_some()
+            || static_link
             || crusty::link::defines_entry(&objects));
     if try_internal {
         match crusty::link::link_gc(&objects, target, gc_sections) {
@@ -1124,12 +1230,12 @@ fn run_driver() {
             }
         }
     }
-    let try_dyn_internal = target == Target::X86_64
-        && !has_ext_link_feat
+    let try_dyn_internal = !has_ext_link_feat
+        && !static_link
         && env::var_os("CRUSTY_NO_INTERNAL_LINK").is_none()
         && (env::var_os("CRUSTY_INTERNAL_LINK").is_some() || !tool_exists(&linker_bin));
     if try_dyn_internal {
-        match run_internal_dynamic_link(&objects, &link_args, sysroot.as_deref(), shared, nostdlib) {
+        match run_internal_dynamic_link(&objects, &link_args, sysroot.as_deref(), shared, nostdlib, target) {
             Ok(bytes) => {
                 if fs::write(&out_exe, &bytes).is_ok() {
                     #[cfg(unix)]
@@ -1332,16 +1438,144 @@ fn find_lib_file(dirs: &[std::path::PathBuf], name: &str) -> Option<std::path::P
     None
 }
 
+fn generate_crt1_object(target: Target) -> Result<Vec<u8>, String> {
+    let asm = match target {
+        Target::X86_64 => concat!(
+            ".section .text\n",
+            ".globl _start\n",
+            ".type _start, @function\n",
+            "_start:\n",
+            "xor %ebp, %ebp\n",
+            "mov %rdx, %r9\n",
+            "pop %rsi\n",
+            "mov %rsp, %rdx\n",
+            "and $-16, %rsp\n",
+            "push %rax\n",
+            "push %rsp\n",
+            "xor %r8d, %r8d\n",
+            "xor %ecx, %ecx\n",
+            "leaq main(%rip), %rdi\n",
+            "call __libc_start_main@PLT\n",
+            "hlt\n",
+        ),
+        Target::Aarch64 => concat!(
+            ".section .text\n",
+            ".globl _start\n",
+            ".type _start, %function\n",
+            "_start:\n",
+            "mov x29, #0\n",
+            "mov x30, #0\n",
+            "mov x5, x0\n",
+            "ldr x1, [sp]\n",
+            "add x2, sp, #8\n",
+            "mov x6, sp\n",
+            "adrp x0, main\n",
+            "add x0, x0, :lo12:main\n",
+            "mov x3, #0\n",
+            "mov x4, #0\n",
+            "bl __libc_start_main\n",
+            "brk #0\n",
+        ),
+        Target::RiscV64 => concat!(
+            ".section .text\n",
+            ".globl _start\n",
+            ".type _start, @function\n",
+            "_start:\n",
+            "mv a5, a0\n",
+            "ld a1, 0(sp)\n",
+            "addi a2, sp, 8\n",
+            "mv a6, sp\n",
+            "la a0, main\n",
+            "li a3, 0\n",
+            "li a4, 0\n",
+            "call __libc_start_main\n",
+            "ebreak\n",
+        ),
+        Target::LoongArch64 => concat!(
+            ".section .text\n",
+            ".globl _start\n",
+            ".type _start, @function\n",
+            "_start:\n",
+            "move $a5, $a0\n",
+            "ld.d $a1, $sp, 0\n",
+            "addi.d $a2, $sp, 8\n",
+            "move $a6, $sp\n",
+            "la.local $a0, main\n",
+            "addi.d $a3, $zero, 0\n",
+            "addi.d $a4, $zero, 0\n",
+            "bl __libc_start_main\n",
+            "break 0\n",
+        ),
+        Target::Ppc64 => concat!(
+            ".section .text\n",
+            ".globl _start\n",
+            ".type _start, @function\n",
+            "_start:\n",
+            "lis 3, main@ha\n",
+            "addi 3, 3, main@l\n",
+            "ld 4, 0(1)\n",
+            "addi 5, 1, 8\n",
+            "li 6, 0\n",
+            "li 7, 0\n",
+            "bl __libc_start_main\n",
+            "trap\n",
+        ),
+        Target::Arm => concat!(
+            ".section .text\n",
+            ".globl _start\n",
+            ".type _start, %function\n",
+            "_start:\n",
+            "mov fp, #0\n",
+            "mov lr, #0\n",
+            "ldr r1, [sp]\n",
+            "add r2, sp, #4\n",
+            "mov r3, #0\n",
+            "push {r3}\n",
+            "push {r3}\n",
+            "push {sp}\n",
+            "movw r0, #:lower16:main\n",
+            "movt r0, #:upper16:main\n",
+            "bl __libc_start_main\n",
+            "bkpt #0\n",
+        ),
+        Target::X86 => concat!(
+            ".section .text\n",
+            ".intel_syntax noprefix\n",
+            ".globl _start\n",
+            ".type _start, @function\n",
+            "_start:\n",
+            "xor ebp, ebp\n",
+            "pop esi\n",
+            "mov ecx, esp\n",
+            "and esp, -16\n",
+            "push eax\n",
+            "push esp\n",
+            "push edx\n",
+            "push 0\n",
+            "push 0\n",
+            "push ecx\n",
+            "push esi\n",
+            "lea eax, [main]\n",
+            "push eax\n",
+            "call __libc_start_main\n",
+            "hlt\n",
+        ),
+    };
+    crusty::asm::assemble(target, asm)
+}
+
 fn run_internal_dynamic_link(
     objects: &[String],
     link_args: &[String],
     sysroot: Option<&Path>,
     shared: bool,
     nostdlib: bool,
+    target: Target,
 ) -> Result<Vec<u8>, String> {
     let sr = sysroot.unwrap_or_else(|| Path::new("/"));
     let mut lib_dirs: Vec<std::path::PathBuf> = Vec::new();
-    let mut libs: Vec<String> = Vec::new();
+    let mut libs: Vec<(String, bool)> = Vec::new();
+    let mut as_needed = false;
     let mut rpaths: Vec<String> = Vec::new();
     let mut soname: Option<String> = None;
 
@@ -1355,9 +1589,13 @@ fn run_internal_dynamic_link(
             lib_dirs.push(std::path::PathBuf::from(d));
         } else if a == "-l" && i + 1 < link_args.len() {
             i += 1;
-            libs.push(link_args[i].clone());
+            libs.push((link_args[i].clone(), as_needed));
         } else if let Some(l) = a.strip_prefix("-l") {
-            libs.push(l.to_string());
+            libs.push((l.to_string(), as_needed));
+        } else if a == "--as-needed" {
+            as_needed = true;
+        } else if a == "--no-as-needed" {
+            as_needed = false;
         } else if a == "-soname" && i + 1 < link_args.len() {
             i += 1;
             soname = Some(link_args[i].clone());
@@ -1369,12 +1607,21 @@ fn run_internal_dynamic_link(
         } else if let Some(rp) = a.strip_prefix("-rpath=") {
             rpaths.push(rp.to_string());
         } else if a == "-pthread" {
-            libs.push("pthread".into());
+            libs.push(("pthread".into(), as_needed));
         }
         i += 1;
     }
 
-    for sub in ["usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib", "usr/local/lib"] {
+    let arch_subs: &[&str] = match target {
+        Target::X86_64 => &["usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib", "usr/local/lib"],
+        Target::Aarch64 => &["usr/lib/aarch64-linux-gnu", "lib/aarch64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib"],
+        Target::RiscV64 => &["usr/lib/riscv64-linux-gnu", "lib/riscv64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib"],
+        Target::LoongArch64 => &["usr/lib/loongarch64-linux-gnu", "lib/loongarch64-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib"],
+        Target::Ppc64 => &["usr/lib/powerpc64le-linux-gnu", "lib/powerpc64le-linux-gnu", "usr/lib64", "lib64", "usr/lib", "lib"],
+        Target::Arm => &["usr/lib/arm-linux-gnueabihf", "lib/arm-linux-gnueabihf", "usr/lib", "lib"],
+        Target::X86 => &["usr/lib/i386-linux-gnu", "lib/i386-linux-gnu", "usr/lib32", "lib32", "usr/lib", "lib"],
+    };
+    for sub in arch_subs {
         let p = sr.join(sub);
         if p.is_dir() {
             lib_dirs.push(p);
@@ -1383,40 +1630,94 @@ fn run_internal_dynamic_link(
 
     let mut entries: Vec<crusty::dynlink::InputEntry> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut own_crt_dir: Option<std::path::PathBuf> = None;
     if !shared && !nostdlib {
-        if let Some(crt1) = find_lib_file(&lib_dirs, "crt1.o") {
-            crusty::dynlink::expand_link_input(&crt1, &mut entries, &mut seen)?;
-        }
-        if let Some(crti) = find_lib_file(&lib_dirs, "crti.o") {
-            crusty::dynlink::expand_link_input(&crti, &mut entries, &mut seen)?;
+        let use_own_crt = env::var_os("CRUSTY_OWN_CRT").is_some();
+        if !use_own_crt {
+            if let Some(crt1) = find_lib_file(&lib_dirs, "crt1.o") {
+                crusty::dynlink::expand_link_input(&crt1, &mut entries, &mut seen)?;
+            } else {
+                let d = make_temp_dir();
+                let p = d.join("crt1.o");
+                fs::write(&p, generate_crt1_object(target)?).map_err(|e| e.to_string())?;
+                crusty::dynlink::expand_link_input(&p, &mut entries, &mut seen)?;
+                own_crt_dir = Some(d);
+            }
+            if let Some(crti) = find_lib_file(&lib_dirs, "crti.o") {
+                crusty::dynlink::expand_link_input(&crti, &mut entries, &mut seen)?;
+            }
+        } else {
+            let d = make_temp_dir();
+            let p = d.join("crt1.o");
+            fs::write(&p, generate_crt1_object(target)?).map_err(|e| e.to_string())?;
+            crusty::dynlink::expand_link_input(&p, &mut entries, &mut seen)?;
+            own_crt_dir = Some(d);
         }
     }
     for o in objects {
         crusty::dynlink::expand_link_input(Path::new(o), &mut entries, &mut seen)?;
     }
-    if !nostdlib && !libs.iter().any(|l| l == "c") {
-        libs.push("c".into());
+    if !nostdlib && !libs.iter().any(|(l, _)| l == "c") {
+        libs.push(("c".into(), false));
     }
-    for l in &libs {
+    for (l, need_check) in &libs {
         let so_name = format!("lib{}.so", l);
         let a_name = format!("lib{}.a", l);
         if let Some(p) = find_lib_file(&lib_dirs, &so_name).or_else(|| find_lib_file(&lib_dirs, &a_name)) {
+            let before = entries.len();
             crusty::dynlink::expand_link_input(&p, &mut entries, &mut seen)?;
+            if *need_check {
+                let mut needed_syms = std::collections::HashSet::new();
+                for e in &entries[..before] {
+                    if let crusty::dynlink::InputEntry::ObjectOrArchive(op) = e {
+                        if let Ok(b) = fs::read(op) {
+                            for sname in crusty::link::collect_undef_syms(&b) {
+                                needed_syms.insert(sname);
+                            }
+                        }
+                    }
+                }
+                let mut used_any = false;
+                for e in &entries[before..] {
+                    match e {
+                        crusty::dynlink::InputEntry::Shared(sl) => {
+                            if sl.exports.keys().any(|k| needed_syms.contains(k)) {
+                                used_any = true;
+                            }
+                        }
+                        crusty::dynlink::InputEntry::ObjectOrArchive(_) => used_any = true,
+                    }
+                }
+                if !used_any {
+                    entries.truncate(before);
+                }
+            }
         }
     }
-    if !shared && !nostdlib {
+    if !shared && !nostdlib && env::var_os("CRUSTY_OWN_CRT").is_none() {
         if let Some(crtn) = find_lib_file(&lib_dirs, "crtn.o") {
             crusty::dynlink::expand_link_input(&crtn, &mut entries, &mut seen)?;
         }
     }
-    let interp = if shared {
+    let interp: Option<&str> = if shared {
         None
-    } else if sr.join("lib/ld-musl-x86_64.so.1").exists() {
-        Some("/lib/ld-musl-x86_64.so.1")
-    } else if sr.join("lib64/ld-linux-x86-64.so.2").exists() {
-        Some("/lib64/ld-linux-x86-64.so.2")
     } else {
-        Some("/lib/ld-musl-x86_64.so.1")
+        Some(match target {
+            Target::X86_64 => {
+                if sr.join("lib/ld-musl-x86_64.so.1").exists() { "/lib/ld-musl-x86_64.so.1" }
+                else { "/lib64/ld-linux-x86-64.so.2" }
+            }
+            Target::Aarch64 => "/lib/ld-linux-aarch64.so.1",
+            Target::RiscV64 => "/lib/ld-linux-riscv64-lp64d.so.1",
+            Target::LoongArch64 => "/lib64/ld-linux-loongarch-lp64d.so.1",
+            Target::Ppc64 => "/lib64/ld64.so.2",
+            Target::Arm => "/lib/ld-linux-armhf.so.3",
+            Target::X86 => "/lib/ld-linux.so.2",
+        })
     };
-    crusty::dynlink::link_dynamic(&entries, Target::X86_64, shared, interp, soname.as_deref(), &rpaths)
+    let res = crusty::dynlink::link_dynamic(&entries, target, shared, interp, soname.as_deref(), &rpaths);
+    if let Some(d) = own_crt_dir {
+        let _ = fs::remove_dir_all(d);
+    }
+    res
 }

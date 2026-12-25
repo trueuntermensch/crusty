@@ -53,9 +53,13 @@ struct MaskDeco {
     k: u8,
     /// Zeroing-masking (`{z}`).
     z: bool,
+    /// Broadcast (`{1to2}`..`{1to16}`) or SAE (`{sae}`, `{rn-sae}`, ...).
+    b_bit: bool,
+    /// Rounding-control override for EVEX L'L (`0..=3`).
+    ll_override: Option<u8>,
 }
 
-/// Strip trailing `{kN}` / `{z}` / `{rn-sae}`-style decorators from an operand.
+/// Strip trailing `{kN}` / `{z}` / `{1toN}` / `{rn-sae}`-style decorators from an operand.
 fn strip_deco(s: &str) -> (&str, MaskDeco) {
     let mut rest = s.trim();
     let mut deco = MaskDeco::default();
@@ -67,6 +71,19 @@ fn strip_deco(s: &str) -> (&str, MaskDeco) {
                     deco.z = true;
                     rest = rest[..open].trim();
                     continue;
+                }
+                if matches!(inner, "1to2" | "1to4" | "1to8" | "1to16") {
+                    deco.b_bit = true;
+                    rest = rest[..open].trim();
+                    continue;
+                }
+                match inner {
+                    "sae" => { deco.b_bit = true; rest = rest[..open].trim(); continue; }
+                    "rn-sae" => { deco.b_bit = true; deco.ll_override = Some(0); rest = rest[..open].trim(); continue; }
+                    "rd-sae" => { deco.b_bit = true; deco.ll_override = Some(1); rest = rest[..open].trim(); continue; }
+                    "ru-sae" => { deco.b_bit = true; deco.ll_override = Some(2); rest = rest[..open].trim(); continue; }
+                    "rz-sae" => { deco.b_bit = true; deco.ll_override = Some(3); rest = rest[..open].trim(); continue; }
+                    _ => {}
                 }
                 if let Some(num) = inner.strip_prefix('k') {
                     if let Ok(kn) = num.parse::<u8>() {
@@ -106,7 +123,7 @@ fn op_is_mem(op: &Op) -> bool {
 }
 
 fn need_evex(spec: VexSpec, ops: &[&Op], l: u8, deco: MaskDeco) -> bool {
-    if spec.force_evex || l >= 2 || deco.k != 0 || deco.z {
+    if spec.force_evex || l >= 2 || deco.k != 0 || deco.z || deco.b_bit || deco.ll_override.is_some() {
         return true;
     }
     for o in ops {
@@ -244,16 +261,27 @@ fn emit_vex_or_evex(
     let r_prime = (reg & 16) != 0;
     let b_ext = matches!(rm, Op::Reg(c, _) | Op::Xmm(c) | Op::Ymm(c) | Op::Zmm(c) if *c >= 16);
 
-    // Note: in EVEX, compressed disp8*N is NOT emitted for arbitrary disp8;
-    // upgrade mod=01 non-zero numeric disp8 to mod=10 disp32 so the encoding
-    // stays 100% architecturally exact for all vector widths and tuple types.
+    // Compressed disp8*N in EVEX when displacement is an exact multiple of N
+    // and fits in signed i8; otherwise upgrade mod=01 to mod=10 disp32.
     let mut evex_disp = disp;
     if use_evex && !rm_bytes.is_empty() && (rm_bytes[0] >> 6) == 1 {
         if let Op::Mem(mem) = rm {
             if let Disp::Num(d) = mem.disp {
-                rm_bytes.pop(); // drop unscaled disp8
-                rm_bytes[0] = (rm_bytes[0] & 0x3f) | 0x80; // mod = 10
-                evex_disp = Some((Disp::Num(d), 4));
+                let n_scale: i64 = if deco.b_bit {
+                    if spec.w != 0 { 8 } else { 4 }
+                } else {
+                    16i64 << (l.min(2))
+                };
+                if d % n_scale == 0 && (-128..=127).contains(&(d / n_scale)) {
+                    let scaled = (d / n_scale) as i8 as u8;
+                    if let Some(last) = rm_bytes.last_mut() {
+                        *last = scaled;
+                    }
+                } else {
+                    rm_bytes.pop(); // drop unscaled disp8
+                    rm_bytes[0] = (rm_bytes[0] & 0x3f) | 0x80; // mod = 10
+                    evex_disp = Some((Disp::Num(d), 4));
+                }
             }
         }
     }
@@ -270,9 +298,10 @@ fn emit_vex_or_evex(
         let rp_inv = (!r_prime) as u8;
         let vp_inv = ((vvvv & 16) == 0) as u8;
         let vvvv_inv = ((!vvvv) & 0x0f) as u8;
+        let eff_l = deco.ll_override.unwrap_or(l);
         let p0 = (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (rp_inv << 4) | (spec.map & 0x03);
         let p1 = ((spec.w & 1) << 7) | (vvvv_inv << 3) | (1 << 2) | (spec.pp & 0x03);
-        let p2 = ((deco.z as u8) << 7) | ((l & 0x03) << 5) | (vp_inv << 3) | (deco.k & 0x07);
+        let p2 = ((deco.z as u8) << 7) | ((eff_l & 0x03) << 5) | ((deco.b_bit as u8) << 4) | (vp_inv << 3) | (deco.k & 0x07);
         buf.push(0x62);
         buf.push(p0);
         buf.push(p1);
@@ -989,14 +1018,17 @@ pub(crate) fn encode_vex_evex(
         return None;
     }
 
-    // Parse all operands, stripping `{kN}` / `{z}` from destination (last in AT&T, first in Intel).
-    let dst_idx = if mode64 { ops.len().saturating_sub(1) } else { 0 };
+    // Parse all operands, stripping `{kN}`, `{z}`, `{1toN}`, `{sae}`/`{rn-sae}` decorators.
     let mut parsed = Vec::with_capacity(ops.len());
     let mut deco = MaskDeco::default();
-    for (i, s) in ops.iter().enumerate() {
-        let (clean, d) = if i == dst_idx { strip_deco(s) } else { (s.as_str(), MaskDeco::default()) };
-        if i == dst_idx {
-            deco = d;
+    for s in ops.iter() {
+        let (clean, d) = strip_deco(s);
+        if d.k != 0 { deco.k = d.k; }
+        if d.z { deco.z = true; }
+        if d.b_bit { deco.b_bit = true; }
+        if d.ll_override.is_some() { deco.ll_override = d.ll_override; }
+        if clean.is_empty() {
+            continue;
         }
         match parse(clean) {
             Ok(op) => parsed.push(op),

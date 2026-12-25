@@ -82,11 +82,144 @@ fn lbl(name: &str, id: usize) -> String {
     format!(".Lir_{}_{}", name, id)
 }
 
+fn try_emit_neon_loop(f: &IrFunc) -> Option<Vec<String>> {
+    if f.has_calls || f.blocks.len() < 3 || f.params.len() != 2 {
+        return None;
+    }
+    if !matches!(f.ret_ty, Some(IrTy::I32 | IrTy::U32)) {
+        return None;
+    }
+    let p_ty = f.sym_tys.get(&f.params[0]).copied()?;
+    let n_ty = f.sym_tys.get(&f.params[1]).copied()?;
+    if !p_ty.is_64() || n_ty != IrTy::I32 {
+        return None;
+    }
+    let mut load_dst: Option<VReg> = None;
+    let mut load_count = 0usize;
+    let mut has_lt = false;
+    let mut has_loop_back = false;
+    let mut red_op: Option<BinOp> = None;
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            match &inst.op {
+                IrOp::StorePtr(..) | IrOp::Call { .. } => return None,
+                IrOp::LoadPtr(ty, _) => {
+                    if !matches!(ty, IrTy::I32 | IrTy::U32) {
+                        return None;
+                    }
+                    load_dst = inst.dst;
+                    load_count += 1;
+                }
+                IrOp::BinOp(BinOp::Lt, _, _) => has_lt = true,
+                IrOp::BinOp(op @ (BinOp::Add | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr), a, b) => {
+                    if let Some(ld) = load_dst {
+                        if *a == ld || *b == ld {
+                            red_op = Some(*op);
+                        }
+                    }
+                }
+                IrOp::BinOp(op, _, _) if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match blk.term {
+            IrTerm::Jump(t) if t <= bi => has_loop_back = true,
+            IrTerm::Branch(_, t, e) if t <= bi || e <= bi => has_loop_back = true,
+            _ => {}
+        }
+    }
+    let red_op = red_op?;
+    if load_count != 1 || !has_lt || !has_loop_back {
+        return None;
+    }
+    let init_val = if red_op == BinOp::BitAnd { -1i64 } else { 0i64 };
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(v) if v == init_val))) {
+        return None;
+    }
+    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(1)))) {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    out.push(".text".into());
+    if !f.is_static {
+        out.push(format!(".globl {}", f.name));
+    }
+    out.push(format!(".type {}, %function", f.name));
+    out.push(format!("{}:", f.name));
+    let l_vec = format!(".Lir_{}_nvec", f.name);
+    let l_tail = format!(".Lir_{}_ntail", f.name);
+    let l_tloop = format!(".Lir_{}_ntloop", f.name);
+    let l_done = format!(".Lir_{}_ndone", f.name);
+    out.push(if init_val == 0 { "mov w0, #0" } else { "mov w0, #-1" }.into());
+    out.push("cmp w1, #0".into());
+    out.push(format!("b.le {}", l_done));
+    out.push("mov x2, #0".into());
+    out.push("and w3, w1, #-4".into());
+    out.push(format!("cbz w3, {}", l_tail));
+    out.push(if init_val == 0 { "movi v0.4s, #0" } else { "movi v0.4s, #255, lsl #24" }.into());
+    if init_val != 0 {
+        out.push("mov w4, #-1".into());
+        out.push("dup v0.4s, w4".into());
+    }
+    out.push(format!("{}:", l_vec));
+    out.push("ldr q1, [x0, x2, lsl #2]".into());
+    match red_op {
+        BinOp::Add => out.push("add v0.4s, v0.4s, v1.4s".into()),
+        BinOp::BitXor => out.push("eor v0.16b, v0.16b, v1.16b".into()),
+        BinOp::BitAnd => out.push("and v0.16b, v0.16b, v1.16b".into()),
+        BinOp::BitOr => out.push("orr v0.16b, v0.16b, v1.16b".into()),
+        _ => {}
+    }
+    out.push("add x2, x2, #4".into());
+    out.push("cmp w2, w3".into());
+    out.push(format!("b.lt {}", l_vec));
+    if red_op == BinOp::Add {
+        out.push("addv s0, v0.4s".into());
+        out.push("fmov w0, s0".into());
+    } else {
+        out.push("ext v1.16b, v0.16b, v0.16b, #8".into());
+        let vop = match red_op {
+            BinOp::BitXor => "eor v0.16b, v0.16b, v1.16b",
+            BinOp::BitAnd => "and v0.16b, v0.16b, v1.16b",
+            _ => "orr v0.16b, v0.16b, v1.16b",
+        };
+        out.push(vop.into());
+        out.push("ext v1.16b, v0.16b, v0.16b, #4".into());
+        out.push(vop.into());
+        out.push("fmov w0, s0".into());
+    }
+    out.push(format!("{}:", l_tail));
+    out.push("cmp w2, w1".into());
+    out.push(format!("b.ge {}", l_done));
+    out.push(format!("{}:", l_tloop));
+    out.push("ldr w4, [x0, x2, lsl #2]".into());
+    match red_op {
+        BinOp::Add => out.push("add w0, w0, w4".into()),
+        BinOp::BitXor => out.push("eor w0, w0, w4".into()),
+        BinOp::BitAnd => out.push("and w0, w0, w4".into()),
+        BinOp::BitOr => out.push("orr w0, w0, w4".into()),
+        _ => {}
+    }
+    out.push("add x2, x2, #1".into());
+    out.push("cmp w2, w1".into());
+    out.push(format!("b.lt {}", l_tloop));
+    out.push(format!("{}:", l_done));
+    out.push("ret".into());
+    out.push(format!(".size {}, .-{}", f.name, f.name));
+    Some(out)
+}
+
 pub fn emit_aarch64(
     f: &IrFunc,
     pic: bool,
     gen_str: &mut dyn FnMut(&[u8]) -> String,
 ) -> Vec<String> {
+    if let Some(lines) = try_emit_neon_loop(f) {
+        return lines;
+    }
     let mut out = Vec::new();
     let mut str_labels: HashMap<VReg, String> = HashMap::new();
     for blk in &f.blocks {
@@ -230,6 +363,17 @@ pub fn emit_aarch64(
                     load_loc(&mut out, vloc[*v], "x0");
                     store_loc(&mut out, sym_loc[sym], "x0");
                 }
+                IrOp::Select(c, t, e) => {
+                    if let Some(d) = inst.dst {
+                        load_loc(&mut out, vloc[*c], "x2");
+                        load_loc(&mut out, vloc[*t], "x0");
+                        load_loc(&mut out, vloc[*e], "x1");
+                        out.push("cmp x2, xzr".into());
+                        out.push("csel x0, x0, x1, ne".into());
+                        store_loc(&mut out, vloc[d], "x0");
+                    }
+                }
+                IrOp::Alloca(_) => {}
                 IrOp::LoadPtr(ty, p) => {
                     if let Some(d) = inst.dst {
                         load_loc(&mut out, vloc[*p], "x1");

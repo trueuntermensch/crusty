@@ -340,7 +340,11 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 a.add_fix(f);
                 return Ok(());
             }
-            if let Some(sym) = immop.trim().strip_prefix(":tls_gd_lo12:") {
+            if let Some(sym) = immop.trim().strip_prefix(":tls_gd_lo12:")
+                .or_else(|| immop.trim().strip_prefix(":tlsdesc_lo12:"))
+                .or_else(|| immop.trim().strip_prefix(":tprel_lo12_nc:"))
+                .or_else(|| immop.trim().strip_prefix(":tprel_lo12:"))
+            {
                 let w = (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b10001 << 24) | (rn << 5) | rd;
                 let off = a.emit_u32(w);
                 let f = a.fix(off, off, 10, 12, Kind::A64TlsGdLo12, sym.to_string(), 0, 0);
@@ -501,7 +505,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         "adrp" => {
             let rd = reg64(&ops[0])?;
             let target = ops[1].trim();
-            if let Some(sym) = target.strip_prefix(":tls_gd:") {
+            if let Some(sym) = target.strip_prefix(":tls_gd:").or_else(|| target.strip_prefix(":tlsdesc:")) {
                 let off = a.emit_u32(0x90000000 | rd);
                 let f = a.fix(off, off, 5, 21, Kind::A64TlsGdAdrP, sym.to_string(), 0, 0);
                 a.add_fix(f);

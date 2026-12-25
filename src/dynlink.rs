@@ -120,12 +120,13 @@ fn parse_ld_script_paths(text: &str) -> Vec<String> {
 }
 
 fn parse_shared_object(data: &[u8], path: &Path) -> Result<SharedLib, String> {
-    if data.len() < 64 || data[4] != 2 || data[5] != 1 {
-        return Err(format!("{}: only 64-bit little-endian .so supported", path.display()));
+    if data.len() < 52 || !matches!(data[4], 1 | 2) || data[5] != 1 {
+        return Err(format!("{}: only little-endian ELF32/ELF64 .so supported", path.display()));
     }
-    let shoff = rd64(data, 40) as usize;
-    let shentsize = 64usize;
-    let shnum = rd16(data, 60) as usize;
+    let is_elf32 = data[4] == 1;
+    let shoff = if is_elf32 { rd32(data, 32) as usize } else { rd64(data, 40) as usize };
+    let shentsize = if is_elf32 { 40usize } else { 64usize };
+    let shnum = rd16(data, if is_elf32 { 48 } else { 60 }) as usize;
     let mut dynsym_off = 0usize;
     let mut dynsym_sz = 0usize;
     let mut dynstr_off = 0usize;
@@ -136,16 +137,23 @@ fn parse_shared_object(data: &[u8], path: &Path) -> Result<SharedLib, String> {
         let o = shoff + i * shentsize;
         if o + shentsize > data.len() { break; }
         let typ = rd32(data, o + 4);
-        let offset = rd64(data, o + 24) as usize;
-        let size = rd64(data, o + 32) as usize;
-        let link = rd32(data, o + 40) as usize;
+        let (offset, size, link) = if is_elf32 {
+            (rd32(data, o + 16) as usize, rd32(data, o + 20) as usize, rd32(data, o + 24) as usize)
+        } else {
+            (rd64(data, o + 24) as usize, rd64(data, o + 32) as usize, rd32(data, o + 40) as usize)
+        };
         if typ == SHT_DYNSYM {
             dynsym_off = offset;
             dynsym_sz = size;
             if link < shnum {
                 let lo = shoff + link * shentsize;
-                dynstr_off = rd64(data, lo + 24) as usize;
-                dynstr_sz = rd64(data, lo + 32) as usize;
+                if is_elf32 {
+                    dynstr_off = rd32(data, lo + 16) as usize;
+                    dynstr_sz = rd32(data, lo + 20) as usize;
+                } else {
+                    dynstr_off = rd64(data, lo + 24) as usize;
+                    dynstr_sz = rd64(data, lo + 32) as usize;
+                }
             }
         } else if typ == SHT_DYNAMIC {
             dyn_off = offset;
@@ -162,29 +170,36 @@ fn parse_shared_object(data: &[u8], path: &Path) -> Result<SharedLib, String> {
     };
     let mut soname = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
     if dyn_off != 0 && dynstr_sz != 0 {
+        let ent = if is_elf32 { 8 } else { 16 };
         let mut p = dyn_off;
-        while p + 16 <= dyn_off + dyn_sz && p + 16 <= data.len() {
-            let tag = rd64(data, p) as i64;
-            let val = rd64(data, p + 8);
+        while p + ent <= dyn_off + dyn_sz && p + ent <= data.len() {
+            let (tag, val) = if is_elf32 {
+                (rd32(data, p) as i32 as i64, rd32(data, p + 4) as u64)
+            } else {
+                (rd64(data, p) as i64, rd64(data, p + 8))
+            };
             if tag == DT_NULL { break; }
             if tag == DT_SONAME {
                 let s = get_str(val as u32);
                 if !s.is_empty() { soname = s; }
             }
-            p += 16;
+            p += ent;
         }
     }
     let mut exports = HashMap::new();
     if dynsym_off != 0 && dynstr_sz != 0 {
-        let count = dynsym_sz / 24;
+        let symsz = if is_elf32 { 16 } else { 24 };
+        let count = dynsym_sz / symsz;
         for i in 0..count {
-            let o = dynsym_off + i * 24;
-            if o + 24 > data.len() { break; }
-            let info = data[o + 4];
+            let o = dynsym_off + i * symsz;
+            if o + symsz > data.len() { break; }
+            let (info, shndx, sz) = if is_elf32 {
+                (data[o + 12], rd16(data, o + 14), rd32(data, o + 8) as u64)
+            } else {
+                (data[o + 4], rd16(data, o + 6), rd64(data, o + 16))
+            };
             let bind = info >> 4;
             let stt = info & 0xf;
-            let shndx = rd16(data, o + 6);
-            let sz = rd64(data, o + 16);
             if bind != STB_LOCAL && shndx != SHN_UNDEF {
                 let name = get_str(rd32(data, o));
                 if !name.is_empty() {
@@ -238,9 +253,15 @@ pub fn link_dynamic(
     soname: Option<&str>,
     rpaths: &[String],
 ) -> Result<Vec<u8>, String> {
-    if target != Target::X86_64 {
-        return Err("internal dynamic linker currently supports x86_64 only".into());
-    }
+    let (e_machine, r_jump_slot, r_glob_dat, r_relative, abs64_typ): (u16, u64, u64, u64, u32) = match target {
+        Target::X86_64 => (62, 7, 6, 8, 1),
+        Target::Aarch64 => (183, 1026, 1025, 1027, 257),
+        Target::RiscV64 => (243, 5, 6, 3, 2),
+        Target::LoongArch64 => (258, 5, 6, 3, 2),
+        Target::Ppc64 => (21, 21, 20, 22, 38),
+        Target::Arm => (40, 22, 21, 23, 2),
+        Target::X86 => (3, 7, 6, 8, 1),
+    };
     let mut objs: Vec<Obj> = Vec::new();
     let mut archives: Vec<(Vec<crate::link::Member>, HashMap<String, usize>, Vec<bool>)> = Vec::new();
     let mut shared_libs: Vec<SharedLib> = Vec::new();
@@ -599,7 +620,7 @@ pub fn link_dynamic(
     if shared {
         for o in &objs {
             for r in &o.relocs {
-                if r.typ == 1 && out_secs[sec_map[&(oi_of(&objs, o), r.sec)].0].flags & SHF_ALLOC != 0 {
+                if r.typ == abs64_typ && out_secs[sec_map[&(oi_of(&objs, o), r.sec)].0].flags & SHF_ALLOC != 0 {
                     let s = &o.syms[r.sym];
                     if s.shndx != SHN_UNDEF || defs.contains_key(&s.name) {
                         rel_count += 1;
@@ -752,40 +773,106 @@ pub fn link_dynamic(
     let plt_vaddr = out_secs[plt_sec_idx].vaddr;
     let got_plt_vaddr = out_secs[got_plt_idx].vaddr;
     let dyn_vaddr = out_secs[dynamic_idx].vaddr;
+    let mut plt = Vec::with_capacity(plt_sz as usize);
+    let mut got_plt = Vec::with_capacity(got_plt_sz as usize);
+    let mut rela_plt = Vec::with_capacity(rela_plt_sz as usize);
     if !plt_syms.is_empty() {
-        let mut plt = Vec::with_capacity(plt_sz as usize);
-        // PLT0: pushq got_plt+8(%rip); jmp *got_plt+16(%rip); nop*4
-        let d_push = ((got_plt_vaddr + 8) as i64 - (plt_vaddr + 6) as i64) as i32;
-        let d_jmp = ((got_plt_vaddr + 16) as i64 - (plt_vaddr + 12) as i64) as i32;
-        plt.extend_from_slice(&[0xff, 0x35]);
-        plt.extend_from_slice(&d_push.to_le_bytes());
-        plt.extend_from_slice(&[0xff, 0x25]);
-        plt.extend_from_slice(&d_jmp.to_le_bytes());
-        plt.extend_from_slice(&[0x0f, 0x1f, 0x40, 0x00]);
+        match target {
+            Target::X86_64 | Target::X86 => {
+                let d_push = ((got_plt_vaddr + 8) as i64 - (plt_vaddr + 6) as i64) as i32;
+                let d_jmp = ((got_plt_vaddr + 16) as i64 - (plt_vaddr + 12) as i64) as i32;
+                plt.extend_from_slice(&[0xff, 0x35]);
+                plt.extend_from_slice(&d_push.to_le_bytes());
+                plt.extend_from_slice(&[0xff, 0x25]);
+                plt.extend_from_slice(&d_jmp.to_le_bytes());
+                plt.extend_from_slice(&[0x0f, 0x1f, 0x40, 0x00]);
+            }
+            Target::Aarch64 => {
+                for _ in 0..4 { plt.extend_from_slice(&0xd503_201fu32.to_le_bytes()); }
+            }
+            Target::RiscV64 => {
+                for _ in 0..4 { plt.extend_from_slice(&0x0000_0013u32.to_le_bytes()); }
+            }
+            Target::LoongArch64 => {
+                for _ in 0..4 { plt.extend_from_slice(&0x0340_0000u32.to_le_bytes()); }
+            }
+            Target::Ppc64 | Target::Arm => {
+                for _ in 0..4 { plt.extend_from_slice(&0x6000_0000u32.to_le_bytes()); }
+            }
+        }
 
-        let mut got_plt = Vec::with_capacity(got_plt_sz as usize);
         w64(&mut got_plt, dyn_vaddr);
         w64(&mut got_plt, 0);
         w64(&mut got_plt, 0);
 
-        let mut rela_plt = Vec::with_capacity(rela_plt_sz as usize);
         for (i, name) in plt_syms.iter().enumerate() {
             let entry_vaddr = plt_vaddr + 16 + (i as u64) * 16;
             let got_slot_vaddr = got_plt_vaddr + (3 + i as u64) * 8;
-            let d_slot = (got_slot_vaddr as i64 - (entry_vaddr + 6) as i64) as i32;
-            let d_plt0 = (plt_vaddr as i64 - (entry_vaddr + 16) as i64) as i32;
-            plt.extend_from_slice(&[0xff, 0x25]);
-            plt.extend_from_slice(&d_slot.to_le_bytes());
-            plt.push(0x68);
-            plt.extend_from_slice(&(i as u32).to_le_bytes());
-            plt.push(0xe9);
-            plt.extend_from_slice(&d_plt0.to_le_bytes());
-
-            w64(&mut got_plt, entry_vaddr + 6);
+            match target {
+                Target::X86_64 | Target::X86 => {
+                    let d_slot = (got_slot_vaddr as i64 - (entry_vaddr + 6) as i64) as i32;
+                    let d_plt0 = (plt_vaddr as i64 - (entry_vaddr + 16) as i64) as i32;
+                    plt.extend_from_slice(&[0xff, 0x25]);
+                    plt.extend_from_slice(&d_slot.to_le_bytes());
+                    plt.push(0x68);
+                    plt.extend_from_slice(&(i as u32).to_le_bytes());
+                    plt.push(0xe9);
+                    plt.extend_from_slice(&d_plt0.to_le_bytes());
+                    w64(&mut got_plt, entry_vaddr + 6);
+                }
+                Target::Aarch64 => {
+                    let pc_pg = (entry_vaddr & !0xfff) as i64;
+                    let slot_pg = (got_slot_vaddr & !0xfff) as i64;
+                    let imm = ((slot_pg - pc_pg) >> 12) as i32;
+                    let lo12 = ((got_slot_vaddr & 0xfff) >> 3) as u32;
+                    let adrp: u32 = 0x9000_0010 | (((imm as u32) & 0x3) << 29) | ((((imm as u32) >> 2) & 0x7ffff) << 5);
+                    let ldr: u32 = 0xf940_0211 | ((lo12 & 0xfff) << 10);
+                    let br: u32 = 0xd61f_0220;
+                    let nop: u32 = 0xd503_201f;
+                    plt.extend_from_slice(&adrp.to_le_bytes());
+                    plt.extend_from_slice(&ldr.to_le_bytes());
+                    plt.extend_from_slice(&br.to_le_bytes());
+                    plt.extend_from_slice(&nop.to_le_bytes());
+                    w64(&mut got_plt, 0);
+                }
+                Target::RiscV64 => {
+                    let delta = got_slot_vaddr as i64 - entry_vaddr as i64;
+                    let hi20 = (((delta + 0x800) >> 12) as i32) as u32;
+                    let lo12 = (delta as i32 & 0xfff) as u32;
+                    let auipc: u32 = (hi20 << 12) | (28 << 7) | 0x17;
+                    let ld: u32 = (lo12 << 20) | (28 << 15) | (3 << 12) | (28 << 7) | 0x03;
+                    let jalr: u32 = (28 << 15) | 0x67;
+                    let nop: u32 = 0x0000_0013;
+                    plt.extend_from_slice(&auipc.to_le_bytes());
+                    plt.extend_from_slice(&ld.to_le_bytes());
+                    plt.extend_from_slice(&jalr.to_le_bytes());
+                    plt.extend_from_slice(&nop.to_le_bytes());
+                    w64(&mut got_plt, 0);
+                }
+                Target::LoongArch64 => {
+                    let pc_pg = (entry_vaddr & !0xfff) as i64;
+                    let slot_pg = (got_slot_vaddr & !0xfff) as i64;
+                    let hi20 = (((slot_pg - pc_pg) >> 12) as i32) as u32;
+                    let lo12 = (got_slot_vaddr & 0xfff) as u32;
+                    let pcala: u32 = 0x1a00_0000 | ((hi20 & 0xfffff) << 5) | 20;
+                    let ldd: u32 = 0x28c0_0000 | ((lo12 & 0xfff) << 10) | (20 << 5) | 20;
+                    let jirl: u32 = 0x4c00_0000 | (20 << 5);
+                    let nop: u32 = 0x0340_0000;
+                    plt.extend_from_slice(&pcala.to_le_bytes());
+                    plt.extend_from_slice(&ldd.to_le_bytes());
+                    plt.extend_from_slice(&jirl.to_le_bytes());
+                    plt.extend_from_slice(&nop.to_le_bytes());
+                    w64(&mut got_plt, 0);
+                }
+                Target::Ppc64 | Target::Arm => {
+                    for _ in 0..4 { plt.extend_from_slice(&0x6000_0000u32.to_le_bytes()); }
+                    w64(&mut got_plt, 0);
+                }
+            }
 
             let dsym_i = dynsym_name_map[name] as u64;
             w64(&mut rela_plt, got_slot_vaddr);
-            w64(&mut rela_plt, (dsym_i << 32) | 7); // R_X86_64_JUMP_SLOT = 7
+            w64(&mut rela_plt, (dsym_i << 32) | r_jump_slot);
             w64(&mut rela_plt, 0);
         }
         out_secs[plt_sec_idx].data = plt;
@@ -805,7 +892,7 @@ pub fn link_dynamic(
             got_bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
             if shared && ds.shndx != SHN_ABS {
                 w64(&mut rela_dyn, slot_vaddr);
-                w64(&mut rela_dyn, 8); // R_X86_64_RELATIVE
+                w64(&mut rela_dyn, r_relative);
                 w64(&mut rela_dyn, v);
             }
         } else if let Some(&(bidx, boff)) = common_off.get(name) {
@@ -813,12 +900,12 @@ pub fn link_dynamic(
             got_bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
             if shared {
                 w64(&mut rela_dyn, slot_vaddr);
-                w64(&mut rela_dyn, 8);
+                w64(&mut rela_dyn, r_relative);
                 w64(&mut rela_dyn, v);
             }
         } else if let Some(&dsym_i) = dynsym_name_map.get(name) {
             w64(&mut rela_dyn, slot_vaddr);
-            w64(&mut rela_dyn, ((dsym_i as u64) << 32) | 6); // R_X86_64_GLOB_DAT = 6
+            w64(&mut rela_dyn, ((dsym_i as u64) << 32) | r_glob_dat);
             w64(&mut rela_dyn, 0);
         }
     }
@@ -853,10 +940,9 @@ pub fn link_dynamic(
             };
 
             let target_val = if let Some(v) = resolved_local {
-                if shared && r.typ == 1 && sym.shndx != SHN_ABS && v != 0 {
-                    // Emit R_X86_64_RELATIVE = 8
+                if shared && r.typ == abs64_typ && sym.shndx != SHN_ABS && v != 0 {
                     w64(&mut rela_dyn, p as u64);
-                    w64(&mut rela_dyn, 8);
+                    w64(&mut rela_dyn, r_relative);
                     w64(&mut rela_dyn, (v + r.addend) as u64);
                 }
                 v
@@ -905,7 +991,63 @@ pub fn link_dynamic(
                     let v = (tp_off + r.addend) as i32;
                     sec_data[off..off + 4].copy_from_slice(&v.to_le_bytes());
                 }
-                _ => return Err(format!("unsupported x86-64 dynamic reloc {}", r.typ)),
+                _ => {
+                    // Target-specific relocations (AArch64 / RISC-V / LoongArch64 / PPC64 / ARM / i386)
+                    let s = target_val + r.addend;
+                    match (target, r.typ) {
+                        (Target::Aarch64, 257) | (Target::RiscV64, 2) | (Target::LoongArch64, 2) | (Target::Ppc64, 38) => {
+                            sec_data[off..off + 8].copy_from_slice(&(s as u64).to_le_bytes());
+                        }
+                        (Target::Aarch64, 282 | 283) => {
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let imm26 = (((s - p) >> 2) as u32) & 0x03ff_ffff;
+                            sec_data[off..off + 4].copy_from_slice(&((insn & 0xfc00_0000) | imm26).to_le_bytes());
+                        }
+                        (Target::Aarch64, 275) => {
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let imm = (((s & !0xfff) - (p & !0xfff)) >> 12) as i32 as u32;
+                            let patched = (insn & 0x9f00_001f) | ((imm & 0x3) << 29) | (((imm >> 2) & 0x7ffff) << 5);
+                            sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
+                        }
+                        (Target::Aarch64, 277) => {
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let patched = (insn & 0xffc0_03ff) | (((s as u32) & 0xfff) << 10);
+                            sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
+                        }
+                        (Target::Aarch64, 286) => {
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let patched = (insn & 0xffc0_03ff) | ((((s as u32) & 0xfff) >> 3) << 10);
+                            sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
+                        }
+                        (Target::RiscV64, 18 | 19) => {
+                            let delta = s - p;
+                            let hi20 = (((delta + 0x800) >> 12) as i32 as u32) << 12;
+                            let lo12 = ((delta as i32 & 0xfff) as u32) << 20;
+                            let w0 = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let w1 = u32::from_le_bytes(sec_data[off + 4..off + 8].try_into().unwrap());
+                            sec_data[off..off + 4].copy_from_slice(&((w0 & 0xfff) | hi20).to_le_bytes());
+                            sec_data[off + 4..off + 8].copy_from_slice(&((w1 & 0x000f_ffff) | lo12).to_le_bytes());
+                        }
+                        (Target::LoongArch64, 21) => {
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let imm = ((s - p) >> 2) as i32 as u32;
+                            let patched = (insn & 0xfc00_0000) | ((imm & 0xffff) << 10) | ((imm >> 16) & 0x3ff);
+                            sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
+                        }
+                        (Target::Arm, 2) | (Target::X86, 1) => {
+                            sec_data[off..off + 4].copy_from_slice(&(s as u32).to_le_bytes());
+                        }
+                        (Target::X86, 2 | 4) => {
+                            sec_data[off..off + 4].copy_from_slice(&((s - p) as i32).to_le_bytes());
+                        }
+                        (Target::Ppc64, 10) => {
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let li = ((s - p) as i32 as u32) & 0x03ff_fffc;
+                            sec_data[off..off + 4].copy_from_slice(&((insn & 0xfc00_0003) | li).to_le_bytes());
+                        }
+                        _ => return Err(format!("unsupported {:?} dynamic reloc {}", target, r.typ)),
+                    }
+                }
             }
         }
     }
@@ -965,7 +1107,7 @@ pub fn link_dynamic(
     out[4] = 2; out[5] = 1; out[6] = 1;
     let etype: u16 = if shared { 3 } else { 2 };
     out[16..18].copy_from_slice(&etype.to_le_bytes());
-    out[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    out[18..20].copy_from_slice(&e_machine.to_le_bytes());
     out[20..24].copy_from_slice(&1u32.to_le_bytes());
     out[24..32].copy_from_slice(&entry_vaddr.to_le_bytes());
     out[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff

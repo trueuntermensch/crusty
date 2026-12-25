@@ -10,7 +10,7 @@ fn is_scalar_int_or_float_ty(ty: &Type) -> bool {
         | Type::F32 | Type::F64 | Type::F80)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CodeGenOpts {
     pub pic: bool,
     pub opt_level: u8,
@@ -24,6 +24,16 @@ pub struct CodeGenOpts {
     pub direct_elf: bool,
     /// Emit `.crusty_dbg_*` metadata directives for the internal DWARF builder.
     pub emit_dwarf_meta: bool,
+    /// Embed serialized `.crusty.ir` section for `-flto`.
+    pub lto: bool,
+    /// Output path for `-fprofile-generate`.
+    pub pgo_gen: Option<String>,
+    /// Loaded profile for `-fprofile-use`.
+    pub pgo_use: Option<crate::lto_pgo::PgoProfile>,
+    /// Unique translation unit ID for PGO runtime symbols.
+    pub tu_id: usize,
+    /// Default symbol visibility from `-fvisibility=...`.
+    pub default_visibility: Option<String>,
 }
 
 impl Default for CodeGenOpts {
@@ -38,6 +48,11 @@ impl Default for CodeGenOpts {
             patchable_fn_entry: None,
             direct_elf: false,
             emit_dwarf_meta: false,
+            lto: false,
+            pgo_gen: None,
+            pgo_use: None,
+            tu_id: 0,
+            default_visibility: None,
         }
     }
 }
@@ -94,6 +109,14 @@ pub struct CodeGen<'a> {
     patchable_fn_entry: Option<(u32, u32)>,
     direct_elf: bool,
     emit_dwarf_meta: bool,
+    lto: bool,
+    lto_ir_funcs: Vec<crate::ir::IrFunc>,
+    lto_ir_bytes: Vec<u8>,
+    pgo_gen: Option<String>,
+    pgo_use: Option<crate::lto_pgo::PgoProfile>,
+    pgo_funcs: Vec<(String, usize)>,
+    tu_id: usize,
+    default_visibility: Option<String>,
     b_finished: bool,
     direct_chunks: Vec<crate::asm::DirectChunk>,
     ir_inline_pool: std::collections::HashMap<String, crate::ir::IrFunc>,
@@ -803,6 +826,7 @@ fn fp_arith_ins(op: BinOp) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "dwarf")]
 fn dwarf_type_desc(target: Target, ty: &Type) -> String {
     match ty {
         Type::Void => "void".into(),
@@ -887,6 +911,14 @@ impl<'a> CodeGen<'a> {
             patchable_fn_entry: None,
             direct_elf: false,
             emit_dwarf_meta: false,
+            lto: false,
+            lto_ir_funcs: Vec::new(),
+            lto_ir_bytes: Vec::new(),
+            pgo_gen: None,
+            pgo_use: None,
+            pgo_funcs: Vec::new(),
+            tu_id: 0,
+            default_visibility: None,
             b_finished: false,
             direct_chunks: Vec::new(),
             ir_inline_pool: std::collections::HashMap::new(),
@@ -942,6 +974,11 @@ impl<'a> CodeGen<'a> {
             a.feed_line(line, &mut in_block_comment)?;
         }
 
+        if !self.lto_ir_bytes.is_empty() {
+            a.section(".crusty.ir", Some(0), Some(crate::elf::SHT_PROGBITS));
+            a.emit(&self.lto_ir_bytes);
+        }
+
         a.finish()
     }
 
@@ -977,6 +1014,18 @@ impl<'a> CodeGen<'a> {
             out.push_str(line);
             out.push('\n');
         }
+        if let Some(ref prof_path) = self.pgo_gen {
+            if self.target == Target::X86_64 {
+                out.push_str(&crate::lto_pgo::emit_pgo_runtime_x86_64(&self.pgo_funcs, prof_path, self.tu_id));
+            }
+        }
+        if !self.lto_ir_bytes.is_empty() {
+            out.push_str(".section .crusty.ir,\"\",@progbits\n");
+            for chunk in self.lto_ir_bytes.chunks(16) {
+                let bytes: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
+                out.push_str(&format!(".byte {}\n", bytes.join(", ")));
+            }
+        }
         out
     }
 
@@ -1009,7 +1058,7 @@ impl<'a> CodeGen<'a> {
         // Unsupported constructs are reported via `error`, not a panic:
         // generation code predates error propagation (`-> ()`), so a
         // panic here is caught and converted.
-        match catch_panics(|| Self::gen_program_opt_inner(parser, target, opts)) {
+        match catch_panics(|| Self::gen_program_opt_inner(parser, target, opts.clone())) {
             Ok(cg) => cg,
             Err(msg) => {
                 let mut cg = CodeGen::with_pic(parser, target, opts.pic);
@@ -1035,6 +1084,11 @@ impl<'a> CodeGen<'a> {
         cg.patchable_fn_entry = opts.patchable_fn_entry;
         cg.direct_elf = opts.direct_elf;
         cg.emit_dwarf_meta = opts.emit_dwarf_meta;
+        cg.lto = opts.lto;
+        cg.pgo_gen = opts.pgo_gen.clone();
+        cg.pgo_use = opts.pgo_use.clone();
+        cg.tu_id = opts.tu_id;
+        cg.default_visibility = opts.default_visibility.clone();
         let debug_info = opts.debug_info;
         if debug_info && !parser.file_name.is_empty() {
             let esc = parser.file_name.replace('\\', "\\\\").replace('"', "\\\"");
@@ -1136,9 +1190,11 @@ impl<'a> CodeGen<'a> {
             }
         }
         if opts.opt_level >= 1
+            && opts.opt_level != 5
             && !debug_info
             && matches!(target, Target::X86_64 | Target::Aarch64 | Target::RiscV64)
         {
+            let (max_blks, max_insts) = if opts.opt_level == 4 { (2, 12) } else { (8, 40) };
             for func in &parser.funcs {
                 if !parser.syms[func.sym].defined
                     || (!func.is_static && !func.is_inline && opts.pic)
@@ -1152,7 +1208,7 @@ impl<'a> CodeGen<'a> {
                 if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, parser) {
                     crate::ir::optimize_ir(&mut irf);
                     let n_insts: usize = irf.blocks.iter().map(|b| b.insts.len()).sum();
-                    if irf.blocks.len() <= 8 && n_insts <= 40 {
+                    if irf.blocks.len() <= max_blks && n_insts <= max_insts {
                         cg.ir_inline_pool.insert(func.name.clone(), irf);
                     }
                 }
@@ -1176,7 +1232,74 @@ impl<'a> CodeGen<'a> {
             cg.gen_func(func);
         }
         cg.gen_globals(&used_syms);
+        if cg.lto && !cg.lto_ir_funcs.is_empty() {
+            cg.lto_ir_bytes = crate::lto_pgo::serialize_ir_funcs(&cg.lto_ir_funcs);
+        }
         cg
+    }
+
+    pub fn emit_lto_object(
+        target: Target,
+        ir_funcs: &[crate::ir::IrFunc],
+        pic: bool,
+        #[allow(unused_variables)] no_sse: bool,
+    ) -> Result<Vec<u8>, String> {
+        let mut a = crate::asm::Asm::new(target);
+        let mut in_block_comment = false;
+        let mut rodata: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut str_n = 0usize;
+        a.section(".text", None, None);
+        for irf in ir_funcs {
+            let mut str_labels = Vec::new();
+            let mut gen_str = |bytes: &[u8]| -> String {
+                str_n += 1;
+                let label = format!(".Lstr{}", str_n);
+                str_labels.push((label.clone(), bytes.to_vec()));
+                label
+            };
+            #[cfg(feature = "x86_64")]
+            if target == Target::X86_64 {
+                if let Some(chunk) = crate::ir_x86_emit::emit_x86_64_direct(irf, no_sse, &mut gen_str) {
+                    rodata.extend(str_labels);
+                    a.emit_chunk(&chunk);
+                    continue;
+                }
+                let lines = crate::ir_codegen::emit_x86_64(irf, pic, no_sse, &mut gen_str);
+                rodata.extend(str_labels);
+                for line in lines {
+                    a.feed_line(&line, &mut in_block_comment)?;
+                }
+                continue;
+            }
+            let lines: Vec<String> = match target {
+                #[cfg(feature = "aarch64")]
+                Target::Aarch64 => crate::ir_aarch64::emit_aarch64(irf, pic, &mut gen_str),
+                #[cfg(feature = "riscv64")]
+                Target::RiscV64 => crate::ir_riscv64::emit_riscv64(irf, pic, &mut gen_str),
+                #[cfg(feature = "loongarch64")]
+                Target::LoongArch64 => crate::ir_loongarch64::emit_loongarch64(irf, pic, &mut gen_str),
+                #[cfg(feature = "ppc64le")]
+                Target::Ppc64 => crate::ir_ppc64le::emit_ppc64le(irf, pic, &mut gen_str),
+                #[cfg(feature = "arm")]
+                Target::Arm => crate::ir_arm::emit_arm(irf, pic, &mut gen_str),
+                #[cfg(feature = "i386")]
+                Target::X86 => crate::ir_i386::emit_i386(irf, pic, &mut gen_str),
+                _ => return Err(format!("LTO re-emission not supported for {:?}", target)),
+            };
+            rodata.extend(str_labels);
+            for line in lines {
+                a.feed_line(&line, &mut in_block_comment)?;
+            }
+        }
+        if !rodata.is_empty() {
+            a.section(".rodata", None, None);
+            for (label, s) in &rodata {
+                a.define_label(label.clone());
+                a.emit(s);
+                a.emit(&[0]);
+            }
+        }
+        a.finish()
     }
 
     fn type_size(&self, ty: &Type) -> usize {
@@ -1280,6 +1403,7 @@ impl<'a> CodeGen<'a> {
         enum Sec { Data, Bss, Rodata, Tdata, Tbss, Custom(String) }
         let mut cur_sec = Sec::Data;
         for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section, is_ro) in globals {
+            #[cfg(feature = "dwarf")]
             if self.emit_dwarf_meta && !tls && !name.is_empty() {
                 let decl_line = self.parser.globals.iter()
                     .find(|g| self.parser.syms[g.sym].link_name() == name)
@@ -1317,8 +1441,9 @@ impl<'a> CodeGen<'a> {
                 let dir = if is_weak { ".weak" } else { ".globl" };
                 self.data_lines.push(format!("{} {}", dir, name));
             }
-            if let Some(vis) = visibility {
-                match vis.as_str() {
+            let eff_vis = visibility.as_deref().or_else(|| if !is_static { self.default_visibility.as_deref() } else { None });
+            if let Some(vis) = eff_vis {
+                match vis {
                     "hidden" => self.data_lines.push(format!(".hidden {}", name)),
                     "protected" => self.data_lines.push(format!(".protected {}", name)),
                     "internal" => self.data_lines.push(format!(".internal {}", name)),
@@ -2126,6 +2251,166 @@ impl<'a> CodeGen<'a> {
 
     // ---------- functions ----------
     fn gen_func(&mut self, func: &FuncDef) {
+        #[cfg(feature = "loongarch64")]
+        if self.target == Target::LoongArch64
+            && self.opt_level >= 1
+            && !self.debug_info
+            && self.patchable_fn_entry.is_none()
+            && func.sret.is_none()
+            && func.va_area.is_none()
+            && self.parser.syms[func.sym].section.is_none()
+            && func.constructor.is_none()
+            && func.destructor.is_none()
+            && !self.parser.syms[func.sym].is_weak
+            && self.parser.syms[func.sym].visibility.is_none()
+        {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+                Ok(mut irf) => {
+                    crate::ir::optimize_ir(&mut irf);
+                    if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                        crate::ir::optimize_ir(&mut irf);
+                    }
+                    if !crate::ir::has_alloca(&irf) {
+                        let mut str_labels = Vec::new();
+                        let lines = crate::ir_loongarch64::emit_loongarch64(&irf, self.pic, &mut |bytes| {
+                            self.str_n += 1;
+                            let label = format!(".Lstr{}", self.str_n);
+                            str_labels.push((label.clone(), bytes.to_vec()));
+                            label
+                        });
+                        self.rodata.extend(str_labels);
+                        for line in lines {
+                            self.b.emit(line);
+                        }
+                        return;
+                    }
+                }
+                Err(reason) => {
+                    if std::env::var_os("CRUSTY_IR_STATS").is_some() {
+                        eprintln!("ir-stats: FALLBACK {} ({}, loongarch64)", func.name, reason);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "ppc64le")]
+        if self.target == Target::Ppc64
+            && self.opt_level >= 1
+            && !self.debug_info
+            && self.patchable_fn_entry.is_none()
+            && func.sret.is_none()
+            && func.va_area.is_none()
+            && self.parser.syms[func.sym].section.is_none()
+            && func.constructor.is_none()
+            && func.destructor.is_none()
+            && !self.parser.syms[func.sym].is_weak
+            && self.parser.syms[func.sym].visibility.is_none()
+        {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+                Ok(mut irf) => {
+                    crate::ir::optimize_ir(&mut irf);
+                    if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                        crate::ir::optimize_ir(&mut irf);
+                    }
+                    if !crate::ir::has_alloca(&irf) {
+                        let mut str_labels = Vec::new();
+                        let lines = crate::ir_ppc64le::emit_ppc64le(&irf, self.pic, &mut |bytes| {
+                            self.str_n += 1;
+                            let label = format!(".Lstr{}", self.str_n);
+                            str_labels.push((label.clone(), bytes.to_vec()));
+                            label
+                        });
+                        self.rodata.extend(str_labels);
+                        for line in lines {
+                            self.b.emit(line);
+                        }
+                        return;
+                    }
+                }
+                Err(reason) => {
+                    if std::env::var_os("CRUSTY_IR_STATS").is_some() {
+                        eprintln!("ir-stats: FALLBACK {} ({}, ppc64le)", func.name, reason);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "arm")]
+        if self.target == Target::Arm
+            && self.opt_level >= 1
+            && !self.debug_info
+            && self.patchable_fn_entry.is_none()
+            && func.sret.is_none()
+            && func.va_area.is_none()
+            && self.parser.syms[func.sym].section.is_none()
+            && func.constructor.is_none()
+            && func.destructor.is_none()
+            && !self.parser.syms[func.sym].is_weak
+            && self.parser.syms[func.sym].visibility.is_none()
+        {
+            if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+                crate::ir::optimize_ir(&mut irf);
+                if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                    crate::ir::optimize_ir(&mut irf);
+                }
+                let has_64 = irf.vreg_tys.iter().any(|t| t.is_64())
+                    || irf.sym_tys.values().any(|t| t.is_64())
+                    || irf.ret_ty.map_or(false, |t| t.is_64());
+                if !has_64 {
+                    if !crate::ir::has_alloca(&irf) {
+                        let mut str_labels = Vec::new();
+                        let lines = crate::ir_arm::emit_arm(&irf, self.pic, &mut |bytes| {
+                            self.str_n += 1;
+                            let label = format!(".Lstr{}", self.str_n);
+                            str_labels.push((label.clone(), bytes.to_vec()));
+                            label
+                        });
+                        self.rodata.extend(str_labels);
+                        for line in lines {
+                            self.b.emit(line);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "i386")]
+        if self.target == Target::X86
+            && self.opt_level >= 1
+            && !self.debug_info
+            && self.patchable_fn_entry.is_none()
+            && func.sret.is_none()
+            && func.va_area.is_none()
+            && self.parser.syms[func.sym].section.is_none()
+            && func.constructor.is_none()
+            && func.destructor.is_none()
+            && !self.parser.syms[func.sym].is_weak
+            && self.parser.syms[func.sym].visibility.is_none()
+        {
+            if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+                crate::ir::optimize_ir(&mut irf);
+                if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                    crate::ir::optimize_ir(&mut irf);
+                }
+                let has_64 = irf.vreg_tys.iter().any(|t| t.is_64())
+                    || irf.sym_tys.values().any(|t| t.is_64())
+                    || irf.ret_ty.map_or(false, |t| t.is_64());
+                if !has_64 {
+                    if !crate::ir::has_alloca(&irf) {
+                        let mut str_labels = Vec::new();
+                        let lines = crate::ir_i386::emit_i386(&irf, self.pic, &mut |bytes| {
+                            self.str_n += 1;
+                            let label = format!(".Lstr{}", self.str_n);
+                            str_labels.push((label.clone(), bytes.to_vec()));
+                            label
+                        });
+                        self.rodata.extend(str_labels);
+                        for line in lines {
+                            self.b.emit(line);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         #[cfg(feature = "riscv64")]
         if self.target == Target::RiscV64
             && self.opt_level >= 1
@@ -2148,18 +2433,20 @@ impl<'a> CodeGen<'a> {
                     if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
                         crate::ir::optimize_ir(&mut irf);
                     }
-                    let mut str_labels = Vec::new();
-                    let lines = crate::ir_riscv64::emit_riscv64(&irf, self.pic, &mut |bytes| {
-                        self.str_n += 1;
-                        let label = format!(".Lstr{}", self.str_n);
-                        str_labels.push((label.clone(), bytes.to_vec()));
-                        label
-                    });
-                    self.rodata.extend(str_labels);
-                    for line in lines {
-                        self.b.emit(line);
+                    if !crate::ir::has_alloca(&irf) {
+                        let mut str_labels = Vec::new();
+                        let lines = crate::ir_riscv64::emit_riscv64(&irf, self.pic, &mut |bytes| {
+                            self.str_n += 1;
+                            let label = format!(".Lstr{}", self.str_n);
+                            str_labels.push((label.clone(), bytes.to_vec()));
+                            label
+                        });
+                        self.rodata.extend(str_labels);
+                        for line in lines {
+                            self.b.emit(line);
+                        }
+                        return;
                     }
-                    return;
                 }
                 Err(reason) => {
                     if std::env::var_os("CRUSTY_IR_STATS").is_some() {
@@ -2190,18 +2477,20 @@ impl<'a> CodeGen<'a> {
                     if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
                         crate::ir::optimize_ir(&mut irf);
                     }
-                    let mut str_labels = Vec::new();
-                    let lines = crate::ir_aarch64::emit_aarch64(&irf, self.pic, &mut |bytes| {
-                        self.str_n += 1;
-                        let label = format!(".Lstr{}", self.str_n);
-                        str_labels.push((label.clone(), bytes.to_vec()));
-                        label
-                    });
-                    self.rodata.extend(str_labels);
-                    for line in lines {
-                        self.b.emit(line);
+                    if !crate::ir::has_alloca(&irf) {
+                        let mut str_labels = Vec::new();
+                        let lines = crate::ir_aarch64::emit_aarch64(&irf, self.pic, &mut |bytes| {
+                            self.str_n += 1;
+                            let label = format!(".Lstr{}", self.str_n);
+                            str_labels.push((label.clone(), bytes.to_vec()));
+                            label
+                        });
+                        self.rodata.extend(str_labels);
+                        for line in lines {
+                            self.b.emit(line);
+                        }
+                        return;
                     }
-                    return;
                 }
                 Err(reason) => {
                     if std::env::var_os("CRUSTY_IR_STATS").is_some() {
@@ -2229,11 +2518,28 @@ impl<'a> CodeGen<'a> {
                         eprintln!("ir-stats: OK {}", func.name);
                     }
                     crate::ir::optimize_ir(&mut irf);
-                    if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
+                    let budget = if self.opt_level == 5 {
+                        0
+                    } else if self.opt_level == 4 {
+                        12
+                    } else {
+                        self.pgo_use.as_ref().map_or(usize::MAX, |p| p.inline_budget(&func.name))
+                    };
+                    if budget > 0 && crate::ir::inline_ir_calls_with_budget(&mut irf, &self.ir_inline_pool, budget) {
                         crate::ir::optimize_ir(&mut irf);
                     }
+                    if let Some(ref prof) = self.pgo_use {
+                        if let Some(cnts) = prof.func_counts.get(&func.name) {
+                            crate::lto_pgo::apply_pgo_layout(&mut irf, cnts);
+                        }
+                    }
+                    if self.lto {
+                        self.lto_ir_funcs.push(irf.clone());
+                    }
+                    let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
+                        .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
                     let mut str_labels = Vec::new();
-                    if self.direct_elf {
+                    if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
                         if let Some(chunk) = crate::ir_x86_emit::emit_x86_64_direct(
                             &irf,
                             self.no_sse,
@@ -2249,13 +2555,26 @@ impl<'a> CodeGen<'a> {
                             return;
                         }
                     }
-                    let lines = crate::ir_codegen::emit_x86_64(&irf, self.pic, self.no_sse, &mut |bytes| {
+                    let mut lines = crate::ir_codegen::emit_x86_64(&irf, self.pic, self.no_sse, &mut |bytes| {
                         self.str_n += 1;
                         let label = format!(".Lstr{}", self.str_n);
                         str_labels.push((label.clone(), bytes.to_vec()));
                         label
                     });
+                    if self.pgo_gen.is_some() {
+                        let nb = irf.blocks.len();
+                        lines = crate::lto_pgo::instrument_x86_64_ir_lines(lines, &irf.name, nb);
+                        self.pgo_funcs.push((irf.name.clone(), nb));
+                    }
                     self.rodata.extend(str_labels);
+                    if let Some(vis) = eff_vis {
+                        match vis {
+                            "hidden" => self.b.emit(format!(".hidden {}", func.name)),
+                            "protected" => self.b.emit(format!(".protected {}", func.name)),
+                            "internal" => self.b.emit(format!(".internal {}", func.name)),
+                            _ => {}
+                        }
+                    }
                     for line in lines {
                         self.b.emit(line);
                     }
@@ -2396,6 +2715,7 @@ impl<'a> CodeGen<'a> {
             if !self.parser.file_name.is_empty() {
                 self.b.emit(format!(".loc 1 {} 0", func.line.max(1)));
             }
+            #[cfg(feature = "dwarf")]
             if self.emit_dwarf_meta {
                 let rdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&func.ret));
                 self.b.emit(format!(".crusty_dbg_fn {} {} {} {}", func.name, func.line.max(1), rdesc, func.is_static as u8));
@@ -2426,8 +2746,9 @@ impl<'a> CodeGen<'a> {
         if !func.is_static && self.parser.syms[func.sym].is_weak {
             self.b.emit(format!(".weak {}", func.name));
         }
-        if let Some(ref vis) = self.parser.syms[func.sym].visibility {
-            match vis.as_str() {
+        let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
+        if let Some(vis) = eff_vis {
+            match vis {
                 "hidden" => self.b.emit(format!(".hidden {}", func.name)),
                 "protected" => self.b.emit(format!(".protected {}", func.name)),
                 "internal" => self.b.emit(format!(".internal {}", func.name)),
@@ -4750,7 +5071,7 @@ impl<'a> CodeGen<'a> {
                 self.b.label(&end);
             }
             Stmt::For { init, cond, step, body } => {
-                let unrolled = self.opt_level >= 2 && self.opt_level != 4 && self.try_unroll_for(init, cond, step, body);
+                let unrolled = self.opt_level >= 2 && self.opt_level < 4 && self.try_unroll_for(init, cond, step, body);
                 if !unrolled {
                 if let Some(init) = init {
                     self.gen_stmt(init);

@@ -113,6 +113,7 @@ pub struct Sec {
     pub align: u64,
 }
 
+#[cfg(feature = "dwarf")]
 pub struct DwarfVar {
     pub is_param: bool,
     pub name: String,
@@ -121,6 +122,7 @@ pub struct DwarfVar {
     pub fb_off: i64,
 }
 
+#[cfg(feature = "dwarf")]
 pub struct DwarfFn {
     pub name: String,
     pub line: u32,
@@ -129,6 +131,7 @@ pub struct DwarfFn {
     pub vars: Vec<DwarfVar>,
 }
 
+#[cfg(feature = "dwarf")]
 pub struct DwarfGlobal {
     pub name: String,
     pub line: u32,
@@ -152,9 +155,13 @@ pub struct Asm {
     pub sym_types: HashMap<String, u8>,
     pub sym_sizes: HashMap<String, u64>,
     pub fixups: Vec<Fix>,
+    #[cfg(feature = "dwarf")]
     pub dwarf_files: Vec<(u32, String)>,
+    #[cfg(feature = "dwarf")]
     pub dwarf_locs: Vec<(usize, u64, u32, u32, u32)>,
+    #[cfg(feature = "dwarf")]
     pub dwarf_fns: Vec<DwarfFn>,
+    #[cfg(feature = "dwarf")]
     pub dwarf_globals: Vec<DwarfGlobal>,
     pub cfi_ranges: Vec<(usize, u64, u64)>,
     cfi_open: Option<(usize, u64)>,
@@ -320,9 +327,13 @@ impl Asm {
             sym_types: HashMap::new(),
             sym_sizes: HashMap::new(),
             fixups: Vec::new(),
+            #[cfg(feature = "dwarf")]
             dwarf_files: Vec::new(),
+            #[cfg(feature = "dwarf")]
             dwarf_locs: Vec::new(),
+            #[cfg(feature = "dwarf")]
             dwarf_fns: Vec::new(),
+            #[cfg(feature = "dwarf")]
             dwarf_globals: Vec::new(),
             cfi_ranges: Vec::new(),
             cfi_open: None,
@@ -778,23 +789,33 @@ impl Asm {
                 Ok(())
             }
             "file" => {
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                if let (Some(id_s), Some(name_s)) = (parts.next(), parts.next()) {
-                    if let Ok(id) = id_s.trim().parse::<u32>() {
-                        let fname = name_s.trim().trim_matches('"').to_string();
-                        self.dwarf_files.push((id, fname));
+                #[cfg(feature = "dwarf")]
+                {
+                    let mut parts = rest.splitn(2, char::is_whitespace);
+                    if let (Some(id_s), Some(name_s)) = (parts.next(), parts.next()) {
+                        if let Ok(id) = id_s.trim().parse::<u32>() {
+                            let fname = name_s.trim().trim_matches('"').to_string();
+                            self.dwarf_files.push((id, fname));
+                        }
                     }
                 }
+                #[cfg(not(feature = "dwarf"))]
+                let _ = rest;
                 Ok(())
             }
             "loc" => {
-                let nums: Vec<u32> = rest.split_whitespace()
-                    .filter_map(|t| t.parse::<u32>().ok())
-                    .collect();
-                if nums.len() >= 2 {
-                    let col = nums.get(2).copied().unwrap_or(0);
-                    self.dwarf_locs.push((self.cur, self.off(), nums[0], nums[1], col));
+                #[cfg(feature = "dwarf")]
+                {
+                    let nums: Vec<u32> = rest.split_whitespace()
+                        .filter_map(|t| t.parse::<u32>().ok())
+                        .collect();
+                    if nums.len() >= 2 {
+                        let col = nums.get(2).copied().unwrap_or(0);
+                        self.dwarf_locs.push((self.cur, self.off(), nums[0], nums[1], col));
+                    }
                 }
+                #[cfg(not(feature = "dwarf"))]
+                let _ = rest;
                 Ok(())
             }
             "cfi_startproc" => {
@@ -808,42 +829,51 @@ impl Asm {
                 Ok(())
             }
             "crusty_dbg_fn" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() >= 4 {
-                    self.dwarf_fns.push(DwarfFn {
-                        name: parts[0].to_string(),
-                        line: parts[1].parse().unwrap_or(1),
-                        ret_ty: parts[2].to_string(),
-                        is_static: parts[3] == "1",
-                        vars: Vec::new(),
-                    });
-                }
-                Ok(())
-            }
-            "crusty_dbg_var" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() >= 5 {
-                    if let Some(f) = self.dwarf_fns.last_mut() {
-                        f.vars.push(DwarfVar {
-                            is_param: parts[0] == "1",
-                            name: parts[1].to_string(),
-                            line: parts[2].parse().unwrap_or(1),
-                            ty_desc: parts[3].to_string(),
-                            fb_off: parts[4].parse().unwrap_or(0),
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 4 {
+                        self.dwarf_fns.push(DwarfFn {
+                            name: parts[0].to_string(),
+                            line: parts[1].parse().unwrap_or(1),
+                            ret_ty: parts[2].to_string(),
+                            is_static: parts[3] == "1",
+                            vars: Vec::new(),
                         });
                     }
                 }
                 Ok(())
             }
+            "crusty_dbg_var" => {
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 5 {
+                        if let Some(f) = self.dwarf_fns.last_mut() {
+                            f.vars.push(DwarfVar {
+                                is_param: parts[0] == "1",
+                                name: parts[1].to_string(),
+                                line: parts[2].parse().unwrap_or(1),
+                                ty_desc: parts[3].to_string(),
+                                fb_off: parts[4].parse().unwrap_or(0),
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            }
             "crusty_dbg_global" => {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if parts.len() >= 4 {
-                    self.dwarf_globals.push(DwarfGlobal {
-                        name: parts[0].to_string(),
-                        line: parts[1].parse().unwrap_or(1),
-                        ty_desc: parts[2].to_string(),
-                        is_static: parts[3] == "1",
-                    });
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 4 {
+                        self.dwarf_globals.push(DwarfGlobal {
+                            name: parts[0].to_string(),
+                            line: parts[1].parse().unwrap_or(1),
+                            ty_desc: parts[2].to_string(),
+                            is_static: parts[3] == "1",
+                        });
+                    }
                 }
                 Ok(())
             }
@@ -1318,6 +1348,7 @@ fn resolve_sym(a: &Asm, f: &Fix) -> Option<(usize, u64)> {
     a.labels.get(s).copied()
 }
 
+#[cfg(feature = "dwarf")]
 fn push_sleb128(out: &mut Vec<u8>, mut val: i64) {
     loop {
         let byte = (val & 0x7f) as u8;
@@ -1344,6 +1375,7 @@ struct DwarfArch {
     sp_reg: u8,
     init_cfa_off: u8,
     has_lr_stack_slot: bool,
+    #[cfg_attr(not(feature = "dwarf"), allow(dead_code))]
     fp_reg: u8,
 }
 
@@ -1415,6 +1447,7 @@ fn dwarf_arch(target: Target) -> DwarfArch {
     }
 }
 
+#[cfg(feature = "dwarf")]
 fn push_dwarf_reg_op(buf: &mut Vec<u8>, reg: u8) {
     if reg < 32 {
         buf.push(1); // exprlen = 1
@@ -1429,12 +1462,17 @@ fn push_dwarf_reg_op(buf: &mut Vec<u8>, reg: u8) {
 
 fn emit_dwarf_and_eh(a: &mut Asm) {
     let text_sec = a.sec_index.get(".text").copied().unwrap_or(0);
+    #[cfg(feature = "dwarf")]
     let text_len = a.secs[text_sec].data.len() as u64;
     let da_info = dwarf_arch(a.target);
     let is64 = da_info.is64;
     let ptr_sz = if is64 { 8u8 } else { 4u8 };
+    #[cfg(feature = "dwarf")]
     let abs_kind = if is64 { Kind::Abs64 } else { Kind::Abs32 };
+    #[cfg(feature = "dwarf")]
     let have_debug = !a.dwarf_files.is_empty() && !a.dwarf_locs.is_empty();
+    #[cfg(not(feature = "dwarf"))]
+    let have_debug = false;
     let have_eh = !a.cfi_ranges.is_empty();
     if !have_debug && !have_eh {
         return;
@@ -1442,6 +1480,7 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
     let base_sym = ".L__crusty_text_base".to_string();
     a.labels.insert(base_sym.clone(), (text_sec, 0));
 
+    #[cfg(feature = "dwarf")]
     if have_debug {
         let files = a.dwarf_files.clone();
         let locs = a.dwarf_locs.clone();
