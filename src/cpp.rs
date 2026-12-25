@@ -619,7 +619,7 @@ fn toks_to_string_opts(toks: &[Tok], asm_eq: bool, is_lds: bool) -> String {
                         || (paren_depth > 0 && matches!(txt.as_str(), "+" | "-")
                             && !prev_text.is_empty()
                             && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                            && next_txt.as_deref().map_or(false, |nt| nt == "*" || nt.chars().all(|c| c.is_ascii_alphabetic() || c == '_')))
+                            && next_txt.as_deref().map_or(false, |nt| nt == "*" || nt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
                     );
                     let dollar_sign = asm_eq && prev_text == "$" && matches!(txt.as_str(), "-" | "+");
                     let in_arith_op = dollar_sign || lds_arch_dash || (paren_depth == 0
@@ -650,6 +650,7 @@ fn toks_to_string_opts(toks: &[Tok], asm_eq: bool, is_lds: bool) -> String {
                         || (is_lds && prev_text == "}" && txt == "/")
                         || next_is_sec_body;
                     let no_space_before = !avoid_paste && (matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | ")")
+                        || (is_lds && paren_depth > 0 && txt == "*" && (prev_text == "]" || (!prev_text.is_empty() && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))))
                         || eq_no_space
                         || in_arith_op
                         || disp_paren
@@ -668,7 +669,9 @@ fn toks_to_string_opts(toks: &[Tok], asm_eq: bool, is_lds: bool) -> String {
                     prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "\\" | "(" | "@")
                         || eq_no_space
                         || in_arith_op
-                        || (is_lds && paren_depth > 0 && txt == ":");
+                        || (is_lds && paren_depth > 0 && txt == ":")
+                        || (is_lds && paren_depth > 0 && txt == "$" && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')))
+                        || (is_lds && paren_depth > 0 && txt == "*" && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c == '.' || c == '$' || c.is_ascii_alphanumeric() || c == '_')));
                     if prev_text == "." && matches!(txt.as_str(), "section" | "pushsection") {
                         in_sec_name = true;
                     }

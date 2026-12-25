@@ -214,6 +214,7 @@ pub enum Expr {
     Qual(QNode, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     Sizeof { ty: Option<Type>, e: Option<Box<Expr>> },
+    BuiltinConstP(Box<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Field(Box<Expr>, String),
     PtrField(Box<Expr>, String),

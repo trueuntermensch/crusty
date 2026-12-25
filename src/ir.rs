@@ -1043,6 +1043,12 @@ impl<'a> IrBuilder<'a> {
                 self.emit(Some(d), IrTy::U64, IrOp::Const(sz));
                 Some(d)
             }
+            Expr::BuiltinConstP(inner) => {
+                let v = if self.parser.const_eval_ice(inner).is_some() || self.parser.const_eval_f64(inner).is_some() { 1 } else { 0 };
+                let d = self.func.fresh_vreg(IrTy::I32);
+                self.emit(Some(d), IrTy::I32, IrOp::Const(v));
+                Some(d)
+            }
             Expr::StmtExpr { stmts, value } => {
                 for st in stmts {
                     self.lower_stmt(st)?;
@@ -1323,6 +1329,7 @@ pub fn optimize_ir(f: &mut IrFunc) {
     for _ in 0..3 {
         mem2reg_local(f);
         copy_and_const_prop(f);
+        prune_unreachable_blocks(f);
         strength_reduce(f);
         gvn(f);
         cse(f);
@@ -2332,7 +2339,12 @@ pub fn copy_and_const_prop(f: &mut IrFunc) {
             }
         }
         match &mut blk.term {
-            IrTerm::Branch(c, _, _) => *c = resolve(*c, &copies),
+            IrTerm::Branch(c, t, e) => {
+                *c = resolve(*c, &copies);
+                if let Some(&v) = consts.get(c) {
+                    blk.term = IrTerm::Jump(if v != 0 { *t } else { *e });
+                }
+            }
             IrTerm::Return(Some(v)) => *v = resolve(*v, &copies),
             _ => {}
         }

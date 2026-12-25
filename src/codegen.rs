@@ -1050,6 +1050,13 @@ impl<'a> CodeGen<'a> {
             }
         }
         let mut used_syms: HashSet<SymId> = HashSet::new();
+        for (_, target_name, _) in &parser.aliases {
+            for f in &parser.funcs {
+                if parser.syms[f.sym].defined && parser.syms[f.sym].link_name() == target_name {
+                    used_syms.insert(f.sym);
+                }
+            }
+        }
         for g in &parser.globals {
             if !parser.syms[g.sym].name.starts_with("__crusty_static_")
                 || parser.syms[g.sym].section.is_some()
@@ -1059,11 +1066,19 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
-        // Seed from all non-(static inline/always_inline) functions and expand transitively.
+        // Seed from all non-static functions (and static constructors/destructors/sectioned/top_asm-referenced) and expand transitively.
         let mut queue: Vec<usize> = Vec::new();
         let mut queued = vec![false; parser.funcs.len()];
         for (idx, f) in parser.funcs.iter().enumerate() {
-            if parser.syms[f.sym].defined && !(f.is_static && (f.always_inline || f.is_inline)) {
+            if parser.syms[f.sym].defined
+                && (!f.is_static
+                    || (!f.always_inline
+                        && !f.is_inline
+                        && (f.constructor.is_some()
+                            || f.destructor.is_some()
+                            || parser.syms[f.sym].section.is_some()))
+                    || parser.top_asm.iter().any(|t| t.contains(&f.name)))
+            {
                 queued[idx] = true;
                 queue.push(idx);
             }
@@ -1148,7 +1163,14 @@ impl<'a> CodeGen<'a> {
             if !parser.syms[func.sym].defined || sym_to_func.get(&func.sym) != Some(&idx) {
                 continue;
             }
-            if func.is_static && (func.always_inline || func.is_inline) && !used_syms.contains(&func.sym) {
+            if func.is_static
+                && (func.always_inline
+                    || func.is_inline
+                    || (func.constructor.is_none()
+                        && func.destructor.is_none()
+                        && parser.syms[func.sym].section.is_none()))
+                && !used_syms.contains(&func.sym)
+            {
                 continue;
             }
             cg.gen_func(func);
@@ -3286,6 +3308,7 @@ impl<'a> CodeGen<'a> {
         match e {
             Expr::Float(_) | Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) => true,
             Expr::Sizeof { .. } => self.parser.const_eval(e).is_some(),
+            Expr::BuiltinConstP(_) => true,
             Expr::Ident(sym) => self.fp_ident_can_load(*sym),
             Expr::Cast(to, inner) => {
                 matches!(to, Type::F64 | Type::F32) && self.fp_can_load(inner)
@@ -3369,6 +3392,11 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Sizeof { .. } => {
                 let v = self.parser.const_eval(e).unwrap_or(0);
+                let label = self.fp_const_label((v as f64).to_bits());
+                self.b.emit(format!("movsd {}(%rip), {}", label, dest));
+            }
+            Expr::BuiltinConstP(inner) => {
+                let v = if self.parser.const_eval_ice(inner).is_some() || self.parser.const_eval_f64(inner).is_some() { 1 } else { 0 };
                 let label = self.fp_const_label((v as f64).to_bits());
                 self.b.emit(format!("movsd {}(%rip), {}", label, dest));
             }
@@ -5105,6 +5133,10 @@ impl<'a> CodeGen<'a> {
                     self.cast_conv(&bt, &res);
                 }
                 self.b.label(&end);
+            }
+            Expr::BuiltinConstP(inner) => {
+                let v = if self.parser.const_eval_ice(inner).is_some() || self.parser.const_eval_f64(inner).is_some() { 1 } else { 0 };
+                self.b.imm(v);
             }
             Expr::Sizeof { ty, e } => {
                 if let Some(ty) = ty {
@@ -6951,7 +6983,7 @@ impl<'a> CodeGen<'a> {
 
     fn arg_is_trivial(&self, e: &Expr) -> bool {
         match e {
-            Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Sizeof { .. } => true,
+            Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Sizeof { .. } | Expr::BuiltinConstP(_) => true,
             Expr::Ident(sym) => {
                 let s = &self.parser.syms[*sym];
                 !s.tls && is_int_ty(&s.ty) && !is_wide_type(&s.ty)
