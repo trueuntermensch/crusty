@@ -1195,8 +1195,9 @@ impl<'a> CodeGen<'a> {
             && matches!(target, Target::X86_64 | Target::Aarch64 | Target::RiscV64)
         {
             let (max_blks, max_insts) = if opts.opt_level == 4 { (2, 12) } else { (8, 40) };
-            for func in &parser.funcs {
+            for (idx, func) in parser.funcs.iter().enumerate() {
                 if !parser.syms[func.sym].defined
+                    || sym_to_func.get(&func.sym) != Some(&idx)
                     || (!func.is_static && !func.is_inline && opts.pic)
                     || func.sret.is_some()
                     || func.va_area.is_some()
@@ -7276,8 +7277,8 @@ impl<'a> CodeGen<'a> {
         }
         let end = self.new_label("forend");
         let peel_label = self.new_label("forpeel");
-        let main_label = self.new_label("forbody2");
-        let cond_label = self.new_label("forcond2");
+        let main_label = self.new_label("forbody_v");
+        let cond_label = self.new_label("forcond_v");
         if let Some(init) = init {
             self.gen_stmt(init);
         }

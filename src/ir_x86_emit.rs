@@ -1002,10 +1002,11 @@ pub fn emit_x86_64_direct(
     // Emit blocks
     for (bi, blk) in f.blocks.iter().enumerate() {
         b.block_offs[bi] = Some(b.pos());
-        for inst in &blk.insts {
+        for (ii, inst) in blk.insts.iter().enumerate() {
             emit_inst(
                 &mut b,
                 bi,
+                ii,
                 inst,
                 f,
                 &vlocs,
@@ -1091,47 +1092,90 @@ pub fn emit_x86_64_direct(
     })
 }
 
-fn match_sib_direct(f: &IrFunc, bi: usize, ptr: VReg) -> Option<(VReg, Option<(VReg, u8)>, i64)> {
+fn match_sib_direct(
+    f: &IrFunc,
+    bi: usize,
+    cur_ii: usize,
+    ptr: VReg,
+    vlocs: &[VLoc],
+) -> Option<(VReg, Option<(VReg, u8)>, i64)> {
     let blk = &f.blocks[bi];
-    let find_def = |v: VReg| blk.insts.iter().rev().find(|i| i.dst == Some(v));
-    let get_const = |v: VReg| -> Option<i64> {
-        match find_def(v)?.op {
+    let find_def = |v: VReg, limit: usize| -> Option<(usize, &IrInst)> {
+        blk.insts[..limit].iter().enumerate().rev().find(|(_, i)| i.dst == Some(v))
+    };
+    let reg_of = |v: VReg| -> Option<u8> {
+        match vlocs.get(v) {
+            Some(VLoc::Home(Loc::Reg(r))) => Some(*r),
+            _ => None,
+        }
+    };
+    let no_clobber_reg = |start_after: usize, r: u8| -> bool {
+        blk.insts[start_after + 1..cur_ii].iter().all(|inst| {
+            if matches!(inst.op, IrOp::Call { .. }) {
+                return false;
+            }
+            match inst.dst {
+                Some(d) => !matches!(vlocs.get(d), Some(VLoc::Home(Loc::Reg(dr))) if *dr == r),
+                None => true,
+            }
+        })
+    };
+    let get_const = |v: VReg, limit: usize| -> Option<i64> {
+        match find_def(v, limit)?.1.op {
             IrOp::Const(c) => Some(c),
             _ => None,
         }
     };
-    let get_scaled = |v: VReg| -> Option<(VReg, u8)> {
-        let inst = find_def(v)?;
+    let get_scaled = |v: VReg, limit: usize| -> Option<(VReg, u8)> {
+        let (pos, inst) = find_def(v, limit)?;
         match inst.op {
             IrOp::BinOp(BinOp::Shl, idx, sh) => {
-                let s = get_const(sh)?;
-                if (0..=3).contains(&s) { Some((idx, 1u8 << s)) } else { None }
+                let s = get_const(sh, pos)?;
+                let ir = reg_of(idx)?;
+                if (0..=3).contains(&s) && no_clobber_reg(pos, ir) { Some((idx, 1u8 << s)) } else { None }
             }
             IrOp::BinOp(BinOp::Mul, idx, sc) => {
-                let s = get_const(sc)?;
-                if matches!(s, 1 | 2 | 4 | 8) { Some((idx, s as u8)) } else { None }
+                let s = get_const(sc, pos)?;
+                let ir = reg_of(idx)?;
+                if matches!(s, 1 | 2 | 4 | 8) && no_clobber_reg(pos, ir) { Some((idx, s as u8)) } else { None }
             }
             _ => None,
         }
     };
-    let inst = find_def(ptr)?;
+    let (ptr_pos, inst) = find_def(ptr, cur_ii)?;
     let IrOp::BinOp(BinOp::Add, a, b) = inst.op else { return None; };
-    if let Some(c) = get_const(b) {
-        if get_scaled(a).is_some() { return None; }
-        if let Some(inner) = find_def(a) {
+    if let Some(c) = get_const(b, ptr_pos) {
+        if get_scaled(a, ptr_pos).is_some() { return None; }
+        if let Some((apos, inner)) = find_def(a, ptr_pos) {
             if let IrOp::BinOp(BinOp::Add, ia, ib) = inner.op {
-                if let Some(sc) = get_scaled(ib) {
-                    return Some((ia, Some(sc), c));
+                if let Some(sc) = get_scaled(ib, apos) {
+                    if let Some(br) = reg_of(ia) {
+                        if no_clobber_reg(apos, br) {
+                            return Some((ia, Some(sc), c));
+                        }
+                    }
                 }
             }
         }
-        return Some((a, None, c));
+        if let Some(br) = reg_of(a) {
+            if no_clobber_reg(ptr_pos, br) {
+                return Some((a, None, c));
+            }
+        }
     }
-    if let Some(sc) = get_scaled(b) {
-        return Some((a, Some(sc), 0));
+    if let Some(sc) = get_scaled(b, ptr_pos) {
+        if let Some(br) = reg_of(a) {
+            if no_clobber_reg(ptr_pos, br) {
+                return Some((a, Some(sc), 0));
+            }
+        }
     }
-    if let Some(sc) = get_scaled(a) {
-        return Some((b, Some(sc), 0));
+    if let Some(sc) = get_scaled(a, ptr_pos) {
+        if let Some(br) = reg_of(b) {
+            if no_clobber_reg(ptr_pos, br) {
+                return Some((b, Some(sc), 0));
+            }
+        }
     }
     None
 }
@@ -1140,6 +1184,7 @@ fn match_sib_direct(f: &IrFunc, bi: usize, ptr: VReg) -> Option<(VReg, Option<(V
 fn emit_inst(
     b: &mut X86Buf,
     bi: usize,
+    ii: usize,
     inst: &IrInst,
     f: &IrFunc,
     vlocs: &[VLoc],
@@ -1229,12 +1274,12 @@ fn emit_inst(
                 let is64 = ty_is64(inst.ty);
                 let c64 = ty_is64(f.vreg_tys[*c]);
                 let cr = if let Some(sr) = src_reg(*c) { sr } else { load_v(b, *c, R10, c64); R10 };
-                let out_r = dst_reg(d).unwrap_or(RAX);
-                load_v(b, *e, out_r, is64);
                 let tr = if let Some(sr) = src_reg(*t) { sr } else { load_v(b, *t, R11, is64); R11 };
+                // Stage false-value in RAX so loading `*e` never clobbers `cr` or `tr`.
+                load_v(b, *e, RAX, is64);
                 b.test_rr(c64, cr, cr);
-                b.cmovne_rr(is64, out_r, tr);
-                store_dst(b, d, out_r);
+                b.cmovne_rr(is64, RAX, tr);
+                store_dst(b, d, RAX);
             }
         }
         IrOp::LoadPtr(ty, p) => {
@@ -1242,7 +1287,7 @@ fn emit_inst(
                 let out_r = dst_reg(d).unwrap_or(R10);
                 let mut sib_done = false;
                 if matches!(ty, IrTy::I32 | IrTy::U32 | IrTy::I64 | IrTy::U64) {
-                    if let Some((bv, idx_sc, disp)) = match_sib_direct(f, bi, *p) {
+                    if let Some((bv, idx_sc, disp)) = match_sib_direct(f, bi, ii, *p, vlocs) {
                         if let (Some(br), true) = (src_reg(bv), (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
                             if let Some((iv, sc)) = idx_sc {
                                 if let Some(ir) = src_reg(iv) {
@@ -1281,7 +1326,7 @@ fn emit_inst(
         }
         IrOp::StorePtr(ty, p, v) => {
             if matches!(ty, IrTy::I32 | IrTy::U32 | IrTy::I64 | IrTy::U64) {
-                if let Some((bv, idx_sc, disp)) = match_sib_direct(f, bi, *p) {
+                if let Some((bv, idx_sc, disp)) = match_sib_direct(f, bi, ii, *p, vlocs) {
                     if let (Some(br), true) = (src_reg(bv), (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
                         let val_r = if let Some(vr) = src_reg(*v) {
                             vr

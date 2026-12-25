@@ -1636,11 +1636,10 @@ pub fn if_convert_select(f: &mut IrFunc) {
     }
     let is_pure_block = |blk: &BasicBlock| -> bool {
         blk.insts.len() <= 3
-            && blk.insts.iter().all(|i| {
-                matches!(
-                    i.op,
-                    IrOp::Const(_) | IrOp::Copy(_) | IrOp::BinOp(..) | IrOp::UnaryOp(..) | IrOp::Cast(..) | IrOp::Select(..)
-                )
+            && blk.insts.iter().all(|i| match &i.op {
+                IrOp::BinOp(op, _, _) => !matches!(op, BinOp::Div | BinOp::Mod),
+                IrOp::Const(_) | IrOp::Copy(_) | IrOp::UnaryOp(..) | IrOp::Cast(..) | IrOp::Select(..) => true,
+                _ => false,
             })
     };
     for bi in 0..n {

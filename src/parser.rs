@@ -1823,15 +1823,18 @@ impl Parser {
                 let mut mutated_in_x = HashSet::new();
                 collect_mutated_syms_stmt(&x, &mut mutated_in_x);
                 if !active_bounds.is_empty() {
-                    x = self.fold_bounds_stmt(x, &active_bounds);
                     for m in &mutated_in_x {
                         active_bounds.remove(m);
                     }
+                    if !active_bounds.is_empty() {
+                        x = self.fold_bounds_stmt(x, &active_bounds);
+                    }
                 }
                 if !active_consts.is_empty() {
-                    for m in &mutated_in_x {
-                        active_consts.remove(m);
-                    }
+                    active_consts.retain(|sym, rhs| {
+                        !mutated_in_x.contains(sym)
+                            && !mutated_in_x.iter().any(|m| expr_uses_sym(rhs, *m))
+                    });
                     if !active_consts.is_empty() {
                         x = subst_rvalue_consts_stmt(x, &active_consts);
                     }
@@ -2735,8 +2738,17 @@ impl Parser {
             _ => 4,
         };
         for _ in 0..passes {
+            let mut def_idx: HashMap<SymId, usize> = HashMap::new();
+            for (idx, f) in self.funcs.iter().enumerate() {
+                if self.syms[f.sym].defined && (!f.body.is_empty() || !def_idx.contains_key(&f.sym)) {
+                    def_idx.insert(f.sym, idx);
+                }
+            }
             let mut targets: HashMap<SymId, usize> = HashMap::new();
             for (idx, f) in self.funcs.iter().enumerate() {
+                if def_idx.get(&f.sym) != Some(&idx) {
+                    continue;
+                }
                 if self.func_inlinable(f) || self.func_asm_goto_inlinable(f) || self.func_general_inlinable(f) {
                     targets.insert(f.sym, idx);
                 }
@@ -2928,25 +2940,7 @@ impl Parser {
     }
 
     fn subst_const_expr(&self, e: Expr, cmap: &HashMap<SymId, Expr>) -> Expr {
-        let e = match e {
-            Expr::Ident(s) => match cmap.get(&s) {
-                Some(c) => c.clone(),
-                None => Expr::Ident(s),
-            },
-            Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(self.subst_const_expr(*l, cmap)), Box::new(self.subst_const_expr(*r, cmap))),
-            Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.subst_const_expr(*a, cmap))),
-            Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.subst_const_expr(*a, cmap))),
-            Expr::Qual(q, a) => Expr::Qual(q, Box::new(self.subst_const_expr(*a, cmap))),
-            Expr::Cond(a, b, c) => Expr::Cond(
-                Box::new(self.subst_const_expr(*a, cmap)),
-                Box::new(self.subst_const_expr(*b, cmap)),
-                Box::new(self.subst_const_expr(*c, cmap)),
-            ),
-            Expr::Index(a, b) => Expr::Index(Box::new(self.subst_const_expr(*a, cmap)), Box::new(self.subst_const_expr(*b, cmap))),
-            Expr::Field(a, n) => Expr::Field(Box::new(self.subst_const_expr(*a, cmap)), n),
-            Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.subst_const_expr(*a, cmap)), n),
-            other => other,
-        };
+        let e = subst_rvalue_consts_expr(e, cmap);
         self.fold_expr(e)
     }
 

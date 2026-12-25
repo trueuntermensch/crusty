@@ -910,7 +910,7 @@ pub fn emit_x86_64(
                     if let Some(d) = inst.dst {
                         if let VLoc::Home(dloc) = vlocs[d] {
                             let mut emitted_sib = false;
-                            if let Some((base_v, idx_sc, disp)) = match_sib_expr(f, bi, *p, &vlocs) {
+                            if let Some((base_v, idx_sc, disp)) = match_sib_expr(f, bi, ii, *p, &vlocs) {
                                 if let (VLoc::Home(Loc::Reg64(br)), true) = (&vlocs[base_v], (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
                                     let bname = pool.names64[*br];
                                     let mem = if let Some((iv, sc)) = idx_sc {
@@ -961,7 +961,7 @@ pub fn emit_x86_64(
                 }
                 IrOp::StorePtr(ty, p, v) => {
                     let mut emitted_sib = false;
-                    if let Some((base_v, idx_sc, disp)) = match_sib_expr(f, bi, *p, &vlocs) {
+                    if let Some((base_v, idx_sc, disp)) = match_sib_expr(f, bi, ii, *p, &vlocs) {
                         if let (VLoc::Home(Loc::Reg64(br)), true) = (&vlocs[base_v], (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
                             let bname = pool.names64[*br];
                             let mem = if let Some((iv, sc)) = idx_sc {
@@ -1244,7 +1244,8 @@ pub fn emit_x86_64(
                         let a64 = aty.is_64();
                         load_val(&mut out, av, ARG_REGS_64[ai], ARG_REGS_32[ai], a64);
                     }
-                    let is_tail = ii + 1 == blk.insts.len()
+                    let is_tail = alloca_offs.is_empty()
+                        && ii + 1 == blk.insts.len()
                         && !*varargs
                         && !*ret_void
                         && matches!(blk.term, IrTerm::Return(Some(rv)) if Some(rv) == inst.dst)
@@ -1440,32 +1441,54 @@ fn inst_uses(op: &IrOp, v: VReg) -> bool {
 fn match_sib_expr(
     f: &IrFunc,
     bi: usize,
+    cur_ii: usize,
     ptr: VReg,
     vlocs: &[VLoc],
 ) -> Option<(VReg, Option<(VReg, u8)>, i64)> {
     let blk = &f.blocks[bi];
-    let find_def = |v: VReg| blk.insts.iter().rev().find(|i| i.dst == Some(v));
-    let get_const = |v: VReg| -> Option<i64> {
-        match find_def(v)?.op {
+    let find_def = |v: VReg, limit: usize| -> Option<(usize, &IrInst)> {
+        blk.insts[..limit].iter().enumerate().rev().find(|(_, i)| i.dst == Some(v))
+    };
+    let no_clobber_reg = |start_after: usize, r: usize| -> bool {
+        blk.insts[start_after + 1..cur_ii].iter().all(|inst| {
+            if matches!(inst.op, IrOp::Call { .. }) {
+                return false;
+            }
+            match inst.dst {
+                Some(d) => !matches!(vlocs.get(d), Some(VLoc::Home(Loc::Reg64(dr))) if *dr == r),
+                None => true,
+            }
+        })
+    };
+    let reg_of = |v: VReg| -> Option<usize> {
+        match vlocs.get(v) {
+            Some(VLoc::Home(Loc::Reg64(r))) => Some(*r),
+            _ => None,
+        }
+    };
+    let get_const = |v: VReg, limit: usize| -> Option<i64> {
+        match find_def(v, limit)?.1.op {
             IrOp::Const(c) => Some(c),
             _ => None,
         }
     };
-    let get_scaled = |v: VReg| -> Option<(VReg, u8)> {
-        let inst = find_def(v)?;
+    let get_scaled = |v: VReg, limit: usize| -> Option<(usize, VReg, u8)> {
+        let (pos, inst) = find_def(v, limit)?;
         match inst.op {
             IrOp::BinOp(BinOp::Shl, idx, sh) => {
-                let s = get_const(sh)?;
-                if (0..=3).contains(&s) && matches!(vlocs.get(idx), Some(VLoc::Home(Loc::Reg64(_)))) {
-                    Some((idx, 1u8 << s))
+                let s = get_const(sh, pos)?;
+                let ir = reg_of(idx)?;
+                if (0..=3).contains(&s) && no_clobber_reg(pos, ir) {
+                    Some((pos, idx, 1u8 << s))
                 } else {
                     None
                 }
             }
             IrOp::BinOp(BinOp::Mul, idx, sc) => {
-                let s = get_const(sc)?;
-                if matches!(s, 1 | 2 | 4 | 8) && matches!(vlocs.get(idx), Some(VLoc::Home(Loc::Reg64(_)))) {
-                    Some((idx, s as u8))
+                let s = get_const(sc, pos)?;
+                let ir = reg_of(idx)?;
+                if matches!(s, 1 | 2 | 4 | 8) && no_clobber_reg(pos, ir) {
+                    Some((pos, idx, s as u8))
                 } else {
                     None
                 }
@@ -1473,33 +1496,41 @@ fn match_sib_expr(
             _ => None,
         }
     };
-    let inst = find_def(ptr)?;
+    let (ptr_pos, inst) = find_def(ptr, cur_ii)?;
     let IrOp::BinOp(BinOp::Add, a, b) = inst.op else { return None; };
-    if let Some(c) = get_const(b) {
-        if get_scaled(a).is_some() {
+    if let Some(c) = get_const(b, ptr_pos) {
+        if get_scaled(a, ptr_pos).is_some() {
             return None;
         }
-        if let Some(inner) = find_def(a) {
+        if let Some((apos, inner)) = find_def(a, ptr_pos) {
             if let IrOp::BinOp(BinOp::Add, ia, ib) = inner.op {
-                if let Some(sc) = get_scaled(ib) {
-                    if matches!(vlocs.get(ia), Some(VLoc::Home(Loc::Reg64(_)))) {
-                        return Some((ia, Some(sc), c));
+                if let Some((_, iv, sc)) = get_scaled(ib, apos) {
+                    if let Some(br) = reg_of(ia) {
+                        if no_clobber_reg(apos, br) {
+                            return Some((ia, Some((iv, sc)), c));
+                        }
                     }
                 }
             }
         }
-        if matches!(vlocs.get(a), Some(VLoc::Home(Loc::Reg64(_)))) {
-            return Some((a, None, c));
+        if let Some(br) = reg_of(a) {
+            if no_clobber_reg(ptr_pos, br) {
+                return Some((a, None, c));
+            }
         }
     }
-    if let Some(sc) = get_scaled(b) {
-        if matches!(vlocs.get(a), Some(VLoc::Home(Loc::Reg64(_)))) {
-            return Some((a, Some(sc), 0));
+    if let Some((_, iv, sc)) = get_scaled(b, ptr_pos) {
+        if let Some(br) = reg_of(a) {
+            if no_clobber_reg(ptr_pos, br) {
+                return Some((a, Some((iv, sc)), 0));
+            }
         }
     }
-    if let Some(sc) = get_scaled(a) {
-        if matches!(vlocs.get(b), Some(VLoc::Home(Loc::Reg64(_)))) {
-            return Some((b, Some(sc), 0));
+    if let Some((_, iv, sc)) = get_scaled(a, ptr_pos) {
+        if let Some(br) = reg_of(b) {
+            if no_clobber_reg(ptr_pos, br) {
+                return Some((b, Some((iv, sc)), 0));
+            }
         }
     }
     None
