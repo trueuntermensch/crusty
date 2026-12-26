@@ -300,13 +300,13 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
         let two = if i + 1 < n { Some(&b[i..i + 2]) } else { None };
         let punct = match three {
             Some(b"...") => { i += 3; "...".to_string() }
-            Some(b"<<=") | Some(b">>=") | Some(b"###") => { let s = String::from_utf8_lossy(three.unwrap()).to_string(); i += 3; s }
+            Some(b"<<=") | Some(b">>=") | Some(b"###") => { let s = String::from_utf8_lossy(three.unwrap_or_default()).to_string(); i += 3; s }
             _ => match two {
                 Some(b"<<") | Some(b">>") | Some(b"<=") | Some(b">=") | Some(b"==") | Some(b"!=")
                 | Some(b"&&") | Some(b"||") | Some(b"++") | Some(b"--") | Some(b"+=") | Some(b"-=")
                 | Some(b"*=") | Some(b"/=") | Some(b"%=") | Some(b"&=") | Some(b"|=") | Some(b"^=")
                 | Some(b"->") | Some(b"::") | Some(b"##") | Some(b"<:") | Some(b":>") | Some(b"<%")
-                | Some(b"%>") | Some(b"%:") => { let s = String::from_utf8_lossy(two.unwrap()).to_string(); i += 2; s }
+                | Some(b"%>") | Some(b"%:") => { let s = String::from_utf8_lossy(two.unwrap_or_default()).to_string(); i += 2; s }
                 _ => { i += 1; (c as char).to_string() }
             }
         };
@@ -466,17 +466,17 @@ fn collect_args(toks: &[Tok], open: usize) -> Option<(Vec<Vec<Tok>>, usize)> {
     while i < n {
         match &toks[i] {
             Tok::EOF => return None,
-            Tok::Punct(p) if p == "(" => { depth += 1; if depth > 1 { args.last_mut().unwrap().push(toks[i].clone()); } }
+            Tok::Punct(p) if p == "(" => { depth += 1; if depth > 1 { if let Some(last) = args.last_mut() { last.push(toks[i].clone()); } } }
             Tok::Punct(p) if p == ")" => {
                 depth -= 1;
                 if depth == 0 {
                     if args.len() == 1 && args[0].is_empty() { args.clear(); }
                     return Some((args, i + 1));
                 }
-                args.last_mut().unwrap().push(toks[i].clone());
+                if let Some(last) = args.last_mut() { last.push(toks[i].clone()); }
             }
             Tok::Punct(p) if p == "," && depth == 1 => { args.push(vec![]); }
-            _ => args.last_mut().unwrap().push(toks[i].clone()),
+            _ => if let Some(last) = args.last_mut() { last.push(toks[i].clone()); },
         }
         i += 1;
     }
@@ -491,17 +491,17 @@ fn collect_args_h(toks: &[HTok], open: usize) -> Option<(Vec<Vec<HTok>>, usize)>
     while i < n {
         match &toks[i].tok {
             Tok::EOF => return None,
-            Tok::Punct(p) if p == "(" => { depth += 1; if depth > 1 { args.last_mut().unwrap().push(toks[i].clone()); } }
+            Tok::Punct(p) if p == "(" => { depth += 1; if depth > 1 { if let Some(last) = args.last_mut() { last.push(toks[i].clone()); } } }
             Tok::Punct(p) if p == ")" => {
                 depth -= 1;
                 if depth == 0 {
                     if args.len() == 1 && args[0].is_empty() { args.clear(); }
                     return Some((args, i + 1));
                 }
-                args.last_mut().unwrap().push(toks[i].clone());
+                if let Some(last) = args.last_mut() { last.push(toks[i].clone()); }
             }
             Tok::Punct(p) if p == "," && depth == 1 => { args.push(vec![]); }
-            _ => args.last_mut().unwrap().push(toks[i].clone()),
+            _ => if let Some(last) = args.last_mut() { last.push(toks[i].clone()); },
         }
         i += 1;
     }
@@ -1428,6 +1428,9 @@ impl Cpp {
         put("__STDC_HOSTED__", "1");
         put("__STDC_UTF_16__", "1");
         put("__STDC_UTF_32__", "1");
+        if target.char_is_unsigned() {
+            put("__CHAR_UNSIGNED__", "1");
+        }
         // Truthful feature macros for what is not (yet) supported:
         // _Imaginary types are not parsed, _Atomic has no RMW semantics,
         // and <complex.h> from glibc does not parse. _Thread_local has

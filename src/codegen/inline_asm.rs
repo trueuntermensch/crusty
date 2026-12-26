@@ -60,16 +60,16 @@ pub(super) fn parse_asm_constr(s: &str) -> AsmConstr {
     AsmConstr { early, inout, letters, matching, cc }
 }
 
-pub(super) fn asm_pool_take(pool: &mut Vec<String>, used: &mut HashSet<String>) -> String {
+pub(super) fn asm_pool_take(pool: &mut Vec<String>, used: &mut HashSet<String>) -> Result<String, String> {
     while !pool.is_empty() {
         let r = pool.remove(0);
         if used.contains(&r) {
             continue;
         }
         used.insert(r.clone());
-        return r;
+        return Ok(r);
     }
-    panic!("inline asm: not enough registers for operands")
+    Err("inline asm: not enough registers for operands".into())
 }
 
 pub(super) fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Option<(String, i64)> {
@@ -168,14 +168,14 @@ pub(super) fn asm_choose_opnd(
     xmm_pool: &mut Vec<String>,
     used: &mut HashSet<String>,
     scratch_pool: &mut Vec<String>,
-) -> AsmOpnd {
+) -> Result<AsmOpnd, String> {
     let ty = parser.expr_type(&op.expr);
     let ty_size = crate::ast::type_size_for(target, &ty);
     let imm_val = if is_output { None } else { parser.const_eval_ice(&op.expr).map(|v| v as i128) };
     if c.cc.is_some() {
         let reg = if target == Target::X86 { "eax" } else { "rax" }.to_string();
         let text = b.asm_gp_name(&reg, ty_size, None);
-        return AsmOpnd {
+        return Ok(AsmOpnd {
             kind: AsmKind::Reg,
             reg: Some(reg),
             text,
@@ -185,10 +185,10 @@ pub(super) fn asm_choose_opnd(
             early: c.early,
             inout: false,
             matching: None,
-        };
+        });
     }
     if c.matching.is_some() {
-        panic!("inline asm: matching constraint cannot be used for this operand");
+        return Err("inline asm: matching constraint cannot be used for this operand".into());
     }
     if let Expr::Ident(sym) = op.expr.as_ref() {
         if let Some(reg_name) = parser.syms[*sym].asm_name.as_deref() {
@@ -198,7 +198,7 @@ pub(super) fn asm_choose_opnd(
                 scratch_pool.retain(|r| b.asm_canonical_reg(r) != root);
                 used.insert(root.clone());
                 let text = b.asm_gp_name(&root, ty_size, None);
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::Reg,
                     reg: Some(root),
                     text,
@@ -208,16 +208,16 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
         }
     }
     for &ch in &c.letters {
         match ch {
             'r' | 'l' | 'R' | 'X' | 'q' | 'p' => {
-                let r = asm_pool_take(gp_pool, used);
+                let r = asm_pool_take(gp_pool, used)?;
                 let text = b.asm_gp_name(&r, ty_size, None);
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::Reg,
                     reg: Some(r),
                     text,
@@ -227,7 +227,7 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
             'a' | 'b' | 'c' | 'd' | 'S' | 'D' if matches!(target, Target::X86_64 | Target::X86) => {
                 let root = match (target, ch) {
@@ -246,12 +246,12 @@ pub(super) fn asm_choose_opnd(
                     _ => unreachable!(),
                 }.to_string();
                 if is_output && used.contains(&root) {
-                    panic!("inline asm: register constraint \"{}\" conflicts with another operand", ch);
+                    return Err(format!("inline asm: register constraint \"{}\" conflicts with another operand", ch));
                 }
                 gp_pool.retain(|r| b.asm_canonical_reg(r) != root);
                 used.insert(root.clone());
                 let text = b.asm_gp_name(&root, ty_size, None);
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::Reg,
                     reg: Some(root),
                     text,
@@ -261,11 +261,11 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
             't' | 'u' | 'f' if target == Target::X86_64 => {
                 let r = if ch == 'u' { "st(1)" } else { "st(0)" };
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::X87,
                     reg: Some(r.to_string()),
                     text: if ch == 'u' { "%st(1)" } else { "%st" }.to_string(),
@@ -275,15 +275,15 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
             'x' | 'y' | 'Y' | 'w' | 'v' | 'f' => {
                 if xmm_pool.is_empty() {
-                    panic!("inline asm: SSE/FP register constraint unsupported on this target");
+                    return Err("inline asm: SSE/FP register constraint unsupported on this target".into());
                 }
-                let r = asm_pool_take(xmm_pool, used);
+                let r = asm_pool_take(xmm_pool, used)?;
                 let text = if target == Target::X86_64 { format!("%{}", r) } else { r.clone() };
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::XmmReg,
                     reg: Some(r),
                     text,
@@ -293,19 +293,19 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
             'm' | 'o' | 'V' => {
                 let scr = if !scratch_pool.is_empty() {
                     scratch_pool.remove(0)
                 } else {
                     let r = gp_pool.pop()
-                        .unwrap_or_else(|| panic!("inline asm: too many memory operands"));
+                        .ok_or_else(|| "inline asm: too many memory operands".to_string())?;
                     r
                 };
                 used.insert(b.asm_canonical_reg(&scr));
                 let text = b.asm_mem_text(&scr);
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::Mem,
                     reg: Some(scr),
                     text,
@@ -315,14 +315,14 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
             'i' | 'n' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'O' | 'P' => {
                 if is_output { continue; }
                 match imm_val {
                     Some(v) => {
                         let text = b.asm_imm_text(v);
-                        return AsmOpnd {
+                        return Ok(AsmOpnd {
                             kind: AsmKind::Imm,
                             reg: None,
                             text,
@@ -332,11 +332,11 @@ pub(super) fn asm_choose_opnd(
                             early: c.early,
                             inout: c.inout,
                             matching: None,
-                        };
+                        });
                     }
                     None => {
                         if let Some(sym_text) = asm_sym_imm(target, parser, &op.expr) {
-                            return AsmOpnd {
+                            return Ok(AsmOpnd {
                                 kind: AsmKind::Imm,
                                 reg: None,
                                 text: format!("${}", sym_text),
@@ -346,7 +346,7 @@ pub(super) fn asm_choose_opnd(
                                 early: c.early,
                                 inout: c.inout,
                                 matching: None,
-                            };
+                            });
                         }
                         if op.constraint.chars().any(|x| matches!(x, 'r' | 'l' | 'q' | 'm' | 'o' | 'V' | 'g' | 'G' | 'a' | 'b' | 'c' | 'd' | 'S' | 'D' | 'x' | 'v' | 'y' | 'w' | 'f' | 'p')) {
                             continue;
@@ -355,7 +355,7 @@ pub(super) fn asm_choose_opnd(
                             Expr::Ident(id) => format!("sym={}", parser.syms[*id].name),
                             other => format!("{:?}", other),
                         };
-                        panic!("inline asm: constraint \"{}\" requires a constant expression ({})", op.constraint, extra);
+                        return Err(format!("inline asm: constraint \"{}\" requires a constant expression ({})", op.constraint, extra));
                     }
                 }
             }
@@ -363,7 +363,7 @@ pub(super) fn asm_choose_opnd(
                 if !is_output {
                     if let Some(v) = imm_val {
                         let text = b.asm_imm_text(v);
-                        return AsmOpnd {
+                        return Ok(AsmOpnd {
                             kind: AsmKind::Imm,
                             reg: None,
                             text,
@@ -373,12 +373,12 @@ pub(super) fn asm_choose_opnd(
                             early: c.early,
                             inout: c.inout,
                             matching: None,
-                        };
+                        });
                     }
                 }
-                let r = asm_pool_take(gp_pool, used);
+                let r = asm_pool_take(gp_pool, used)?;
                 let text = b.asm_gp_name(&r, ty_size, None);
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::Reg,
                     reg: Some(r),
                     text,
@@ -388,17 +388,17 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
             'A' if matches!(target, Target::X86_64 | Target::X86) => {
                 if target == Target::X86 && ty_size > 8 {
-                    panic!("inline asm: 'A' constraint supports at most 64-bit operands on x86");
+                    return Err("inline asm: 'A' constraint supports at most 64-bit operands on x86".into());
                 }
                 let (lo, hi) = if target == Target::X86_64 { ("rax", "rdx") } else { ("eax", "edx") };
                 let lo_s = lo.to_string();
                 let hi_s = hi.to_string();
                 if is_output && (used.contains(&lo_s) || used.contains(&hi_s)) {
-                    panic!("inline asm: 'A' (register pair) conflict with another operand");
+                    return Err("inline asm: 'A' (register pair) conflict with another operand".into());
                 }
                 for r in [&lo_s, &hi_s] {
                     gp_pool.retain(|x| b.asm_canonical_reg(x) != b.asm_canonical_reg(r));
@@ -406,7 +406,7 @@ pub(super) fn asm_choose_opnd(
                     used.insert(r.clone());
                 }
                 let text = b.asm_gp_name(lo, ty_size, None);
-                return AsmOpnd {
+                return Ok(AsmOpnd {
                     kind: AsmKind::RegPair,
                     reg: Some(lo_s),
                     text,
@@ -416,45 +416,45 @@ pub(super) fn asm_choose_opnd(
                     early: c.early,
                     inout: c.inout,
                     matching: None,
-                };
+                });
             }
             _ => continue,
         }
     }
-    panic!("inline asm: no usable constraint in \"{}\"", op.constraint)
+    Err(format!("inline asm: no usable constraint in \"{}\"", op.constraint))
 }
 
-pub(super) fn asm_render_operand(target: Target, b: &dyn Backend, o: &AsmOpnd, modc: Option<char>) -> String {
+pub(super) fn asm_render_operand(target: Target, b: &dyn Backend, o: &AsmOpnd, modc: Option<char>) -> Result<String, String> {
     match modc {
         Some('c') => match o.imm {
-            Some(v) => v.to_string(),
-            None if o.kind == AsmKind::Imm => o.text.strip_prefix('$').unwrap_or(&o.text).to_string(),
-            None => panic!("inline asm: '%c' modifier requires an immediate operand"),
+            Some(v) => Ok(v.to_string()),
+            None if o.kind == AsmKind::Imm => Ok(o.text.strip_prefix('$').unwrap_or(&o.text).to_string()),
+            None => Err("inline asm: '%c' modifier requires an immediate operand".into()),
         },
         Some('n') => match o.imm {
-            Some(v) => (-v).to_string(),
-            None => panic!("inline asm: '%n' modifier requires an immediate operand"),
+            Some(v) => Ok((-v).to_string()),
+            None => Err("inline asm: '%n' modifier requires an immediate operand".into()),
         },
         Some('z') => {
             let suffix = match o.ty_size { 1 => 'b', 2 => 'w', 4 => 'l', _ => 'q' };
-            suffix.to_string()
+            Ok(suffix.to_string())
         }
-        Some('a') if o.kind == AsmKind::Mem => o.text.clone(),
+        Some('a') if o.kind == AsmKind::Mem => Ok(o.text.clone()),
         Some('a') if o.kind == AsmKind::Imm => {
             let s = o.text.strip_prefix('$').unwrap_or(&o.text);
             if target == Target::X86_64 {
-                format!("{}(%rip)", s)
+                Ok(format!("{}(%rip)", s))
             } else {
-                s.to_string()
+                Ok(s.to_string())
             }
         }
         Some(m @ ('b' | 'h' | 'w' | 'k' | 'q')) if matches!(o.kind, AsmKind::Reg | AsmKind::RegPair) => {
-            b.asm_gp_name(o.reg.as_deref().unwrap(), o.ty_size, Some(m))
+            Ok(b.asm_gp_name(o.reg.as_deref().unwrap_or_default(), o.ty_size, Some(m)))
         }
         Some('w') | Some('x') if target == Target::Aarch64 && o.kind == AsmKind::Reg => {
-            b.asm_gp_name(o.reg.as_deref().unwrap(), o.ty_size, modc)
+            Ok(b.asm_gp_name(o.reg.as_deref().unwrap_or_default(), o.ty_size, modc))
         }
-        _ => o.text.clone(),
+        _ => Ok(o.text.clone()),
     }
 }
 
@@ -495,7 +495,8 @@ impl<'a> CodeGen<'a> {
             AsmKind::XmmReg => {
                 if matches!(ty, Type::Vector(..)) {
                     if self.target != Target::X86_64 {
-                        panic!("inline asm: vector register constraint is not supported on this target");
+                        self.error = Some("inline asm: vector register constraint is not supported on this target".into());
+                        return self.sp_off;
                     }
                     self.eval(e);
                     self.b.emit("subq $16, %rsp".into());
@@ -527,6 +528,12 @@ impl<'a> CodeGen<'a> {
     /// operands per their constraints, emit the template with operand
     /// substitution, store register outputs back to their lvalues.
     pub(super) fn gen_inline_asm_ext(&mut self, template: &str, outputs: &[AsmOperand], inputs: &[AsmOperand], clobbers: &[String], labels: &[String]) {
+        if let Err(e) = self.gen_inline_asm_ext_inner(template, outputs, inputs, clobbers, labels) {
+            self.error = Some(e);
+        }
+    }
+
+    pub(super) fn gen_inline_asm_ext_inner(&mut self, template: &str, outputs: &[AsmOperand], inputs: &[AsmOperand], clobbers: &[String], labels: &[String]) -> Result<(), String> {
         let sp_before = self.sp_off;
         let (gp_pool_all, xmm_pool_all, scratch_all): (Vec<&str>, Vec<&str>, Vec<&str>) = match self.target {
             Target::X86_64 => (
@@ -582,7 +589,7 @@ impl<'a> CodeGen<'a> {
                 self.target,
                 self.b.as_ref(), self.parser, &outputs[i], true, &out_constrs[i],
                 &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_pool,
-            );
+            )?;
             out_slots[i] = Some(o);
         }
         let out_opnds: Vec<AsmOpnd> = out_slots.into_iter().map(|o| o.unwrap()).collect();
@@ -597,7 +604,7 @@ impl<'a> CodeGen<'a> {
                 };
                 let t = match target_opnd {
                     Some(t) => t,
-                    None => panic!("inline asm: matching constraint \"{}\" refers to unavailable operand {}", op.constraint, mi),
+                    None => return Err(format!("inline asm: matching constraint \"{}\" refers to unavailable operand {}", op.constraint, mi)),
                 };
                 let mut o = t.clone();
                 o.ty = self.parser.expr_type(&op.expr);
@@ -611,7 +618,7 @@ impl<'a> CodeGen<'a> {
                     self.target,
                     self.b.as_ref(), self.parser, op, false, c,
                     &mut gp_pool, &mut xmm_pool, &mut used_regs, &mut scratch_pool,
-                );
+                )?;
                 in_opnds.push(o);
             }
         }
@@ -877,7 +884,7 @@ impl<'a> CodeGen<'a> {
                         }
                     } else {
                         match find_index(name) {
-                            Some(idx) => rendered.push_str(&asm_render_operand(self.target, self.b.as_ref(), all[idx], modc)),
+                            Some(idx) => rendered.push_str(&asm_render_operand(self.target, self.b.as_ref(), all[idx], modc)?),
                             None => panic!("inline asm: unknown operand name [{}]", name),
                         }
                     }
@@ -897,7 +904,7 @@ impl<'a> CodeGen<'a> {
                     continue;
                 }
                 if num < all.len() {
-                    rendered.push_str(&asm_render_operand(self.target, self.b.as_ref(), all[num], modc));
+                    rendered.push_str(&asm_render_operand(self.target, self.b.as_ref(), all[num], modc)?);
                     bi = j;
                     continue;
                 }
@@ -981,7 +988,7 @@ impl<'a> CodeGen<'a> {
             let reg = o.reg.as_ref().unwrap();
             if matches!(o.ty, Type::Vector(..)) {
                 if self.target != Target::X86_64 {
-                    panic!("inline asm: vector register constraint is not supported on this target");
+                    return Err("inline asm: vector register constraint is not supported on this target".into());
                 }
                 self.b.emit("subq $16, %rsp".into());
                 self.sp_off += 16;
@@ -1106,6 +1113,7 @@ impl<'a> CodeGen<'a> {
             self.drop_slots(leaked / self.b.slot());
         }
         self.sp_off = sp_before;
+        Ok(())
     }
 
 }

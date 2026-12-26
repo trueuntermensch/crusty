@@ -31,6 +31,8 @@ impl Parser {
         let mut saw = false;
         let mut saw_storage = false;
         let mut is_unsigned = false;
+        let mut is_signed_explicit = false;
+        let mut saw_char = false;
         let mut complex_pending = false;
         let mut atomic_pending = false;
         let mut auto_seen = false;
@@ -56,7 +58,12 @@ impl Parser {
             }
             match s.as_str() {
                 "void" => { ty = Some(Type::Void); saw = true; self.advance(); }
-                "char" => { ty = Some(Type::I8); saw = true; self.advance(); }
+                "char" => {
+                    saw_char = true;
+                    ty = Some(if self.char_unsigned { Type::U8 } else { Type::I8 });
+                    saw = true;
+                    self.advance();
+                }
                 "short" => { ty = Some(Type::I16); saw = true; self.advance(); }
                 "int" => { if ty.is_none() { ty = Some(Type::I32); } saw = true; self.advance(); }
                 "_Decimal32" | "__Decimal32" => {
@@ -89,6 +96,7 @@ impl Parser {
                     self.advance();
                     long_count += 1;
                     ty = Some(if saw_double {
+                        if self.target.has_ieee_f128() { self.uses_f128 = true; }
                         Type::F80
                     } else if long_count >= 2 || self.long_size == 8 {
                         Type::I64
@@ -101,10 +109,13 @@ impl Parser {
                 "double" => {
                     self.advance();
                     saw_double = true;
+                    if long_count >= 1 && self.target.has_ieee_f128() {
+                        self.uses_f128 = true;
+                    }
                     ty = Some(if long_count >= 1 { Type::F80 } else { Type::F64 });
                     saw = true;
                 }
-                "signed" | "__signed" | "__signed__" => { self.advance(); saw = true; }
+                "signed" | "__signed" | "__signed__" => { self.advance(); is_signed_explicit = true; saw = true; }
                 "unsigned" | "__unsigned" | "__unsigned__" => { self.advance(); is_unsigned = true; saw = true; }
                 "struct" => { if ty.is_some() { break; } ty = Some(self.parse_struct_spec(false, false)?); saw = true; }
                 // C++-ish `class Name {...}` only when a tag follows; in C,
@@ -335,13 +346,15 @@ impl Parser {
         }
         if is_unsigned {
             ty = Some(match ty {
-                Some(Type::I8) => Type::U8,
+                Some(Type::I8) | Some(Type::U8) => Type::U8,
                 Some(Type::I16) => Type::U16,
                 Some(Type::I32) | Some(Type::Bool) | None => Type::U32,
                 Some(Type::I64) => Type::U64,
                 Some(Type::I128) => Type::U128,
                 other => other.unwrap_or(Type::U32),
             });
+        } else if saw_char && is_signed_explicit {
+            ty = Some(Type::I8);
         }
         if auto_seen && ty.is_none() {
             self.require_std(5, "'auto' type deduction")?;

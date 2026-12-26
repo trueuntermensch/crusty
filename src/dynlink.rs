@@ -999,23 +999,23 @@ pub fn link_dynamic(
                             sec_data[off..off + 8].copy_from_slice(&(s as u64).to_le_bytes());
                         }
                         (Target::Aarch64, 282 | 283) => {
-                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap_or([0; 4]));
                             let imm26 = (((s - p) >> 2) as u32) & 0x03ff_ffff;
                             sec_data[off..off + 4].copy_from_slice(&((insn & 0xfc00_0000) | imm26).to_le_bytes());
                         }
                         (Target::Aarch64, 275) => {
-                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap_or([0; 4]));
                             let imm = (((s & !0xfff) - (p & !0xfff)) >> 12) as i32 as u32;
                             let patched = (insn & 0x9f00_001f) | ((imm & 0x3) << 29) | (((imm >> 2) & 0x7ffff) << 5);
                             sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
                         }
                         (Target::Aarch64, 277) => {
-                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap_or([0; 4]));
                             let patched = (insn & 0xffc0_03ff) | (((s as u32) & 0xfff) << 10);
                             sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
                         }
                         (Target::Aarch64, 286) => {
-                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap_or([0; 4]));
                             let patched = (insn & 0xffc0_03ff) | ((((s as u32) & 0xfff) >> 3) << 10);
                             sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
                         }
@@ -1023,13 +1023,13 @@ pub fn link_dynamic(
                             let delta = s - p;
                             let hi20 = (((delta + 0x800) >> 12) as i32 as u32) << 12;
                             let lo12 = ((delta as i32 & 0xfff) as u32) << 20;
-                            let w0 = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
-                            let w1 = u32::from_le_bytes(sec_data[off + 4..off + 8].try_into().unwrap());
+                            let w0 = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap_or([0; 4]));
+                            let w1 = u32::from_le_bytes(sec_data[off + 4..off + 8].try_into().unwrap_or([0; 4]));
                             sec_data[off..off + 4].copy_from_slice(&((w0 & 0xfff) | hi20).to_le_bytes());
                             sec_data[off + 4..off + 8].copy_from_slice(&((w1 & 0x000f_ffff) | lo12).to_le_bytes());
                         }
                         (Target::LoongArch64, 21) => {
-                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap_or([0; 4]));
                             let imm = ((s - p) >> 2) as i32 as u32;
                             let patched = (insn & 0xfc00_0000) | ((imm & 0xffff) << 10) | ((imm >> 16) & 0x3ff);
                             sec_data[off..off + 4].copy_from_slice(&patched.to_le_bytes());
@@ -1041,7 +1041,7 @@ pub fn link_dynamic(
                             sec_data[off..off + 4].copy_from_slice(&((s - p) as i32).to_le_bytes());
                         }
                         (Target::Ppc64, 10) => {
-                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap());
+                            let insn = u32::from_le_bytes(sec_data[off..off + 4].try_into().unwrap_or([0; 4]));
                             let li = ((s - p) as i32 as u32) & 0x03ff_fffc;
                             sec_data[off..off + 4].copy_from_slice(&((insn & 0xfc00_0003) | li).to_le_bytes());
                         }

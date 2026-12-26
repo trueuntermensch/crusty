@@ -1456,4 +1456,139 @@ impl<'a> CodeGen<'a> {
         args.len() <= 3 || self.arg_is_trivial(&args[3])
     }
 
+    pub(super) fn eval_f128_temp(&mut self, e: &Expr, ty: &Type) -> usize {
+        if self.is_f128(ty) {
+            self.eval(e);
+            self.cx_convert_from_acc(&Type::I64, &Type::I64)
+        } else {
+            self.eval(e);
+            self.cast_f128(ty, &Type::F80);
+            self.cx_convert_from_acc(&Type::I64, &Type::I64)
+        }
+    }
+
+    pub(super) fn call_f128_helper(&mut self, name: &str, args: &[(usize, bool)], ret_u128: bool) {
+        let mut arg_desc = Vec::new();
+        for &(_, is_u128) in args {
+            if is_u128 {
+                arg_desc.push(Arg { ty: Type::U128, mem: false, group: 1 });
+                arg_desc.push(Arg { ty: Type::U128, mem: false, group: 1 });
+            } else {
+                arg_desc.push(Arg { ty: Type::I64, mem: false, group: 0 });
+            }
+        }
+        let saved_sp = self.sp_off;
+        self.align_stack_for_call();
+        let res = self.b.call_pre(&arg_desc, self.sp_off, false, false);
+        self.sp_off += res;
+        let mut pushed = 0usize;
+        for &(mark, is_u128) in args.iter().rev() {
+            if is_u128 {
+                self.cx_load_part(mark, 8, &Type::I64);
+                self.b.push();
+                self.sp_off += self.b.slot();
+                pushed += self.b.slot();
+                self.cx_load_part(mark, 0, &Type::I64);
+                self.b.push();
+                self.sp_off += self.b.slot();
+                pushed += self.b.slot();
+            } else {
+                self.cx_load_part(mark, 0, &Type::I64);
+                self.b.push();
+                self.sp_off += self.b.slot();
+                pushed += self.b.slot();
+            }
+        }
+        let _ = pushed;
+        self.b.call_direct(name, &arg_desc, false);
+        let ret_ty = if ret_u128 { Type::U128 } else { Type::I64 };
+        self.b.after_call(&ret_ty);
+        self.sp_off = if ret_u128 {
+            saved_sp + 2 * self.b.slot()
+        } else {
+            saved_sp
+        };
+    }
+
+    pub(super) fn eval_f128_binop(&mut self, op: BinOp, l: &Expr, lty: &Type, r: &Expr, rty: &Type) {
+        let ml = self.eval_f128_temp(l, lty);
+        let mr = self.eval_f128_temp(r, rty);
+        match op {
+            BinOp::Add => self.call_f128_helper("__crc_f128_add", &[(ml, true), (mr, true)], true),
+            BinOp::Sub => self.call_f128_helper("__crc_f128_sub", &[(ml, true), (mr, true)], true),
+            BinOp::Mul => self.call_f128_helper("__crc_f128_mul", &[(ml, true), (mr, true)], true),
+            BinOp::Div => self.call_f128_helper("__crc_f128_div", &[(ml, true), (mr, true)], true),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le => {
+                self.call_f128_helper("__crc_f128_cmp", &[(ml, true), (mr, true)], false);
+                self.push();
+                self.b.imm(0);
+                self.pop_second();
+                self.b.compare(op, false, &Type::I32);
+            }
+            BinOp::Gt => {
+                self.call_f128_helper("__crc_f128_cmp", &[(ml, true), (mr, true)], false);
+                self.push();
+                self.b.imm(1);
+                self.pop_second();
+                self.b.compare(BinOp::Eq, false, &Type::I32);
+            }
+            BinOp::Ge => {
+                self.call_f128_helper("__crc_f128_cmp", &[(ml, true), (mr, true)], false);
+                let m = self.cx_new_temp(&Type::I64);
+                self.cx_store_part(m, 0, &Type::I64);
+                self.cx_load_part(m, 0, &Type::I64);
+                self.push();
+                self.b.imm(0);
+                self.pop_second();
+                self.b.compare(BinOp::Eq, false, &Type::I32);
+                self.push();
+                self.cx_load_part(m, 0, &Type::I64);
+                self.push();
+                self.b.imm(1);
+                self.pop_second();
+                self.b.compare(BinOp::Eq, false, &Type::I32);
+                self.pop_second();
+                self.b.binop(BinOp::BitOr, false, &Type::I32);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn cast_f128(&mut self, from: &Type, to: &Type) {
+        if self.is_f128(from) && self.is_f128(to) {
+            return;
+        }
+        if self.is_f128(to) {
+            if matches!(from, Type::F32) {
+                self.b.cast(&Type::F32, &Type::F64);
+            }
+            let mark = self.cx_new_temp(&Type::I64);
+            self.cx_store_part(mark, 0, &Type::I64);
+            let helper = match from {
+                Type::F32 | Type::F64 => "__crc_f128_from_f64",
+                t if is_signed_ty(t) => "__crc_f128_from_i64",
+                _ => "__crc_f128_from_u64",
+            };
+            self.call_f128_helper(helper, &[(mark, false)], true);
+        } else {
+            let mark = self.cx_convert_from_acc(&Type::I64, &Type::I64);
+            let helper = match to {
+                Type::F32 | Type::F64 => "__crc_f128_to_f64",
+                t if is_signed_ty(t) => "__crc_f128_to_i64",
+                _ => "__crc_f128_to_u64",
+            };
+            self.call_f128_helper(helper, &[(mark, true)], false);
+            if matches!(to, Type::F32) {
+                self.b.f32_round();
+            } else if matches!(to, Type::Bool) {
+                self.push();
+                self.b.imm(0);
+                self.pop_second();
+                self.b.compare(BinOp::Ne, false, &Type::I64);
+            } else if !matches!(to, Type::F64 | Type::I64 | Type::U64) {
+                self.b.cast(&Type::I64, to);
+            }
+        }
+    }
+
 }

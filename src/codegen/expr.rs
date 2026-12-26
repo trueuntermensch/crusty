@@ -64,6 +64,14 @@ impl<'a> CodeGen<'a> {
                     self.b.str_addr(&label);
                     self.b.f80_copy_to_temp();
                     self.sp_off += 16;
+                } else if self.target.has_ieee_f128() {
+                    let bits = crate::ast::f80_to_ieee128(bytes);
+                    let mark = self.cx_new_temp(&Type::I64);
+                    self.b.imm_bits(bits as u64);
+                    self.cx_store_part(mark, 0, &Type::I64);
+                    self.b.imm_bits((bits >> 64) as u64);
+                    self.cx_store_part(mark, 8, &Type::I64);
+                    self.cx_temp_addr(mark);
                 } else {
                     self.b.imm_bits(f64::to_bits(crate::ast::f80_to_f64(bytes)));
                 }
@@ -342,6 +350,10 @@ impl<'a> CodeGen<'a> {
         {
             let lty0 = self.parser.expr_type(l);
             let rty0 = self.parser.expr_type(r);
+            if self.is_f128(&lty0) || self.is_f128(&rty0) {
+                self.eval_f128_binop(op, l, &lty0, r, &rty0);
+                return;
+            }
             if is_wide_type(&lty0) || is_wide_type(&rty0) {
                 let target = if is_wide_type(&lty0) { lty0.clone() } else { rty0.clone() };
                 let ml = self.eval_wide_typed_m(l, &target);

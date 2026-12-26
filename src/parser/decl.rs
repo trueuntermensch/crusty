@@ -97,7 +97,7 @@ impl Parser {
                         self.syms[id].ty = new_tid;
                         n
                     } else {
-                        un.unwrap()
+                        un.unwrap_or_default()
                     };
                     self.transparent_unions.insert(eff_name);
                 }

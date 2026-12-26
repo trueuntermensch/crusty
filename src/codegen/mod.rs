@@ -1556,6 +1556,10 @@ impl<'a> CodeGen<'a> {
         matches!(ty, Type::F80) && self.b.f80_supported()
     }
 
+    pub(super) fn is_f128(&self, ty: &Type) -> bool {
+        matches!(ty, Type::F80) && self.target.has_ieee_f128()
+    }
+
     /// Evaluate `e` as a real 80-bit `long double` temporary (address in acc).
     pub(super) fn eval_f80(&mut self, e: &Expr) {
         self.eval(e);
@@ -1614,7 +1618,7 @@ impl<'a> CodeGen<'a> {
             self.b.vec16_load_from_acc();
             return;
         }
-        if is_wide_type(ty) {
+        if is_wide_type(ty) || self.is_f128(ty) {
             // acc = address of the wide value; copy to a temp.
             self.cx_convert_from_acc(&Type::I64, &Type::I64);
             self.truncate_bitint(ty);
@@ -1853,7 +1857,7 @@ impl<'a> CodeGen<'a> {
                 _ => panic!("vector extraction is not supported on this target"),
             }
         }
-        if !self.b.f80_supported() {
+        if !self.b.f80_supported() && !self.target.has_ieee_f128() {
             // Without a real x87 F80, long double values travel as double
             // bit patterns in the accumulator pair. Normalize F80 casts to
             // the equivalent F64 cast instead of letting the generic path
@@ -1879,6 +1883,10 @@ impl<'a> CodeGen<'a> {
                 }
                 _ => {}
             }
+        }
+        if self.is_f128(from) || self.is_f128(to) {
+            self.cast_f128(from, to);
+            return;
         }
         if is_wide_type(to) {
             if is_wide_type(from) {

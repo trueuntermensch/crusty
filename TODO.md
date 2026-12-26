@@ -1,6 +1,6 @@
 # crusty — открытые задачи
 
-> Версия `0.12.0` (`Cargo.toml`), **~66.6k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
+> Версия `0.13.0` (`Cargo.toml`), **~69k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
 > Выполненные пункты (в т.ч. `libgcc`-независимость, DWARF v4 для всех 7 целей, SSA+SROA+GVN+TBAA+LICM+`Select`/`cmov`+SIB, IR-бэкенды для всех 7 целей, `DirectChunk` для `x86_64`, AVX2/SLP/NEON/RVV, LTO/PGO, `-Os`/`-Oz`, собственный `dynlink`/`crt1` и EVEX/TLS) убраны; ниже только реально открытые задачи без дублей.
 
 Легенда: **[P1]** важное для корректности, тулчейна и производительности, **[P2]** желательно / редкие расширения.
@@ -9,13 +9,13 @@
 
 ## 1. Надёжность, диагностика, ABI и стандарты C (P1)
 
-- [ ] **Убрать `panic!`/`unreachable!` и `.unwrap()`/`.expect()` в `src/`**:
-  - Заменить ~200+ потенциальных паник на нормальные диагностики с `file:line:col`.
+- [x] **Убрать `panic!`/`unreachable!` и `.unwrap()`/`.expect()` в `src/`**:
+  - Заменены ~115 потенциальных паник/unwrap в `parser/intrinsics.rs`, `parser/{mod,decl,stmt,expr}.rs`, `cpp.rs`, `lexer.rs`, `ast.rs`, `dynlink.rs`, `main.rs`, `codegen/inline_asm.rs` на `Result`/диагностики и безопасные фолбэки.
 - [x] **Полноценный набор `-W*` предупреждений**:
   - Реализованы `-Wall`, `-Wextra`, `-Wformat`, `-Wuninitialized`, `-Wshadow`, `-Wconversion`, `-Wstrict-prototypes`, `-Wreturn-type`, `-Wunused-variable`, `-Wunused-parameter`, `-w`, `-Wno-*` и `-Werror` с координатами `file:line:col` ([src/parser.rs](file:///home/darling/crusty/src/parser.rs), [src/main.rs](file:///home/darling/crusty/src/main.rs)).
-- [ ] **Платформенные ABI и типы**:
-  - Знаковость `char` по умолчанию (`__CHAR_UNSIGNED__` на `arm`/`aarch64`/`riscv64`/`ppc64le` — сейчас `char` всегда знаковый).
-  - Настоящий IEEE binary128 `long double` на `aarch64`, `riscv64`, `loongarch64`, `ppc64le` (сейчас `double`; на `x86_64`/`i386` уже x87 `f80`).
+- [x] **Платформенные ABI и типы**:
+  - Знаковость `char` по умолчанию (`__CHAR_UNSIGNED__` на `arm`/`aarch64`/`riscv64`/`ppc64le`, а также `-funsigned-char`/`-fsigned-char`).
+  - Настоящий IEEE binary128 `long double` на `aarch64`, `riscv64`, `loongarch64`, `ppc64le` через self-contained рантайм [src/f128_rt.rs](file:///home/darling/crusty/src/f128_rt.rs) и `f80_to_ieee128` (на `x86_64`/`i386` уже x87 `f80`).
 - [ ] **Ядро Linux (`defconfig`, `make CC=crusty`) и реальные проекты**:
   - Доводка редких модификаторов `asm goto`, `.S` препроцессинга, редких `__attribute__`/`__builtin_*` (и при необходимости GNU nested functions) до полной сборки `vmlinux` `defconfig`.
   - Систематический прогон `busybox`, `lua`, `dwm`, `st`, `sqlite3`.

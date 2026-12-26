@@ -514,7 +514,7 @@ pub fn encode_bid_digits(sign: bool, digits_in: &[u8], exp10_in: i32, width: u8)
     let mut digits: Vec<u8> = digits_in[start..].to_vec();
     let mut exp10 = exp10_in;
     // Strip trailing zeros.
-    while digits.len() > 1 && *digits.last().unwrap() == 0 {
+    while digits.len() > 1 && digits.last() == Some(&0) {
         digits.pop();
         exp10 += 1;
     }
@@ -523,7 +523,7 @@ pub fn encode_bid_digits(sign: bool, digits_in: &[u8], exp10_in: i32, width: u8)
         let drop = digits.len() - p.prec;
         digits = round_drop_digits(&digits, drop);
         exp10 += drop as i32;
-        while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        while digits.len() > 1 && digits.last() == Some(&0) {
             digits.pop();
             exp10 += 1;
         }
@@ -541,7 +541,7 @@ pub fn encode_bid_digits(sign: bool, digits_in: &[u8], exp10_in: i32, width: u8)
         let drop = (p.emin - exp10) as usize;
         digits = round_drop_digits(&digits, drop);
         exp10 = p.emin;
-        while digits.len() > 1 && *digits.last().unwrap() == 0 {
+        while digits.len() > 1 && digits.last() == Some(&0) {
             digits.pop();
             exp10 += 1;
         }
@@ -672,8 +672,8 @@ pub fn encode_f80(sign: bool, bin_exp_in: i32, mant_in: u64, guard_in: bool, sti
 /// Decode x87 80-bit bytes (as produced by `encode_f80`) to f64,
 /// correctly rounded.
 pub fn f80_to_f64(b: &[u8; 16]) -> f64 {
-    let mant = u64::from_le_bytes(b[0..8].try_into().unwrap());
-    let se = u16::from_le_bytes(b[8..10].try_into().unwrap());
+    let mant = u64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
+    let se = u16::from_le_bytes(b[8..10].try_into().unwrap_or([0; 2]));
     let sign = se & 0x8000 != 0;
     let exp = (se & 0x7fff) as i32;
     let v = if exp == 0x7fff {
@@ -685,6 +685,32 @@ pub fn f80_to_f64(b: &[u8; 16]) -> f64 {
         mant as f64 * 2f64.powi(exp - 16383 - 63)
     };
     if sign { -v } else { v }
+}
+
+/// Convert x87 80-bit extended bytes (as produced by `encode_f80`) to IEEE 754 binary128.
+pub fn f80_to_ieee128(b: &[u8; 16]) -> u128 {
+    let mant = u64::from_le_bytes(b[0..8].try_into().unwrap_or([0; 8]));
+    let se = u16::from_le_bytes(b[8..10].try_into().unwrap_or([0; 2]));
+    let sign = ((se >> 15) & 1) as u128;
+    let exp = (se & 0x7fff) as u32;
+    if exp == 0 && mant == 0 {
+        return sign << 127;
+    }
+    if exp == 0x7fff {
+        let frac = ((mant & 0x7fff_ffff_ffff_ffff) as u128) << 49;
+        return (sign << 127) | (0x7fffu128 << 112) | frac;
+    }
+    if exp == 0 {
+        // Normalize x87 subnormal into IEEE binary128 normal (min f80 exp is -16382, well within f128).
+        let lz = mant.leading_zeros();
+        let shift = lz;
+        let norm_mant = mant << shift;
+        let f128_exp = (1u32.saturating_sub(shift)) as u128;
+        let frac = ((norm_mant & 0x7fff_ffff_ffff_ffff) as u128) << 49;
+        return (sign << 127) | (f128_exp << 112) | frac;
+    }
+    let frac = ((mant & 0x7fff_ffff_ffff_ffff) as u128) << 49;
+    (sign << 127) | ((exp as u128) << 112) | frac
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1045,7 +1071,7 @@ pub fn layout_struct_for(
     let mut end = 0usize;
     for l in &lay {
         match l.bit {
-            Some((_, w)) => end_bits = end_bits.max(l.byte_off * 8 + (w + l.bit.unwrap().0)),
+            Some((_, w)) => end_bits = end_bits.max(l.byte_off * 8 + (w + l.bit.map_or(0, |b| b.0))),
             None => end = end.max(l.byte_off + type_size_for(target, &l.ty)),
         }
     }

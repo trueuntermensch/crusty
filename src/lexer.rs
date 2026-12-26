@@ -440,7 +440,7 @@ fn unescape_bytes(b: &[u8]) -> Vec<u8> {
                 b'x' => {
                     let mut v: u32 = 0;
                     while i < b.len() && b[i].is_ascii_hexdigit() {
-                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
+                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap_or(0);
                         i += 1;
                     }
                     out.push(v as u8);
@@ -451,7 +451,7 @@ fn unescape_bytes(b: &[u8]) -> Vec<u8> {
                     let mut ok = true;
                     for _ in 0..ndig {
                         if i < b.len() && b[i].is_ascii_hexdigit() {
-                            v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
+                            v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap_or(0);
                             i += 1;
                         } else { ok = false; break; }
                     }
@@ -506,7 +506,7 @@ fn unescape_wide(b: &[u8]) -> String {
                 b'x' => {
                     let mut v: u32 = 0;
                     while i < b.len() && b[i].is_ascii_hexdigit() {
-                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
+                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap_or(0);
                         i += 1;
                     }
                     if let Some(c) = char::from_u32(v) { out.push(c); }
@@ -517,7 +517,7 @@ fn unescape_wide(b: &[u8]) -> String {
                     let mut ok = true;
                     for _ in 0..ndig {
                         if i < b.len() && b[i].is_ascii_hexdigit() {
-                            v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
+                            v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap_or(0);
                             i += 1;
                         } else { ok = false; break; }
                     }
@@ -705,7 +705,7 @@ impl Lexer {
                         for k in 0..ndig {
                             let pos = i + 2 + k;
                             if pos < n && b[pos].is_ascii_hexdigit() {
-                                v = v * 16 + (b[pos] as char).to_digit(16).unwrap();
+                                v = v * 16 + (b[pos] as char).to_digit(16).unwrap_or(0);
                             } else { ok = false; break; }
                         }
                         if ok {
@@ -807,7 +807,7 @@ impl Lexer {
                             if i < n && (b[i] == b'f' || b[i] == b'F') { hsuf = 1; i += 1; }
                         }
                         let digits: Vec<u8> = int_digs.iter().chain(frac_digs.iter())
-                            .map(|&bb| (bb as char).to_digit(16).unwrap() as u8)
+                            .map(|&bb| (bb as char).to_digit(16).unwrap_or(0) as u8)
                             .collect();
                         let e2 = exp.saturating_sub(4 * (frac_digs.len() as i64)).clamp(-1_000_000, 1_000_000) as i32;
                         starts.push(start);
@@ -977,7 +977,7 @@ impl Lexer {
                 // Wide literal after a plain one: whole becomes wide.
                 if let Some(Tok::Str(prev)) = merged.last_mut() {
                     let prev_b = std::mem::take(prev);
-                    *merged.last_mut().unwrap() = Tok::WStr(format!("{}{}", String::from_utf8_lossy(&prev_b), b), *kind);
+                    if let Some(last) = merged.last_mut() { *last = Tok::WStr(format!("{}{}", String::from_utf8_lossy(&prev_b), b), *kind); };
                     continue;
                 }
             }

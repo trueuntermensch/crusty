@@ -684,7 +684,7 @@ impl Parser {
             let (mut stmts, cleanups) = self.parse_block_raw()?;
             self.expect_punct(")")?;
             let mut value = if matches!(stmts.last(), Some(Stmt::Expr(_))) {
-                match stmts.pop().unwrap() { Stmt::Expr(e) => e, _ => unreachable!() }
+                match stmts.pop() { Some(Stmt::Expr(e)) => e, _ => Expr::Int(0) }
             } else { Expr::Int(0) };
             if !cleanups.is_empty()
                 && !matches!(stmts.last(), Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. }))
@@ -779,7 +779,7 @@ impl Parser {
                 return self.vec_desugar_neg(e);
             }
             if op == UnOp::Neg && crate::ast::decimal_width(&self.expr_type(&e)).is_some() {
-                let dt = match crate::ast::decimal_width(&self.expr_type(&e)).unwrap() {
+                let dt = match crate::ast::decimal_width(&self.expr_type(&e)).unwrap_or(64) {
                     128 => Type::Decimal128,
                     64 => Type::Decimal64,
                     _ => Type::Decimal32,
@@ -1173,6 +1173,9 @@ impl Parser {
             }
             Some(Tok::F80(bytes)) => {
                 self.advance();
+                if self.target.has_ieee_f128() {
+                    self.uses_f128 = true;
+                }
                 Ok(Expr::F80Lit(bytes))
             }
             Some(Tok::ImagF80(bytes)) => {

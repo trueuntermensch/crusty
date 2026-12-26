@@ -75,6 +75,14 @@ impl Target {
             Target::Ppc64 => "powerpc64le-linux-gnu-gcc",
         }
     }
+    /// True when plain `char` is unsigned by default under the target ABI.
+    pub fn char_is_unsigned(&self) -> bool {
+        matches!(self, Target::Aarch64 | Target::Arm | Target::RiscV64 | Target::Ppc64)
+    }
+    /// True when `long double` uses IEEE 754 binary128 (16 bytes) under the target ABI.
+    pub fn has_ieee_f128(&self) -> bool {
+        matches!(self, Target::Aarch64 | Target::RiscV64 | Target::LoongArch64 | Target::Ppc64)
+    }
 }
 
 pub fn is_sse(ty: &Type) -> bool {

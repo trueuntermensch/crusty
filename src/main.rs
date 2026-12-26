@@ -97,6 +97,7 @@ fn run_driver() {
     let mut shared = false;
     let mut pic = false;
     let mut pie = false;
+    let mut char_unsigned_override: Option<bool> = None;
     let mut forced_includes: Vec<std::path::PathBuf> = Vec::new();
     let mut warned_ignored = false;
     let mut std_mode = cpp::StdMode::default_permissive();
@@ -168,6 +169,8 @@ fn run_driver() {
             "-static" => { static_link = true; link_args.push("-static".into()); }
             "-shared" => shared = true,
             "-fPIC" | "-fpic" => pic = true,
+            "-funsigned-char" => char_unsigned_override = Some(true),
+            "-fsigned-char" => char_unsigned_override = Some(false),
             "-fPIE" | "-fpie" => { pic = true; pie = true; }
             "-pie" => { pie = true; link_args.push("-pie".into()); }
             "-no-pie" => { pie = false; link_args.push("-no-pie".into()); }
@@ -731,6 +734,9 @@ fn run_driver() {
         pp.set_forced_includes(forced_includes.clone());
         for (n, v) in &pp_defines { pp.define(n, v); }
         for n in &undefs { pp.undef(n); }
+        if let Some(cu) = char_unsigned_override {
+            if cu { pp.define("__CHAR_UNSIGNED__", "1"); } else { pp.undef("__CHAR_UNSIGNED__"); }
+        }
         for im in &imacros_files {
             if let Ok(s) = fs::read_to_string(im) {
                 let _ = pp.run(&s, Some(im.as_path()));
@@ -901,7 +907,7 @@ fn run_driver() {
             };
             Some(match &out { Some(o) if inputs.len() == 1 => o.clone(), _ => format!("{}.o", stem) })
         } else {
-            Some(obj_dir.as_ref().unwrap().join(format!("obj{}.o", idx)).to_string_lossy().to_string())
+            obj_dir.as_ref().map(|d| d.join(format!("obj{}.o", idx)).to_string_lossy().to_string())
         }
     }).collect();
 
@@ -965,6 +971,9 @@ fn run_driver() {
                 Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
             };
             parser.cxx_mode = is_cxx;
+            if let Some(cu) = char_unsigned_override {
+                parser.char_unsigned = cu;
+            }
             parser.opt_level = opt_level;
             match codegen::catch_panics(|| parser.parse_program()) {
                 Ok(Ok(())) => {}
@@ -1027,7 +1036,7 @@ fn run_driver() {
                 exit(1);
             }
             if direct_elf {
-                let obj_path = pre_obj_path.unwrap().to_string();
+                let obj_path = pre_obj_path.unwrap_or_default().to_string();
                 if dep_write {
                     let dpath = dep_file.clone().unwrap_or_else(|| {
                         if compile_only {
@@ -1125,7 +1134,7 @@ fn run_driver() {
             return true;
         }
 
-        let obj_path = pre_obj_path.unwrap().to_string();
+        let obj_path = pre_obj_path.unwrap_or_default().to_string();
         // `-MD`/`-MMD`: write a make-style dependency file listing the
         // source and every header the preprocessor opened.
         if dep_write {

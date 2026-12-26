@@ -280,9 +280,16 @@ impl<'a> CodeGen<'a> {
                     }
                     let v = self.float_const(val).unwrap_or(0.0);
                     Some((format!(".tfloat {}", v), 10))
+                } else if self.target.has_ieee_f128() {
+                    let bits = if let Expr::F80Lit(b) = val {
+                        crate::ast::f80_to_ieee128(b)
+                    } else {
+                        let f = self.float_const(val).unwrap_or(0.0);
+                        f64_to_ieee128(f)
+                    };
+                    Some((format!(".quad {}\n.quad {}", bits as u64 as i64, (bits >> 64) as u64 as i64), 16))
                 } else {
-                    // No x87 F80: the 16-byte slot holds the double bits in
-                    // its low half (the cursor pads the remaining 8 bytes).
+                    // ARM32: long double is 64-bit IEEE double.
                     let bits = self.float_const(val).map(f64::to_bits).unwrap_or(0);
                     Some((format!(".quad {}", bits), 8))
                 }
@@ -870,4 +877,29 @@ impl<'a> CodeGen<'a> {
         label
     }
 
+}
+
+fn f64_to_ieee128(d: f64) -> u128 {
+    let u = d.to_bits();
+    let sign = ((u >> 63) & 1) as u128;
+    let e = ((u >> 52) & 0x7ff) as u32;
+    let f = (u & ((1u64 << 52) - 1)) as u128;
+    if e == 0 && f == 0 {
+        return sign << 127;
+    }
+    if e == 0x7ff {
+        return (sign << 127) | (0x7fffu128 << 112) | (f << 60);
+    }
+    if e == 0 {
+        let mut exp = 16383 - 1022;
+        let mut m = f;
+        while (m & (1u128 << 52)) == 0 {
+            m <<= 1;
+            exp -= 1;
+        }
+        let frac = (m & ((1u128 << 52) - 1)) << 60;
+        return (sign << 127) | ((exp as u128) << 112) | frac;
+    }
+    let exp = (e - 1023 + 16383) as u128;
+    (sign << 127) | (exp << 112) | (f << 60)
 }

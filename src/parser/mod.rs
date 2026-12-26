@@ -38,6 +38,8 @@ pub struct Parser {
     pub in_func: bool,
     /// Target architecture for ABI layout (`sizeof`, `_Alignof`, struct layout).
     pub target: crate::backend::Target,
+    /// True when plain `char` is unsigned (`__CHAR_UNSIGNED__` / `-funsigned-char`).
+    pub char_unsigned: bool,
     /// Enable basic C++ parsing extensions (`namespace`, `using`, `extern "C"`, `new`/`delete`, `std::`).
     pub cxx_mode: bool,
     /// size of `long` in bytes (4 on ILP32 targets such as ARM32)
@@ -115,6 +117,7 @@ pub struct Parser {
     def_params: Vec<SymId>,
     /// Set when `_Decimal32/_Decimal64/_Decimal128` is referenced in this TU.
     uses_decimal: bool,
+    uses_f128: bool,
     /// Recorded local shadowing events: `(file, line, col, name, shadowed_line)`.
     shadow_warnings: Vec<(String, u32, u32, String, u32)>,
     /// Recorded function declarations/definitions with `()` instead of `(void)`.
@@ -288,6 +291,7 @@ impl Parser {
             frame_size: 0,
             in_func: false,
             target,
+            char_unsigned: target.char_is_unsigned(),
             long_size: if matches!(target, crate::backend::Target::Arm | crate::backend::Target::X86) { 4 } else { 8 },
             last_static: false,
             last_tls: false,
@@ -331,6 +335,7 @@ impl Parser {
             collect_params_at: None,
             def_params: vec![],
             uses_decimal: false,
+            uses_f128: false,
             shadow_warnings: vec![],
             unprototyped_funcs: vec![],
         })
@@ -468,7 +473,7 @@ impl Parser {
                 }
             }
         }
-        self.scopes.last_mut().unwrap().insert(name.to_string(), id);
+        if let Some(sc) = self.scopes.last_mut() { sc.insert(name.to_string(), id); }
         id
     }
     pub(super) fn typedef_of_q(&self, name: &str) -> Option<(Type, QNode, Option<usize>)> {
@@ -549,7 +554,7 @@ impl Parser {
     }
     pub(super) fn define_struct(&mut self, name: &str, ty: Type, also_typedef: bool) {
         let tid = self.intern_ty(ty.clone());
-        self.struct_scopes.last_mut().unwrap().insert(name.to_string(), tid);
+        if let Some(sc) = self.struct_scopes.last_mut() { sc.insert(name.to_string(), tid); }
         // In C, struct/union tags live in their own namespace separate from
         // variables, functions, and typedefs. Bare tag lookup without `struct`
         // is only allowed for C++ `class` or C++ source files.
@@ -775,9 +780,12 @@ impl Parser {
         }
         if self.uses_decimal {
             #[cfg(feature = "decimal")]
-            self.inject_decimal_rt()?;
+            self.inject_rt_c("<decimal_rt>", crate::decimal_rt::DECIMAL_RT_C)?;
             #[cfg(not(feature = "decimal"))]
             return Err("_Decimal32/64/128 support is disabled (rebuild with `--features decimal`)".into());
+        }
+        if self.uses_f128 {
+            self.inject_rt_c("<f128_rt>", crate::f128_rt::F128_RT_C)?;
         }
         if self.opt_level >= 1 {
             self.fold_program();
@@ -791,15 +799,13 @@ impl Parser {
         Ok(())
     }
 
-    /// Lazily parse self-contained BID runtime helpers into this TU so
-    /// `_Decimal32/64/128` programs have zero `libgcc` dependency.
-    #[cfg(feature = "decimal")]
-    pub(super) fn inject_decimal_rt(&mut self) -> Result<(), String> {
-        let (rt_toks, rt_spans) = crate::lexer::Lexer::lex_with_spans(crate::decimal_rt::DECIMAL_RT_C)?;
+    /// Lazily parse a self-contained runtime helper source into this TU.
+    pub(super) fn inject_rt_c(&mut self, tag: &str, src: &str) -> Result<(), String> {
+        let (rt_toks, rt_spans) = crate::lexer::Lexer::lex_with_spans(src)?;
         let saved_toks = std::mem::replace(&mut self.toks, rt_toks);
         let saved_spans = std::mem::replace(&mut self.tok_spans, rt_spans);
         let saved_pos = std::mem::replace(&mut self.pos, 0);
-        let saved_file = std::mem::replace(&mut self.file_name, "<decimal_rt>".to_string());
+        let saved_file = std::mem::replace(&mut self.file_name, tag.to_string());
         let res = (|| {
             while !self.at_end() {
                 if self.is_punct(";") { self.advance(); continue; }

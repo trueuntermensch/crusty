@@ -11,6 +11,7 @@ pub mod decimal_rt;
 #[cfg(feature = "dynlink")]
 pub mod dynlink;
 pub mod elf;
+pub mod f128_rt;
 pub mod ir;
 #[cfg(feature = "aarch64")]
 pub mod ir_aarch64;
