@@ -390,9 +390,12 @@ pub struct Parser {
     pub pos: usize,
     pub syms: Vec<Sym>,
     pub scopes: Vec<HashMap<String, SymId>>,
-    pub struct_scopes: Vec<HashMap<String, Type>>,
+    pub types: TypeInterner,
+    pub expr_arena: AstArena<Expr>,
+    pub stmt_arena: AstArena<Stmt>,
+    pub struct_scopes: Vec<HashMap<String, TypeId>>,
     /// C23 fixed-underlying-type enums: tag -> repr type.
-    pub enum_scopes: HashMap<String, Type>,
+    pub enum_scopes: HashMap<String, TypeId>,
     pub funcs: Vec<FuncDef>,
     pub globals: Vec<GlobalVar>,
     pub frame_size: usize,
@@ -428,7 +431,7 @@ pub struct Parser {
     pub aliases: Vec<(String, String, bool)>,
     pub weak_externs: Vec<String>,
     /// File-scope linkage & type table for redeclaration checks: `(is_static, is_extern, ty)`.
-    file_linkage: HashMap<String, (bool, bool, Type)>,
+    file_linkage: HashMap<String, (bool, bool, TypeId)>,
     /// `__attribute__((packed))` seen on declaration specifiers.
     pending_packed: bool,
     /// Inline function definitions `(func_idx, is_gnu_inline)` for C99 linkage.
@@ -703,7 +706,7 @@ fn extract_inline_body_for(body: &[Stmt], is_void: bool) -> Option<(&[Stmt], Exp
         return Some((&body[..split], ret));
     }
     if is_void && body[split..].iter().all(|s| matches!(s, Stmt::Empty | Stmt::Loc { .. } | Stmt::Return(None))) {
-        return Some((&body[..split], Expr::Cast(Type::Void, Box::new(Expr::Int(0)))));
+        return Some((&body[..split], Expr::Cast(TID_VOID, Box::new(Expr::Int(0)))));
     }
     None
 }
@@ -857,6 +860,22 @@ fn scan_expr_inline(e: &Expr, self_sym: SymId, count: &mut usize, allow_stmt_exp
 }
 
 impl Parser {
+    pub fn intern_ty(&mut self, ty: Type) -> TypeId {
+        self.types.intern(ty)
+    }
+
+    pub fn ty(&self, id: TypeId) -> &Type {
+        self.types.ty(id)
+    }
+
+    pub fn tref(&self, id: TypeId) -> &TRef {
+        self.types.get(id)
+    }
+
+    pub fn sym_ty(&self, sym: SymId) -> &Type {
+        self.types.ty(self.syms[sym].ty)
+    }
+
     pub fn new(src: String) -> Result<Parser, String> {
         Self::new_file(src, None)
     }
@@ -907,6 +926,9 @@ impl Parser {
             pos: 0,
             syms: vec![],
             scopes: vec![HashMap::new()],
+            types: TypeInterner::new(),
+            expr_arena: AstArena::default(),
+            stmt_arena: AstArena::default(),
             struct_scopes: vec![HashMap::new()],
             enum_scopes: HashMap::new(),
             funcs: vec![],
@@ -1039,10 +1061,11 @@ impl Parser {
         None
     }
     fn define(&mut self, name: &str, ty: Type, is_global: bool) -> SymId {
+        let tid = self.intern_ty(ty);
         let id = self.syms.len();
         self.syms.push(Sym {
             name: name.to_string(),
-            ty,
+            ty: tid,
             slot: None,
             is_func: false,
             is_typedef: false,
@@ -1089,7 +1112,7 @@ impl Parser {
         let id = self.lookup(name)?;
         if self.syms[id].is_typedef {
             Some((
-                self.resolve_ty(&self.syms[id].ty),
+                self.resolve_ty(self.ty(self.syms[id].ty)),
                 self.syms[id].qnode.clone(),
                 self.syms[id].align,
             ))
@@ -1097,9 +1120,10 @@ impl Parser {
             None
         }
     }
-    fn struct_lookup(&self, name: &str) -> Option<Type> {
+    fn struct_lookup(&self, name: &str) -> Option<&Type> {
         self.struct_scopes.iter().rev()
-            .find_map(|m| m.get(name).cloned())
+            .find_map(|m| m.get(name).copied())
+            .map(|id| self.ty(id))
     }
 
     /// Resolve a `struct S` reference that was parsed before S's definition
@@ -1111,16 +1135,16 @@ impl Parser {
             Type::Struct { name: Some(n), fields: None, align: ref_align, packed: ref_packed, .. } => {
                 match self.struct_lookup(n) {
                     Some(Type::Struct { fields: Some(f), is_union, align, packed, .. }) => {
-                        let merged = match (align, *ref_align) {
+                        let merged = match (*align, *ref_align) {
                             (Some(a), Some(b)) => Some(a.max(b)),
                             (a, b) => a.or(b),
                         };
                         Type::Struct {
                             name: Some(n.clone()),
-                            fields: Some(f),
-                            is_union,
+                            fields: Some(f.clone()),
+                            is_union: *is_union,
                             align: merged,
-                            packed: packed || *ref_packed,
+                            packed: *packed || *ref_packed,
                         }
                     }
                     _ => ty.clone(),
@@ -1149,7 +1173,7 @@ impl Parser {
         match ty {
             Type::Vla(elem, dim) => Expr::BinOp(
                 BinOp::Mul,
-                Box::new(Expr::Cast(Type::I64, Box::new(Expr::Ident(*dim)))),
+                Box::new(Expr::Cast(TID_I64, Box::new(Expr::Ident(*dim)))),
                 Box::new(self.type_size_expr(elem)),
             ),
             Type::Array(elem, Some(n)) if crate::ast::type_has_vla(elem) => Expr::BinOp(
@@ -1161,7 +1185,8 @@ impl Parser {
         }
     }
     fn define_struct(&mut self, name: &str, ty: Type, also_typedef: bool) {
-        self.struct_scopes.last_mut().unwrap().insert(name.to_string(), ty.clone());
+        let tid = self.intern_ty(ty.clone());
+        self.struct_scopes.last_mut().unwrap().insert(name.to_string(), tid);
         // In C, struct/union tags live in their own namespace separate from
         // variables, functions, and typedefs. Bare tag lookup without `struct`
         // is only allowed for C++ `class` or C++ source files.
@@ -1171,17 +1196,18 @@ impl Parser {
         }
     }
     fn define_outer(&mut self, name: &str, ty: Type) -> SymId {
+        let tid = self.intern_ty(ty);
         let idx = self.scopes.len().saturating_sub(2);
         if let Some(&prev_id) = self.scopes[idx].get(name) {
             if self.syms[prev_id].is_func {
-                self.syms[prev_id].ty = ty;
+                self.syms[prev_id].ty = tid;
                 return prev_id;
             }
         }
         let id = self.syms.len();
         self.syms.push(Sym {
             name: name.to_string(),
-            ty,
+            ty: tid,
             slot: None,
             is_func: false,
             is_typedef: false,
@@ -1246,7 +1272,7 @@ impl Parser {
         self.frame_size = align_up(self.frame_size, a);
         self.frame_size += align_up(nat, a);
         if sym_align.is_some() { self.frame_size += a; } // room to align down
-        self.syms[sym].ty = ty;
+        self.syms[sym].ty = self.intern_ty(ty);
         self.syms[sym].slot = Some(self.frame_size);
         self.syms[sym].align = sym_align;
     }
@@ -1449,7 +1475,7 @@ impl Parser {
         for f in &self.funcs {
             let fs = &self.syms[f.sym];
             if !fs.defined || f.body.is_empty() { continue; }
-            if opts.return_type && !matches!(f.ret, Type::Void) && !fs.is_noreturn && f.name != "main" {
+            if opts.return_type && !matches!(self.ty(f.ret), Type::Void) && !fs.is_noreturn && f.name != "main" {
                 let ends_ret = matches!(f.body.last(), Some(Stmt::Return(_)));
                 if !ends_ret {
                     out.push(format!(
@@ -1500,7 +1526,7 @@ impl Parser {
             if opts.format || opts.conversion {
                 let mut cur_loc = (f.line, 1u32);
                 for st in &f.body {
-                    self.check_expr_warnings_stmt(st, &f.ret, opts, &mut cur_loc, &mut out);
+                    self.check_expr_warnings_stmt(st, self.ty(f.ret), opts, &mut cur_loc, &mut out);
                 }
             }
         }
@@ -1523,7 +1549,7 @@ impl Parser {
                         uninit.remove(&vd.sym);
                     } else {
                         let sym = &self.syms[vd.sym];
-                        let rty = self.resolve_ty(&sym.ty);
+                        let rty = self.resolve_ty(self.ty(sym.ty));
                         if !sym.is_global
                             && !sym.is_volatile()
                             && !matches!(rty, Type::Array(..) | Type::Struct { .. })
@@ -1658,7 +1684,7 @@ impl Parser {
                     if let Some(ref init) = vd.init {
                         self.check_expr_warnings_expr(init, opts, *loc, out);
                         if opts.conversion {
-                            self.check_narrowing(&self.syms[vd.sym].ty, init, *loc, out);
+                            self.check_narrowing(self.sym_ty(vd.sym), init, *loc, out);
                         }
                     }
                 }
@@ -1963,7 +1989,7 @@ impl Parser {
                 if g.is_static
                     && !self.syms[sym].is_volatile()
                     && self.syms[sym].qnode.quals.is_const
-                    && is_int_ty(&self.resolve_ty(&self.syms[sym].ty))
+                    && is_int_ty(&self.resolve_ty(self.sym_ty(sym)))
                     && self.syms[sym].const_value.is_none()
                 {
                     if let Some(v) = self.const_eval_ice(&folded_init) {
@@ -1996,7 +2022,7 @@ impl Parser {
             match s {
                 Stmt::Decl(vars) => {
                     for vd in vars {
-                        let ty = &p.syms[vd.sym].ty;
+                        let ty = p.sym_ty(vd.sym);
                         if p.syms[vd.sym].is_global
                             || !is_int_ty(ty)
                             || p.syms[vd.sym].qnode.quals.is_volatile
@@ -2149,7 +2175,7 @@ impl Parser {
             Expr::Ident(s) => bounds.get(s).copied(),
             Expr::Qual(_, inner) => self.expr_u64_bounds_with(inner, bounds),
             Expr::Cast(to, inner) => {
-                let rto = self.resolve_ty(to);
+                let rto = self.resolve_ty(self.ty(*to));
                 let (lo, hi) = self.expr_u64_bounds_with(inner, bounds)?;
                 match rto {
                     Type::Bool => Some((if hi == 0 { 0 } else if lo > 0 { 1 } else { 0 }, if hi == 0 { 0 } else { 1 })),
@@ -2340,7 +2366,7 @@ impl Parser {
                 let lhs_is_sym = match l.as_ref() {
                     Expr::Ident(s) => *s == sym,
                     Expr::Cast(to, inner) => {
-                        is_signed_ty(&self.resolve_ty(to)) && matches!(inner.as_ref(), Expr::Ident(s) if *s == sym)
+                        is_signed_ty(&self.resolve_ty(self.ty(*to))) && matches!(inner.as_ref(), Expr::Ident(s) if *s == sym)
                     }
                     _ => false,
                 };
@@ -2589,7 +2615,7 @@ impl Parser {
                         if !self.syms[vd.sym].is_global && !self.syms[vd.sym].is_volatile() {
                             if let Some(init) = &vd.init {
                                 if let Some(val) = self.const_eval_ice(init) {
-                                    let ty = self.resolve_ty(&self.syms[vd.sym].ty);
+                                    let ty = self.resolve_ty(self.sym_ty(vd.sym));
                                     if let Some(cexpr) = self.make_int_const(val, &ty) {
                                         active_consts.insert(vd.sym, cexpr);
                                     }
@@ -2607,7 +2633,7 @@ impl Parser {
                     if let Expr::Ident(sym) = lhs.as_ref() {
                         if !self.syms[*sym].is_global && !self.syms[*sym].is_volatile() {
                             if let Some(val) = self.const_eval_ice(rhs) {
-                                let ty = self.resolve_ty(&self.syms[*sym].ty);
+                                let ty = self.resolve_ty(self.sym_ty(*sym));
                                 if let Some(cexpr) = self.make_int_const(val, &ty) {
                                     active_consts.insert(*sym, cexpr);
                                 }
@@ -2659,7 +2685,7 @@ impl Parser {
             Stmt::Decl(vars) => {
                 let mut kept: Vec<VarDef> = vars
                     .into_iter()
-                    .filter(|vd| !(vd.init.is_none() && matches!(self.syms[vd.sym].ty, Type::Func { .. })))
+                    .filter(|vd| !(vd.init.is_none() && matches!(self.sym_ty(vd.sym), Type::Func { .. })))
                     .map(|mut vd| {
                         if let Some(i) = vd.init.take() {
                             vd.init = Some(self.fold_expr(i));
@@ -2937,12 +2963,12 @@ impl Parser {
         if self.expr_type(&repl) == *ty {
             return Some(repl);
         }
-        match ty {
-            Type::U64 | Type::I64 | Type::U32 | Type::U16 | Type::I16 | Type::U8 | Type::I8 | Type::Bool => {
-                Some(Expr::Cast(ty.clone(), Box::new(repl)))
+        if let Some(tid) = TypeInterner::prim_id(ty) {
+            if !matches!(ty, Type::Void | Type::I128 | Type::U128 | Type::F32 | Type::F64 | Type::F80) {
+                return Some(Expr::Cast(tid, Box::new(repl)));
             }
-            _ => None,
         }
+        None
     }
 
     fn expr_always_zero(&self, e: &Expr) -> bool {
@@ -3161,11 +3187,23 @@ impl Parser {
             BinOp::BitAnd => {
                 if is_int_ty(&ty) && (zero_int || self.const_eval_ice(r) == Some(0)) && self.expr_no_side_effect(l) {
                     let repl = Expr::Int(0);
-                    return Some(if self.expr_type(&repl) == ty { repl } else { Expr::Cast(ty.clone(), Box::new(repl)) });
+                    return Some(if self.expr_type(&repl) == ty {
+                        repl
+                    } else if let Some(tid) = TypeInterner::prim_id(&ty) {
+                        Expr::Cast(tid, Box::new(repl))
+                    } else {
+                        return None;
+                    });
                 }
                 if is_int_ty(&ty) && (zero_int_l || self.const_eval_ice(l) == Some(0)) && self.expr_no_side_effect(r) {
                     let repl = Expr::Int(0);
-                    return Some(if self.expr_type(&repl) == ty { repl } else { Expr::Cast(ty.clone(), Box::new(repl)) });
+                    return Some(if self.expr_type(&repl) == ty {
+                        repl
+                    } else if let Some(tid) = TypeInterner::prim_id(&ty) {
+                        Expr::Cast(tid, Box::new(repl))
+                    } else {
+                        return None;
+                    });
                 }
                 if is_int_ty(&ty) && neg1_int {
                     return Some((**l).clone());
@@ -3263,16 +3301,13 @@ impl Parser {
             Expr::Cast(to, inner) => {
                 let inner = self.fold_expr(*inner);
                 let ity = self.expr_type(&inner);
-                if ity == to && !matches!(&inner, Expr::Qual(..)) {
+                if ity == *self.ty(to) && !matches!(&inner, Expr::Qual(..)) {
                     return inner;
                 }
-                match (&to, &inner) {
+                match (self.ty(to), &inner) {
                     (Type::F64, Expr::Int(v)) => return Expr::Float(*v as f64),
                     (Type::F64, Expr::UInt(v)) => return Expr::Float(*v as f64),
                     (Type::F64, Expr::Char(v)) => return Expr::Float(*v as f64),
-                    // (float)123.0 stays a Cast so expr_type remains F32
-                    // (sizeof/usual conversions depend on it); rounding
-                    // happens in cast_conv at codegen.
                     _ => {}
                 }
                 Expr::Cast(to, Box::new(inner))
@@ -3292,7 +3327,9 @@ impl Parser {
                         if self.expr_type(&repl) == ty {
                             return repl;
                         }
-                        return Expr::Cast(ty, Box::new(repl));
+                        if let Some(tid) = TypeInterner::prim_id(&ty) {
+                            return Expr::Cast(tid, Box::new(repl));
+                        }
                     }
                 }
                 Expr::Cond(Box::new(c), Box::new(a), Box::new(b))
@@ -3376,7 +3413,7 @@ impl Parser {
                                 continue;
                             }
                             let sym = vd.sym;
-                            if vd.init.is_none() && matches!(self.syms[sym].ty, Type::Func { .. }) {
+                            if vd.init.is_none() && matches!(self.sym_ty(sym), Type::Func { .. }) {
                                 keep.push(false);
                                 continue;
                             }
@@ -3547,26 +3584,27 @@ impl Parser {
         if !s.defined {
             return false;
         }
-        match &s.ty {
+        match self.ty(s.ty) {
             Type::Func { varargs, .. } if !varargs => {}
             _ => return false,
         }
         if f.sret.is_some() || f.va_area.is_some() || f.params.len() > 8 {
             return false;
         }
-        if self.struct_return_mem(&f.ret) {
+        let fret = self.ty(f.ret);
+        if self.struct_return_mem(fret) {
             return false;
         }
-        if matches!(f.ret, Type::F80 | Type::Complex(_)) || crate::codegen::is_wide_type(&f.ret) {
+        if matches!(fret, Type::F80 | Type::Complex(_)) || crate::codegen::is_wide_type(fret) {
             return false;
         }
-        let is_void = matches!(f.ret, Type::Void);
+        let is_void = matches!(fret, Type::Void);
         let (decl_slice, ret_expr) = match extract_inline_body_for(&f.body, is_void) {
             Some(x) => x,
             None => return false,
         };
         if f.params.iter().any(|p| {
-            let ty = &self.syms[*p].ty;
+            let ty = self.sym_ty(*p);
             let bad_ty = matches!(ty, Type::Struct { .. } | Type::Array(..) | Type::Func { .. } | Type::F80 | Type::Complex(_))
                 || crate::codegen::is_wide_type(ty);
             bad_ty && (decl_slice.iter().any(|st| stmt_uses_sym(st, *p)) || expr_uses_sym(&ret_expr, *p))
@@ -3604,7 +3642,7 @@ impl Parser {
 
     fn clone_sym_in_frame(&mut self, old: SymId, frame_next: &mut usize) -> SymId {
         let mut ns = self.syms[old].clone();
-        let slot = alloc_inline_slot(frame_next, &ns.ty.clone(), ns.align, self.target);
+        let slot = alloc_inline_slot(frame_next, self.ty(ns.ty), ns.align, self.target);
         ns.slot = Some(slot);
         self.syms.push(ns);
         self.syms.len() - 1
@@ -3648,7 +3686,7 @@ impl Parser {
             Expr::UnaryOp(UnOp::Addr, inner) => self.is_sym_lvalue(inner),
             Expr::Ident(sym) => {
                 let s = &self.syms[*sym];
-                (s.is_global || s.is_func) && matches!(s.ty, Type::Array(..) | Type::Func { .. })
+                (s.is_global || s.is_func) && matches!(self.ty(s.ty), Type::Array(..) | Type::Func { .. })
             }
             Expr::Field(base, _) => {
                 matches!(self.expr_type(e), Type::Array(..)) && self.is_sym_lvalue(base)
@@ -3670,7 +3708,8 @@ impl Parser {
             Expr::Field(base, _) => self.is_sym_lvalue(base),
             Expr::Index(arr, idx) => self.is_sym_lvalue(arr) && self.const_eval_ice(idx).is_some(),
             Expr::UnaryOp(UnOp::Deref, inner) => self.is_sym_const_expr(inner),
-            Expr::Qual(_, inner) | Expr::Cast(Type::Ptr(_), inner) => self.is_sym_lvalue(inner),
+            Expr::Qual(_, inner) => self.is_sym_lvalue(inner),
+            Expr::Cast(to, inner) if matches!(self.ty(*to), Type::Ptr(_)) => self.is_sym_lvalue(inner),
             _ => false,
         }
     }
@@ -3701,19 +3740,19 @@ impl Parser {
         for (&psym, arg) in params.iter().zip(args.iter()) {
             if let Some(v) = self.const_eval_ice(arg) {
                 any_const = true;
-                let pty = self.syms[psym].ty.clone();
+                let pty_id = self.syms[psym].ty;
                 let val = Expr::Int(v);
-                let cexpr = if self.expr_type(&val) == pty {
+                let cexpr = if self.expr_type(&val) == *self.ty(pty_id) {
                     val
                 } else {
-                    Expr::Cast(pty, Box::new(val))
+                    Expr::Cast(pty_id, Box::new(val))
                 };
                 cmap.insert(psym, cexpr);
             } else if self.is_sym_const_expr(arg) {
                 any_const = true;
                 cmap.insert(psym, arg.clone());
             } else {
-                let pty = self.syms[psym].ty.clone();
+                let pty = self.sym_ty(psym).clone();
                 let tmp = self.alloc_sym_in_frame(pty, frame_next);
                 pre_stmts.push(Stmt::Decl(vec![VarDef { sym: tmp, init: Some(arg.clone()) }]));
                 cmap.insert(psym, Expr::Ident(tmp));
@@ -3735,7 +3774,7 @@ impl Parser {
                 if let Expr::Ident(psym) = o.expr.as_ref() {
                     if params.contains(psym) {
                         let out_sym = out_map.entry(*psym).or_insert_with(|| {
-                            let pty = self.syms[*psym].ty.clone();
+                            let pty = self.sym_ty(*psym).clone();
                             let tmp = self.alloc_sym_in_frame(pty, frame_next);
                             pre_stmts.push(Stmt::Decl(vec![VarDef { sym: tmp, init: None }]));
                             Expr::Ident(tmp)
@@ -3795,7 +3834,7 @@ impl Parser {
         for (old, new_l) in &lmap {
             new_template = new_template.replace(&format!("%l[{}]", old), &format!("%l[{}]", new_l));
         }
-        let res_sym = self.alloc_sym_in_frame(ret_ty, frame_next);
+        let res_sym = self.alloc_sym_in_frame(self.ty(ret_ty).clone(), frame_next);
         let end_label = format!("__inl_{}_end", tag);
         let mut stmts: Vec<Stmt> = pre_stmts;
         stmts.push(Stmt::Decl(vec![VarDef { sym: res_sym, init: None }]));
@@ -3823,9 +3862,10 @@ impl Parser {
 
     fn alloc_sym_in_frame(&mut self, ty: Type, frame_next: &mut usize) -> SymId {
         let slot = alloc_inline_slot(frame_next, &ty, None, self.target);
+        let tid = self.intern_ty(ty);
         let ns = Sym {
             name: String::new(),
-            ty,
+            ty: tid,
             slot: Some(slot),
             is_func: false,
             is_typedef: false,
@@ -3859,21 +3899,22 @@ impl Parser {
         if !s.defined {
             return false;
         }
-        match &s.ty {
+        match self.ty(s.ty) {
             Type::Func { varargs, .. } if !varargs => {}
             _ => return false,
         }
         if f.sret.is_some() || f.va_area.is_some() || f.params.len() > 8 {
             return false;
         }
-        if self.struct_return_mem(&f.ret)
-            || matches!(f.ret, Type::F80 | Type::Complex(_))
-            || crate::codegen::is_wide_type(&f.ret)
+        let fret = self.ty(f.ret);
+        if self.struct_return_mem(fret)
+            || matches!(fret, Type::F80 | Type::Complex(_))
+            || crate::codegen::is_wide_type(fret)
         {
             return false;
         }
         if f.params.iter().any(|p| {
-            let ty = &self.syms[*p].ty;
+            let ty = self.sym_ty(*p);
             matches!(ty, Type::Array(..) | Type::Func { .. } | Type::F80 | Type::Complex(_))
                 || crate::codegen::is_wide_type(ty)
         }) {
@@ -3890,7 +3931,7 @@ impl Parser {
                 Stmt::Empty | Stmt::Loc { .. } => false,
                 Stmt::Decl(vars) => vars.iter().any(|v| {
                     let is_local_extern_fn = v.init.is_none()
-                        && (!p.syms[v.sym].defined || matches!(p.syms[v.sym].ty, Type::Func { .. }));
+                        && (!p.syms[v.sym].defined || matches!(p.sym_ty(v.sym), Type::Func { .. }));
                     (p.syms[v.sym].is_global && !is_local_extern_fn)
                         || p.syms[v.sym].is_vla
                         || v.init.as_ref().map_or(false, |e| scan_expr_inline(e, self_sym, count, true))
@@ -3963,10 +4004,11 @@ impl Parser {
                 continue;
             }
             if !mutated.contains(psym) && (self.is_sym_const_expr(&arg) || self.const_eval_ice(&arg).is_some()) {
-                let cexpr = if self.expr_type(&arg) == self.syms[*psym].ty {
+                let pty_id = self.syms[*psym].ty;
+                let cexpr = if self.expr_type(&arg) == *self.ty(pty_id) {
                     arg
                 } else {
-                    Expr::Cast(self.syms[*psym].ty.clone(), Box::new(arg))
+                    Expr::Cast(pty_id, Box::new(arg))
                 };
                 const_map.insert(*psym, cexpr);
                 continue;
@@ -4180,7 +4222,7 @@ impl Parser {
                 _ => false,
             }
         }
-        let is_void = matches!(ret_ty, Type::Void);
+        let is_void = matches!(self.ty(ret_ty), Type::Void);
         let last_non_noop = folded_body.iter().rposition(|s| !stmt_is_noop(s));
         if let Some(last_i) = last_non_noop {
             if matches!(folded_body[last_i], Stmt::Return(_)) && !folded_body[..last_i].iter().any(stmt_has_return) {
@@ -4195,7 +4237,7 @@ impl Parser {
                     if let Some(e) = opt_e {
                         stmts.push(Stmt::Expr(e));
                     }
-                    Expr::Cast(Type::Void, Box::new(Expr::Int(0)))
+                    Expr::Cast(TID_VOID, Box::new(Expr::Int(0)))
                 } else {
                     opt_e.unwrap_or(Expr::Int(0))
                 };
@@ -4207,7 +4249,7 @@ impl Parser {
         }
         if is_void && !folded_body.iter().any(stmt_has_return) {
             stmts.append(&mut folded_body);
-            let value = Expr::Cast(Type::Void, Box::new(Expr::Int(0)));
+            let value = Expr::Cast(TID_VOID, Box::new(Expr::Int(0)));
             if stmts.iter().all(stmt_is_noop) {
                 return Some(value);
             }
@@ -4216,7 +4258,7 @@ impl Parser {
                 value: Box::new(value),
             });
         }
-        let res_sym = if is_void { None } else { Some(self.alloc_sym_in_frame(ret_ty.clone(), frame_next)) };
+        let res_sym = if is_void { None } else { Some(self.alloc_sym_in_frame(self.ty(ret_ty).clone(), frame_next)) };
         let end_label = format!("__inl_g_{}_end", inl_tag);
         fn rewrite_returns(s: Stmt, res_sym: Option<SymId>, end_label: &str) -> Stmt {
             match s {
@@ -4277,7 +4319,7 @@ impl Parser {
         stmts.push(Stmt::Label { name: end_label, body: Box::new(Stmt::Empty) });
         let value = match res_sym {
             Some(rs) => Expr::Ident(rs),
-            None => Expr::Cast(Type::Void, Box::new(Expr::Int(0))),
+            None => Expr::Cast(TID_VOID, Box::new(Expr::Int(0))),
         };
         Some(Expr::StmtExpr { stmts, value: Box::new(value) })
     }
@@ -4285,7 +4327,7 @@ impl Parser {
     fn try_inline_call(&mut self, tidx: usize, args: Vec<Expr>, frame_next: &mut usize) -> Option<Expr> {
         let (params, decl_groups, ret_expr) = {
             let f = &self.funcs[tidx];
-            let is_void = matches!(f.ret, Type::Void);
+            let is_void = matches!(self.ty(f.ret), Type::Void);
             let (decl_slice, ret) = match extract_inline_body_for(&f.body, is_void) {
                 Some(x) => x,
                 None => return None,
@@ -4316,10 +4358,11 @@ impl Parser {
                 continue;
             }
             if self.is_sym_const_expr(&arg) || self.const_eval_ice(&arg).is_some() {
-                let cexpr = if self.expr_type(&arg) == self.syms[*psym].ty {
+                let pty_id = self.syms[*psym].ty;
+                let cexpr = if self.expr_type(&arg) == *self.ty(pty_id) {
                     arg
                 } else {
-                    Expr::Cast(self.syms[*psym].ty.clone(), Box::new(arg))
+                    Expr::Cast(pty_id, Box::new(arg))
                 };
                 cmap.insert(*psym, cexpr);
                 continue;
@@ -4700,11 +4743,12 @@ impl Parser {
             {
                 return Err(format!("non-static declaration of '{}' follows static declaration", name));
             }
-            if !self.decls_compatible(&prev_ty, ty) {
+            if !self.decls_compatible(self.ty(prev_ty), ty) {
                 return Err(format!("conflicting types for '{}'", name));
             }
         } else {
-            self.file_linkage.insert(name.to_string(), (is_static, is_extern, ty.clone()));
+            let tid = self.intern_ty(ty.clone());
+            self.file_linkage.insert(name.to_string(), (is_static, is_extern, tid));
         }
         Ok(())
     }
@@ -4738,7 +4782,7 @@ impl Parser {
             if !self.syms[f.sym].defined {
                 continue;
             }
-            let ret_ty = self.resolve_ty(&f.ret);
+            let ret_ty = self.resolve_ty(self.ty(f.ret));
             for s in &f.body {
                 self.check_stmt(s, &ret_ty).map_err(|e| format!("in '{}': {}", f.name, e))?;
             }
@@ -4907,7 +4951,7 @@ impl Parser {
 
     fn is_lvalue_expr(&self, e: &Expr) -> bool {
         match e {
-            Expr::Ident(sym) => !matches!(self.resolve_ty(&self.syms[*sym].ty), Type::Func { .. }),
+            Expr::Ident(sym) => !matches!(self.resolve_ty(self.sym_ty(*sym)), Type::Func { .. }),
             Expr::UnaryOp(UnOp::Deref, _) | Expr::Index(..) | Expr::PtrField(..) => true,
             Expr::Field(base, _) | Expr::ComplexPart { e: base, .. } => self.is_lvalue_expr(base),
             Expr::Qual(_, inner) => self.is_lvalue_expr(inner),
@@ -5083,7 +5127,7 @@ impl Parser {
                     self.check_expr(e)?;
                 }
                 let target_ty = if let Some(t) = ty {
-                    self.resolve_ty(t)
+                    self.resolve_ty(self.ty(*t))
                 } else if let Some(inner) = e {
                     if matches!(inner.as_ref(), Expr::Str(_)) {
                         return Ok(());
@@ -5191,14 +5235,17 @@ impl Parser {
                 (a, b) => a.or(b),
             };
             if d_attrs.transparent_union || self.last_attrs.transparent_union {
-                if let Type::Struct { name: un, is_union: true, .. } = &mut self.syms[id].ty {
-                    if un.is_none() {
+                if let Type::Struct { name: un, fields, is_union: true, align, packed } = self.ty(self.syms[id].ty).clone() {
+                    let eff_name = if un.is_none() {
                         self.static_counter += 1;
-                        *un = Some(format!("__anon_tu_{}", self.static_counter));
-                    }
-                    if let Some(n) = un {
-                        self.transparent_unions.insert(n.clone());
-                    }
+                        let n = format!("__anon_tu_{}", self.static_counter);
+                        let new_tid = self.intern_ty(Type::Struct { name: Some(n.clone()), fields, is_union: true, align, packed });
+                        self.syms[id].ty = new_tid;
+                        n
+                    } else {
+                        un.unwrap()
+                    };
+                    self.transparent_unions.insert(eff_name);
                 }
             }
                 if self.is_punct(",") { self.advance(); continue; }
@@ -5325,10 +5372,10 @@ impl Parser {
                             .def_params
                             .iter()
                             .cloned()
-                            .filter(|p| !matches!(self.syms[*p].ty, Type::Void))
+                            .filter(|p| !matches!(self.sym_ty(*p), Type::Void))
                             .collect();
                         let param_types: Vec<TRef> =
-                            params.iter().map(|p| Rc::new(self.syms[*p].ty.clone())).collect();
+                            params.iter().map(|p| self.tref(self.syms[*p].ty).clone()).collect();
                         let fsym = self.define_outer(
                             name,
                             Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs },
@@ -5372,10 +5419,11 @@ impl Parser {
                                 self.non_inline_decls.insert(link_name.clone());
                             }
                         }
+                        let ret_id = self.intern_ty(ret);
                         self.funcs.push(FuncDef {
                             name: link_name,
                             sym: fsym,
-                            ret,
+                            ret: ret_id,
                             params,
                             body,
                             frame_size: self.frame_size,
@@ -5474,8 +5522,8 @@ impl Parser {
             let mut ty = ty;
             if matches!(ty, Type::Array(_, None)) {
                 if let Some(pid) = prior {
-                    if matches!(self.syms[pid].ty, Type::Array(_, Some(_))) {
-                        ty = self.syms[pid].ty.clone();
+                    if matches!(self.sym_ty(pid), Type::Array(_, Some(_))) {
+                        ty = self.sym_ty(pid).clone();
                     }
                 }
             }
@@ -5515,7 +5563,7 @@ impl Parser {
                     if let Some(v) = self.const_eval_ice(&init) { self.syms[sym].const_value = Some(v); }
                     q.quals.is_const = true;
                 }
-                self.syms[sym].ty = ty;
+                self.syms[sym].ty = self.intern_ty(ty);
                 self.syms[sym].qnode = q;
                 self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: eff_tls });
             } else if is_constexpr {
@@ -5525,9 +5573,9 @@ impl Parser {
                 let is_w = self.syms[sym].is_weak;
                 if let Some(target) = d_attrs.alias.or_else(|| spec_alias.clone()) {
                     self.aliases.push((self.syms[sym].link_name().to_string(), target, is_w));
-                } else if is_w && (is_extern || matches!(self.syms[sym].ty, Type::Func { .. })) {
+                } else if is_w && (is_extern || matches!(self.sym_ty(sym), Type::Func { .. })) {
                     self.weak_externs.push(self.syms[sym].link_name().to_string());
-                } else if !is_extern && !is_register_decl && !matches!(self.syms[sym].ty, Type::Func { .. }) {
+                } else if !is_extern && !is_register_decl && !matches!(self.sym_ty(sym), Type::Func { .. }) {
                     self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: eff_tls });
                 }
             }
@@ -5655,11 +5703,11 @@ impl Parser {
         let visible: Vec<SymId> = params
             .iter()
             .cloned()
-            .filter(|p| !matches!(self.syms[*p].ty, Type::Void))
+            .filter(|p| !matches!(self.sym_ty(*p), Type::Void))
             .collect();
         let param_types: Vec<TRef> = visible
             .iter()
-            .map(|p| Rc::new(self.syms[*p].ty.clone()))
+            .map(|p| self.tref(self.syms[*p].ty).clone())
             .collect();
         if self.is_punct(";") || self.is_punct(",") {
             // function prototype (or comma-separated list of prototypes)
@@ -5687,10 +5735,11 @@ impl Parser {
                 self.non_inline_decls.insert(link_name.clone());
             }
             if !already_defined {
+                let ret_id = self.intern_ty(ret.clone());
                 self.funcs.push(FuncDef {
                     name: link_name,
                     sym: fsym,
-                    ret,
+                    ret: ret_id,
                     params,
                     body: vec![],
                     frame_size: 0,
@@ -5752,10 +5801,11 @@ impl Parser {
                 self.non_inline_decls.insert(link_name.clone());
             }
         }
+        let ret_id = self.intern_ty(ret);
         self.funcs.push(FuncDef {
             name: link_name,
             sym: fsym,
-            ret,
+            ret: ret_id,
             params,
             body,
             frame_size: self.frame_size,
@@ -6289,7 +6339,7 @@ impl Parser {
         let fields_rc = fields.map(Rc::new);
         if let (Some(n), Some(f)) = (&name, &fields_rc) {
             let (prior_align, prior_packed) = self.struct_scopes.iter().rev().find_map(|m| m.get(n))
-                .map(|t| match t {
+                .map(|&tid| match self.ty(tid) {
                     Type::Struct { align, packed, .. } => (*align, *packed),
                     _ => (None, false),
                 })
@@ -6310,7 +6360,8 @@ impl Parser {
             Ok(ty)
         } else if fields_rc.is_none() {
             if let Some(n) = &name {
-                if let Some(ty) = self.struct_scopes.iter().rev().find_map(|m| m.get(n)).cloned() {
+                if let Some(&tid) = self.struct_scopes.iter().rev().find_map(|m| m.get(n)) {
+                    let ty = self.ty(tid).clone();
                     restore(self);
                     return Ok(ty);
                 }
@@ -6340,7 +6391,7 @@ impl Parser {
             fixed = Some(self.parse_type_spec()?);
         }
         let mut repr = fixed.clone().unwrap_or_else(|| {
-            tag.as_ref().and_then(|t| self.enum_scopes.get(t)).cloned().unwrap_or(Type::I32)
+            tag.as_ref().and_then(|t| self.enum_scopes.get(t)).map(|&id| self.ty(id).clone()).unwrap_or(Type::I32)
         });
         if self.is_punct("{") {
             self.expect_punct("{")?;
@@ -6399,7 +6450,10 @@ impl Parser {
                     Type::I64
                 };
             }
-            if let Some(t) = &tag { self.enum_scopes.insert(t.clone(), repr.clone()); }
+            if let Some(t) = &tag {
+                let tid = self.intern_ty(repr.clone());
+                self.enum_scopes.insert(t.clone(), tid);
+            }
         }
         self.last_extern = saved_extern;
         self.pending_packed = saved_packed;
@@ -7253,7 +7307,8 @@ impl Parser {
             Expr::UInt(v) => Some(*v as i128),
             Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value).map(|v| v as i128),
             Expr::Cast(to, inner) => {
-                if matches!(to, Type::F32 | Type::F64 | Type::F80 | Type::Ptr(_) | Type::Struct { .. } | Type::Array(..) | Type::Func { .. }) {
+                let to_ty = self.ty(*to);
+                if matches!(to_ty, Type::F32 | Type::F64 | Type::F80 | Type::Ptr(_) | Type::Struct { .. } | Type::Array(..) | Type::Func { .. }) {
                     return None;
                 }
                 let v = match self.const_eval_i128(inner) {
@@ -7266,12 +7321,12 @@ impl Parser {
                         f as i128
                     }
                 };
-                Some(Self::canon_const128(v, to))
+                Some(Self::canon_const128(v, to_ty))
             }
             Expr::Qual(_, inner) => self.const_eval_i128(inner),
             Expr::Sizeof { ty, e } => {
                 if let Some(t) = ty {
-                    let rt = self.resolve_ty(t);
+                    let rt = self.resolve_ty(self.ty(*t));
                     Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i128)
                 }
                 else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i128) }
@@ -7399,7 +7454,7 @@ impl Parser {
             Expr::Int(v) | Expr::Char(v) => Some(*v as f64),
             Expr::UInt(v) => Some(*v as f64),
             Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value).map(|v| v as f64),
-            Expr::Cast(to, inner) => match to {
+            Expr::Cast(to, inner) => match self.ty(*to) {
                 Type::F32 => self.const_eval_f64(inner).map(|f| (f as f32) as f64),
                 Type::F64 | Type::F80 => self.const_eval_f64(inner),
                 t if is_int_ty(t) => {
@@ -7524,7 +7579,7 @@ impl Parser {
             Expr::UInt(v) => Some(*v as i64),
             Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value),
             Expr::Cast(to, inner) => {
-                let rto = self.resolve_ty(to);
+                let rto = self.resolve_ty(self.ty(*to));
                 if Self::is_wide_const_ty(&rto) {
                     return self.const_eval_i128(e).map(|v| v as i64);
                 }
@@ -7551,7 +7606,7 @@ impl Parser {
             }
             Expr::Sizeof { ty, e } => {
                 if let Some(t) = ty {
-                    let rt = self.resolve_ty(t);
+                    let rt = self.resolve_ty(self.ty(*t));
                     if crate::ast::type_has_vla(&rt) { None }
                     else { Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i64) }
                 }
@@ -7736,7 +7791,7 @@ impl Parser {
             Expr::Cast(_, a) | Expr::Qual(_, a) => self.is_constant_expr(a),
             Expr::BuiltinConstP(_) => true,
             Expr::Sizeof { ty, e } => {
-                if let Some(t) = ty { !crate::ast::type_has_vla(t) }
+                if let Some(t) = ty { !crate::ast::type_has_vla(self.ty(*t)) }
                 else if let Some(x) = e { !crate::ast::type_has_vla(&self.expr_type(x)) }
                 else { true }
             }
@@ -8272,14 +8327,17 @@ impl Parser {
                 (a, b) => a.or(b),
             };
             if d_attrs.transparent_union || self.last_attrs.transparent_union {
-                if let Type::Struct { name: un, is_union: true, .. } = &mut self.syms[id].ty {
-                    if un.is_none() {
+                if let Type::Struct { name: un, fields, is_union: true, align, packed } = self.ty(self.syms[id].ty).clone() {
+                    let eff_name = if un.is_none() {
                         self.static_counter += 1;
-                        *un = Some(format!("__anon_tu_{}", self.static_counter));
-                    }
-                    if let Some(n) = un {
-                        self.transparent_unions.insert(n.clone());
-                    }
+                        let n = format!("__anon_tu_{}", self.static_counter);
+                        let new_tid = self.intern_ty(Type::Struct { name: Some(n.clone()), fields, is_union: true, align, packed });
+                        self.syms[id].ty = new_tid;
+                        n
+                    } else {
+                        un.unwrap()
+                    };
+                    self.transparent_unions.insert(eff_name);
                 }
             }
                 if self.is_punct(",") { self.advance(); continue; }
@@ -8364,7 +8422,7 @@ impl Parser {
                         self.collect_params_at = None;
                         self.pos = body_pos;
                         let nparams: Vec<SymId> = self.def_params.iter().cloned()
-                            .filter(|p| !matches!(self.syms[*p].ty, Type::Void))
+                            .filter(|p| !matches!(self.sym_ty(*p), Type::Void))
                             .collect();
                         let sret = if self.struct_return_mem(ret) {
                             Some(self.alloc_local("", Type::Ptr(ret.clone())))
@@ -8373,10 +8431,11 @@ impl Parser {
                             Stmt::Block(v) => v,
                             other => vec![other],
                         };
+                        let ret_id = self.intern_ty((**ret).clone());
                         self.funcs.push(FuncDef {
                             name: mangled,
                             sym: nsym,
-                            ret: (**ret).clone(),
+                            ret: ret_id,
                             params: nparams,
                             body: nbody,
                             frame_size: self.frame_size,
@@ -8403,8 +8462,8 @@ impl Parser {
                 if let Some(n) = &name {
                     let prior = self.scopes.first().and_then(|m| m.get(n)).copied();
                     let final_ty = match (&ty, prior) {
-                        (Type::Array(_, None), Some(pid)) if matches!(self.syms[pid].ty, Type::Array(_, Some(_))) => {
-                            self.syms[pid].ty.clone()
+                        (Type::Array(_, None), Some(pid)) if matches!(self.sym_ty(pid), Type::Array(_, Some(_))) => {
+                            self.sym_ty(pid).clone()
                         }
                         _ => ty.clone(),
                     };
@@ -8496,7 +8555,7 @@ impl Parser {
                     );
                     s
                 });
-                self.syms[sym].ty = ty.clone();
+                self.syms[sym].ty = self.intern_ty(ty.clone());
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
                     if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
@@ -8950,10 +9009,11 @@ impl Parser {
             let p = Self::cx_part_ident(t, imag);
             if neg { Expr::UnaryOp(UnOp::Neg, Box::new(p)) } else { p }
         };
+        let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
         Ok(Expr::StmtExpr {
             stmts: vec![stmt],
             value: Box::new(Expr::ComplexLit {
-                ty: Type::Complex(Rc::new(elem)),
+                ty: cx_tid,
                 re: Box::new(part(false, neg_re)),
                 im: Box::new(part(true, neg_im)),
             }),
@@ -9048,8 +9108,8 @@ impl Parser {
             }
             le.clone()
         } else {
-            let le2 = if lvec.is_some() { le.clone() } else { lt.clone() };
-            let re2 = if rvec.is_some() { re_.clone() } else { rt.clone() };
+            let le2 = self.intern_ty(if lvec.is_some() { le.clone() } else { lt.clone() });
+            let re2 = self.intern_ty(if rvec.is_some() { re_.clone() } else { rt.clone() });
             let fake = Expr::BinOp(
                 BinOp::Add,
                 Box::new(Expr::Cast(le2, Box::new(Expr::Int(0)))),
@@ -9113,21 +9173,22 @@ impl Parser {
                 Expr::Ident(t)
             }
         };
+        let res_elem_tid = self.intern_ty(res_elem.clone());
         let entries: Vec<InitEntry> = (0..count)
             .map(|i| {
-                let lv = Expr::Cast(res_elem.clone(), Box::new(elem_at(tl, i, vec_parts(lt).is_some(), &res_elem)));
+                let lv = Expr::Cast(res_elem_tid, Box::new(elem_at(tl, i, vec_parts(lt).is_some(), &res_elem)));
                 let value = if is_cmp {
-                    let rv = Expr::Cast(res_elem.clone(), Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    let rv = Expr::Cast(res_elem_tid, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
                     Expr::Cond(
                         Box::new(Expr::BinOp(op, Box::new(lv), Box::new(rv))),
-                        Box::new(Expr::Cast(res_elem.clone(), Box::new(Expr::Int(-1)))),
-                        Box::new(Expr::Cast(res_elem.clone(), Box::new(Expr::Int(0)))),
+                        Box::new(Expr::Cast(res_elem_tid, Box::new(Expr::Int(-1)))),
+                        Box::new(Expr::Cast(res_elem_tid, Box::new(Expr::Int(0)))),
                     )
                 } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    let rv = Expr::Cast(Type::I32, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    let rv = Expr::Cast(TID_I32, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
                     Expr::BinOp(op, Box::new(lv), Box::new(rv))
                 } else {
-                    let rv = Expr::Cast(res_elem.clone(), Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    let rv = Expr::Cast(res_elem_tid, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
                     Expr::BinOp(op, Box::new(lv), Box::new(rv))
                 };
                 InitEntry { designator: vec![], value }
@@ -9149,7 +9210,8 @@ impl Parser {
             // Keep a scalar operand as a scalar temp: callers broadcast it
             // lane-by-lane through the scalar expression path.
             let st = self.alloc_local("", ety.clone());
-            let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(st)), Box::new(Expr::Cast(ety.clone(), Box::new(e)))));
+            let etid = self.intern_ty(ety.clone());
+            let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(st)), Box::new(Expr::Cast(etid, Box::new(e)))));
             return (st, stmt);
         }
         let t = self.alloc_local("", want_ty.clone());
@@ -9232,8 +9294,9 @@ impl Parser {
                         bop(BinOp::Sub, bop(BinOp::Mul, li.clone(), rr.clone()), bop(BinOp::Mul, lr.clone(), ri.clone())),
                         Expr::Ident(tden),
                     );
+                    let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
                     stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
-                        ty: Type::Complex(Rc::new(elem)),
+                        ty: cx_tid,
                         re: Box::new(re),
                         im: Box::new(im),
                     }))));
@@ -9247,8 +9310,9 @@ impl Parser {
                             bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), ri.clone()), bop(BinOp::Mul, li.clone(), rr.clone())),
                         ),
                     };
+                    let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
                     stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
-                        ty: Type::Complex(Rc::new(elem)),
+                        ty: cx_tid,
                         re: Box::new(re),
                         im: Box::new(im),
                     }))));
@@ -9351,7 +9415,8 @@ impl Parser {
                         return self.parse_postfix_from(wrapped);
                     }
                     let e = self.parse_unary()?;
-                    let c = Expr::Cast(ty, Box::new(e));
+                    let tid = self.intern_ty(ty);
+                    let c = Expr::Cast(tid, Box::new(e));
                     return Ok(if q.has_any() { Expr::Qual(q, Box::new(c)) } else { c });
                 }
             }
@@ -9407,7 +9472,8 @@ impl Parser {
                     64 => Type::Decimal64,
                     _ => Type::Decimal32,
                 };
-                let zero = Expr::Cast(dt.clone(), Box::new(Expr::Int(0)));
+                let dt_tid = self.intern_ty(dt.clone());
+                let zero = Expr::Cast(dt_tid, Box::new(Expr::Int(0)));
                 let et = self.expr_type(&e);
                 return self.dec_desugar_binop(BinOp::Sub, zero, e, &dt, &et);
             }
@@ -9423,14 +9489,15 @@ impl Parser {
                     if self.is_punct(")") {
                         self.advance();
                         let vla_dims: Vec<(SymId, Expr)> = self.pending_vla.drain(pv_len..).collect();
+                        let tid = self.intern_ty(ty);
                         if !vla_dims.is_empty() {
                             let defs = vla_dims.into_iter().map(|(sym, e)| VarDef { sym, init: Some(e) }).collect();
                             return Ok(Expr::StmtExpr {
                                 stmts: vec![Stmt::Decl(defs)],
-                                value: Box::new(Expr::Sizeof { ty: Some(ty), e: None }),
+                                value: Box::new(Expr::Sizeof { ty: Some(tid), e: None }),
                             });
                         }
-                        return Ok(Expr::Sizeof { ty: Some(ty), e: None });
+                        return Ok(Expr::Sizeof { ty: Some(tid), e: None });
                     }
                 }
                 self.pending_vla.truncate(pv_len);
@@ -9536,7 +9603,7 @@ impl Parser {
                 // with unspecified parameters rather than `(void)`.
                 {
                     let fty = match &e {
-                        Expr::Ident(sym) => match &self.syms[*sym].ty {
+                        Expr::Ident(sym) => match self.sym_ty(*sym) {
                             Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
                             Type::Ptr(inner) => match inner.as_ref() {
                                 Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
@@ -9576,7 +9643,7 @@ impl Parser {
                     }
                 }
                 let ret = match &e {
-                    Expr::Ident(sym) => match &self.syms[*sym].ty {
+                    Expr::Ident(sym) => match self.sym_ty(*sym) {
                         Type::Func { ret, .. } => Some(ret.as_ref().clone()),
                         Type::Ptr(inner) => match inner.as_ref() {
                             Type::Func { ret, .. } => Some(ret.as_ref().clone()),
@@ -9682,7 +9749,8 @@ impl Parser {
         let actual = self.expr_type(&e);
         let ty = want.unwrap_or_else(|| actual.clone());
         let t = self.alloc_local("", ty.clone());
-        let val = if actual == ty { e } else { Expr::Cast(ty.clone(), Box::new(e)) };
+        let tid = self.intern_ty(ty.clone());
+        let val = if actual == ty { e } else { Expr::Cast(tid, Box::new(e)) };
         let st = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(val)));
         (t, ty, st)
     }
@@ -9719,17 +9787,23 @@ impl Parser {
         let lane_vec = Self::ix_vty(lane.clone(), n);
         let res = self.alloc_local("", lane_vec.clone());
         let mut entries = Vec::with_capacity(n);
+        let lane_tid = self.intern_ty(lane.clone());
         for i in 0..n {
             let vals = Self::ix_lane_vals(&syms, &is_vec, i);
             let v = f(self, i, &vals)?;
-            let v = Expr::Cast(lane.clone(), Box::new(v));
+            let v = Expr::Cast(lane_tid, Box::new(v));
             entries.push(InitEntry { designator: vec![], value: v });
         }
         let mut all = stmts;
         all.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(res)),
             Box::new(Expr::CompoundLit { sym: res, entries }))));
         let result = Expr::Ident(res);
-        let result = if ret_ty == lane_vec { result } else { Expr::Cast(ret_ty, Box::new(result)) };
+        let result = if ret_ty == lane_vec {
+            result
+        } else {
+            let ret_tid = self.intern_ty(ret_ty);
+            Expr::Cast(ret_tid, Box::new(result))
+        };
         Ok(Expr::StmtExpr { stmts: all, value: Box::new(result) })
     }
 
@@ -9748,8 +9822,10 @@ impl Parser {
 
 
     fn ix_mat_ptr(&mut self, ptr: Expr, elem: &Type) -> (SymId, Stmt) {
-        let cast = Expr::Cast(Type::Ptr(Rc::new(elem.clone())), Box::new(ptr));
-        let (t, _, st) = self.ix_mat(cast, Some(Type::Ptr(Rc::new(elem.clone()))));
+        let pty = Type::Ptr(Rc::new(elem.clone()));
+        let ptid = self.intern_ty(pty.clone());
+        let cast = Expr::Cast(ptid, Box::new(ptr));
+        let (t, _, st) = self.ix_mat(cast, Some(pty));
         (t, st)
     }
 
@@ -9765,7 +9841,12 @@ impl Parser {
         let assign = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(res)),
             Box::new(Expr::CompoundLit { sym: res, entries })));
         let result = Expr::Ident(res);
-        let result = if ret_c_ty == lane_vec { result } else { Expr::Cast(ret_c_ty, Box::new(result)) };
+        let result = if ret_c_ty == lane_vec {
+            result
+        } else {
+            let ret_tid = self.intern_ty(ret_c_ty);
+            Expr::Cast(ret_tid, Box::new(result))
+        };
         Expr::StmtExpr { stmts: vec![st, assign], value: Box::new(result) }
     }
 
@@ -9775,8 +9856,8 @@ impl Parser {
         let lane_vec = Self::ix_vty(lane.clone(), n);
         let vty_actual = self.expr_type(&val);
         let (vt, _, st2) = self.ix_mat(val, Some(vty_actual));
-        let _ = lane_vec;
-        let vcast = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(vt)));
+        let vtid = self.intern_ty(lane_vec);
+        let vcast = Expr::Cast(vtid, Box::new(Expr::Ident(vt)));
         let p = Expr::Ident(pt);
         let mut stmts = vec![st1, st2];
         for i in 0..n {
@@ -9790,7 +9871,8 @@ impl Parser {
     fn ix_extract_vec(&mut self, ret_ty: Type, lane: Type, n_out: usize, base: Expr, src_n: usize, offset: usize) -> Expr {
         let (t, _, st) = self.ix_mat(base, None);
         let src_ty = Self::ix_vty(lane.clone(), src_n);
-        let cast = Expr::Cast(src_ty.clone(), Box::new(Expr::Ident(t)));
+        let src_tid = self.intern_ty(src_ty);
+        let cast = Expr::Cast(src_tid, Box::new(Expr::Ident(t)));
         let res_ty = Self::ix_vty(lane.clone(), n_out);
         let res = self.alloc_local("", res_ty.clone());
         let entries: Vec<InitEntry> = (0..n_out).map(|i| InitEntry {
@@ -9800,22 +9882,33 @@ impl Parser {
         let assign = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(res)),
             Box::new(Expr::CompoundLit { sym: res, entries })));
         let result = Expr::Ident(res);
-        let result = if ret_ty == res_ty { result } else { Expr::Cast(ret_ty, Box::new(result)) };
+        let result = if ret_ty == res_ty {
+            result
+        } else {
+            let ret_tid = self.intern_ty(ret_ty);
+            Expr::Cast(ret_tid, Box::new(result))
+        };
         Expr::StmtExpr { stmts: vec![st, assign], value: Box::new(result) }
     }
 
     fn ix_build_vec_from_entries(&mut self, ret_c_ty: Type, lane: Type, entries: Vec<Expr>, stmts: Vec<Stmt>) -> Expr {
         let lane_vec = Self::ix_vty(lane.clone(), entries.len());
         let res = self.alloc_local("", lane_vec.clone());
+        let lane_tid = self.intern_ty(lane);
         let ientries: Vec<InitEntry> = entries.into_iter().map(|v| InitEntry {
             designator: vec![],
-            value: Expr::Cast(lane.clone(), Box::new(v)),
+            value: Expr::Cast(lane_tid, Box::new(v)),
         }).collect();
         let mut all = stmts;
         all.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(res)),
             Box::new(Expr::CompoundLit { sym: res, entries: ientries }))));
         let result = Expr::Ident(res);
-        let result = if ret_c_ty == lane_vec { result } else { Expr::Cast(ret_c_ty, Box::new(result)) };
+        let result = if ret_c_ty == lane_vec {
+            result
+        } else {
+            let ret_tid = self.intern_ty(ret_c_ty);
+            Expr::Cast(ret_tid, Box::new(result))
+        };
         Expr::StmtExpr { stmts: all, value: Box::new(result) }
     }
 
@@ -9858,23 +9951,23 @@ impl Parser {
         };
         let op = if sub { BinOp::Sub } else { BinOp::Add };
         if signed && bits < 64 {
-            let wide = Expr::Cast(Type::I64, Box::new(a));
-            let wideb = Expr::Cast(Type::I64, Box::new(b));
+            let wide = Expr::Cast(TID_I64, Box::new(a));
+            let wideb = Expr::Cast(TID_I64, Box::new(b));
             let r = Expr::BinOp(op, Box::new(wide), Box::new(wideb));
             let lo = Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(r.clone()), Box::new(Expr::Int(minv)))),
                 Box::new(Expr::Int(minv)), Box::new(r.clone()));
             let hi = Expr::Cond(Box::new(Expr::BinOp(BinOp::Gt, Box::new(r), Box::new(Expr::Int(maxv)))),
                 Box::new(Expr::Int(maxv)), Box::new(lo));
-            Expr::Cast(ty.clone(), Box::new(hi))
+            Expr::Cast(TypeInterner::prim_id(ty).unwrap(), Box::new(hi))
         } else if !signed && bits < 64 {
-            let wide = Expr::Cast(Type::I64, Box::new(a));
-            let wideb = Expr::Cast(Type::I64, Box::new(b));
+            let wide = Expr::Cast(TID_I64, Box::new(a));
+            let wideb = Expr::Cast(TID_I64, Box::new(b));
             let r = Expr::BinOp(op, Box::new(wide), Box::new(wideb));
             let lo = Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(r.clone()), Box::new(Expr::Int(0)))),
                 Box::new(Expr::Int(0)), Box::new(r.clone()));
             let hi = Expr::Cond(Box::new(Expr::BinOp(BinOp::Gt, Box::new(r), Box::new(Expr::Int(maxv)))),
                 Box::new(Expr::Int(maxv)), Box::new(lo));
-            Expr::Cast(ty.clone(), Box::new(hi))
+            Expr::Cast(TypeInterner::prim_id(ty).unwrap(), Box::new(hi))
         } else {
             // 64-bit saturating: use comparisons that avoid overflow.
             let min_e = Expr::Int(minv);
@@ -9916,8 +10009,8 @@ impl Parser {
                         Box::new(min_e), Box::new(normal))))
             } else {
                 // Unsigned 64 saturating add/sub.
-                let a64 = Expr::Cast(Type::U64, Box::new(a));
-                let b64 = Expr::Cast(Type::U64, Box::new(b));
+                let a64 = Expr::Cast(TID_U64, Box::new(a));
+                let b64 = Expr::Cast(TID_U64, Box::new(b));
                 let max_u = Expr::UInt(u64::MAX);
                 if sub {
                     Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(a64.clone()), Box::new(b64.clone()))),
@@ -9926,7 +10019,7 @@ impl Parser {
                 } else {
                     let sum = Expr::BinOp(BinOp::Add, Box::new(a64.clone()), Box::new(b64.clone()));
                     Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(sum.clone()), Box::new(a64))),
-                        Box::new(Expr::Cast(ty.clone(), Box::new(max_u))), Box::new(sum))
+                        Box::new(Expr::Cast(TypeInterner::prim_id(ty).unwrap(), Box::new(max_u))), Box::new(sum))
                 }
             }
         }
@@ -9946,7 +10039,8 @@ impl Parser {
             let lt = if canon.contains("_ps") { Type::F32 } else if canon.contains("_pd") { Type::F64 } else { Type::I64 };
             let nn = Self::ix_bytes_to_lanes(&lt, bytes);
             let ret = if matches!(lt, Type::F32 | Type::F64) { Self::ix_vty(lt.clone(), nn) } else { ret_int };
-            let entries = (0..nn).map(|_| Expr::Cast(lt.clone(), Box::new(Expr::Int(0)))).collect::<Vec<_>>();
+            let lt_id = self.intern_ty(lt.clone());
+            let entries = (0..nn).map(|_| Expr::Cast(lt_id, Box::new(Expr::Int(0)))).collect::<Vec<_>>();
             return Ok(self.ix_build_vec_from_entries(ret, lt, entries, vec![]));
         }
         // Broadcast a scalar to all lanes.
@@ -10001,7 +10095,8 @@ impl Parser {
             } else {
                 Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1))
             };
-            return Ok(Expr::Cast(rt, Box::new(args.into_iter().next().unwrap())));
+            let rt_id = self.intern_ty(rt);
+            return Ok(Expr::Cast(rt_id, Box::new(args.into_iter().next().unwrap())));
         }
         // Broadcast memory/register forms.
         if canon.starts_with("broadcast_ss") || canon.starts_with("broadcast_sd") {
@@ -10057,8 +10152,10 @@ impl Parser {
             let b = args[1].clone();
             let (ta, _, sa) = self.ix_mat(a, Some(Self::ix_vty(lt.clone(), nn)));
             let (tb, _, sb) = self.ix_mat(b, Some(Self::ix_vty(lt.clone(), half)));
-            let ca = Expr::Cast(Self::ix_vty(lt.clone(), nn), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(lt.clone(), half), Box::new(Expr::Ident(tb)));
+            let ca_tid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
+            let cb_tid = self.intern_ty(Self::ix_vty(lt.clone(), half));
+            let ca = Expr::Cast(ca_tid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(cb_tid, Box::new(Expr::Ident(tb)));
             let entries: Vec<Expr> = (0..nn).map(|i| {
                 if i >= off && i < off + half {
                     Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int((i - off) as i64)))
@@ -10076,8 +10173,9 @@ impl Parser {
             let a = args[0].clone(); let b = args[1].clone();
             let (ta, _, sa) = self.ix_mat(a, Some(Self::ix_vty(lt.clone(), nn)));
             let (tb, _, sb) = self.ix_mat(b, Some(Self::ix_vty(lt.clone(), nn)));
-            let ca = Expr::Cast(Self::ix_vty(lt.clone(), nn), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(lt.clone(), nn), Box::new(Expr::Ident(tb)));
+            let vtid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for lane_i in 0..nn {
                 let sel = if lane_i < half { imm & 0xf } else { (imm >> 4) & 0xf };
@@ -10099,11 +10197,13 @@ impl Parser {
             let lt = if canon.ends_with("_pd") { Type::F64 } else { lane.clone() };
             let nn = Self::ix_bytes_to_lanes(&lt, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lt.clone(), nn)));
-            let cv = Expr::Cast(Self::ix_vty(lt.clone(), nn), Box::new(Expr::Ident(t)));
+            let vtid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
             let val = Expr::Index(Box::new(cv), Box::new(Expr::Int((imm % nn) as i64)));
             let ret = if matches!(lt, Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32) { Type::I32 }
                 else if lt == Type::U32 { Type::U32 } else if matches!(lt, Type::I64 | Type::U64) { lt.clone() } else { lt.clone() };
-            return Ok(Expr::StmtExpr { stmts: vec![st], value: Box::new(Expr::Cast(ret, Box::new(val))) });
+            let ret_tid = self.intern_ty(ret);
+            return Ok(Expr::StmtExpr { stmts: vec![st], value: Box::new(Expr::Cast(ret_tid, Box::new(val))) });
         }
         // Insert scalar into lane.
         if canon.starts_with("insert_epi") {
@@ -10111,9 +10211,11 @@ impl Parser {
             let imm = self.const_eval_ice(&args[2]).unwrap_or(0) as usize % n;
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let (tx, _, sx) = self.ix_mat(args[1].clone(), None);
-            let ca = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(ta)));
+            let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let lane_tid = self.intern_ty(lane.clone());
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
             let entries: Vec<Expr> = (0..n).map(|i| {
-                if i == imm { Expr::Cast(lane.clone(), Box::new(Expr::Ident(tx))) }
+                if i == imm { Expr::Cast(lane_tid, Box::new(Expr::Ident(tx))) }
                 else { Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64))) }
             }).collect();
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![sa, sx]));
@@ -10125,14 +10227,16 @@ impl Parser {
                 else if canon.contains("epi64") { Type::I64 } else if canon.contains("_pd") { Type::F64 } else { Type::F32 };
             let sn = Self::ix_bytes_to_lanes(&src_ty, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(src_ty.clone(), sn)));
-            let cv = Expr::Cast(Self::ix_vty(src_ty.clone(), sn), Box::new(Expr::Ident(t)));
+            let sv_tid = self.intern_ty(Self::ix_vty(src_ty.clone(), sn));
+            let cv = Expr::Cast(sv_tid, Box::new(Expr::Ident(t)));
             let mut acc: Option<Expr> = None;
             for i in 0..sn.min(64) {
                 let lane_v = Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)));
                 let sign_cond = if matches!(src_ty, Type::F32 | Type::F64) {
                     let bits_t = if matches!(src_ty, Type::F32) { Type::I32 } else { Type::I64 };
                     let bn = Self::ix_bytes_to_lanes(&bits_t, bytes);
-                    let bt = Expr::Cast(Self::ix_vty(bits_t.clone(), bn), Box::new(Expr::Ident(t)));
+                    let bt_tid = self.intern_ty(Self::ix_vty(bits_t, bn));
+                    let bt = Expr::Cast(bt_tid, Box::new(Expr::Ident(t)));
                     let bv = Expr::Index(Box::new(bt), Box::new(Expr::Int(i as i64)));
                     Expr::BinOp(BinOp::Lt, Box::new(bv), Box::new(Expr::Int(0)))
                 } else {
@@ -10151,8 +10255,9 @@ impl Parser {
             let it = Type::I64;
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(it.clone(), nn)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(it.clone(), nn)));
-            let ca = Expr::Cast(Self::ix_vty(it.clone(), nn), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(it.clone(), nn), Box::new(Expr::Ident(tb)));
+            let it_tid = self.intern_ty(Self::ix_vty(it, nn));
+            let ca = Expr::Cast(it_tid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(it_tid, Box::new(Expr::Ident(tb)));
             let complement = canon.starts_with("testc") || canon.starts_with("testn");
             let mut any: Option<Expr> = None;
             for i in 0..nn {
@@ -10185,7 +10290,7 @@ impl Parser {
                 if stem == "cmpnle" { c = Expr::BinOp(BinOp::Gt, Box::new(v[0].clone()), Box::new(v[1].clone())); }
                 entries.push(Expr::Cond(Box::new(c), Box::new(Expr::Int(-1)), Box::new(Expr::Int(0))));
             }
-            let ret = Self::ix_vty(lane.clone(), n);
+            let ret = self.intern_ty(Self::ix_vty(lane.clone(), n));
             let res = self.ix_build_vec_from_entries(Self::ix_vty(mask_lane.clone(), n), mask_lane, entries, stmts);
             return Ok(Expr::Cast(ret, Box::new(res)));
         }
@@ -10216,7 +10321,7 @@ impl Parser {
                     else { Expr::Cond(Box::new(c), Box::new(Expr::Int(-1)), Box::new(Expr::Int(0))) };
                 entries.push(val);
             }
-            let ret = Self::ix_vty(lane.clone(), n);
+            let ret = self.intern_ty(Self::ix_vty(lane.clone(), n));
             let res = self.ix_build_vec_from_entries(Self::ix_vty(mask_lane.clone(), n), mask_lane, entries, stmts);
             return Ok(Expr::Cast(ret, Box::new(res)));
         }
@@ -10230,11 +10335,12 @@ impl Parser {
                     Expr::BinOp(BinOp::Eq, Box::new(a), Box::new(b))
                 } else if unsigned {
                     let ut = if matches!(lane, Type::U8) { Type::U32 } else if matches!(lane, Type::U16) { Type::U32 } else { Type::U64 };
+                    let ut_tid = TypeInterner::prim_id(&ut).unwrap();
                     let shift = if matches!(lane, Type::U8) { 24 } else if matches!(lane, Type::U16) { 16 } else { 0 };
                     let to_unsigned = |e: Expr| -> Expr {
-                        let c = Expr::Cast(ut.clone(), Box::new(e));
+                        let c = Expr::Cast(ut_tid, Box::new(e));
                         if shift > 0 {
-                            let s = Expr::Cast(ut.clone(), Box::new(c));
+                            let s = Expr::Cast(ut_tid, Box::new(c));
                             // convert signed narrow to unsigned by masking
                             let mask = if matches!(lane, Type::U8) { 0xffi64 } else { 0xffffi64 };
                             Expr::BinOp(BinOp::BitAnd, Box::new(s), Box::new(Expr::Int(mask)))
@@ -10276,8 +10382,9 @@ impl Parser {
                 if unsigned && matches!(lane, Type::U8 | Type::U16 | Type::U32) {
                     let ut = if matches!(lane, Type::U8) { Type::U32 } else if matches!(lane, Type::U16) { Type::U32 } else { Type::U32 };
                     let mask = if matches!(lane, Type::U8) { 0xffi64 } else if matches!(lane, Type::U16) { 0xffffi64 } else { 0xffff_ffffi64 };
-                    a = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut.clone(), Box::new(a))), Box::new(Expr::Int(mask)));
-                    b = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut.clone(), Box::new(b))), Box::new(Expr::Int(mask)));
+                    let ut_tid = TypeInterner::prim_id(&ut).unwrap();
+                    a = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut_tid, Box::new(a))), Box::new(Expr::Int(mask)));
+                    b = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut_tid, Box::new(b))), Box::new(Expr::Int(mask)));
                 }
                 let cmp = if stem == "min" { BinOp::Lt } else { BinOp::Gt };
                 Ok(Expr::Cond(Box::new(Expr::BinOp(cmp, Box::new(a.clone()), Box::new(b.clone()))),
@@ -10289,7 +10396,7 @@ impl Parser {
         }
         if stem == "rcp" || stem == "rsqrt" {
             return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |p, _, v| {
-                let one = Expr::Cast(lane.clone(), Box::new(Expr::Int(1)));
+                let one = Expr::Cast(TypeInterner::prim_id(&lane).unwrap(), Box::new(Expr::Int(1)));
                 let x = if stem == "rsqrt" { p.ix_sqrt(v[0].clone(), &lane) } else { v[0].clone() };
                 Ok(Expr::BinOp(BinOp::Div, Box::new(one), Box::new(x)))
             });
@@ -10305,7 +10412,7 @@ impl Parser {
                 }
                 if unsigned { return Ok(x); }
                 let _ = is_float_abs;
-                Ok(Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(x.clone()), Box::new(Expr::Cast(lane.clone(), Box::new(Expr::Int(0)))))),
+                Ok(Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(x.clone()), Box::new(Expr::Cast(TypeInterner::prim_id(&lane).unwrap(), Box::new(Expr::Int(0)))))),
                     Box::new(Expr::UnaryOp(UnOp::Neg, Box::new(x.clone()))), Box::new(x)))
             });
         }
@@ -10322,10 +10429,11 @@ impl Parser {
             let ty = lane.clone();
             return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
                 let wide = if matches!(ty, Type::U8) { Type::U32 } else { Type::U32 };
-                let a = Expr::Cast(wide.clone(), Box::new(v[0].clone()));
-                let b = Expr::Cast(wide.clone(), Box::new(v[1].clone()));
+                let wide_tid = TypeInterner::prim_id(&wide).unwrap();
+                let a = Expr::Cast(wide_tid, Box::new(v[0].clone()));
+                let b = Expr::Cast(wide_tid, Box::new(v[1].clone()));
                 let s = Expr::BinOp(BinOp::Add, Box::new(Expr::BinOp(BinOp::Add, Box::new(a), Box::new(b))), Box::new(Expr::Int(1)));
-                Ok(Expr::Cast(ty.clone(), Box::new(Expr::BinOp(BinOp::Shr, Box::new(s), Box::new(Expr::Int(1))))))
+                Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap(), Box::new(Expr::BinOp(BinOp::Shr, Box::new(s), Box::new(Expr::Int(1))))))
             });
         }
         if stem == "mulhi" {
@@ -10338,16 +10446,19 @@ impl Parser {
                 let (a, b) = if unsigned {
                     let ut = if bits <= 16 { Type::U32 } else { Type::U64 };
                     let mask = if bits <= 16 { 0xffffi64 } else { 0xffff_ffffi64 };
-                    let ca = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut.clone(), Box::new(v[0].clone()))), Box::new(Expr::Int(mask)));
-                    let cb = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut.clone(), Box::new(v[1].clone()))), Box::new(Expr::Int(mask)));
+                    let ut_tid = TypeInterner::prim_id(&ut).unwrap();
+                    let ca = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut_tid, Box::new(v[0].clone()))), Box::new(Expr::Int(mask)));
+                    let cb = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(ut_tid, Box::new(v[1].clone()))), Box::new(Expr::Int(mask)));
                     (ca, cb)
                 } else {
-                    (Expr::Cast(wide.clone(), Box::new(v[0].clone())), Expr::Cast(wide.clone(), Box::new(v[1].clone())))
+                    let w_tid = TypeInterner::prim_id(&wide).unwrap();
+                    (Expr::Cast(w_tid, Box::new(v[0].clone())), Expr::Cast(w_tid, Box::new(v[1].clone())))
                 };
                 let wt = if unsigned { if bits <= 16 { Type::U32 } else { Type::U64 } } else { wide.clone() };
-                let prod = Expr::BinOp(BinOp::Mul, Box::new(Expr::Cast(wt.clone(), Box::new(a))), Box::new(Expr::Cast(wt.clone(), Box::new(b))));
+                let wt_tid = TypeInterner::prim_id(&wt).unwrap();
+                let prod = Expr::BinOp(BinOp::Mul, Box::new(Expr::Cast(wt_tid, Box::new(a))), Box::new(Expr::Cast(wt_tid, Box::new(b))));
                 let sh = if bits == 16 { 16 } else if bits == 32 { 32 } else { 0 };
-                Ok(Expr::Cast(ty.clone(), Box::new(Expr::BinOp(BinOp::Shr, Box::new(prod), Box::new(Expr::Int(sh))))))
+                Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap(), Box::new(Expr::BinOp(BinOp::Shr, Box::new(prod), Box::new(Expr::Int(sh))))))
             });
         }
         // Constant / variable shifts.
@@ -10364,25 +10475,25 @@ impl Parser {
                 let sh = self.const_eval_ice(&args[1]).unwrap_or(0) as i64;
                 return self.ix_map_vec(ret_lane, lane.clone(), n, &args[..1], move |_, _, v| {
                     let x = if is_left || !is_arith {
-                        Expr::Cast(wide_u.clone(), Box::new(v[0].clone()))
+                        Expr::Cast(TypeInterner::prim_id(&wide_u).unwrap(), Box::new(v[0].clone()))
                     } else {
-                        Expr::Cast(wide_s.clone(), Box::new(v[0].clone()))
+                        Expr::Cast(TypeInterner::prim_id(&wide_s).unwrap(), Box::new(v[0].clone()))
                     };
                     let op = if is_left { BinOp::Shl } else { BinOp::Shr };
-                    Ok(Expr::Cast(ty.clone(), Box::new(Expr::BinOp(op, Box::new(x), Box::new(Expr::Int(sh))))))
+                    Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap(), Box::new(Expr::BinOp(op, Box::new(x), Box::new(Expr::Int(sh))))))
                 });
             } else {
                 // variable shift: second arg is vector of counts
                 return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
                     let mask = if bits == 64 { 63 } else if bits == 32 { 31 } else if bits == 16 { 15 } else { 7 };
-                    let cnt = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(wide_s.clone(), Box::new(v[1].clone()))), Box::new(Expr::Int(mask)));
+                    let cnt = Expr::BinOp(BinOp::BitAnd, Box::new(Expr::Cast(TypeInterner::prim_id(&wide_s).unwrap(), Box::new(v[1].clone()))), Box::new(Expr::Int(mask)));
                     let x = if is_left || !is_arith {
-                        Expr::Cast(wide_u.clone(), Box::new(v[0].clone()))
+                        Expr::Cast(TypeInterner::prim_id(&wide_u).unwrap(), Box::new(v[0].clone()))
                     } else {
-                        Expr::Cast(wide_s.clone(), Box::new(v[0].clone()))
+                        Expr::Cast(TypeInterner::prim_id(&wide_s).unwrap(), Box::new(v[0].clone()))
                     };
                     let op = if is_left { BinOp::Shl } else { BinOp::Shr };
-                    Ok(Expr::Cast(ty.clone(), Box::new(Expr::BinOp(op, Box::new(x), Box::new(cnt)))))
+                    Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap(), Box::new(Expr::BinOp(op, Box::new(x), Box::new(cnt)))))
                 });
             }
         }
@@ -10395,7 +10506,8 @@ impl Parser {
             let l = 4usize;
             let per = 16 / bsize;
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
-            let cv = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(t)));
+            let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let block = i / per;
@@ -10410,8 +10522,9 @@ impl Parser {
             let imm = args.get(2).and_then(|e| self.const_eval_ice(e)).unwrap_or(0) as i64;
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lane.clone(), n)));
-            let ca = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(tb)));
+            let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
             let per = 16 / bsize;
             let mut entries = Vec::new();
             for i in 0..n {
@@ -10431,7 +10544,8 @@ impl Parser {
         if canon.starts_with("permute_ps") || canon.starts_with("permute_pd") {
             let imm = args.get(1).and_then(|e| self.const_eval_ice(e)).unwrap_or(0) as i64;
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
-            let cv = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(t)));
+            let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
             let per = 16 / bsize;
             let mut entries = Vec::new();
             for i in 0..n {
@@ -10453,16 +10567,17 @@ impl Parser {
             let nn = Self::ix_bytes_to_lanes(&lt, bytes);
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lt.clone(), nn)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lt.clone(), nn)));
-            let ca = Expr::Cast(Self::ix_vty(lt.clone(), nn), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(lt.clone(), nn), Box::new(Expr::Ident(tb)));
+            let vtid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..nn {
                 let block = (i / 16) * 16;
-                let idx = Expr::Cast(Type::I32, Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
+                let idx = Expr::Cast(TID_I32, Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
                 let valid = Expr::BinOp(BinOp::Ge, Box::new(idx.clone()), Box::new(Expr::Int(0)));
                 let li = Expr::BinOp(BinOp::BitAnd, Box::new(idx), Box::new(Expr::Int(15)));
                 let lv = Expr::Index(Box::new(ca.clone()), Box::new(Expr::BinOp(BinOp::Add, Box::new(Expr::Int(block as i64)), Box::new(li))));
-                entries.push(Expr::Cond(Box::new(valid), Box::new(Expr::Cast(lt.clone(), Box::new(lv))), Box::new(Expr::Int(0))));
+                entries.push(Expr::Cond(Box::new(valid), Box::new(Expr::Cast(TID_I8, Box::new(lv))), Box::new(Expr::Int(0))));
             }
             let rt = Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1));
             return Ok(self.ix_build_vec_from_entries(rt, lt, entries, vec![sa, sb]));
@@ -10471,8 +10586,9 @@ impl Parser {
             let imm = args.get(2).and_then(|e| self.const_eval_ice(e)).unwrap_or(0) as i64;
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lane.clone(), n)));
-            let ca = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(tb)));
+            let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let sel = (imm >> (i % 8)) & 1;
@@ -10487,13 +10603,15 @@ impl Parser {
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let mt = if canon.contains("epi8") { Type::I8 } else { lane.clone() };
             let (tm, _, sm) = self.ix_mat(args[2].clone(), Some(Self::ix_vty(mt.clone(), n)));
-            let ca = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(tb)));
-            let cm = Expr::Cast(Self::ix_vty(mt.clone(), n), Box::new(Expr::Ident(tm)));
+            let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let mt_tid = self.intern_ty(Self::ix_vty(mt.clone(), n));
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let cm = Expr::Cast(mt_tid, Box::new(Expr::Ident(tm)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let m = Expr::Index(Box::new(cm.clone()), Box::new(Expr::Int(i as i64)));
-                let cond = Expr::BinOp(BinOp::Lt, Box::new(Expr::Cast(Type::I64, Box::new(m))), Box::new(Expr::Int(0)));
+                let cond = Expr::BinOp(BinOp::Lt, Box::new(Expr::Cast(TID_I64, Box::new(m))), Box::new(Expr::Int(0)));
                 entries.push(Expr::Cond(Box::new(cond),
                     Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))),
                     Box::new(Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64))))));
@@ -10506,8 +10624,10 @@ impl Parser {
             let in_n = 4usize;
             if args.is_empty() { return Err(format!("{} expects 1 argument", orig)); }
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(Type::F32, in_n)));
-            let cv = Expr::Cast(Self::ix_vty(Type::F32, in_n), Box::new(Expr::Ident(t)));
-            let entries: Vec<Expr> = (0..in_n).map(|i| Expr::Cast(out_lane.clone(), Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
+            let vtid = self.intern_ty(Self::ix_vty(Type::F32, in_n));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let out_tid = self.intern_ty(out_lane.clone());
+            let entries: Vec<Expr> = (0..in_n).map(|i| Expr::Cast(out_tid, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
             let ret = Self::ix_vty(out_lane.clone(), in_n);
             return Ok(self.ix_build_vec_from_entries(ret, out_lane, entries, vec![st]));
         }
@@ -10516,8 +10636,10 @@ impl Parser {
             let in_n = Self::ix_bytes_to_lanes(&Type::F64, bytes);
             if args.is_empty() { return Err(format!("{} expects 1 argument", orig)); }
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(Type::F64, in_n)));
-            let cv = Expr::Cast(Self::ix_vty(Type::F64, in_n), Box::new(Expr::Ident(t)));
-            let entries: Vec<Expr> = (0..in_n).map(|i| Expr::Cast(out_lane.clone(), Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
+            let vtid = self.intern_ty(Self::ix_vty(Type::F64, in_n));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let out_tid = self.intern_ty(out_lane.clone());
+            let entries: Vec<Expr> = (0..in_n).map(|i| Expr::Cast(out_tid, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
             let ret = Self::ix_vty(out_lane.clone(), in_n);
             return Ok(self.ix_build_vec_from_entries(ret, out_lane, entries, vec![st]));
         }
@@ -10525,8 +10647,9 @@ impl Parser {
             let in_lane = Type::I32;
             let nn = Self::ix_bytes_to_lanes(&in_lane, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(in_lane.clone(), nn)));
-            let cv = Expr::Cast(Self::ix_vty(in_lane.clone(), nn), Box::new(Expr::Ident(t)));
-            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(Type::F32, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
+            let vtid = self.intern_ty(Self::ix_vty(in_lane.clone(), nn));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(TID_F32, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
             let ret = Self::ix_vty(Type::F32, nn);
             return Ok(self.ix_build_vec_from_entries(ret, Type::F32, entries, vec![st]));
         }
@@ -10534,8 +10657,9 @@ impl Parser {
             let in_lane = Type::F32;
             let nn = Self::ix_bytes_to_lanes(&in_lane, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(in_lane.clone(), nn)));
-            let cv = Expr::Cast(Self::ix_vty(in_lane.clone(), nn), Box::new(Expr::Ident(t)));
-            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(Type::I32, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
+            let vtid = self.intern_ty(Self::ix_vty(in_lane.clone(), nn));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(TID_I32, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
             let ret = Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1));
             return Ok(self.ix_build_vec_from_entries(ret, Type::I32, entries, vec![st]));
         }
@@ -10543,16 +10667,18 @@ impl Parser {
             let in_lane = Type::F64;
             let nn = Self::ix_bytes_to_lanes(&in_lane, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(in_lane.clone(), nn)));
-            let cv = Expr::Cast(Self::ix_vty(in_lane.clone(), nn), Box::new(Expr::Ident(t)));
-            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(Type::I32, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
+            let vtid = self.intern_ty(Self::ix_vty(in_lane.clone(), nn));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(TID_I32, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
             let ret = Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1));
             return Ok(self.ix_build_vec_from_entries(ret, Type::I32, entries, vec![st]));
         }
         if canon.starts_with("cvtdq2pd") {
             let nn = Self::ix_bytes_to_lanes(&Type::I32, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(Type::I32, nn)));
-            let cv = Expr::Cast(Self::ix_vty(Type::I32, nn), Box::new(Expr::Ident(t)));
-            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(Type::F64, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
+            let vtid = self.intern_ty(Self::ix_vty(Type::I32, nn));
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let entries: Vec<Expr> = (0..nn).map(|i| Expr::Cast(TID_F64, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
             let ret = Self::ix_vty(Type::F64, nn);
             return Ok(self.ix_build_vec_from_entries(ret, Type::F64, entries, vec![st]));
         }
@@ -10583,8 +10709,10 @@ impl Parser {
                 let out_n = out_n.min(bytes / (dst_bits / 8)).max(1);
                 let src_n = src_bits / 8;
                 let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(src_lane.clone(), src_n)));
-                let cv = Expr::Cast(Self::ix_vty(src_lane.clone(), src_n), Box::new(Expr::Ident(t)));
-                let entries: Vec<Expr> = (0..out_n).map(|i| Expr::Cast(dst_lane.clone(), Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
+                let vtid = self.intern_ty(Self::ix_vty(src_lane.clone(), src_n));
+                let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+                let dst_tid = self.intern_ty(dst_lane.clone());
+                let entries: Vec<Expr> = (0..out_n).map(|i| Expr::Cast(dst_tid, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))).collect();
                 let ret = Self::ix_vty(dst_lane.clone(), out_n);
                 return Ok(self.ix_build_vec_from_entries(ret, dst_lane, entries, vec![st]));
             }
@@ -10616,8 +10744,9 @@ impl Parser {
             let hi = stem == "unpackhi";
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lane.clone(), n)));
-            let ca = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(tb)));
+            let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let block = i / per;
@@ -10634,11 +10763,13 @@ impl Parser {
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let idx_lane = if canon.contains("8x32") || canon.contains("epi32") { Type::I32 } else if canon.contains("epi64") { Type::I64 } else { lane.clone() };
             let (ti, _, si) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(idx_lane.clone(), n)));
-            let ca = Expr::Cast(Self::ix_vty(lane.clone(), n), Box::new(Expr::Ident(ta)));
-            let ci = Expr::Cast(Self::ix_vty(idx_lane.clone(), n), Box::new(Expr::Ident(ti)));
+            let ca_tid = self.intern_ty(Self::ix_vty(lane.clone(), n));
+            let ci_tid = self.intern_ty(Self::ix_vty(idx_lane.clone(), n));
+            let ca = Expr::Cast(ca_tid, Box::new(Expr::Ident(ta)));
+            let ci = Expr::Cast(ci_tid, Box::new(Expr::Ident(ti)));
             let mut entries = Vec::new();
             for i in 0..n {
-                let idx = Expr::Cast(Type::I64, Box::new(Expr::Index(Box::new(ci.clone()), Box::new(Expr::Int(i as i64)))));
+                let idx = Expr::Cast(TID_I64, Box::new(Expr::Index(Box::new(ci.clone()), Box::new(Expr::Int(i as i64)))));
                 let mask = if n.is_power_of_two() { (n - 1) as i64 } else { 7 };
                 let li = Expr::BinOp(BinOp::BitAnd, Box::new(idx), Box::new(Expr::Int(mask)));
                 entries.push(Expr::Index(Box::new(ca.clone()), Box::new(li)));
@@ -10708,21 +10839,27 @@ impl Parser {
         let out_vec = Self::ix_vty(out_lane.clone(), n);
         let res = self.alloc_local("", out_vec.clone());
         let mut entries = Vec::with_capacity(n);
+        let out_tid = self.intern_ty(out_lane.clone());
         for i in 0..n {
             let vals = Self::ix_lane_vals(&syms, &is_vec, i);
             let v = f(self, i, &vals)?;
-            entries.push(InitEntry { designator: vec![], value: Expr::Cast(out_lane.clone(), Box::new(v)) });
+            entries.push(InitEntry { designator: vec![], value: Expr::Cast(out_tid, Box::new(v)) });
         }
         let mut all = stmts;
         all.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(res)),
             Box::new(Expr::CompoundLit { sym: res, entries }))));
         let result = Expr::Ident(res);
-        let result = if ret_ty == out_vec { result } else { Expr::Cast(ret_ty, Box::new(result)) };
+        let result = if ret_ty == out_vec {
+            result
+        } else {
+            let ret_tid = self.intern_ty(ret_ty);
+            Expr::Cast(ret_tid, Box::new(result))
+        };
         Ok(Expr::StmtExpr { stmts: all, value: Box::new(result) })
     }
 
     fn ix_fold_scalar(&self, stmts: Vec<Stmt>, value: Expr, ty: &Type) -> Expr {
-        Expr::StmtExpr { stmts, value: Box::new(Expr::Cast(ty.clone(), Box::new(value))) }
+        Expr::StmtExpr { stmts, value: Box::new(Expr::Cast(TypeInterner::prim_id(ty).unwrap(), Box::new(value))) }
     }
 
     fn ix_clamp_narrow(x: Expr, in_lane: &Type, out_lane: &Type, unsigned_out: bool) -> Expr {
@@ -10733,8 +10870,7 @@ impl Parser {
         } else {
             (-(1i64 << (out_bits - 1)), (1i64 << (out_bits - 1)) - 1)
         };
-        let wide = Type::I64;
-        let xw = Expr::Cast(wide.clone(), Box::new(x));
+        let xw = Expr::Cast(TID_I64, Box::new(x));
         let clamped = Expr::Cond(
             Box::new(Expr::BinOp(BinOp::Lt, Box::new(xw.clone()), Box::new(Expr::Int(minv)))),
             Box::new(Expr::Int(minv)),
@@ -10745,7 +10881,7 @@ impl Parser {
             )),
         );
         let _ = signed_in;
-        Expr::Cast(out_lane.clone(), Box::new(clamped))
+        Expr::Cast(TypeInterner::prim_id(out_lane).unwrap(), Box::new(clamped))
     }
 
     fn ix_expand_neon(&mut self, intr: &str, args: Vec<Expr>) -> Result<Expr, String> {
@@ -10766,12 +10902,14 @@ impl Parser {
                 if args.len() != 1 { return Err(format!("__builtin_neon_{} expects 1 argument", intr)); }
                 let in_vty = Self::ix_vty(in_lane.clone(), in_n);
                 let (t, _, st) = self.ix_mat(args.into_iter().next().unwrap(), Some(in_vty.clone()));
-                let cv = Expr::Cast(in_vty.clone(), Box::new(Expr::Ident(t)));
+                let in_vtid = self.intern_ty(in_vty);
+                let out_tid = self.intern_ty(out_lane.clone());
+                let cv = Expr::Cast(in_vtid, Box::new(Expr::Ident(t)));
                 let entries: Vec<Expr> = (0..out_n).map(|i| {
                     if i < in_n {
-                        Expr::Cast(out_lane.clone(), Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))
+                        Expr::Cast(out_tid, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))))
                     } else {
-                        Expr::Cast(out_lane.clone(), Box::new(Expr::Int(0)))
+                        Expr::Cast(out_tid, Box::new(Expr::Int(0)))
                     }
                 }).collect();
                 let rt = Self::ix_vty(out_lane.clone(), out_n);
@@ -10815,8 +10953,9 @@ impl Parser {
             let mut it = args.into_iter();
             let (t0, _, s0) = self.ix_mat(it.next().unwrap(), Some(in_vty.clone()));
             let (t1, _, s1) = self.ix_mat(it.next().unwrap(), Some(in_vty.clone()));
-            let c0 = Expr::Cast(in_vty.clone(), Box::new(Expr::Ident(t0)));
-            let c1 = Expr::Cast(in_vty.clone(), Box::new(Expr::Ident(t1)));
+            let in_vtid = self.intern_ty(in_vty);
+            let c0 = Expr::Cast(in_vtid, Box::new(Expr::Ident(t0)));
+            let c1 = Expr::Cast(in_vtid, Box::new(Expr::Ident(t1)));
             let mut entries = Vec::new();
             for i in 0..n_in { entries.push(Expr::Index(Box::new(c0.clone()), Box::new(Expr::Int(i as i64)))); }
             for i in 0..n_in { entries.push(Expr::Index(Box::new(c1.clone()), Box::new(Expr::Int(i as i64)))); }
@@ -10836,8 +10975,9 @@ impl Parser {
             let mut it = args.into_iter();
             let (ta, _, sa) = self.ix_mat(it.next().unwrap(), Some(vty.clone()));
             let (tb, _, sb) = self.ix_mat(it.next().unwrap(), Some(vty.clone()));
-            let ca = Expr::Cast(vty.clone(), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vty.clone(), Box::new(Expr::Ident(tb)));
+            let vtid = self.intern_ty(vty.clone());
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let j = i + imm;
@@ -10854,9 +10994,11 @@ impl Parser {
             let lvty = Self::ix_vty(lane.clone(), ln);
             let imm = (self.const_eval_ice(&args[1]).unwrap_or(0).max(0) as usize) % ln;
             let (t, _, st) = self.ix_mat(args.into_iter().next().unwrap(), Some(lvty.clone()));
-            let cv = Expr::Cast(lvty, Box::new(Expr::Ident(t)));
+            let lvtid = self.intern_ty(lvty);
+            let lane_tid = self.intern_ty(lane);
+            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(t)));
             let idx = Expr::Index(Box::new(cv), Box::new(Expr::Int(imm as i64)));
-            return Ok(Expr::StmtExpr { stmts: vec![st], value: Box::new(Expr::Cast(lane, Box::new(idx))) });
+            return Ok(Expr::StmtExpr { stmts: vec![st], value: Box::new(Expr::Cast(lane_tid, Box::new(idx))) });
         }
         if stem == "vset_lane" || stem == "vsetq_lane" {
             if args.len() < 3 { return Err(format!("__builtin_neon_{} expects 3 arguments", intr)); }
@@ -10866,7 +11008,8 @@ impl Parser {
             let mut it = args.into_iter();
             let (ts, _, ss) = self.ix_mat(it.next().unwrap(), None);
             let (tv, _, sv) = self.ix_mat(it.next().unwrap(), Some(lvty.clone()));
-            let cv = Expr::Cast(lvty.clone(), Box::new(Expr::Ident(tv)));
+            let lvtid = self.intern_ty(lvty.clone());
+            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(tv)));
             let entries: Vec<Expr> = (0..ln).map(|i| {
                 if i == imm { Expr::Ident(ts) } else { Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64))) }
             }).collect();
@@ -10881,7 +11024,8 @@ impl Parser {
             let ptr = it.next().unwrap();
             let (pt, sp) = self.ix_mat_ptr(ptr, &lane);
             let (tv, _, sv) = self.ix_mat(it.next().unwrap(), Some(lvty.clone()));
-            let cv = Expr::Cast(lvty.clone(), Box::new(Expr::Ident(tv)));
+            let lvtid = self.intern_ty(lvty.clone());
+            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(tv)));
             let p = Expr::Ident(pt);
             let mut entries = Vec::new();
             for i in 0..ln {
@@ -10899,7 +11043,8 @@ impl Parser {
             let ptr = it.next().unwrap();
             let (pt, sp) = self.ix_mat_ptr(ptr, &lane);
             let (tv, _, sv) = self.ix_mat(it.next().unwrap(), Some(lvty.clone()));
-            let cv = Expr::Cast(lvty, Box::new(Expr::Ident(tv)));
+            let lvtid = self.intern_ty(lvty);
+            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(tv)));
             let lhs = Expr::Index(Box::new(Expr::Ident(pt)), Box::new(Expr::Int(0)));
             let rhs = Expr::Index(Box::new(cv), Box::new(Expr::Int(imm as i64)));
             let st = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs)));
@@ -10910,13 +11055,15 @@ impl Parser {
         if matches!(rbase, "vaddv" | "vaddlv" | "vmaxv" | "vminv") {
             if args.is_empty() { return Err(format!("__builtin_neon_{} expects an argument", intr)); }
             let (t, _, st) = self.ix_mat(args.into_iter().next().unwrap(), Some(vty.clone()));
-            let cv = Expr::Cast(vty.clone(), Box::new(Expr::Ident(t)));
+            let vtid = self.intern_ty(vty);
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
             let out_lane = if rbase == "vaddlv" {
                 Self::ix_wider_lane(&lane).unwrap_or_else(|| lane.clone())
             } else { lane.clone() };
+            let out_tid = self.intern_ty(out_lane.clone());
             let mut acc: Option<Expr> = None;
             for i in 0..n {
-                let x = Expr::Cast(out_lane.clone(), Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))));
+                let x = Expr::Cast(out_tid, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))));
                 acc = Some(match acc {
                     None => x,
                     Some(a) => match rbase {
@@ -10950,7 +11097,8 @@ impl Parser {
             let out_vty = Self::ix_vty(out_lane.clone(), in_n);
             let in_vty = Self::ix_vty(lane.clone(), in_n);
             let (t, _, st) = self.ix_mat(args.into_iter().next().ok_or_else(|| format!("__builtin_neon_{} expects 1 argument", intr))?, Some(in_vty.clone()));
-            let cv = Expr::Cast(in_vty, Box::new(Expr::Ident(t)));
+            let in_vtid = self.intern_ty(in_vty);
+            let cv = Expr::Cast(in_vtid, Box::new(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..in_n).map(|i| Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))).collect();
             return Ok(self.ix_build_vec_from_entries(out_vty, out_lane, entries, vec![st]));
         }
@@ -10960,12 +11108,14 @@ impl Parser {
             let in_vty = Self::ix_vty(lane.clone(), in_n);
             let out_vty = Self::ix_vty(out_lane.clone(), in_n);
             let (t, _, st) = self.ix_mat(args.into_iter().next().ok_or_else(|| format!("__builtin_neon_{} expects 1 argument", intr))?, Some(in_vty.clone()));
-            let cv = Expr::Cast(in_vty.clone(), Box::new(Expr::Ident(t)));
+            let in_vtid = self.intern_ty(in_vty);
+            let out_tid = self.intern_ty(out_lane.clone());
+            let cv = Expr::Cast(in_vtid, Box::new(Expr::Ident(t)));
             let unsigned_out = matches!(out_lane, Type::U8 | Type::U16 | Type::U32 | Type::U64);
             let entries: Vec<Expr> = (0..in_n).map(|i| {
                 let x = Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)));
                 if stem == "vmovn" {
-                    Expr::Cast(out_lane.clone(), Box::new(x))
+                    Expr::Cast(out_tid, Box::new(x))
                 } else {
                     Self::ix_clamp_narrow(x, &lane, &out_lane, unsigned_out)
                 }
@@ -10981,12 +11131,14 @@ impl Parser {
             let mut it = args.into_iter();
             let (ta, _, sa) = self.ix_mat(it.next().unwrap(), Some(in_vty.clone()));
             let (tb, _, sb) = self.ix_mat(it.next().unwrap(), Some(in_vty.clone()));
-            let ca = Expr::Cast(in_vty.clone(), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(in_vty, Box::new(Expr::Ident(tb)));
+            let in_vtid = self.intern_ty(in_vty);
+            let out_tid = self.intern_ty(out_lane.clone());
+            let ca = Expr::Cast(in_vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(in_vtid, Box::new(Expr::Ident(tb)));
             let op = if stem == "vaddl" { BinOp::Add } else { BinOp::Sub };
             let entries: Vec<Expr> = (0..n_in).map(|i| {
-                let a = Expr::Cast(out_lane.clone(), Box::new(Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)))));
-                let b = Expr::Cast(out_lane.clone(), Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
+                let a = Expr::Cast(out_tid, Box::new(Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)))));
+                let b = Expr::Cast(out_tid, Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
                 Expr::BinOp(op, Box::new(a), Box::new(b))
             }).collect();
             return Ok(self.ix_build_vec_from_entries(out_vty, out_lane, entries, vec![sa, sb]));
@@ -11000,12 +11152,15 @@ impl Parser {
             let mut it = args.into_iter();
             let (ta, _, sa) = self.ix_mat(it.next().unwrap(), Some(out_vty.clone()));
             let (tb, _, sb) = self.ix_mat(it.next().unwrap(), Some(in_vty.clone()));
-            let ca = Expr::Cast(out_vty.clone(), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(in_vty, Box::new(Expr::Ident(tb)));
+            let out_vtid = self.intern_ty(out_vty.clone());
+            let in_vtid = self.intern_ty(in_vty);
+            let out_tid = self.intern_ty(out_lane.clone());
+            let ca = Expr::Cast(out_vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(in_vtid, Box::new(Expr::Ident(tb)));
             let op = if stem == "vaddw" { BinOp::Add } else { BinOp::Sub };
             let entries: Vec<Expr> = (0..n_in).map(|i| {
                 let a = Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)));
-                let b = Expr::Cast(out_lane.clone(), Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
+                let b = Expr::Cast(out_tid, Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
                 Expr::BinOp(op, Box::new(a), Box::new(b))
             }).collect();
             return Ok(self.ix_build_vec_from_entries(out_vty, out_lane, entries, vec![sa, sb]));
@@ -11029,9 +11184,11 @@ impl Parser {
             let (tm, _, sm) = self.ix_mat(it.next().unwrap(), Some(mask_vty.clone()));
             let (ta, _, sa) = self.ix_mat(it.next().unwrap(), Some(vty.clone()));
             let (tb, _, sb) = self.ix_mat(it.next().unwrap(), Some(vty.clone()));
-            let cm = Expr::Cast(mask_vty, Box::new(Expr::Ident(tm)));
-            let ca = Expr::Cast(vty.clone(), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vty.clone(), Box::new(Expr::Ident(tb)));
+            let mask_vtid = self.intern_ty(mask_vty);
+            let vtid = self.intern_ty(vty.clone());
+            let cm = Expr::Cast(mask_vtid, Box::new(Expr::Ident(tm)));
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
             let entries: Vec<Expr> = (0..n).map(|i| {
                 let c = Expr::BinOp(BinOp::Ne,
                     Box::new(Expr::Index(Box::new(cm.clone()), Box::new(Expr::Int(i as i64)))),
@@ -11051,8 +11208,9 @@ impl Parser {
                 _ => Type::U32,
             };
             let ret_vty = Self::ix_vty(ret_lane.clone(), n);
-            let ones = Expr::Cast(ret_lane.clone(), Box::new(Expr::UInt(u64::MAX)));
-            let zero = Expr::Cast(ret_lane.clone(), Box::new(Expr::Int(0)));
+            let ret_tid = self.intern_ty(ret_lane.clone());
+            let ones = Expr::Cast(ret_tid, Box::new(Expr::UInt(u64::MAX)));
+            let zero = Expr::Cast(ret_tid, Box::new(Expr::Int(0)));
             let opn = opname.to_string();
             return self.ix_map_vec_out(ret_vty, ret_lane, lane, n, &args[..2], move |_, _, v| {
                 let a = v[0].clone();
@@ -11111,12 +11269,14 @@ impl Parser {
             let mut it = args.into_iter();
             let (ta, _, sa) = self.ix_mat(it.next().unwrap(), Some(vty.clone()));
             let (tb, _, sb) = self.ix_mat(it.next().unwrap(), Some(sc_vty.clone()));
-            let ca = Expr::Cast(vty.clone(), Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(sc_vty, Box::new(Expr::Ident(tb)));
+            let vtid = self.intern_ty(vty.clone());
+            let sc_vtid = self.intern_ty(sc_vty);
+            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let cb = Expr::Cast(sc_vtid, Box::new(Expr::Ident(tb)));
             let is_left = opname == "vshl";
             let entries: Vec<Expr> = (0..n).map(|i| {
                 let a = Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)));
-                let c = Expr::Cast(Type::I64, Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
+                let c = Expr::Cast(TID_I64, Box::new(Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)))));
                 let negc = Expr::UnaryOp(UnOp::Neg, Box::new(c.clone()));
                 let cond = Expr::BinOp(BinOp::Ge, Box::new(c.clone()), Box::new(Expr::Int(0)));
                 let left = Expr::BinOp(BinOp::Shl, Box::new(a.clone()), Box::new(c));
@@ -11138,7 +11298,8 @@ impl Parser {
             let unit_bytes = match opname { "vrev64" => 8, "vrev32" => 4, _ => 2 };
             let bl = (unit_bytes / elem_size).max(1);
             let (t, _, st) = self.ix_mat(args.into_iter().next().unwrap(), Some(vty.clone()));
-            let cv = Expr::Cast(vty.clone(), Box::new(Expr::Ident(t)));
+            let vtid = self.intern_ty(vty.clone());
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..n).map(|i| {
                 let block = i / bl;
                 let within = i % bl;
@@ -11238,7 +11399,7 @@ impl Parser {
     fn ix_expand_rvv(&mut self, intr: &str, args: Vec<Expr>) -> Result<Expr, String> {
         if let Some(rest) = intr.strip_prefix("vsetvlmax_") {
             let n = Self::ix_rvv_e_lmul(rest).ok_or_else(|| format!("unsupported RVV intrinsic {}", intr))?;
-            return Ok(Expr::Cast(Type::U64, Box::new(Expr::Int(n as i64))));
+            return Ok(Expr::Cast(TID_U64, Box::new(Expr::Int(n as i64))));
         }
         if let Some(rest) = intr.strip_prefix("vsetvl_") {
             let n = Self::ix_rvv_e_lmul(rest).ok_or_else(|| format!("unsupported RVV intrinsic {}", intr))?;
@@ -11246,7 +11407,7 @@ impl Parser {
             let (t, _, st) = self.ix_mat(avl, Some(Type::U64));
             let cmp = Expr::BinOp(BinOp::Lt, Box::new(Expr::Ident(t)), Box::new(Expr::UInt(n as u64)));
             let val = Expr::Cond(Box::new(cmp), Box::new(Expr::Ident(t)),
-                Box::new(Expr::Cast(Type::U64, Box::new(Expr::Int(n as i64)))));
+                Box::new(Expr::Cast(TID_U64, Box::new(Expr::Int(n as i64)))));
             return Ok(Expr::StmtExpr { stmts: vec![st], value: Box::new(val) });
         }
         // Scalar moves out of lane 0.
@@ -11258,8 +11419,10 @@ impl Parser {
             let vty = Self::ix_vty(lane.clone(), n);
             let arg = args.into_iter().next().ok_or_else(|| format!("RVV intrinsic {} expects an argument", intr))?;
             let (t, _, st) = self.ix_mat(arg, Some(vty.clone()));
-            let cv = Expr::Cast(vty, Box::new(Expr::Ident(t)));
-            let val = Expr::Cast(lane, Box::new(Expr::Index(Box::new(cv), Box::new(Expr::Int(0)))));
+            let vtid = self.intern_ty(vty);
+            let lane_tid = self.intern_ty(lane);
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let val = Expr::Cast(lane_tid, Box::new(Expr::Index(Box::new(cv), Box::new(Expr::Int(0)))));
             return Ok(Expr::StmtExpr { stmts: vec![st], value: Box::new(val) });
         }
         let parts: Vec<&str> = intr.split('_').collect();
@@ -11288,11 +11451,12 @@ impl Parser {
                     Expr::UInt(n as u64)
                 };
                 let p = Expr::Ident(pt);
+                let lane_tid = self.intern_ty(lane.clone());
                 let entries: Vec<Expr> = (0..n).map(|i| {
                     let cond = Expr::BinOp(BinOp::Lt, Box::new(Expr::UInt(i as u64)), Box::new(vl_expr.clone()));
                     Expr::Cond(Box::new(cond),
                         Box::new(Expr::Index(Box::new(p.clone()), Box::new(Expr::Int(i as i64)))),
-                        Box::new(Expr::Cast(lane.clone(), Box::new(Expr::Int(0)))))
+                        Box::new(Expr::Cast(lane_tid, Box::new(Expr::Int(0)))))
                 }).collect();
                 return Ok(self.ix_build_vec_from_entries(vty, lane, entries, stmts));
             } else {
@@ -11303,7 +11467,9 @@ impl Parser {
                 let vl = it.next();
                 let (pt, sp) = self.ix_mat_ptr(ptr, &lane);
                 let (tv, _, sv) = self.ix_mat(val, Some(vty.clone()));
-                let cv = Expr::Cast(vty, Box::new(Expr::Ident(tv)));
+                let vtid = self.intern_ty(vty);
+                let lane_tid = self.intern_ty(lane);
+                let cv = Expr::Cast(vtid, Box::new(Expr::Ident(tv)));
                 let mut stmts = vec![sp, sv];
                 let vl_expr = if let Some(v) = vl {
                     let (tv2, _, sv2) = self.ix_mat(v, Some(Type::U64));
@@ -11316,7 +11482,7 @@ impl Parser {
                 for i in 0..n {
                     let cond = Expr::BinOp(BinOp::Lt, Box::new(Expr::UInt(i as u64)), Box::new(vl_expr.clone()));
                     let lhs = Expr::Index(Box::new(p.clone()), Box::new(Expr::Int(i as i64)));
-                    let rhs = Expr::Cast(lane.clone(), Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))));
+                    let rhs = Expr::Cast(lane_tid, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))));
                     stmts.push(Stmt::If { cond, then: Box::new(Stmt::Expr(
                         Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs)))), els: None });
                 }
@@ -11330,24 +11496,26 @@ impl Parser {
             let vec_arg = it.next().unwrap();
             let init_arg = it.next().unwrap();
             let (tv, _, sv) = self.ix_mat(vec_arg, Some(vty.clone()));
-            let cv = Expr::Cast(vty.clone(), Box::new(Expr::Ident(tv)));
+            let vtid = self.intern_ty(vty.clone());
+            let lane_tid = self.intern_ty(lane.clone());
+            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(tv)));
             let init_ty = self.expr_type(&init_arg);
             let (ti, si) = if matches!(init_ty, Type::Vector(..)) {
                 let (t, _, st) = self.ix_mat(init_arg, Some(vty.clone()));
-                let lane0 = Expr::Index(Box::new(Expr::Cast(vty.clone(), Box::new(Expr::Ident(t)))), Box::new(Expr::Int(0)));
+                let lane0 = Expr::Index(Box::new(Expr::Cast(vtid, Box::new(Expr::Ident(t)))), Box::new(Expr::Int(0)));
                 (lane0, st)
             } else {
                 let (t, _, st) = self.ix_mat(init_arg, None);
                 (Expr::Ident(t), st)
             };
-            let mut acc = Expr::Cast(lane.clone(), Box::new(ti));
+            let mut acc = Expr::Cast(lane_tid, Box::new(ti));
             let is_max = op.starts_with("vredmax") || op.starts_with("vfredmax");
             let is_min = op.starts_with("vredmin") || op.starts_with("vfredmin");
             let is_and = op.starts_with("vredand");
             let is_or = op.starts_with("vredor");
             let is_xor = op.starts_with("vredxor");
             for i in 0..n {
-                let x = Expr::Cast(lane.clone(), Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))));
+                let x = Expr::Cast(lane_tid, Box::new(Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))));
                 acc = if is_max {
                     Expr::Cond(Box::new(Expr::BinOp(BinOp::Gt, Box::new(acc.clone()), Box::new(x.clone()))), Box::new(acc), Box::new(x))
                 } else if is_min {
@@ -11363,7 +11531,7 @@ impl Parser {
                 };
             }
             let entries: Vec<Expr> = (0..n).map(|i| {
-                if i == 0 { acc.clone() } else { Expr::Cast(lane.clone(), Box::new(Expr::Int(0))) }
+                if i == 0 { acc.clone() } else { Expr::Cast(lane_tid, Box::new(Expr::Int(0))) }
             }).collect();
             return Ok(self.ix_build_vec_from_entries(vty, lane, entries, vec![sv, si]));
         }
@@ -11375,7 +11543,8 @@ impl Parser {
             return Ok(self.ix_build_vec_from_entries(vty, lane, entries, vec![st]));
         }
         if op == "vid" && form == "v" {
-            let entries: Vec<Expr> = (0..n).map(|i| Expr::Cast(lane.clone(), Box::new(Expr::Int(i as i64)))).collect();
+            let lane_tid = self.intern_ty(lane.clone());
+            let entries: Vec<Expr> = (0..n).map(|i| Expr::Cast(lane_tid, Box::new(Expr::Int(i as i64)))).collect();
             return Ok(self.ix_build_vec_from_entries(vty, lane, entries, vec![]));
         }
         // Fused multiply-accumulate forms.
@@ -11440,14 +11609,26 @@ impl Parser {
                     "vmax" | "vfmax" => Expr::Cond(Box::new(Expr::BinOp(BinOp::Gt, Box::new(x.clone()), Box::new(y.clone()))), Box::new(x), Box::new(y)),
                     "vsadd" if is_int => Self::ix_sat(x, y, &l, false),
                     "vssub" if is_int => Self::ix_sat(x, y, &l, true),
-                    "vmseq" => Expr::Cond(Box::new(Expr::BinOp(BinOp::Eq, Box::new(x), Box::new(y))),
-                        Box::new(Expr::Cast(l.clone(), Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l.clone(), Box::new(Expr::Int(0))))),
-                    "vmsne" => Expr::Cond(Box::new(Expr::BinOp(BinOp::Ne, Box::new(x), Box::new(y))),
-                        Box::new(Expr::Cast(l.clone(), Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l.clone(), Box::new(Expr::Int(0))))),
-                    "vmslt" | "vmsltu" => Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(x), Box::new(y))),
-                        Box::new(Expr::Cast(l.clone(), Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l.clone(), Box::new(Expr::Int(0))))),
-                    "vmsgt" | "vmsgtu" => Expr::Cond(Box::new(Expr::BinOp(BinOp::Gt, Box::new(x), Box::new(y))),
-                        Box::new(Expr::Cast(l.clone(), Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l.clone(), Box::new(Expr::Int(0))))),
+                    "vmseq" => {
+                        let l_tid = TypeInterner::prim_id(&l).unwrap();
+                        Expr::Cond(Box::new(Expr::BinOp(BinOp::Eq, Box::new(x), Box::new(y))),
+                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))))
+                    }
+                    "vmsne" => {
+                        let l_tid = TypeInterner::prim_id(&l).unwrap();
+                        Expr::Cond(Box::new(Expr::BinOp(BinOp::Ne, Box::new(x), Box::new(y))),
+                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))))
+                    }
+                    "vmslt" | "vmsltu" => {
+                        let l_tid = TypeInterner::prim_id(&l).unwrap();
+                        Expr::Cond(Box::new(Expr::BinOp(BinOp::Lt, Box::new(x), Box::new(y))),
+                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))))
+                    }
+                    "vmsgt" | "vmsgtu" => {
+                        let l_tid = TypeInterner::prim_id(&l).unwrap();
+                        Expr::Cond(Box::new(Expr::BinOp(BinOp::Gt, Box::new(x), Box::new(y))),
+                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))), Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))))
+                    }
                     _ => return Err(format!("unsupported RVV intrinsic {}", opn)),
                 })
             });
@@ -11691,7 +11872,8 @@ impl Parser {
                 self.expect_punct(",")?;
                 let ty = self.parse_type_name()?;
                 self.expect_punct(")")?;
-                Ok(Some(Expr::VaArg(Box::new(ap), ty)))
+                let ty_id = self.intern_ty(ty);
+                Ok(Some(Expr::VaArg(Box::new(ap), ty_id)))
             }
             "__builtin_va_end" => {
                 self.advance();
@@ -11749,8 +11931,8 @@ impl Parser {
                         _ => (v as u64).swap_bytes(),
                     };
                     return Ok(Some(match name {
-                        "__builtin_bswap16" => Expr::Cast(Type::U16, Box::new(Expr::UInt(res))),
-                        "__builtin_bswap32" => Expr::Cast(Type::U32, Box::new(Expr::UInt(res))),
+                        "__builtin_bswap16" => Expr::Cast(TID_U16, Box::new(Expr::UInt(res))),
+                        "__builtin_bswap32" => Expr::Cast(TID_U32, Box::new(Expr::UInt(res))),
                         _ => Expr::UInt(res),
                     }));
                 }
@@ -11769,7 +11951,8 @@ impl Parser {
                     _ => (8, Type::U64, Type::U64),
                 };
                 let t = self.alloc_local("", work_ty.clone());
-                let cast_id = || Expr::Cast(work_ty.clone(), Box::new(Expr::Ident(t)));
+                let work_tid = self.intern_ty(work_ty.clone());
+                let cast_id = || Expr::Cast(work_tid, Box::new(Expr::Ident(t)));
                 let mut acc: Option<Expr> = None;
                 for i in 0..nbytes {
                     let src_shift = (i * 8) as i64;
@@ -11786,7 +11969,10 @@ impl Parser {
                     });
                 }
                 let value = match acc {
-                    Some(v) if result_ty != work_ty => Expr::Cast(result_ty, Box::new(v)),
+                    Some(v) if result_ty != work_ty => {
+                        let rtid = self.intern_ty(result_ty);
+                        Expr::Cast(rtid, Box::new(v))
+                    }
                     Some(v) => v,
                     None => Expr::Int(0),
                 };
@@ -12002,10 +12188,11 @@ impl Parser {
                         Expr::BinOp(BinOp::Sub, Box::new(Expr::Int(width)), Box::new(id(n))),
                     )
                 };
+                let tt_id = self.intern_ty(tt);
                 let stmts = vec![
                     Stmt::Decl(vec![VarDef {
                         sym: t,
-                        init: Some(Expr::Cast(tt, Box::new(arg))),
+                        init: Some(Expr::Cast(tt_id, Box::new(arg))),
                     }]),
                     Stmt::Decl(vec![VarDef { sym: n, init: Some(Expr::Int(0)) }]),
                     Stmt::While { cond, body: Box::new(Stmt::Block(body)) },
@@ -12041,6 +12228,7 @@ impl Parser {
                     let vr = self.alloc_local("", wty.clone());
                     let id = |s: SymId| Expr::Ident(s);
                     let sum_e = Expr::BinOp(op.clone(), Box::new(id(va)), Box::new(id(vb)));
+                    let wty_id = self.intern_ty(wty.clone());
                     let cond = match (&op, signed) {
                         (BinOp::Add, false) => Expr::BinOp(BinOp::Lt, Box::new(id(vr)), Box::new(id(va))),
                         (BinOp::Sub, false) => Expr::BinOp(BinOp::Lt, Box::new(id(va)), Box::new(id(vb))),
@@ -12048,27 +12236,28 @@ impl Parser {
                             let x1 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vr)));
                             let x2 = Expr::BinOp(BinOp::BitXor, Box::new(id(vb)), Box::new(id(vr)));
                             let both = Expr::BinOp(BinOp::BitAnd, Box::new(x1), Box::new(x2));
-                            Expr::BinOp(BinOp::Lt, Box::new(both), Box::new(Expr::Cast(wty.clone(), Box::new(Expr::Int(0)))))
+                            Expr::BinOp(BinOp::Lt, Box::new(both), Box::new(Expr::Cast(wty_id, Box::new(Expr::Int(0)))))
                         }
                         (BinOp::Sub, true) => {
                             let x1 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vb)));
                             let x2 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vr)));
                             let both = Expr::BinOp(BinOp::BitAnd, Box::new(x1), Box::new(x2));
-                            Expr::BinOp(BinOp::Lt, Box::new(both), Box::new(Expr::Cast(wty.clone(), Box::new(Expr::Int(0)))))
+                            Expr::BinOp(BinOp::Lt, Box::new(both), Box::new(Expr::Cast(wty_id, Box::new(Expr::Int(0)))))
                         }
                         _ => {
                             // mul: b != 0 && (res / b != a)
-                            let nz = Expr::BinOp(BinOp::Ne, Box::new(id(vb)), Box::new(Expr::Cast(wty.clone(), Box::new(Expr::Int(0)))));
+                            let nz = Expr::BinOp(BinOp::Ne, Box::new(id(vb)), Box::new(Expr::Cast(wty_id, Box::new(Expr::Int(0)))));
                             let div = Expr::BinOp(BinOp::Div, Box::new(id(vr)), Box::new(id(vb)));
                             let neq = Expr::BinOp(BinOp::Ne, Box::new(div), Box::new(id(va)));
                             Expr::BinOp(BinOp::LogAnd, Box::new(nz), Box::new(neq))
                         }
                     };
+                    let elem_id = self.intern_ty(elem.clone());
                     return Ok(Some(Expr::Comma(vec![
-                        Expr::Assign(AssignOp::Set, Box::new(id(va)), Box::new(Expr::Cast(wty.clone(), Box::new(a)))),
-                        Expr::Assign(AssignOp::Set, Box::new(id(vb)), Box::new(Expr::Cast(wty.clone(), Box::new(b)))),
+                        Expr::Assign(AssignOp::Set, Box::new(id(va)), Box::new(Expr::Cast(wty_id, Box::new(a)))),
+                        Expr::Assign(AssignOp::Set, Box::new(id(vb)), Box::new(Expr::Cast(wty_id, Box::new(b)))),
                         Expr::Assign(AssignOp::Set, Box::new(id(vr)), Box::new(sum_e)),
-                        Expr::Assign(AssignOp::Set, Box::new(Expr::UnaryOp(UnOp::Deref, Box::new(res))), Box::new(Expr::Cast(elem, Box::new(id(vr))))),
+                        Expr::Assign(AssignOp::Set, Box::new(Expr::UnaryOp(UnOp::Deref, Box::new(res))), Box::new(Expr::Cast(elem_id, Box::new(id(vr))))),
                         cond,
                     ])));
                 }
@@ -12076,8 +12265,8 @@ impl Parser {
                 let tmp = self.alloc_local("", elem.clone());
                 let wide_expr = Expr::BinOp(
                     op,
-                    Box::new(Expr::Cast(Type::I128, Box::new(a))),
-                    Box::new(Expr::Cast(Type::I128, Box::new(b))),
+                    Box::new(Expr::Cast(TID_I128, Box::new(a))),
+                    Box::new(Expr::Cast(TID_I128, Box::new(b))),
                 );
                 let (bits, signed) = match &elem {
                     Type::BitInt(b, s) => ((*b as u32).min(64).max(1), *s),
@@ -12097,8 +12286,8 @@ impl Parser {
                         Box::new(Expr::BinOp(BinOp::Lt, Box::new(Expr::Ident(wide)), Box::new(Expr::Int(0)))),
                         Box::new(Expr::BinOp(
                             BinOp::Gt,
-                            Box::new(Expr::Cast(Type::U128, Box::new(Expr::Ident(wide)))),
-                            Box::new(Expr::Cast(Type::U128, Box::new(Expr::UInt(u64::MAX)))),
+                            Box::new(Expr::Cast(TID_U128, Box::new(Expr::Ident(wide)))),
+                            Box::new(Expr::Cast(TID_U128, Box::new(Expr::UInt(u64::MAX)))),
                         )),
                     )
                 } else {
@@ -12109,12 +12298,13 @@ impl Parser {
                         Box::new(Expr::BinOp(BinOp::Gt, Box::new(Expr::Ident(wide)), Box::new(Expr::Int(maxv)))),
                     )
                 };
+                let elem_id = self.intern_ty(elem);
                 Ok(Some(Expr::Comma(vec![
                     Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(wide)), Box::new(wide_expr)),
                     Expr::Assign(
                         AssignOp::Set,
                         Box::new(Expr::Ident(tmp)),
-                        Box::new(Expr::Cast(elem.clone(), Box::new(Expr::Ident(wide)))),
+                        Box::new(Expr::Cast(elem_id, Box::new(Expr::Ident(wide)))),
                     ),
                     Expr::Assign(
                         AssignOp::Set,
@@ -12210,8 +12400,9 @@ impl Parser {
                 };
                 let cond_zero = Expr::BinOp(BinOp::Eq, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
                 let plus1 = Expr::BinOp(BinOp::Add, Box::new(ctz_expr), Box::new(Expr::Int(1)));
+                let tt_id = self.intern_ty(tt.clone());
                 Ok(Some(Expr::StmtExpr {
-                    stmts: vec![Stmt::Decl(vec![VarDef { sym: t, init: Some(Expr::Cast(tt, Box::new(arg))) }])],
+                    stmts: vec![Stmt::Decl(vec![VarDef { sym: t, init: Some(Expr::Cast(tt_id, Box::new(arg))) }])],
                     value: Box::new(Expr::Cond(Box::new(cond_zero), Box::new(Expr::Int(0)), Box::new(plus1))),
                 }))
             }
@@ -12225,12 +12416,13 @@ impl Parser {
                     return Ok(Some(Expr::Int((ones & 1) as i64)));
                 }
                 let tt = if wide { Type::U64 } else { Type::U32 };
+                let tt_id = self.intern_ty(tt.clone());
                 let pop_expr = if self.target == Target::X86_64 {
                     let sname = if wide { "__crusty_popcnt64" } else { "__crusty_popcnt32" };
-                    let id = self.ensure_synthetic_fn(sname, Type::I32, vec![tt.clone()]);
-                    Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![Expr::Cast(tt, Box::new(arg))], ret_buf: None }
+                    let id = self.ensure_synthetic_fn(sname, Type::I32, vec![tt]);
+                    Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![Expr::Cast(tt_id, Box::new(arg))], ret_buf: None }
                 } else {
-                    let t = self.alloc_local("", tt.clone());
+                    let t = self.alloc_local("", tt);
                     let n = self.alloc_local("", Type::I32);
                     let shift1 = Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)),
                         Box::new(Expr::BinOp(BinOp::Shr, Box::new(Expr::Ident(t)), Box::new(Expr::Int(1)))));
@@ -12242,7 +12434,7 @@ impl Parser {
                     ];
                     Expr::StmtExpr {
                         stmts: vec![
-                            Stmt::Decl(vec![VarDef { sym: t, init: Some(Expr::Cast(tt, Box::new(arg))) }]),
+                            Stmt::Decl(vec![VarDef { sym: t, init: Some(Expr::Cast(tt_id, Box::new(arg))) }]),
                             Stmt::Decl(vec![VarDef { sym: n, init: Some(Expr::Int(0)) }]),
                             Stmt::While { cond, body: Box::new(Stmt::Block(body)) },
                         ],
@@ -12274,7 +12466,8 @@ impl Parser {
                 let u = self.alloc_local("", utype.clone());
                 let cond_neg = Expr::BinOp(BinOp::Lt, Box::new(Expr::Ident(s)), Box::new(Expr::Int(0)));
                 let inv = Expr::UnaryOp(UnOp::BitNot, Box::new(Expr::Ident(s)));
-                let abs_u = Expr::Cast(utype.clone(), Box::new(Expr::Cond(Box::new(cond_neg), Box::new(inv), Box::new(Expr::Ident(s)))));
+                let utype_id = self.intern_ty(utype.clone());
+                let abs_u = Expr::Cast(utype_id, Box::new(Expr::Cond(Box::new(cond_neg), Box::new(inv), Box::new(Expr::Ident(s)))));
                 let clz_e = if self.target == Target::X86_64 {
                     let id = self.ensure_synthetic_fn(if wide { "__crusty_clz64" } else { "__crusty_clz32" }, Type::I32, vec![utype.clone()]);
                     Expr::Call { callee: Box::new(Expr::Ident(id)), args: vec![Expr::Ident(u)], ret_buf: None }
@@ -12300,9 +12493,10 @@ impl Parser {
                     Box::new(Expr::Int(width - 1)),
                     Box::new(Expr::BinOp(BinOp::Sub, Box::new(clz_e), Box::new(Expr::Int(1)))),
                 );
+                let stype_id = self.intern_ty(stype);
                 Ok(Some(Expr::StmtExpr {
                     stmts: vec![
-                        Stmt::Decl(vec![VarDef { sym: s, init: Some(Expr::Cast(stype, Box::new(arg))) }]),
+                        Stmt::Decl(vec![VarDef { sym: s, init: Some(Expr::Cast(stype_id, Box::new(arg))) }]),
                         Stmt::Decl(vec![VarDef { sym: u, init: Some(abs_u) }]),
                     ],
                     value: Box::new(res),
@@ -12316,12 +12510,12 @@ impl Parser {
                 let sz_ty = if self.long_size == 4 { Type::U32 } else { Type::U64 };
                 let known = ptr.and_then(|p| match &p {
                     Expr::Ident(s) => {
-                        let t = self.resolve_ty(&self.syms[*s].ty);
+                        let t = self.resolve_ty(self.sym_ty(*s));
                         if matches!(t, Type::Array(_, Some(_))) { Some(self.type_size(&t)) } else { None }
                     }
                     Expr::UnaryOp(UnOp::Addr, inner) => match inner.as_ref() {
                         Expr::Ident(s) => {
-                            let t = self.resolve_ty(&self.syms[*s].ty);
+                            let t = self.resolve_ty(self.sym_ty(*s));
                             if !crate::ast::type_has_vla(&t) { Some(self.type_size(&t)) } else { None }
                         }
                         _ => None,
@@ -12337,7 +12531,8 @@ impl Parser {
                 } else {
                     u64::MAX
                 };
-                Ok(Some(Expr::Cast(sz_ty, Box::new(Expr::UInt(val)))))
+                let sz_tid = self.intern_ty(sz_ty);
+                Ok(Some(Expr::Cast(sz_tid, Box::new(Expr::UInt(val)))))
             }
             "__builtin___memcpy_chk" | "__builtin___memmove_chk" | "__builtin___memset_chk"
             | "__builtin___strcpy_chk" | "__builtin___strncpy_chk"
@@ -12363,7 +12558,8 @@ impl Parser {
                     if name == "__builtin_strlen" {
                         if let Some(bytes) = str_lit_bytes(&args[0]) {
                             let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()) as u64;
-                            return Ok(Some(Expr::Cast(sz, Box::new(Expr::UInt(len)))));
+                            let sz_id = self.intern_ty(sz);
+                            return Ok(Some(Expr::Cast(sz_id, Box::new(Expr::UInt(len)))));
                         }
                     } else if let (Some(b1), Some(b2)) = (str_lit_bytes(&args[0]), str_lit_bytes(&args[1])) {
                         let s1 = &b1[..b1.iter().position(|&b| b == 0).unwrap_or(b1.len())];
@@ -12405,14 +12601,14 @@ impl Parser {
                                 ]),
                             ];
                             if n == 16 {
-                                let u64p = Type::Ptr(Rc::new(Type::U64));
+                                let u64p = self.intern_ty(Type::Ptr(Rc::new(Type::U64)));
                                 for idx in 0..2i64 {
                                     let lhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(d_sym)))),
+                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(d_sym)))),
                                         Box::new(Expr::Int(idx)),
                                     );
                                     let rhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(s_sym)))),
+                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(s_sym)))),
                                         Box::new(Expr::Int(idx)),
                                     );
                                     stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
@@ -12424,8 +12620,8 @@ impl Parser {
                                     4 => Type::U32,
                                     _ => Type::U64,
                                 };
-                                let ep = Type::Ptr(Rc::new(elem));
-                                let lhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep.clone(), Box::new(Expr::Ident(d_sym)))));
+                                let ep = self.intern_ty(Type::Ptr(Rc::new(elem)));
+                                let lhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep, Box::new(Expr::Ident(d_sym)))));
                                 let rhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep, Box::new(Expr::Ident(s_sym)))));
                                 stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
                             }
@@ -12468,7 +12664,8 @@ impl Parser {
                     if name == "__builtin_strlen" {
                         if let Some(bytes) = str_lit_bytes(&args[0]) {
                             let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()) as u64;
-                            return Ok(Some(Expr::Cast(sz, Box::new(Expr::UInt(len)))));
+                            let sz_id = self.intern_ty(sz);
+                            return Ok(Some(Expr::Cast(sz_id, Box::new(Expr::UInt(len)))));
                         }
                     } else if let (Some(b1), Some(b2)) = (str_lit_bytes(&args[0]), str_lit_bytes(&args[1])) {
                         let s1 = &b1[..b1.iter().position(|&b| b == 0).unwrap_or(b1.len())];
@@ -12510,14 +12707,14 @@ impl Parser {
                                 ]),
                             ];
                             if n == 16 {
-                                let u64p = Type::Ptr(Rc::new(Type::U64));
+                                let u64p = self.intern_ty(Type::Ptr(Rc::new(Type::U64)));
                                 for idx in 0..2i64 {
                                     let lhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(d_sym)))),
+                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(d_sym)))),
                                         Box::new(Expr::Int(idx)),
                                     );
                                     let rhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p.clone(), Box::new(Expr::Ident(s_sym)))),
+                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(s_sym)))),
                                         Box::new(Expr::Int(idx)),
                                     );
                                     stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
@@ -12529,8 +12726,8 @@ impl Parser {
                                     4 => Type::U32,
                                     _ => Type::U64,
                                 };
-                                let ep = Type::Ptr(Rc::new(elem));
-                                let lhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep.clone(), Box::new(Expr::Ident(d_sym)))));
+                                let ep = self.intern_ty(Type::Ptr(Rc::new(elem)));
+                                let lhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep, Box::new(Expr::Ident(d_sym)))));
                                 let rhs = Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Cast(ep, Box::new(Expr::Ident(s_sym)))));
                                 stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs))));
                             }
@@ -12565,15 +12762,17 @@ impl Parser {
                 if let Some(a) = args.drain(..).next() {
                     return Ok(Some(a));
                 }
-                Ok(Some(Expr::Cast(vp, Box::new(Expr::Int(0)))))
+                let vp_id = self.intern_ty(vp);
+                Ok(Some(Expr::Cast(vp_id, Box::new(Expr::Int(0)))))
             }
             "__builtin_return_address" | "__builtin_frame_address" => {
                 self.advance();
                 let mut it = self.parse_call_args()?.into_iter();
                 let lvl = it.next().and_then(|e| self.const_eval_ice(&e)).unwrap_or(0);
                 let vp = Type::Ptr(Rc::new(Type::Void));
+                let vp_id = self.intern_ty(vp.clone());
                 if lvl != 0 {
-                    return Ok(Some(Expr::Cast(vp, Box::new(Expr::Int(0)))));
+                    return Ok(Some(Expr::Cast(vp_id, Box::new(Expr::Int(0)))));
                 }
                 let out = self.alloc_local("", vp.clone());
                 let asm_tmpl = match (name, self.target) {
@@ -12587,7 +12786,7 @@ impl Parser {
                     ("__builtin_return_address", Target::LoongArch64) => "ld.d %0, $fp, -8",
                     ("__builtin_frame_address", Target::Ppc64) => "mr %0, 31",
                     ("__builtin_return_address", Target::Ppc64) => "ld %0, 32(31)",
-                    _ => return Ok(Some(Expr::Cast(vp, Box::new(Expr::Int(0))))),
+                    _ => return Ok(Some(Expr::Cast(vp_id, Box::new(Expr::Int(0))))),
                 };
                 let asm_stmt = Stmt::InlineAsmExt {
                     template: asm_tmpl.into(),
@@ -12605,7 +12804,7 @@ impl Parser {
                 self.advance();
                 let args = self.parse_call_args()?;
                 let mut seq: Vec<Expr> = args;
-                seq.push(Expr::Cast(Type::Void, Box::new(Expr::Int(0))));
+                seq.push(Expr::Cast(TID_VOID, Box::new(Expr::Int(0))));
                 Ok(Some(Expr::Comma(seq)))
             }
             "__builtin_convertvector" => {
@@ -12622,11 +12821,12 @@ impl Parser {
                 let src_ty = self.resolve_ty(&self.expr_type(&src));
                 let tmp = self.alloc_local("", src_ty);
                 let mut entries = Vec::with_capacity(dst_len);
+                let dst_elem_id = self.intern_ty(dst_elem);
                 for i in 0..dst_len {
                     let elem_e = Expr::Index(Box::new(Expr::Ident(tmp)), Box::new(Expr::Int(i as i64)));
                     entries.push(InitEntry {
                         designator: vec![],
-                        value: Expr::Cast(dst_elem.clone(), Box::new(elem_e)),
+                        value: Expr::Cast(dst_elem_id, Box::new(elem_e)),
                     });
                 }
                 Ok(Some(Expr::StmtExpr {
@@ -12650,11 +12850,12 @@ impl Parser {
                 };
                 let t1 = self.alloc_local("", v1_ty);
                 let t2 = self.alloc_local("", v2_ty);
+                let elem_id = self.intern_ty(elem_ty.clone());
                 let mut entries = Vec::with_capacity(args.len());
                 for idx_e in &args {
                     let idx = self.const_eval_ice(idx_e).unwrap_or(0);
                     let val = if idx < 0 {
-                        Expr::Cast(elem_ty.clone(), Box::new(Expr::Int(0)))
+                        Expr::Cast(elem_id, Box::new(Expr::Int(0)))
                     } else if (idx as usize) < n1 {
                         Expr::Index(Box::new(Expr::Ident(t1)), Box::new(Expr::Int(idx)))
                     } else {
@@ -12723,7 +12924,8 @@ impl Parser {
             self.require_std(5, "nullptr")?;
             self.advance();
             // C23: nullptr has type void* (sizeof(nullptr) == sizeof(void*)).
-            return Ok(Expr::Cast(Type::Ptr(Rc::new(Type::Void)), Box::new(Expr::Int(0))));
+            let vp = self.intern_ty(Type::Ptr(Rc::new(Type::Void)));
+            return Ok(Expr::Cast(vp, Box::new(Expr::Int(0))));
         }
         let t = self.cur().cloned();
         match t {
@@ -12732,34 +12934,34 @@ impl Parser {
             Some(Tok::Long(v)) => {
                 self.advance();
                 if self.long_size == 8 || v > i32::MAX as i64 || v < i32::MIN as i64 {
-                    Ok(Expr::Cast(Type::I64, Box::new(Expr::Int(v))))
+                    Ok(Expr::Cast(TID_I64, Box::new(Expr::Int(v))))
                 } else {
-                    Ok(Expr::Cast(Type::I32, Box::new(Expr::Int(v))))
+                    Ok(Expr::Cast(TID_I32, Box::new(Expr::Int(v))))
                 }
             }
             Some(Tok::ULong(v)) => {
                 self.advance();
                 if self.long_size == 8 || v > u32::MAX as u64 {
-                    Ok(Expr::Cast(Type::U64, Box::new(Expr::UInt(v))))
+                    Ok(Expr::Cast(TID_U64, Box::new(Expr::UInt(v))))
                 } else {
-                    Ok(Expr::Cast(Type::U32, Box::new(Expr::UInt(v))))
+                    Ok(Expr::Cast(TID_U32, Box::new(Expr::UInt(v))))
                 }
             }
             Some(Tok::HexLong(v)) => {
                 self.advance();
                 if self.long_size == 8 {
-                    Ok(Expr::Cast(Type::I64, Box::new(Expr::Int(v as i64))))
+                    Ok(Expr::Cast(TID_I64, Box::new(Expr::Int(v as i64))))
                 } else {
-                    Ok(Expr::Cast(Type::U32, Box::new(Expr::UInt(v))))
+                    Ok(Expr::Cast(TID_U32, Box::new(Expr::UInt(v))))
                 }
             }
             Some(Tok::LLong(v)) => {
                 self.advance();
-                Ok(Expr::Cast(Type::I64, Box::new(Expr::Int(v))))
+                Ok(Expr::Cast(TID_I64, Box::new(Expr::Int(v))))
             }
             Some(Tok::ULLong(v)) => {
                 self.advance();
-                Ok(Expr::Cast(Type::U64, Box::new(Expr::UInt(v))))
+                Ok(Expr::Cast(TID_U64, Box::new(Expr::UInt(v))))
             }
             Some(Tok::BitInt(v, signed, bits)) => {
                 self.advance();
@@ -12774,24 +12976,25 @@ impl Parser {
                 } else {
                     let hi = (v >> 64) as u64;
                     let lo = v as u64;
-                    let t128 = Type::BitInt(128, signed);
+                    let t128 = self.intern_ty(Type::BitInt(128, signed));
                     Expr::BinOp(
                         BinOp::BitOr,
                         Box::new(Expr::BinOp(
                             BinOp::Shl,
-                            Box::new(Expr::Cast(t128.clone(), Box::new(Expr::UInt(hi)))),
+                            Box::new(Expr::Cast(t128, Box::new(Expr::UInt(hi)))),
                             Box::new(Expr::Int(64)),
                         )),
                         Box::new(Expr::Cast(t128, Box::new(Expr::UInt(lo)))),
                     )
                 };
-                Ok(Expr::Cast(ty, Box::new(val_expr)))
+                let tid = self.intern_ty(ty);
+                Ok(Expr::Cast(tid, Box::new(val_expr)))
             }
             Some(Tok::Float(v, kind)) => {
                 self.advance();
                 Ok(match kind {
-                    1 => Expr::Cast(Type::F32, Box::new(Expr::Float(v))),
-                    2 => Expr::Cast(Type::F80, Box::new(Expr::Float(v))),
+                    1 => Expr::Cast(TID_F32, Box::new(Expr::Float(v))),
+                    2 => Expr::Cast(TID_F80, Box::new(Expr::Float(v))),
                     _ => Expr::Float(v),
                 })
             }
@@ -12805,9 +13008,10 @@ impl Parser {
                 if kind == 4 {
                     // u8'x' is a C23 addition.
                     self.require_std(5, "u8 character literal")?;
-                    Ok(Expr::Cast(Type::U8, Box::new(Expr::Char(v))))
+                    Ok(Expr::Cast(TID_U8, Box::new(Expr::Char(v))))
                 } else {
-                    Ok(Expr::Cast(crate::ast::wide_elem(kind), Box::new(Expr::Char(v))))
+                    let wt = self.intern_ty(crate::ast::wide_elem(kind));
+                    Ok(Expr::Cast(wt, Box::new(Expr::Char(v))))
                 }
             }
             Some(Tok::WStr(s, kind)) => {
@@ -12820,8 +13024,9 @@ impl Parser {
             }
             Some(Tok::ImagF80(bytes)) => {
                 self.advance();
+                let cx_tid = self.intern_ty(Type::Complex(Rc::new(Type::F80)));
                 Ok(Expr::ComplexLit {
-                    ty: Type::Complex(Rc::new(Type::F80)),
+                    ty: cx_tid,
                     re: Box::new(Expr::F80Lit([0u8; 16])),
                     im: Box::new(Expr::F80Lit(bytes)),
                 })
@@ -12829,8 +13034,9 @@ impl Parser {
             Some(Tok::Imag(v, kind)) => {
                 self.advance();
                 let elem = match kind { 1 => Type::F32, 2 => Type::F80, _ => Type::F64 };
+                let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
                 Ok(Expr::ComplexLit {
-                    ty: Type::Complex(Rc::new(elem)),
+                    ty: cx_tid,
                     re: Box::new(Expr::Float(0.0)),
                     im: Box::new(Expr::Float(v)),
                 })
@@ -12894,7 +13100,7 @@ impl Parser {
             Expr::Char(_) => Type::I32,
             Expr::Str(s) => Type::Array(Rc::new(Type::I8), Some(s.len() + 1)),
             Expr::Qual(_, inner) => self.expr_type(inner),
-            Expr::Ident(sym) => self.syms[*sym].ty.clone(),
+            Expr::Ident(sym) => self.sym_ty(*sym).clone(),
             Expr::Call { callee, .. } => {
                 match &self.expr_type(callee) {
                     Type::Func { ret, .. } => ret.as_ref().clone(),
@@ -13014,7 +13220,7 @@ impl Parser {
             },
             Expr::IncDec { e, .. } => self.expr_type(e),
             Expr::Assign(_, l, _) => self.expr_type(l),
-            Expr::Cast(ty, _) => ty.clone(),
+            Expr::Cast(ty, _) => self.ty(*ty).clone(),
             Expr::Cond(_, a, b) => {
                 let decay = |t: Type| match t { Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e), other => other };
                 let x = decay(self.expr_type(a));
@@ -13080,11 +13286,11 @@ impl Parser {
             Expr::PtrField(base, name) => self.field_type(base, name),
             Expr::Comma(v) => v.last().map(|e| self.expr_type(e)).unwrap_or(Type::Void),
             Expr::InitList(_) => Type::Void,
-            Expr::CompoundLit { sym, .. } => self.syms[*sym].ty.clone(),
+            Expr::CompoundLit { sym, .. } => self.sym_ty(*sym).clone(),
             Expr::VaStart { .. } | Expr::VaEnd(_) | Expr::VaCopy { .. } => Type::Void,
-            Expr::VaArg(_, ty) => ty.clone(),
+            Expr::VaArg(_, ty) => self.ty(*ty).clone(),
             Expr::StmtExpr { value, .. } => self.expr_type(value),
-            Expr::ComplexLit { ty, .. } => ty.clone(),
+            Expr::ComplexLit { ty, .. } => self.ty(*ty).clone(),
             Expr::ComplexPart { e, .. } => match self.expr_type(e) {
                 Type::Complex(el) => el.as_ref().clone(),
                 _ => Type::F64,
@@ -13125,7 +13331,7 @@ impl Parser {
         match ty {
             Type::Struct { fields: Some(f), .. } => Some(f.clone()),
             Type::Struct { name: Some(n), .. } => {
-                self.struct_scopes.iter().rev().find_map(|m| m.get(n)).and_then(|t| match t {
+                self.struct_scopes.iter().rev().find_map(|m| m.get(n)).and_then(|&tid| match self.ty(tid) {
                     Type::Struct { fields: Some(f), .. } => Some(f.clone()),
                     _ => None,
                 })

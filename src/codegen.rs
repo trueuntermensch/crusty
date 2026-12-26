@@ -420,7 +420,8 @@ fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Option<(String, 
             Some((name, off + i * esz))
         }
         Expr::UnaryOp(UnOp::Deref, inner) => asm_sym_imm_pair(target, parser, inner),
-        Expr::Qual(_, inner) | Expr::Cast(Type::Ptr(_), inner) => asm_sym_lvalue(target, parser, inner),
+        Expr::Qual(_, inner) => asm_sym_lvalue(target, parser, inner),
+        Expr::Cast(to, inner) if matches!(parser.ty(*to), Type::Ptr(_)) => asm_sym_lvalue(target, parser, inner),
         _ => None,
     }
 }
@@ -431,7 +432,7 @@ fn asm_sym_imm_pair(target: Target, parser: &Parser, e: &Expr) -> Option<(String
         Expr::UnaryOp(UnOp::Addr, inner) => asm_sym_lvalue(target, parser, inner),
         Expr::Ident(sym) => {
             let s = &parser.syms[*sym];
-            if (s.is_global || s.is_func) && matches!(s.ty, Type::Array(..) | Type::Func { .. }) {
+            if (s.is_global || s.is_func) && matches!(parser.ty(s.ty), Type::Array(..) | Type::Func { .. }) {
                 let name = s.asm_name.clone().unwrap_or_else(|| s.name.clone());
                 Some((name, 0))
             } else {
@@ -1396,8 +1397,8 @@ impl<'a> CodeGen<'a> {
             .map(|g| {
                 let sym = &self.parser.syms[g.sym];
                 let is_ro = sym.qnode.quals.is_const && !sym.qnode.quals.is_volatile
-                    && (!self.pic || is_scalar_int_or_float_ty(&sym.ty));
-                (sym.link_name().to_string(), sym.ty.clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak, sym.visibility.clone(), sym.section.clone(), is_ro)
+                    && (!self.pic || is_scalar_int_or_float_ty(self.parser.ty(sym.ty)));
+                (sym.link_name().to_string(), self.parser.ty(sym.ty).clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak, sym.visibility.clone(), sym.section.clone(), is_ro)
             })
             .collect();
         #[derive(PartialEq, Eq)]
@@ -1826,7 +1827,7 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Ident(sym) => env.get(sym).copied(),
             Expr::Cast(to, inner) => {
-                if matches!(to, Type::Complex(_)) {
+                if matches!(self.parser.ty(*to), Type::Complex(_)) {
                     self.cx_static_parts(inner, env)
                 } else {
                     self.scalar_static(e, env).map(|v| (v, 0.0))
@@ -2196,7 +2197,7 @@ impl<'a> CodeGen<'a> {
 
     /// Emit zeroing + element stores for a local aggregate initializer.
     fn emit_local_init(&mut self, sym: SymId, init: &Expr) {
-        let ty = self.parser.syms[sym].ty.clone();
+        let ty = self.parser.ty(self.parser.syms[sym].ty).clone();
         let Some(slot) = self.parser.syms[sym].slot else { return };
         let size = self.type_size(&ty);
         self.zero_local(slot, size);
@@ -2638,7 +2639,7 @@ impl<'a> CodeGen<'a> {
         }
         self.sp_off = 0;
         self.cur_name = func.name.clone();
-        self.cur_ret = func.ret.clone();
+        self.cur_ret = self.parser.ty(func.ret).clone();
         self.cur_sret = func.sret.map(|sym| self.sym_slot(sym));
         self.reg_of = vec![None; self.parser.syms.len()];
         self.freg_of = vec![None; self.parser.syms.len()];
@@ -2730,7 +2731,7 @@ impl<'a> CodeGen<'a> {
             && func
                 .params
                 .iter()
-                .all(|s| self.reg_of[*s].is_some() && self.arg_lanes(&self.parser.syms[*s].ty) == 1)
+                .all(|s| self.reg_of[*s].is_some() && self.arg_lanes(self.parser.sym_ty(*s)) == 1)
             && !self.freg_of.iter().any(|f| f.is_some())
             && {
                 let mut d = Vec::new();
@@ -2766,13 +2767,13 @@ impl<'a> CodeGen<'a> {
             }
             #[cfg(feature = "dwarf")]
             if self.emit_dwarf_meta {
-                let rdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&func.ret));
+                let rdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(self.parser.ty(func.ret)));
                 self.b.emit(format!(".crusty_dbg_fn {} {} {} {}", func.name, func.line.max(1), rdesc, func.is_static as u8));
                 for &psym in &func.params {
                     let s = &self.parser.syms[psym];
                     if !s.name.is_empty() {
                         if let Some(slot) = s.slot {
-                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&s.ty));
+                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(self.parser.ty(s.ty)));
                             self.b.emit(format!(".crusty_dbg_var 1 {} {} {} -{}", s.name, s.decl_line.max(1), tdesc, slot));
                         }
                     }
@@ -2785,7 +2786,7 @@ impl<'a> CodeGen<'a> {
                     let s = &self.parser.syms[lsym];
                     if !s.name.is_empty() {
                         if let Some(slot) = s.slot {
-                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&s.ty));
+                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(self.parser.ty(s.ty)));
                             self.b.emit(format!(".crusty_dbg_var 0 {} {} {} -{}", s.name, s.decl_line.max(1), tdesc, slot));
                         }
                     }
@@ -2807,10 +2808,10 @@ impl<'a> CodeGen<'a> {
         let mut params: Vec<(usize, Type)> = func
             .params
             .iter()
-            .map(|s| (self.sym_slot(*s), self.parser.syms[*s].ty.clone()))
+            .map(|s| (self.sym_slot(*s), self.parser.sym_ty(*s).clone()))
             .collect();
         if let Some(slot) = self.cur_sret {
-            params.insert(0, (slot, Type::Ptr(std::rc::Rc::new(func.ret.clone()))));
+            params.insert(0, (slot, Type::Ptr(self.parser.tref(func.ret).clone())));
         }
         // A struct passed by value arrives as one eightbyte per slot.
         let mut lane_params: Vec<(usize, Arg)> = Vec::new();
@@ -2839,7 +2840,7 @@ impl<'a> CodeGen<'a> {
             }
         }
         let varargs = matches!(
-            self.parser.syms[func.sym].ty,
+            self.parser.sym_ty(func.sym),
             Type::Func { varargs: true, .. }
         );
         // x86-64: register-allocated scalar params move straight into
@@ -2848,12 +2849,12 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::X86_64 {
             let mut plan: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
             let mut lane = if self.cur_sret.is_some() {
-                self.arg_lanes(&func.ret)
+                self.arg_lanes(self.parser.ty(func.ret))
             } else {
                 0
             };
             for sym in &func.params {
-                let n = self.arg_lanes(&self.parser.syms[*sym].ty);
+                let n = self.arg_lanes(self.parser.sym_ty(*sym));
                 if n == 1 {
                     if let Some(r) = self.reg_of[*sym] {
                         plan.push((lane, Some(r), None));
@@ -2884,7 +2885,7 @@ impl<'a> CodeGen<'a> {
             if let Some(r) = self.reg_of[*sym] {
                 self.b.local_load(self.sym_slot(*sym));
                 if self.target == Target::X86_64 {
-                    match self.parser.syms[*sym].ty {
+                    match self.parser.sym_ty(*sym) {
                         Type::I32 => self.b.emit("movslq %eax, %rax".into()),
                         Type::I16 => self.b.emit("movswq %ax, %rax".into()),
                         Type::I8 => self.b.emit("movsbq %al, %rax".into()),
@@ -2905,7 +2906,7 @@ impl<'a> CodeGen<'a> {
             for sym in &func.params {
                 if self.reg_of[*sym].is_none() && self.freg_of[*sym].is_none() {
                     let slot = self.sym_slot(*sym);
-                    match self.parser.syms[*sym].ty {
+                    match self.parser.sym_ty(*sym) {
                         Type::I32 => {
                             self.b.emit(format!("movslq -{}(%rbp), %rax", slot));
                             self.b.emit(format!("movq %rax, -{}(%rbp)", slot));
@@ -2930,13 +2931,13 @@ impl<'a> CodeGen<'a> {
         }
         self.gen_stmts(&func.body);
         self.b.imm(0);
-        if self.struct_return_mem(&func.ret) {
+        if self.struct_return_mem(self.parser.ty(func.ret)) {
             // sret functions return via hidden pointer; backend ret() for a
             // struct assumes register lanes (at most two eightbytes), so a
             // trailing fallthrough epilogue must not pass the struct itself.
-            self.b.ret(&Type::Ptr(std::rc::Rc::new(func.ret.clone())));
+            self.b.ret(&Type::Ptr(self.parser.tref(func.ret).clone()));
         } else {
-            self.b.ret(&func.ret);
+            self.b.ret(self.parser.ty(func.ret));
         }
         self.b.func_end(&func.name);
         if self.debug_info {
@@ -2975,7 +2976,7 @@ impl<'a> CodeGen<'a> {
             && !s.is_global
             && !s.is_volatile()
             && !taken.contains(&sym)
-            && matches!(s.ty, Type::F64)
+            && matches!(self.parser.ty(s.ty), Type::F64)
     }
 
     /// Truncate the accumulator to the N-bit range of a `_BitInt` type and
@@ -3606,7 +3607,7 @@ impl<'a> CodeGen<'a> {
             && !s.is_volatile()
             && !taken.contains(&sym)
             && matches!(
-                &s.ty,
+                self.parser.ty(s.ty),
                 Type::I32 | Type::I64 | Type::U32 | Type::U64 | Type::Ptr(_)
             )
     }
@@ -3643,7 +3644,7 @@ impl<'a> CodeGen<'a> {
 
     fn fp_ident_can_load(&self, sym: SymId) -> bool {
         let s = &self.parser.syms[sym];
-        let ty = &s.ty;
+        let ty = self.parser.ty(s.ty);
         if matches!(ty, Type::F64) {
             if self.freg_of.get(sym).copied().flatten().is_some() {
                 return true;
@@ -3681,7 +3682,7 @@ impl<'a> CodeGen<'a> {
             Expr::BuiltinConstP(_) => true,
             Expr::Ident(sym) => self.fp_ident_can_load(*sym),
             Expr::Cast(to, inner) => {
-                matches!(to, Type::F64 | Type::F32) && self.fp_can_load(inner)
+                matches!(self.parser.ty(*to), Type::F64 | Type::F32) && self.fp_can_load(inner)
             }
             Expr::Qual(_, inner) => self.fp_can_load(inner),
             _ => false,
@@ -3691,7 +3692,7 @@ impl<'a> CodeGen<'a> {
     fn fp_load_ident_xmm(&mut self, sym: SymId, dest: &str) {
         let (ty, slot, name, is_global) = {
             let s = &self.parser.syms[sym];
-            (s.ty.clone(), s.slot, s.link_name().to_string(), s.is_global)
+            (self.parser.ty(s.ty).clone(), s.slot, s.link_name().to_string(), s.is_global)
         };
         if matches!(ty, Type::F64 | Type::F32) {
             if matches!(ty, Type::F64) {
@@ -3776,7 +3777,7 @@ impl<'a> CodeGen<'a> {
                 if !self.fp_load_xmm(inner, dest) {
                     return false;
                 }
-                if matches!(to, Type::F32) && !matches!(inner_ty, Type::F32) {
+                if matches!(self.parser.ty(*to), Type::F32) && !matches!(inner_ty, Type::F32) {
                     // round to single precision, keep widened double repr
                     self.b.emit(format!("cvtsd2ss {0}, {0}", dest));
                     self.b.emit(format!("cvtss2sd {0}, {0}", dest));
@@ -3845,7 +3846,7 @@ impl<'a> CodeGen<'a> {
 
     fn fp_can_store(&self, sym: SymId) -> bool {
         let s = &self.parser.syms[sym];
-        if matches!(s.ty, Type::F64) && self.freg_of.get(sym).copied().flatten().is_some() {
+        if matches!(self.parser.ty(s.ty), Type::F64) && self.freg_of.get(sym).copied().flatten().is_some() {
             return true;
         }
         if s.slot.is_some() && s.align.is_none() {
@@ -3879,7 +3880,7 @@ impl<'a> CodeGen<'a> {
             self.b.func_addr(&name);
             return;
         }
-        let vty = self.parser.syms[sym].ty.clone();
+        let vty = self.parser.ty(self.parser.syms[sym].ty).clone();
         if matches!(vty, Type::Vector(..)) && self.type_size(&vty) == 16 {
             let (slot, name, align) = {
                 let s = &self.parser.syms[sym];
@@ -3994,7 +3995,7 @@ impl<'a> CodeGen<'a> {
         };
         if let Some(slot) = slot {
             if let Some(a) = align {
-                let lty = self.parser.syms[sym].ty.clone();
+                let lty = self.parser.ty(self.parser.syms[sym].ty).clone();
                 self.b.local_addr_aligned(slot, a);
                 self.b.load_ind(&lty);
                 // Narrow integer objects: extend after load.
@@ -4006,7 +4007,7 @@ impl<'a> CodeGen<'a> {
                 // written through a pointer (e.g. an `int *` out-parameter),
                 // which stores only the object's own bytes, leaving garbage
                 // in the slot's upper bytes.
-                let lty = self.parser.syms[sym].ty.clone();
+                let lty = self.parser.ty(self.parser.syms[sym].ty).clone();
                 let base = match &lty { Type::Atomic(inner) => (**inner).clone(), _ => lty.clone() };
                 if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool) {
                     self.b.local_addr(slot);
@@ -4022,11 +4023,11 @@ impl<'a> CodeGen<'a> {
             }
             return;
         } else if self.parser.syms[sym].tls {
-            let lty = self.parser.syms[sym].ty.clone();
+            let lty = self.parser.ty(self.parser.syms[sym].ty).clone();
             self.b.tls_addr(&name);
             self.b.load_ind(&lty);
         } else {
-            let lty = self.parser.syms[sym].ty.clone();
+            let lty = self.parser.ty(self.parser.syms[sym].ty).clone();
             let base = match &lty { Type::Atomic(inner) => (**inner).clone(), _ => lty.clone() };
             if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool)
                 || matches!(self.parser.syms[sym].visibility.as_deref(), Some("hidden" | "internal"))
@@ -4039,7 +4040,7 @@ impl<'a> CodeGen<'a> {
         }
         // Narrow integer objects are stored 8-byte-wide in their slot; bring
         // the loaded value back to the declared C type (sign/zero extension).
-        let ty = self.parser.syms[sym].ty.clone();
+        let ty = self.parser.ty(self.parser.syms[sym].ty).clone();
         if matches!(ty, Type::Bool) {
             self.b.bool_normalize();
         } else if is_int_ty(&ty) {
@@ -4057,7 +4058,7 @@ impl<'a> CodeGen<'a> {
     }
 
     fn store_var(&mut self, sym: SymId, from: &Type) {
-        let ty = self.parser.syms[sym].ty.clone();
+        let ty = self.parser.ty(self.parser.syms[sym].ty).clone();
         if matches!(ty, Type::Vector(..)) && self.type_size(&ty) == 16 {
             if *from != ty {
                 self.cast_conv(from, &ty);
@@ -5015,12 +5016,12 @@ impl<'a> CodeGen<'a> {
                 for v in vars {
                     if let Some(init) = &v.init {
                         let is_agg_init = matches!(init, Expr::InitList(_))
-                            || (matches!(init, Expr::Str(_) | Expr::WStr(..)) && matches!(self.parser.syms[v.sym].ty, Type::Array(..)));
+                            || (matches!(init, Expr::Str(_) | Expr::WStr(..)) && matches!(self.parser.sym_ty(v.sym), Type::Array(..)));
                         if is_agg_init {
                             self.emit_local_init(v.sym, init);
                         } else {
                             let ity = self.parser.expr_type(init);
-                            let target_agg = matches!(self.parser.syms[v.sym].ty, Type::Struct { .. });
+                            let target_agg = matches!(self.parser.sym_ty(v.sym), Type::Struct { .. });
                             if target_agg {
                                 if let Some(slot) = self.parser.syms[v.sym].slot {
                                     self.eval_lvalue(init);
@@ -5029,8 +5030,8 @@ impl<'a> CodeGen<'a> {
                                     self.pop_second();
                                     self.b.copy_ind(&ity);
                                 }
-                            } else if matches!(self.parser.syms[v.sym].ty, Type::Complex(_)) || is_wide_type(&self.parser.syms[v.sym].ty.clone()) {
-                                let tty = self.parser.syms[v.sym].ty.clone();
+                            } else if matches!(self.parser.sym_ty(v.sym), Type::Complex(_)) || is_wide_type(self.parser.sym_ty(v.sym)) {
+                                let tty = self.parser.sym_ty(v.sym).clone();
                                 let sp_before_init = self.sp_off;
                                 if is_wide_type(&tty) {
                                     self.eval_wide_typed_m(init, &tty);
@@ -5439,7 +5440,7 @@ impl<'a> CodeGen<'a> {
             Expr::Cast(ty, e) => {
                 self.eval(e);
                 let from = self.parser.expr_type(e);
-                self.cast_conv(&from, ty);
+                self.cast_conv(&from, self.parser.ty(*ty));
             }
             Expr::Qual(_, inner) => self.eval(inner),
             Expr::StmtExpr { stmts, value } => {
@@ -5510,7 +5511,7 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Sizeof { ty, e } => {
                 if let Some(ty) = ty {
-                    let rt = self.parser.resolve_ty(ty);
+                    let rt = self.parser.resolve_ty(self.parser.ty(*ty));
                     if crate::ast::type_has_vla(&rt) {
                         self.emit_type_size(&rt);
                     } else {
@@ -5607,7 +5608,7 @@ impl<'a> CodeGen<'a> {
                 } else {
                     self.eval_lvalue(ap);
                 }
-                self.b.va_arg_fetch(ty);
+                self.b.va_arg_fetch(self.parser.ty(*ty));
             }
             Expr::VaEnd(ap) => {
                 self.eval(ap);
@@ -6151,7 +6152,7 @@ impl<'a> CodeGen<'a> {
                 self.sp_off.saturating_sub(self.cx_temp_size(&elem))
             }
             Expr::Cast(to, inner) => {
-                self.eval_cx_typed(inner, to)
+                self.eval_cx_typed(inner, self.parser.ty(*to))
             }
             Expr::Qual(_, inner) => self.eval_cx_typed(inner, &ty),
             Expr::Cond(c, a, b) => {
@@ -6618,7 +6619,7 @@ impl<'a> CodeGen<'a> {
                 self.gen_call(callee, args, *ret_buf);
                 self.sp_off
             }
-            Expr::Cast(to, inner) => self.eval_wide_typed_m(inner, to),
+            Expr::Cast(to, inner) => self.eval_wide_typed_m(inner, self.parser.ty(*to)),
             Expr::Qual(_, inner) => self.eval_wide_typed_m(inner, &ty),
             Expr::BinOp(op, l, r) => self.eval_wide_binop_m(*op, l, r, &ty),
             Expr::Cond(c, a, b) => {
@@ -7070,7 +7071,7 @@ impl<'a> CodeGen<'a> {
 
     fn call_sig(&self, callee: &Expr) -> (Type, bool, Vec<Type>) {
         let ty = if let Expr::Ident(sym) = callee {
-            self.parser.syms[*sym].ty.clone()
+            self.parser.sym_ty(*sym).clone()
         } else {
             self.parser.expr_type(callee)
         };
@@ -7128,7 +7129,7 @@ impl<'a> CodeGen<'a> {
         if *acc == iv || self.addr_taken.contains(acc) {
             return false;
         }
-        if !matches!(self.parser.syms[*acc].ty, Type::F64) {
+        if !matches!(self.parser.sym_ty(*acc), Type::F64) {
             return false;
         }
         let Expr::BinOp(BinOp::Div, num, den) = rhs.as_ref() else {
@@ -7216,7 +7217,7 @@ impl<'a> CodeGen<'a> {
         }
         // Set induction var `iv` to final value `lo + diff`.
         self.b.imm(lo + diff);
-        let iv_ty = self.parser.syms[iv].ty.clone();
+        let iv_ty = self.parser.sym_ty(iv).clone();
         self.store_var(iv, &iv_ty);
         true
     }
@@ -7356,10 +7357,12 @@ impl<'a> CodeGen<'a> {
             Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Sizeof { .. } | Expr::BuiltinConstP(_) => true,
             Expr::Ident(sym) => {
                 let s = &self.parser.syms[*sym];
-                !s.tls && is_int_ty(&s.ty) && !is_wide_type(&s.ty)
+                let sty = self.parser.ty(s.ty);
+                !s.tls && is_int_ty(sty) && !is_wide_type(sty)
             }
             Expr::Cast(to, inner) => {
-                is_int_ty(to) && !is_wide_type(to) && self.arg_is_trivial(inner)
+                let to_ty = self.parser.ty(*to);
+                is_int_ty(to_ty) && !is_wide_type(to_ty) && self.arg_is_trivial(inner)
             }
             Expr::Qual(_, inner) => self.arg_is_trivial(inner),
             Expr::UnaryOp(UnOp::Plus, inner) => self.arg_is_trivial(inner),
@@ -7893,7 +7896,7 @@ impl<'a> CodeGen<'a> {
         }
         let Expr::Call { callee, args, ret_buf: None } = e else { return false; };
         let Expr::Ident(csym) = callee.as_ref() else { return false; };
-        let (varargs, ptypes, cret) = match &self.parser.syms[*csym].ty {
+        let (varargs, ptypes, cret) = match self.parser.sym_ty(*csym) {
             Type::Func { varargs, params, ret, .. } => (*varargs, params.clone(), (**ret).clone()),
             _ => return false,
         };
@@ -8088,7 +8091,7 @@ impl<'a> CodeGen<'a> {
             }
         }
         let direct = if let Expr::Ident(sym) = callee {
-            if matches!(self.parser.syms[*sym].ty, Type::Func { .. }) {
+            if matches!(self.parser.sym_ty(*sym), Type::Func { .. }) {
                 Some(self.parser.syms[*sym].link_name().to_string())
             } else {
                 None
@@ -8215,7 +8218,7 @@ impl<'a> CodeGen<'a> {
                 // with the outgoing argument slots.
                 if let Expr::StmtExpr { stmts, value } = arg {
                     if let Expr::Ident(sym) = value.as_ref() {
-                        if self.parser.syms[*sym].ty != targets[i] {
+                        if *self.parser.sym_ty(*sym) != targets[i] {
                             // Temp element type differs from the parameter
                             // type: fall through to the converting path.
                         } else {

@@ -37,7 +37,7 @@
   - [x] Параллельная компиляция независимых `.c` TU в `src/main.rs` (`std::thread::scope`, отключается через `CRUSTY_NO_PARALLEL_TU`).
   - [x] Проверено `slot() == 16` на `aarch64`/`riscv64`: на обеих архитектурах `push()`/`pop_second()` и вызовы сохраняют 16-байтное выравнивание `sp` (на `aarch64` обязательно аппаратно).
   - [x] Зафиксирован бенчмарк `sqlite3.c -O2`: `crusty` **3.00s** vs `clang -O2` **8.93s** (2.98× быстрее) vs `gcc -O2` **19.46s** (6.49× быстрее).
-  - [ ] *(перенесено в план рефакторинга раздела 3)* Полный перевод всех полей `Type` в AST/parser на `TypeId` и `AstArena`.
+  - [x] Переведены все поля `Type` в AST и `Parser` (`Sym.ty`, `FuncDef.ret`, `Expr::Cast/Sizeof/VaArg/ComplexLit`, `struct_scopes`, `enum_scopes`, `file_linkage`) на `TypeId` / `TypeInterner` (`TID_*` для примитивов) и O(1) `AstArena<T>` (`src/ast.rs`, `src/parser.rs`, `src/codegen.rs`, `src/ir.rs`); в `Parser` добавлены `expr_arena`/`stmt_arena` *(перевод ~2.4k `Box<Expr>`/`Box<Stmt>` на `ExprId`/`StmtId` остаётся в плане рефакторинга раздела 3)*.
 
 ---
 

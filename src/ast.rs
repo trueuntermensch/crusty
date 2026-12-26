@@ -208,12 +208,12 @@ pub enum Expr {
     UnaryOp(UnOp, Box<Expr>),
     IncDec { inc: bool, pre: bool, e: Box<Expr> },
     Assign(AssignOp, Box<Expr>, Box<Expr>),
-    Cast(Type, Box<Expr>),
+    Cast(TypeId, Box<Expr>),
     /// Preserves type qualifiers (`const`/`volatile`/`restrict`) on an expression
     /// (notably pointer casts like `*(const int *)p` or `*(volatile int *)p`).
     Qual(QNode, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
-    Sizeof { ty: Option<Type>, e: Option<Box<Expr>> },
+    Sizeof { ty: Option<TypeId>, e: Option<Box<Expr>> },
     BuiltinConstP(Box<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Field(Box<Expr>, String),
@@ -227,7 +227,7 @@ pub enum Expr {
     /// `va_list`; the register save area lives in `FuncDef::va_area`.
     VaStart { ap: Box<Expr>, state: SymId },
     /// `va_arg(ap, T)`.
-    VaArg(Box<Expr>, Type),
+    VaArg(Box<Expr>, TypeId),
     /// `va_end(ap)` (no-op on our targets).
     VaEnd(Box<Expr>),
     /// `va_copy(dst, src)`.
@@ -236,7 +236,7 @@ pub enum Expr {
     StmtExpr { stmts: Vec<Stmt>, value: Box<Expr> },
     /// Complex literal `(re, im)` with result type `ty` (a `Complex` type);
     /// parser desugaring also builds these for complex arithmetic.
-    ComplexLit { ty: Type, re: Box<Expr>, im: Box<Expr> },
+    ComplexLit { ty: TypeId, re: Box<Expr>, im: Box<Expr> },
     /// `__real__ e` (imag=false) / `__imag__ e` (imag=true).
     ComplexPart { imag: bool, e: Box<Expr> },
     /// `__atomic_*` builtin operation. `expected` is only for Cas
@@ -765,7 +765,7 @@ pub struct CaseDef {
 #[derive(Debug, Clone)]
 pub struct Sym {
     pub name: String,
-    pub ty: Type,
+    pub ty: TypeId,
     pub slot: Option<usize>,
     pub is_func: bool,
     pub is_typedef: bool,
@@ -809,7 +809,7 @@ impl Sym {
 pub struct FuncDef {
     pub name: String,
     pub sym: SymId,
-    pub ret: Type,
+    pub ret: TypeId,
     pub params: Vec<SymId>,
     pub body: Vec<Stmt>,
     pub frame_size: usize,
@@ -1570,16 +1570,72 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeId(pub u32);
 
+pub const TID_VOID: TypeId = TypeId(0);
+pub const TID_BOOL: TypeId = TypeId(1);
+pub const TID_I8: TypeId = TypeId(2);
+pub const TID_U8: TypeId = TypeId(3);
+pub const TID_I16: TypeId = TypeId(4);
+pub const TID_U16: TypeId = TypeId(5);
+pub const TID_I32: TypeId = TypeId(6);
+pub const TID_U32: TypeId = TypeId(7);
+pub const TID_I64: TypeId = TypeId(8);
+pub const TID_U64: TypeId = TypeId(9);
+pub const TID_I128: TypeId = TypeId(10);
+pub const TID_U128: TypeId = TypeId(11);
+pub const TID_F32: TypeId = TypeId(12);
+pub const TID_F64: TypeId = TypeId(13);
+pub const TID_F80: TypeId = TypeId(14);
+
 /// Deduplicating type interner avoiding repeated deep `Type` clones.
-#[derive(Default)]
+#[derive(Clone)]
 pub struct TypeInterner {
     types: Vec<TRef>,
     by_key: std::collections::HashMap<String, TypeId>,
 }
 
+impl Default for TypeInterner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TypeInterner {
     pub fn new() -> Self {
-        Self::default()
+        let mut ti = Self {
+            types: Vec::with_capacity(64),
+            by_key: std::collections::HashMap::new(),
+        };
+        for t in [
+            Type::Void, Type::Bool,
+            Type::I8, Type::U8, Type::I16, Type::U16,
+            Type::I32, Type::U32, Type::I64, Type::U64,
+            Type::I128, Type::U128,
+            Type::F32, Type::F64, Type::F80,
+        ] {
+            ti.intern(t);
+        }
+        ti
+    }
+
+    pub fn prim_id(ty: &Type) -> Option<TypeId> {
+        Some(match ty {
+            Type::Void => TID_VOID,
+            Type::Bool => TID_BOOL,
+            Type::I8 => TID_I8,
+            Type::U8 => TID_U8,
+            Type::I16 => TID_I16,
+            Type::U16 => TID_U16,
+            Type::I32 => TID_I32,
+            Type::U32 => TID_U32,
+            Type::I64 => TID_I64,
+            Type::U64 => TID_U64,
+            Type::I128 => TID_I128,
+            Type::U128 => TID_U128,
+            Type::F32 => TID_F32,
+            Type::F64 => TID_F64,
+            Type::F80 => TID_F80,
+            _ => return None,
+        })
     }
 
     pub fn intern(&mut self, ty: Type) -> TypeId {
@@ -1596,49 +1652,66 @@ impl TypeInterner {
     pub fn get(&self, id: TypeId) -> &TRef {
         &self.types[id.0 as usize]
     }
+
+    pub fn ty(&self, id: TypeId) -> &Type {
+        &self.types[id.0 as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.types.len()
+    }
 }
 
-/// Chunked bump/arena allocator for frontend AST nodes.
+/// Chunked O(1) bump/arena allocator for frontend AST nodes.
+#[derive(Clone)]
 pub struct AstArena<T> {
     chunks: Vec<Vec<T>>,
-    chunk_cap: usize,
+    len: usize,
 }
+
+const ARENA_CHUNK_SHIFT: usize = 8;
+const ARENA_CHUNK_CAP: usize = 1 << ARENA_CHUNK_SHIFT;
+const ARENA_CHUNK_MASK: usize = ARENA_CHUNK_CAP - 1;
 
 impl<T> Default for AstArena<T> {
     fn default() -> Self {
-        Self::with_chunk_cap(256)
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
     }
 }
 
 impl<T> AstArena<T> {
-    pub fn with_chunk_cap(chunk_cap: usize) -> Self {
-        Self {
-            chunks: Vec::new(),
-            chunk_cap: chunk_cap.max(16),
-        }
+    pub fn with_chunk_cap(_chunk_cap: usize) -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     pub fn alloc(&mut self, val: T) -> u32 {
-        if self.chunks.is_empty() || self.chunks.last().unwrap().len() >= self.chunk_cap {
-            self.chunks.push(Vec::with_capacity(self.chunk_cap));
+        if self.chunks.is_empty() || self.chunks.last().unwrap().len() >= ARENA_CHUNK_CAP {
+            self.chunks.push(Vec::with_capacity(ARENA_CHUNK_CAP));
         }
-        let idx: usize = self.chunks[..self.chunks.len() - 1]
-            .iter()
-            .map(|c| c.len())
-            .sum::<usize>()
-            + self.chunks.last().unwrap().len();
+        let idx = self.len as u32;
         self.chunks.last_mut().unwrap().push(val);
-        idx as u32
+        self.len += 1;
+        idx
     }
 
     pub fn get(&self, idx: u32) -> &T {
-        let mut rem = idx as usize;
-        for ch in &self.chunks {
-            if rem < ch.len() {
-                return &ch[rem];
-            }
-            rem -= ch.len();
-        }
-        panic!("AstArena index {} out of bounds", idx);
+        let i = idx as usize;
+        &self.chunks[i >> ARENA_CHUNK_SHIFT][i & ARENA_CHUNK_MASK]
+    }
+
+    pub fn get_mut(&mut self, idx: u32) -> &mut T {
+        let i = idx as usize;
+        &mut self.chunks[i >> ARENA_CHUNK_SHIFT][i & ARENA_CHUNK_MASK]
     }
 }

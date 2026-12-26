@@ -188,7 +188,7 @@ impl<'a> IrBuilder<'a> {
             return Err("params>6");
         }
         let ptr_is_64 = !matches!(parser.target, crate::backend::Target::Arm | crate::backend::Target::X86);
-        let ret_ty = match &f.ret {
+        let ret_ty = match parser.ty(f.ret) {
             Type::Void => None,
             t => Some(IrTy::from_type_ptr(t, ptr_is_64).ok_or("ret_ty")?),
         };
@@ -199,7 +199,7 @@ impl<'a> IrBuilder<'a> {
             if sym.is_volatile() || sym.is_global || sym.tls || sym.is_vla {
                 return Err("param_attr");
             }
-            let ty = IrTy::from_type_ptr(&sym.ty, ptr_is_64).ok_or("param_ty")?;
+            let ty = IrTy::from_type_ptr(parser.ty(sym.ty), ptr_is_64).ok_or("param_ty")?;
             sym_tys.insert(p, ty);
             if !locals.contains(&p) {
                 locals.push(p);
@@ -274,7 +274,7 @@ impl<'a> IrBuilder<'a> {
     pub fn lower_func(f: &FuncDef, _sym_names: &[String]) -> IrFunc {
         IrFunc {
             name: f.name.clone(),
-            ret_ty: IrTy::from_type(&f.ret),
+            ret_ty: None,
             params: f.params.clone(),
             locals: f.params.clone(),
             sym_tys: HashMap::new(),
@@ -315,7 +315,7 @@ impl<'a> IrBuilder<'a> {
         if s.is_global || s.tls || s.is_vla || s.is_volatile() || s.const_value.is_some() {
             return None;
         }
-        let ty = IrTy::from_type(&s.ty)?;
+        let ty = IrTy::from_type(self.parser.ty(s.ty))?;
         self.func.sym_tys.insert(sym, ty);
         self.func.locals.push(sym);
         Some(ty)
@@ -469,7 +469,7 @@ impl<'a> IrBuilder<'a> {
                     {
                         return None;
                     }
-                    let rty = self.parser.resolve_ty(&sym_info.ty);
+                    let rty = self.parser.resolve_ty(self.parser.ty(sym_info.ty));
                     if matches!(rty, Type::Array(..) | Type::Struct { .. }) {
                         let tgt = self.parser.target;
                         let sz = crate::ast::type_size_for(tgt, &rty).max(1) as u32;
@@ -836,7 +836,7 @@ impl<'a> IrBuilder<'a> {
                     return Some(pv);
                 }
                 if let Some(cv) = self.parser.syms[*sym].const_value {
-                    let ty = IrTy::from_type(&self.parser.syms[*sym].ty).unwrap_or(IrTy::I32);
+                    let ty = IrTy::from_type(self.parser.sym_ty(*sym)).unwrap_or(IrTy::I32);
                     let d = self.func.fresh_vreg(ty);
                     self.emit(Some(d), ty, IrOp::Const(cv));
                     return Some(d);
@@ -1178,7 +1178,7 @@ impl<'a> IrBuilder<'a> {
                     };
                     let lv = self.func.fresh_vreg(lty);
                     self.emit(Some(lv), lty, IrOp::LoadLocal(*sym));
-                    let sym_ty = self.parser.resolve_ty(&self.parser.syms[*sym].ty);
+                    let sym_ty = self.parser.resolve_ty(self.parser.sym_ty(*sym));
                     if let (BinOp::Add | BinOp::Sub, Type::Ptr(elem)) = (bop, &sym_ty) {
                         let elem_resolved = self.parser.resolve_ty(elem);
                         let step = crate::ast::type_size(&elem_resolved).max(1) as i64;
@@ -1221,7 +1221,7 @@ impl<'a> IrBuilder<'a> {
                     return None;
                 };
                 let ty = self.ensure_local(*sym)?;
-                let sym_ty = self.parser.resolve_ty(&self.parser.syms[*sym].ty);
+                let sym_ty = self.parser.resolve_ty(self.parser.sym_ty(*sym));
                 let step = if ty.is_float() {
                     if ty == IrTy::F32 {
                         f32::to_bits(1.0) as i64
@@ -1245,7 +1245,7 @@ impl<'a> IrBuilder<'a> {
                 Some(if *pre { new_v } else { old })
             }
             Expr::Cast(to, inner) => {
-                let to_ir = IrTy::from_type(to)?;
+                let to_ir = IrTy::from_type(self.parser.ty(*to))?;
                 let iv = self.lower_expr(inner)?;
                 Some(self.maybe_cast(iv, to_ir))
             }
@@ -1262,7 +1262,7 @@ impl<'a> IrBuilder<'a> {
                     return None;
                 };
                 let cs = &self.parser.syms[*csym];
-                let (varargs, ret_t) = match &cs.ty {
+                let (varargs, ret_t) = match self.parser.ty(cs.ty) {
                     Type::Func { varargs, ret, .. } => (*varargs, ret.as_ref().clone()),
                     _ => return None,
                 };
