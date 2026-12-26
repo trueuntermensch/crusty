@@ -1356,6 +1356,9 @@ fn run_driver() {
         && !static_link
         && env::var_os("CRUSTY_NO_INTERNAL_LINK").is_none()
         && (env::var_os("CRUSTY_INTERNAL_LINK").is_some() || !tool_exists(&linker_bin));
+    #[cfg(not(feature = "dynlink"))]
+    let _ = try_dyn_internal;
+    #[cfg(feature = "dynlink")]
     if try_dyn_internal {
         match run_internal_dynamic_link(&objects, &link_args, sysroot.as_deref(), shared, nostdlib, target) {
             Ok(bytes) => {
@@ -1550,6 +1553,7 @@ fn tool_exists(bin: &str) -> bool {
     false
 }
 
+#[cfg(feature = "dynlink")]
 fn find_lib_file(dirs: &[std::path::PathBuf], name: &str) -> Option<std::path::PathBuf> {
     for d in dirs {
         let p = d.join(name);
@@ -1560,6 +1564,7 @@ fn find_lib_file(dirs: &[std::path::PathBuf], name: &str) -> Option<std::path::P
     None
 }
 
+#[cfg(feature = "dynlink")]
 fn generate_crt1_object(target: Target) -> Result<Vec<u8>, String> {
     let asm = match target {
         Target::X86_64 => concat!(
@@ -1686,6 +1691,7 @@ fn generate_crt1_object(target: Target) -> Result<Vec<u8>, String> {
     crusty::asm::assemble(target, asm)
 }
 
+#[cfg(feature = "dynlink")]
 fn run_internal_dynamic_link(
     objects: &[String],
     link_args: &[String],

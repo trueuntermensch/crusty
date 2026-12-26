@@ -774,7 +774,10 @@ impl Parser {
             }
         }
         if self.uses_decimal {
+            #[cfg(feature = "decimal")]
             self.inject_decimal_rt()?;
+            #[cfg(not(feature = "decimal"))]
+            return Err("_Decimal32/64/128 support is disabled (rebuild with `--features decimal`)".into());
         }
         if self.opt_level >= 1 {
             self.fold_program();
@@ -790,6 +793,7 @@ impl Parser {
 
     /// Lazily parse self-contained BID runtime helpers into this TU so
     /// `_Decimal32/64/128` programs have zero `libgcc` dependency.
+    #[cfg(feature = "decimal")]
     pub(super) fn inject_decimal_rt(&mut self) -> Result<(), String> {
         let (rt_toks, rt_spans) = crate::lexer::Lexer::lex_with_spans(crate::decimal_rt::DECIMAL_RT_C)?;
         let saved_toks = std::mem::replace(&mut self.toks, rt_toks);

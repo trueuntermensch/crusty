@@ -46,7 +46,7 @@ cargo build --release --no-default-features --features riscv64  # ~3.7 MB (-26%)
 cargo build --release --no-default-features --features "x86_64,aarch64"
 ```
 
-Feature flags disponibles: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`, `cxx` (`default`, crate de C++20 `crates/crusty-cxx`), `dwarf` (`default`, depuración DWARF v4).
+Feature flags disponibles: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`, `cxx` (`default`, crate de soporte C++ `crates/crusty-cxx`), `dwarf` (`default`, depuración DWARF v4), `vex`/`no-vex` (`vex` en `default`, codificador x86 VEX/EVEX), `decimal` (`default`, runtime `_Decimal32/64/128`), `dynlink` (`default`, enlazador dinámico integrado). También incluye `--profile embedded` (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 
 ## Uso
 

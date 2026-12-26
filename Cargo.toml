@@ -11,6 +11,14 @@ path = "src/main.rs"
 [profile.release]
 opt-level = 3
 
+[profile.embedded]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
 [workspace]
 members = [".", "crates/crusty-cxx"]
 
@@ -18,10 +26,14 @@ members = [".", "crates/crusty-cxx"]
 crusty-cxx = { path = "crates/crusty-cxx", optional = true }
 
 [features]
-default = ["all-targets", "cxx", "dwarf"]
+default = ["all-targets", "cxx", "dwarf", "vex", "decimal", "dynlink"]
 all-targets = ["x86_64", "aarch64", "arm", "i386", "riscv64", "loongarch64", "ppc64le"]
 cxx = ["dep:crusty-cxx"]
 dwarf = []
+vex = []
+no-vex = []
+decimal = []
+dynlink = []
 x86_64 = []
 aarch64 = []
 arm = []

@@ -6,7 +6,9 @@ pub mod ast;
 pub mod backend;
 pub mod codegen;
 pub mod cpp;
+#[cfg(feature = "decimal")]
 pub mod decimal_rt;
+#[cfg(feature = "dynlink")]
 pub mod dynlink;
 pub mod elf;
 pub mod ir;

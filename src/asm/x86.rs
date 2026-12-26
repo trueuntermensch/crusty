@@ -753,6 +753,7 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
     enc.lock = lock;
 
     // ---- VEX / EVEX (AVX, AVX2, AVX-512, FMA3, F16C, BMI1/2, AES/PCLMUL VEX) ----
+    #[cfg(all(feature = "vex", not(feature = "no-vex")))]
     if let Some(r) = super::x86_vex::encode_vex_evex(a, &mn, &ops, mode64, &parse) {
         return r;
     }

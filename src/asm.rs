@@ -18,7 +18,7 @@ pub mod ppc64;
 pub mod riscv;
 #[cfg(any(feature = "x86_64", feature = "i386"))]
 pub mod x86;
-#[cfg(any(feature = "x86_64", feature = "i386"))]
+#[cfg(all(any(feature = "x86_64", feature = "i386"), feature = "vex", not(feature = "no-vex")))]
 pub mod x86_vex;
 #[cfg(feature = "aarch64")]
 pub mod aarch64;
