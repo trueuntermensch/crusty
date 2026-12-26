@@ -346,6 +346,7 @@ impl<'a> CodeGen<'a> {
                             self.b.imm(0);
                         }
                     }
+                    self.emit_canary_check(!matches!(ret_ty, Type::Void));
                     self.b.ret(&ret_ty);
                 }
             }

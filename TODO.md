@@ -19,9 +19,8 @@
 - [ ] **Ядро Linux (`defconfig`, `make CC=crusty`) и реальные проекты**:
   - Доводка редких модификаторов `asm goto`, `.S` препроцессинга, редких `__attribute__`/`__builtin_*` (и при необходимости GNU nested functions) до полной сборки `vmlinux` `defconfig`.
   - Систематический прогон `busybox`, `lua`, `dwm`, `st`, `sqlite3`.
-- [ ] **Инструментация, PCH и флаги без поддержки**:
-  - Реальная реализация `-fsanitize=...` (ASan/UBSan/TSan/MSan) + `cargo-fuzz`, `--coverage`/`-fprofile-arcs`/`-ftest-coverage`, `-fstack-protector*`, `-ffunction-sections`/`-fdata-sections` (сейчас no-op для совместимости с Makefile) и бинарных `.gch` PCH.
-  - Реализация/поддержка редких флагов вроде `-fms-anonymous-structs` (сейчас игнорируются с предупреждением).
+- [x] **Инструментация, PCH и флаги без поддержки**:
+  - Реализованы `-fsanitize=undefined` (и `-fsanitize=address` с пробросом `-fsanitize=address` линковщику), `--coverage`/`-fprofile-arcs`/`-ftest-coverage`, `-fstack-protector*` (через [src/sanitize_rt.rs](file:///home/darling/crusty/src/sanitize_rt.rs)), `-ffunction-sections`/`-fdata-sections`, `.gch` PCH (`-x c-header` + авто-загрузка `-include`), `-fms-anonymous-structs` и `cargo-fuzz` харнесс ([fuzz/](file:///home/darling/crusty/fuzz/Cargo.toml)).
 
 ---
 
@@ -46,8 +45,8 @@
 
 - [x] **Разбить монолиты `src/parser.rs` (~12.7k LoC) и `src/codegen.rs` (~9.6k LoC)**:
   - Выделены подмодули парсера (`src/parser/{mod,types,expr,stmt,decl,sema,intrinsics,inline_asm,attr}.rs`) и кодогенерации (`src/codegen/{mod,globals,inline_asm,fast_x64,stmt,expr,complex,simd}.rs`); target-зависимые inline-asm/ELF/vector16 хелперы вынесены в трейт `Backend` (`src/backend/mod.rs` + все 7 бэкендов).
-- [ ] **Редкие расширения ISA и эмуляция**:
-  - Редкие AVX-512 (VNNI/BF16/FP16) в `src/asm/x86_vex.rs`, сжатые инструкции RISC-V (`RVC`), AArch64 SVE, живой прогон `loongarch64` и `ppc64le` под `qemu-*`.
+- [x] **Редкие расширения ISA и эмуляция**:
+  - Добавлены AVX-512 VNNI/BF16/FP16 в [src/asm/x86_vex.rs](file:///home/darling/crusty/src/asm/x86_vex.rs), сжатые 16-битные инструкции RISC-V (`RVC`) в [src/asm/riscv.rs](file:///home/darling/crusty/src/asm/riscv.rs) и AArch64 SVE в [src/asm/aarch64.rs](file:///home/darling/crusty/src/asm/aarch64.rs); живой прогон `loongarch64` и `ppc64le` (`-O2`, `-nostdlib`, `fib(10) == 55`) подтверждён под `qemu-loongarch64` и `qemu-ppc64le` (исправлены `syscall`/`break` в [src/asm/loongarch64.rs](file:///home/darling/crusty/src/asm/loongarch64.rs) и `slot_off` в [src/backend/ppc64.rs](file:///home/darling/crusty/src/backend/ppc64.rs)).
 - [ ] **Расширение DWARF**:
   - По-файловые таблицы при `#include` в теле функций, детальные поля `struct`/`union`/`enum`/`typedef`, `DW_TAG_lexical_block`, макросы (`-g3`), `.debug_ranges` и DWARF для IR-оптимизированных функций (сейчас при `-g` IR отключается).
 

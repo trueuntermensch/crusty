@@ -116,7 +116,7 @@ generated code close to `gcc -O0`.
 
 - `cargo test --workspace --release`: 16 unit tests (15 in `crusty`, 1 in `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 regression tests, 14 negative tests, `-M`/`-MM`, `-shared`, mixed ABI, `-std=*`, 7 assembly checks, 3 freestanding link checks, `-O0`/`-O2` checks.
-- On `ppc64le`, ELF64 ELFv2 object and static executable generation is verified with `readelf` (no `qemu-ppc64le` on host).
+- Live cross-target execution on `loongarch64` and `ppc64le` (`-O2`, `-nostdlib`, `fib(10) == 55`) is verified under `qemu-loongarch64` and `qemu-ppc64le`.
 
 ## License
 

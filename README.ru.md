@@ -105,7 +105,7 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 
 - `cargo test --workspace --release`: 16 unit-тестов (15 в `crusty`, 1 в `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 регрессий, 14 негативных, `-M`/`-MM`, `-shared`, mixed ABI, `-std=*`, 7 проверок ассемблирования, 3 freestanding-линковки, `-O0`/`-O2`.
-- Для `ppc64le` генерация ELF64 ELFv2 объектника и статического бинарника проверена через `readelf` (на хосте нет `qemu-ppc64le`).
+- Живое выполнение на `loongarch64` и `ppc64le` (`-O2`, `-nostdlib`, `fib(10) == 55`) проверено под `qemu-loongarch64` и `qemu-ppc64le`.
 
 ## Лицензия
 

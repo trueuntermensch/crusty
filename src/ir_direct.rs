@@ -2,10 +2,14 @@
 //! (`aarch64`, `riscv64`, `arm`, `i386`, `loongarch64`, `ppc64le`),
 //! bypassing the textual `.s` round-trip.
 
-use crate::asm::{DirectChunk, DirectFix, Kind};
+#[cfg(feature = "aarch64")]
+use crate::asm::Kind;
+use crate::asm::{DirectChunk, DirectFix};
 use crate::ast::{BinOp, SymId, UnOp};
 use crate::elf::STT_FUNC;
-use crate::ir::{has_alloca, has_float, IrFunc, IrOp, IrTerm, IrTy, VReg};
+#[cfg(feature = "aarch64")]
+use crate::ir::IrTy;
+use crate::ir::{has_alloca, has_float, IrFunc, IrOp, IrTerm, VReg};
 use std::collections::HashMap;
 
 fn alloc_scratch(

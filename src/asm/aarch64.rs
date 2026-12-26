@@ -252,6 +252,9 @@ fn sf_of(s: &str) -> Result<u32, String> {
 }
 
 pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), String> {
+    if let Some(res) = encode_sve(a, mn, ops) {
+        return res;
+    }
     // ---- moves (wide immediate) ----
     match mn {
         "dmb" | "dsb" | "isb" => {
@@ -1389,5 +1392,164 @@ pub fn reloc(f: &Fix) -> (u32, i64) {
         Kind::A64GotAdrP => (311, 0),
         Kind::A64GotLo12 => (312, 0),
         _ => (0, 0),
+    }
+}
+
+fn sve_esize(sfx: &str) -> Option<u32> {
+    match sfx {
+        "b" => Some(0),
+        "h" => Some(1),
+        "s" => Some(2),
+        "d" => Some(3),
+        _ => None,
+    }
+}
+
+fn sve_zreg(s: &str) -> Result<(u32, u32), String> {
+    let t = s
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
+    let (base, esz) = match t.split_once('.') {
+        Some((b, fx)) => (
+            b.trim(),
+            sve_esize(fx.trim()).ok_or_else(|| format!("bad SVE elem: {}", s))?,
+        ),
+        None => (t, 3),
+    };
+    let rest = base
+        .strip_prefix('z')
+        .ok_or_else(|| format!("expected SVE Z reg, got {}", s))?;
+    let n = rest
+        .parse::<u32>()
+        .map_err(|_| format!("bad SVE Z reg: {}", s))?;
+    if n < 32 {
+        Ok((n, esz))
+    } else {
+        Err(format!("SVE Z reg out of range: {}", s))
+    }
+}
+
+fn sve_preg(s: &str) -> Result<(u32, u32), String> {
+    let t = s.trim().split('/').next().unwrap_or("").trim();
+    let (base, esz) = match t.split_once('.') {
+        Some((b, fx)) => (
+            b.trim(),
+            sve_esize(fx.trim()).ok_or_else(|| format!("bad SVE pred elem: {}", s))?,
+        ),
+        None => (t, 0),
+    };
+    let rest = base
+        .strip_prefix('p')
+        .ok_or_else(|| format!("expected SVE P reg, got {}", s))?;
+    let n = rest
+        .parse::<u32>()
+        .map_err(|_| format!("bad SVE P reg: {}", s))?;
+    if n < 16 {
+        Ok((n, esz))
+    } else {
+        Err(format!("SVE P reg out of range: {}", s))
+    }
+}
+
+fn encode_sve(a: &mut Asm, mn: &str, ops: &[String]) -> Option<Result<(), String>> {
+    match mn {
+        "ptrue" => Some((|| {
+            let (pd, esz) = sve_preg(&ops[0])?;
+            // pattern = 31 (all) by default
+            a.emit_u32(0x2518_e000 | (esz << 22) | (31 << 5) | pd);
+            Ok(())
+        })()),
+        "pfalse" => Some((|| {
+            let (pd, _) = sve_preg(&ops[0])?;
+            a.emit_u32(0x2518_e400 | pd);
+            Ok(())
+        })()),
+        "whilelo" | "whilelt" => Some((|| {
+            let (pd, esz) = sve_preg(&ops[0])?;
+            let sf = sf_of(&ops[1])?;
+            let rn = reg64(&ops[1])?;
+            let rm = reg64(&ops[2])?;
+            let cc = if mn == "whilelo" {
+                0x1000u32
+            } else {
+                0x0400u32
+            };
+            a.emit_u32(0x2520_0000 | (esz << 22) | (rm << 16) | (sf << 12) | cc | (rn << 5) | pd);
+            Ok(())
+        })()),
+        "cntb" | "cnth" | "cntw" | "cntd" => Some((|| {
+            let xd = reg64(&ops[0])?;
+            let esz = match mn {
+                "cntb" => 0u32,
+                "cnth" => 1u32,
+                "cntw" => 2u32,
+                _ => 3u32,
+            };
+            // pattern = 31 (all), imm4 = 0 (mul 1)
+            a.emit_u32(0x0420_e000 | (esz << 22) | (31 << 5) | xd);
+            Ok(())
+        })()),
+        "incb" | "inch" | "incw" | "incd" | "decb" | "dech" | "decw" | "decd" => Some((|| {
+            let xdn = reg64(&ops[0])?;
+            let esz = match &mn[3..] {
+                "b" => 0u32,
+                "h" => 1u32,
+                "w" => 2u32,
+                _ => 3u32,
+            };
+            let is_dec = mn.starts_with("dec");
+            let op = if is_dec {
+                0x0430_e000u32
+            } else {
+                0x0420_e000u32
+            };
+            a.emit_u32(op | (esz << 22) | (31 << 5) | xdn);
+            Ok(())
+        })()),
+        "ld1w" | "ld1d" | "st1w" | "st1d" => Some((|| {
+            let (zt, _) = sve_zreg(&ops[0])?;
+            let (pg, _) = sve_preg(&ops[1])?;
+            if pg >= 8 {
+                return Err("SVE ld1/st1 governing predicate must be p0..p7".into());
+            }
+            let inner = ops[2].trim().trim_start_matches('[').trim_end_matches(']');
+            let parts: Vec<&str> = inner.split(',').map(|x| x.trim()).collect();
+            let rn = reg64(parts[0])?;
+            let rm = if parts.len() >= 2 {
+                reg64(parts[1])?
+            } else {
+                31
+            };
+            let msz = if mn.ends_with('w') { 2u32 } else { 3u32 };
+            let base = if mn.starts_with("ld1") {
+                0xa400_4000u32 | (msz << 23)
+            } else {
+                0xe400_4000u32 | (msz << 23)
+            };
+            a.emit_u32(base | (rm << 16) | (pg << 10) | (rn << 5) | zt);
+            Ok(())
+        })()),
+        "add" | "sub" | "mul" | "and" | "orr" | "eor"
+            if ops.first().is_some_and(|o| o.trim().starts_with('z')) =>
+        {
+            Some((|| {
+                let (zd, esz) = sve_zreg(&ops[0])?;
+                let (zn, _) = sve_zreg(&ops[1])?;
+                let (zm, _) = sve_zreg(&ops[2])?;
+                let w = match mn {
+                    "add" => 0x0420_0000 | (esz << 22),
+                    "sub" => 0x0420_0400 | (esz << 22),
+                    "mul" => 0x0420_0000 | (esz << 22) | (1 << 10),
+                    "and" => 0x0420_3000,
+                    "orr" => 0x0460_3000,
+                    _ => 0x04a0_3000, // eor
+                };
+                a.emit_u32(w | (zm << 16) | (zn << 5) | zd);
+                Ok(())
+            })())
+        }
+        _ => None,
     }
 }

@@ -57,6 +57,8 @@ impl<'a> CodeGen<'a> {
             Tdata,
             Tbss,
             Custom(String),
+            CustomBss(String),
+            CustomRo(String),
         }
         let mut cur_sec = Sec::Data;
         for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section, is_ro) in
@@ -87,9 +89,19 @@ impl<'a> CodeGen<'a> {
                     Sec::Tbss
                 }
             } else if init.is_none() {
-                Sec::Bss
+                if self.data_sections {
+                    Sec::CustomBss(format!(".bss.{}", name))
+                } else {
+                    Sec::Bss
+                }
             } else if is_ro {
-                Sec::Rodata
+                if self.data_sections {
+                    Sec::CustomRo(format!(".rodata.{}", name))
+                } else {
+                    Sec::Rodata
+                }
+            } else if self.data_sections {
+                Sec::Custom(format!(".data.{}", name))
             } else {
                 Sec::Data
             };
@@ -108,6 +120,16 @@ impl<'a> CodeGen<'a> {
                     )),
                     Sec::Custom(sec_name) => self.data_lines.push(format!(
                         ".section {},\"aw\",{}progbits",
+                        sec_name,
+                        self.b.elf_type_prefix()
+                    )),
+                    Sec::CustomBss(sec_name) => self.data_lines.push(format!(
+                        ".section {},\"aw\",{}nobits",
+                        sec_name,
+                        self.b.elf_type_prefix()
+                    )),
+                    Sec::CustomRo(sec_name) => self.data_lines.push(format!(
+                        ".section {},\"a\",{}progbits",
                         sec_name,
                         self.b.elf_type_prefix()
                     )),

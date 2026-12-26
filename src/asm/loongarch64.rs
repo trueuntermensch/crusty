@@ -166,6 +166,14 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
         "mod.d" => enc_3r(0x0022_8000, reg(0)?, reg(1)?, reg(2)?),
         "div.du" => enc_3r(0x0023_0000, reg(0)?, reg(1)?, reg(2)?),
         "mod.du" => enc_3r(0x0023_8000, reg(0)?, reg(1)?, reg(2)?),
+        "syscall" => {
+            let code = ops.first().and_then(|s| imm_num(s).ok()).unwrap_or(0) as u32;
+            0x002b_0000 | (code & 0x7fff)
+        }
+        "break" => {
+            let code = ops.first().and_then(|s| imm_num(s).ok()).unwrap_or(0) as u32;
+            0x002a_0000 | (code & 0x7fff)
+        }
         // 2R integer
         "ext.w.b" => enc_2r(0x0000_5c00, reg(0)?, reg(1)?),
         "ext.w.h" => enc_2r(0x0000_5800, reg(0)?, reg(1)?),

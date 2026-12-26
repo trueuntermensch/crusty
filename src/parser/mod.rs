@@ -118,6 +118,10 @@ pub struct Parser {
     /// Set when `_Decimal32/_Decimal64/_Decimal128` is referenced in this TU.
     uses_decimal: bool,
     uses_f128: bool,
+    pub ms_anonymous_structs: bool,
+    pub sanitize_ub: bool,
+    pub stack_protector: bool,
+    pub coverage: bool,
     /// Recorded local shadowing events: `(file, line, col, name, shadowed_line)`.
     shadow_warnings: Vec<(String, u32, u32, String, u32)>,
     /// Recorded function declarations/definitions with `()` instead of `(void)`.
@@ -366,6 +370,10 @@ impl Parser {
             def_params: vec![],
             uses_decimal: false,
             uses_f128: false,
+            ms_anonymous_structs: false,
+            sanitize_ub: false,
+            stack_protector: false,
+            coverage: false,
             shadow_warnings: vec![],
             unprototyped_funcs: vec![],
         })
@@ -926,6 +934,15 @@ impl Parser {
         }
         if self.uses_f128 {
             self.inject_rt_c("<f128_rt>", crate::f128_rt::F128_RT_C)?;
+        }
+        if self.sanitize_ub {
+            self.inject_rt_c("<ubsan_rt>", crate::sanitize_rt::UBSAN_RT_C)?;
+        }
+        if self.stack_protector {
+            self.inject_rt_c("<stack_chk_rt>", crate::sanitize_rt::STACK_CHK_RT_C)?;
+        }
+        if self.coverage {
+            self.inject_rt_c("<cov_rt>", crate::sanitize_rt::COV_RT_C)?;
         }
         if self.opt_level >= 1 {
             self.fold_program();

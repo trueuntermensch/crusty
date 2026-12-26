@@ -106,6 +106,12 @@ fn run_driver() {
     let mut pic = false;
     let mut pie = false;
     let mut char_unsigned_override: Option<bool> = None;
+    let mut function_sections = false;
+    let mut data_sections = false;
+    let mut sanitize_ub = false;
+    let mut coverage = false;
+    let mut stack_protector: u8 = 0;
+    let mut ms_anonymous_structs = false;
     let mut forced_includes: Vec<std::path::PathBuf> = Vec::new();
     let mut warned_ignored = false;
     let mut std_mode = cpp::StdMode::default_permissive();
@@ -514,6 +520,7 @@ fn run_driver() {
                 || s.starts_with("-std=")
                 || s.starts_with("-pedantic")
                 || s == "-pipe"
+                || s == "--coverage"
                 || s.starts_with("-m")
                 || s.starts_with("-f")
                 || s == "-w" =>
@@ -757,12 +764,43 @@ fn run_driver() {
                 if s.starts_with("-g") && s != "-g0" {
                     debug_info = true;
                 }
+                if s == "-ffunction-sections" {
+                    function_sections = true;
+                } else if s == "-fdata-sections" {
+                    data_sections = true;
+                } else if s == "-fms-anonymous-structs" {
+                    ms_anonymous_structs = true;
+                } else if s == "-fstack-protector" || s == "-fstack-protector-strong" {
+                    stack_protector = stack_protector.max(1);
+                } else if s == "-fstack-protector-all" {
+                    stack_protector = 2;
+                } else if s == "-fno-stack-protector" {
+                    stack_protector = 0;
+                } else if s == "--coverage" || s == "-fprofile-arcs" || s == "-ftest-coverage" {
+                    coverage = true;
+                } else if let Some(san) = s.strip_prefix("-fsanitize=") {
+                    for part in san.split(',') {
+                        match part {
+                            "undefined"
+                            | "signed-integer-overflow"
+                            | "shift"
+                            | "null"
+                            | "integer-divide-by-zero" => sanitize_ub = true,
+                            "address" => {
+                                sanitize_ub = true;
+                                link_args.push("-fsanitize=address".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if !s.starts_with("-std=")
                     && !s.starts_with("-O")
                     && !is_known_kernel_flag
                     && !s.starts_with("-fvisibility=")
                     && s != "-ffunction-sections"
                     && s != "-fdata-sections"
+                    && s != "-fms-anonymous-structs"
                     && !s.starts_with("-fstack-protector")
                     && !s.starts_with("-march=")
                     && !s.starts_with("-mtune=")
@@ -1314,13 +1352,51 @@ fn run_driver() {
                     exit(2);
                 }
             }
-            let pp_text = match pp.run(&src, path_opt.as_deref()) {
+            let mut gch_prefix = String::new();
+            let mut active_forced = Vec::new();
+            let gch_tag = format!("CRUSTY_GCH1:{}:{}\n", target.name(), std_mode.label());
+            for fi in &forced_includes {
+                let gch_path = std::path::PathBuf::from(format!("{}.gch", fi.to_string_lossy()));
+                if let Ok(gch_data) = fs::read_to_string(&gch_path) {
+                    if let Some(body) = gch_data.strip_prefix(&gch_tag) {
+                        gch_prefix.push_str(body);
+                        gch_prefix.push('\n');
+                        continue;
+                    }
+                }
+                active_forced.push(fi.clone());
+            }
+            pp.set_forced_includes(active_forced);
+            let full_src = if gch_prefix.is_empty() {
+                src
+            } else {
+                format!("{}\n{}", gch_prefix, src)
+            };
+            let pp_text = match pp.run(&full_src, path_opt.as_deref()) {
                 Ok(t) => t,
                 Err(e) => {
                     eprintln!("crusty: preprocessor error: {}", e);
                     exit(1);
                 }
             };
+            if matches!(lang_opt.as_deref(), Some("c-header" | "c++-header"))
+                || ((ext == "h" || ext == "hpp")
+                    && (compile_only || out.as_deref().is_some_and(|o| o.ends_with(".gch"))))
+            {
+                let gch_out = out.clone().unwrap_or_else(|| format!("{}.gch", input));
+                let gch_payload = format!(
+                    "CRUSTY_GCH1:{}:{}\n{}",
+                    target.name(),
+                    std_mode.label(),
+                    pp_text
+                );
+                if let Err(e) = fs::write(&gch_out, gch_payload) {
+                    eprintln!("crusty: cannot write {}: {}", gch_out, e);
+                    exit(1);
+                }
+                eprintln!("crusty: precompiled {} -> {}", input, gch_out);
+                return false;
+            }
             let deps = pp.deps().to_vec();
             let fname = path_opt
                 .as_ref()
@@ -1335,6 +1411,10 @@ fn run_driver() {
                     }
                 };
             parser.cxx_mode = is_cxx;
+            parser.ms_anonymous_structs = ms_anonymous_structs;
+            parser.sanitize_ub = sanitize_ub;
+            parser.stack_protector = stack_protector > 0;
+            parser.coverage = coverage;
             if let Some(cu) = char_unsigned_override {
                 parser.char_unsigned = cu;
             }
@@ -1442,6 +1522,11 @@ fn run_driver() {
                     pgo_use,
                     tu_id: idx,
                     default_visibility: default_visibility.clone(),
+                    function_sections,
+                    data_sections,
+                    sanitize_ub,
+                    coverage,
+                    stack_protector,
                 },
             );
             if let Some(e) = &cg.error {
@@ -1539,6 +1624,11 @@ fn run_driver() {
                                 .and_then(|p| crusty::lto_pgo::PgoProfile::load(Path::new(p))),
                             tu_id: idx,
                             default_visibility: default_visibility.clone(),
+                            function_sections,
+                            data_sections,
+                            sanitize_ub,
+                            coverage,
+                            stack_protector,
                         },
                     );
                 }
@@ -1795,6 +1885,10 @@ fn run_driver() {
         if !wrote_any {
             exit(1);
         }
+        return;
+    }
+
+    if objects.is_empty() {
         return;
     }
 

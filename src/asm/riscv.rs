@@ -237,6 +237,11 @@ fn branch_fix(a: &mut Asm, off: u64, kind: Kind, target: &str) -> Result<(), Str
 }
 
 pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), String> {
+    if mn.starts_with("c.") {
+        if let Some(res) = encode_rvc(a, mn, ops) {
+            return res;
+        }
+    }
     if mn == "fence" {
         let mask = |s: &str| -> u32 {
             let mut m = 0u32;
@@ -799,4 +804,221 @@ pub fn reloc(f: &Fix) -> (u32, i64) {
 fn _unused(_: &[String]) {
     let _ = split_ops("");
     let _ = Expr::num(0);
+}
+
+fn rvc_creg(s: &str) -> Result<u32, String> {
+    let r = reg(s)?;
+    if (8..=15).contains(&r) {
+        Ok(r - 8)
+    } else {
+        Err(format!(
+            "RVC compressed register must be x8..x15, got {}",
+            s
+        ))
+    }
+}
+
+fn rvc_imm(s: &str) -> Result<i64, String> {
+    let t = s.trim();
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        i64::from_str_radix(h, 16).map_err(|_| format!("bad RVC imm: {}", s))
+    } else if let Some(h) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+        i64::from_str_radix(h, 16)
+            .map(|v| -v)
+            .map_err(|_| format!("bad RVC imm: {}", s))
+    } else {
+        t.parse::<i64>().map_err(|_| format!("bad RVC imm: {}", s))
+    }
+}
+
+fn rvc_mem(s: &str) -> Result<(u32, i64), String> {
+    let t = s.trim();
+    let open = t.find('(').ok_or_else(|| format!("bad RVC mem: {}", s))?;
+    let close = t.rfind(')').ok_or_else(|| format!("bad RVC mem: {}", s))?;
+    let off_s = t[..open].trim();
+    let off = if off_s.is_empty() { 0 } else { rvc_imm(off_s)? };
+    let r = reg(&t[open + 1..close])?;
+    Ok((r, off))
+}
+
+fn encode_rvc(a: &mut Asm, mn: &str, ops: &[String]) -> Option<Result<(), String>> {
+    let emit16 = |a: &mut Asm, w: u16| -> Result<(), String> {
+        a.emit(&w.to_le_bytes());
+        Ok(())
+    };
+    Some(match mn {
+        "c.nop" => emit16(a, 0x0001),
+        "c.ebreak" => emit16(a, 0x9002),
+        "c.jr" => (|| {
+            let rs1 = reg(&ops[0])?;
+            emit16(a, 0x8002 | ((rs1 as u16) << 7))
+        })(),
+        "c.jalr" => (|| {
+            let rs1 = reg(&ops[0])?;
+            emit16(a, 0x9002 | ((rs1 as u16) << 7))
+        })(),
+        "c.mv" => (|| {
+            let rd = reg(&ops[0])?;
+            let rs2 = reg(&ops[1])?;
+            emit16(a, 0x8002 | ((rd as u16) << 7) | ((rs2 as u16) << 2))
+        })(),
+        "c.add" => (|| {
+            let rd = reg(&ops[0])?;
+            let rs2 = reg(&ops[1])?;
+            emit16(a, 0x9002 | ((rd as u16) << 7) | ((rs2 as u16) << 2))
+        })(),
+        "c.sub" | "c.xor" | "c.or" | "c.and" => (|| {
+            let rd = rvc_creg(&ops[0])? as u16;
+            let rs2 = rvc_creg(&ops[1])? as u16;
+            let f2 = match mn {
+                "c.sub" => 0,
+                "c.xor" => 1,
+                "c.or" => 2,
+                _ => 3,
+            };
+            emit16(a, 0x8c01 | (rd << 7) | (f2 << 5) | (rs2 << 2))
+        })(),
+        "c.li" | "c.addi" | "c.addiw" => (|| {
+            let rd = reg(&ops[0])? as u16;
+            let imm = rvc_imm(&ops[1])? as u16;
+            let op3 = match mn {
+                "c.addi" => 0u16,
+                "c.addiw" => 1u16,
+                _ => 2u16,
+            };
+            let b5 = (imm >> 5) & 1;
+            let b4_0 = imm & 0x1f;
+            emit16(a, (op3 << 13) | (b5 << 12) | (rd << 7) | (b4_0 << 2) | 0x1)
+        })(),
+        "c.lui" => (|| {
+            let rd = reg(&ops[0])? as u16;
+            let imm = rvc_imm(&ops[1])? as u16;
+            let b17 = (imm >> 5) & 1;
+            let b16_12 = imm & 0x1f;
+            emit16(a, 0x6001 | (b17 << 12) | (rd << 7) | (b16_12 << 2))
+        })(),
+        "c.addi16sp" => (|| {
+            let imm = rvc_imm(ops.last().map(|s| s.as_str()).unwrap_or("0"))? as u16;
+            let nz9 = (imm >> 9) & 1;
+            let nz4 = (imm >> 4) & 1;
+            let nz6 = (imm >> 6) & 1;
+            let nz8_7 = (imm >> 7) & 3;
+            let nz5 = (imm >> 5) & 1;
+            emit16(
+                a,
+                0x6101 | (nz9 << 12) | (nz4 << 6) | (nz6 << 5) | (nz8_7 << 3) | (nz5 << 2),
+            )
+        })(),
+        "c.addi4spn" => (|| {
+            let rd = rvc_creg(&ops[0])? as u16;
+            let imm = rvc_imm(ops.last().map(|s| s.as_str()).unwrap_or("0"))? as u16;
+            let u5_4 = (imm >> 4) & 3;
+            let u9_6 = (imm >> 6) & 0xf;
+            let u2 = (imm >> 2) & 1;
+            let u3 = (imm >> 3) & 1;
+            emit16(
+                a,
+                (u5_4 << 11) | (u9_6 << 7) | (u2 << 6) | (u3 << 5) | (rd << 2),
+            )
+        })(),
+        "c.slli" => (|| {
+            let rd = reg(&ops[0])? as u16;
+            let sh = rvc_imm(&ops[1])? as u16;
+            emit16(
+                a,
+                0x0002 | (((sh >> 5) & 1) << 12) | (rd << 7) | ((sh & 0x1f) << 2),
+            )
+        })(),
+        "c.srli" | "c.srai" | "c.andi" => (|| {
+            let rd = rvc_creg(&ops[0])? as u16;
+            let imm = rvc_imm(&ops[1])? as u16;
+            let f2 = match mn {
+                "c.srli" => 0u16,
+                "c.srai" => 1u16,
+                _ => 2u16,
+            };
+            emit16(
+                a,
+                0x8001 | (((imm >> 5) & 1) << 12) | (f2 << 10) | (rd << 7) | ((imm & 0x1f) << 2),
+            )
+        })(),
+        "c.lw" | "c.sw" => (|| {
+            let rd = rvc_creg(&ops[0])? as u16;
+            let (rs1_raw, off) = rvc_mem(&ops[1])?;
+            if !(8..=15).contains(&rs1_raw) {
+                return Err("RVC c.lw/c.sw base must be x8..x15".into());
+            }
+            let rs1 = (rs1_raw - 8) as u16;
+            let u = off as u16;
+            let op3 = if mn == "c.lw" { 2u16 } else { 6u16 };
+            emit16(
+                a,
+                (op3 << 13)
+                    | (((u >> 3) & 7) << 10)
+                    | (rs1 << 7)
+                    | (((u >> 2) & 1) << 6)
+                    | (((u >> 6) & 1) << 5)
+                    | (rd << 2),
+            )
+        })(),
+        "c.ld" | "c.sd" => (|| {
+            let rd = rvc_creg(&ops[0])? as u16;
+            let (rs1_raw, off) = rvc_mem(&ops[1])?;
+            if !(8..=15).contains(&rs1_raw) {
+                return Err("RVC c.ld/c.sd base must be x8..x15".into());
+            }
+            let rs1 = (rs1_raw - 8) as u16;
+            let u = off as u16;
+            let op3 = if mn == "c.ld" { 3u16 } else { 7u16 };
+            emit16(
+                a,
+                (op3 << 13)
+                    | (((u >> 3) & 7) << 10)
+                    | (rs1 << 7)
+                    | (((u >> 6) & 3) << 5)
+                    | (rd << 2),
+            )
+        })(),
+        "c.lwsp" | "c.ldsp" => (|| {
+            let rd = reg(&ops[0])? as u16;
+            let (_, off) = rvc_mem(&ops[1])?;
+            let u = off as u16;
+            if mn == "c.lwsp" {
+                emit16(
+                    a,
+                    0x4002
+                        | (((u >> 5) & 1) << 12)
+                        | (rd << 7)
+                        | (((u >> 2) & 7) << 4)
+                        | (((u >> 6) & 3) << 2),
+                )
+            } else {
+                emit16(
+                    a,
+                    0x6002
+                        | (((u >> 5) & 1) << 12)
+                        | (rd << 7)
+                        | (((u >> 3) & 3) << 5)
+                        | (((u >> 6) & 7) << 2),
+                )
+            }
+        })(),
+        "c.swsp" | "c.sdsp" => (|| {
+            let rs2 = reg(&ops[0])? as u16;
+            let (_, off) = rvc_mem(&ops[1])?;
+            let u = off as u16;
+            if mn == "c.swsp" {
+                emit16(
+                    a,
+                    0xc002 | (((u >> 2) & 0xf) << 9) | (((u >> 6) & 3) << 7) | (rs2 << 2),
+                )
+            } else {
+                emit16(
+                    a,
+                    0xe002 | (((u >> 3) & 7) << 10) | (((u >> 6) & 7) << 7) | (rs2 << 2),
+                )
+            }
+        })(),
+        _ => return None,
+    })
 }

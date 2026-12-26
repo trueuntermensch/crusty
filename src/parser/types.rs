@@ -663,13 +663,15 @@ impl Parser {
                             packed: fpacked,
                         });
                     } else if bit_width.is_none()
-                        && matches!(
+                        && (matches!(
                             fty,
                             Type::Struct {
                                 fields: Some(_),
                                 ..
                             }
-                        )
+                        ) || (self.ms_anonymous_structs
+                            && matches!(fty, Type::Struct { .. })
+                            && self.resolve_struct(&fty).is_some()))
                     {
                         // C11 anonymous struct/union member: keep it in the
                         // layout, its fields are looked up through it.

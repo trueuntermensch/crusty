@@ -585,6 +585,14 @@ impl<'a> CodeGen<'a> {
                         self.b.binop(BinOp::Mul, false, &Type::I64);
                     }
                 }
+                if self.sanitize_ub && !want && !self.cur_name.starts_with("__crusty_") {
+                    if matches!(op, BinOp::Div | BinOp::Mod) {
+                        self.emit_ubsan_nonzero_check();
+                    } else if matches!(op, BinOp::Shl | BinOp::Shr) {
+                        let bits = (self.type_size(&lty).max(4) * 8) as i64;
+                        self.emit_ubsan_shift_check(bits);
+                    }
+                }
                 self.pop_second();
                 if is_cmp {
                     self.b.compare(op, want, conv_ty.as_ref().unwrap_or(&lty));
@@ -627,6 +635,9 @@ impl<'a> CodeGen<'a> {
         match op {
             UnOp::Deref => {
                 self.eval(e);
+                if self.sanitize_ub && !self.cur_name.starts_with("__crusty_") {
+                    self.emit_ubsan_nonnull_check();
+                }
                 let ty = match self.parser.expr_type(e) {
                     Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => t.as_ref().clone(),
                     other => other,

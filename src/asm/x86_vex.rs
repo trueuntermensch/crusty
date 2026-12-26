@@ -643,6 +643,23 @@ fn lookup_3op(mn: &str) -> Option<VexSpec> {
         "vpermt2pd" => ve(2, 1, 1, 0x7f),
         "vplzcntd" => ve(2, 1, 0, 0x44),
         "vplzcntq" => ve(2, 1, 1, 0x44),
+        // AVX-512 VNNI
+        "vpdpbusd" => ve(2, 1, 0, 0x50),
+        "vpdpbusds" => ve(2, 1, 0, 0x51),
+        "vpdpwssd" => ve(2, 1, 0, 0x52),
+        "vpdpwssds" => ve(2, 1, 0, 0x53),
+        // AVX-512 BF16
+        "vcvtne2ps2bf16" => ve(2, 3, 0, 0x72),
+        "vdpbf16ps" => ve(2, 2, 0, 0x52),
+        // AVX-512 FP16
+        "vaddph" => ve(5, 0, 0, 0x58),
+        "vaddsh" => ve(5, 2, 0, 0x58),
+        "vsubph" => ve(5, 0, 0, 0x5c),
+        "vsubsh" => ve(5, 2, 0, 0x5c),
+        "vmulph" => ve(5, 0, 0, 0x59),
+        "vmulsh" => ve(5, 2, 0, 0x59),
+        "vdivph" => ve(5, 0, 0, 0x5e),
+        "vdivsh" => ve(5, 2, 0, 0x5e),
         _ => return None,
     })
 }
@@ -782,6 +799,10 @@ fn lookup_2op(mn: &str) -> Option<VexSpec> {
         "vcvtph2ps" => v(2, 1, 0, 0x13),
         "vpopcntd" => ve(2, 1, 0, 0x55),
         "vpopcntq" => ve(2, 1, 1, 0x55),
+        // AVX-512 BF16 / FP16
+        "vcvtneps2bf16" => ve(2, 2, 0, 0x72),
+        "vsqrtph" => ve(5, 0, 0, 0x51),
+        "vsqrtsh" => ve(5, 2, 0, 0x51),
         _ => return None,
     })
 }

@@ -42,3 +42,4 @@ pub mod lexer;
 pub mod link;
 pub mod lto_pgo;
 pub mod parser;
+pub mod sanitize_rt;

@@ -995,7 +995,7 @@ impl Backend for Ppc64 {
         let mut fp = 0usize;
         let n = args.len();
         for (i, a) in args.iter().enumerate() {
-            let slot_off = 96 + (n - 1 - i) * 8;
+            let slot_off = (n - 1 - i) * 8;
             if matches!(a.ty, Type::F32 | Type::F64) && !a.mem && fp < 13 {
                 self.emit(format!("lfd {}, {}(1)", 1 + fp, slot_off));
                 fp += 1;
@@ -1016,7 +1016,7 @@ impl Backend for Ppc64 {
         let mut fp = 0usize;
         let n = args.len();
         for (i, a) in args.iter().enumerate() {
-            let slot_off = 96 + (n - 1 - i) * 8;
+            let slot_off = (n - 1 - i) * 8;
             if matches!(a.ty, Type::F32 | Type::F64) && !a.mem && fp < 13 {
                 self.emit(format!("lfd {}, {}(1)", 1 + fp, slot_off));
                 fp += 1;

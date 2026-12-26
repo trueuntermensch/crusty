@@ -56,6 +56,11 @@ pub struct CodeGenOpts {
     pub tu_id: usize,
     /// Default symbol visibility from `-fvisibility=...`.
     pub default_visibility: Option<String>,
+    pub function_sections: bool,
+    pub data_sections: bool,
+    pub sanitize_ub: bool,
+    pub coverage: bool,
+    pub stack_protector: u8,
 }
 
 impl Default for CodeGenOpts {
@@ -75,6 +80,11 @@ impl Default for CodeGenOpts {
             pgo_use: None,
             tu_id: 0,
             default_visibility: None,
+            function_sections: false,
+            data_sections: false,
+            sanitize_ub: false,
+            coverage: false,
+            stack_protector: 0,
         }
     }
 }
@@ -139,6 +149,13 @@ pub struct CodeGen<'a> {
     pgo_funcs: Vec<(String, usize)>,
     tu_id: usize,
     default_visibility: Option<String>,
+    function_sections: bool,
+    data_sections: bool,
+    sanitize_ub: bool,
+    coverage: bool,
+    stack_protector: u8,
+    canary_slot: Option<usize>,
+    cov_n: usize,
     b_finished: bool,
     direct_chunks: Vec<crate::asm::DirectChunk>,
     ir_inline_pool: std::collections::HashMap<String, crate::ir::IrFunc>,
@@ -298,6 +315,13 @@ impl<'a> CodeGen<'a> {
             pgo_funcs: Vec::new(),
             tu_id: 0,
             default_visibility: None,
+            function_sections: false,
+            data_sections: false,
+            sanitize_ub: false,
+            coverage: false,
+            stack_protector: 0,
+            canary_slot: None,
+            cov_n: 0,
             b_finished: false,
             direct_chunks: Vec::new(),
             ir_inline_pool: std::collections::HashMap::new(),
@@ -494,6 +518,11 @@ impl<'a> CodeGen<'a> {
         cg.pgo_use = opts.pgo_use.clone();
         cg.tu_id = opts.tu_id;
         cg.default_visibility = opts.default_visibility.clone();
+        cg.function_sections = opts.function_sections;
+        cg.data_sections = opts.data_sections;
+        cg.sanitize_ub = opts.sanitize_ub;
+        cg.coverage = opts.coverage;
+        cg.stack_protector = opts.stack_protector;
         let debug_info = opts.debug_info;
         if debug_info && !parser.file_name.is_empty() {
             let esc = parser.file_name.replace('\\', "\\\\").replace('"', "\\\"");
@@ -810,6 +839,10 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::LoongArch64
             && self.opt_level >= 1
             && !self.debug_info
+            && !self.sanitize_ub
+            && !self.coverage
+            && self.stack_protector == 0
+            && !self.function_sections
             && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
@@ -865,6 +898,10 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::Ppc64
             && self.opt_level >= 1
             && !self.debug_info
+            && !self.sanitize_ub
+            && !self.coverage
+            && self.stack_protector == 0
+            && !self.function_sections
             && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
@@ -919,6 +956,10 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::Arm
             && self.opt_level >= 1
             && !self.debug_info
+            && !self.sanitize_ub
+            && !self.coverage
+            && self.stack_protector == 0
+            && !self.function_sections
             && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
@@ -970,6 +1011,10 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::X86
             && self.opt_level >= 1
             && !self.debug_info
+            && !self.sanitize_ub
+            && !self.coverage
+            && self.stack_protector == 0
+            && !self.function_sections
             && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
@@ -1021,6 +1066,10 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::RiscV64
             && self.opt_level >= 1
             && !self.debug_info
+            && !self.sanitize_ub
+            && !self.coverage
+            && self.stack_protector == 0
+            && !self.function_sections
             && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
@@ -1078,6 +1127,10 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::Aarch64
             && self.opt_level >= 1
             && !self.debug_info
+            && !self.sanitize_ub
+            && !self.coverage
+            && self.stack_protector == 0
+            && !self.function_sections
             && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
@@ -1135,6 +1188,10 @@ impl<'a> CodeGen<'a> {
         if self.target == Target::X86_64
             && self.opt_level >= 1
             && !self.debug_info
+            && !self.sanitize_ub
+            && !self.coverage
+            && self.stack_protector == 0
+            && !self.function_sections
             && self.patchable_fn_entry.is_none()
             && func.sret.is_none()
             && func.va_area.is_none()
@@ -1351,10 +1408,21 @@ impl<'a> CodeGen<'a> {
         } else {
             0
         };
-        let frame = if frameless {
+        let is_rt_fn = func.name.starts_with("__crusty_") || func.name.starts_with("__stack_chk");
+        let use_sp = self.stack_protector > 0
+            && !is_rt_fn
+            && (self.stack_protector >= 2 || func.frame_size >= 16 || !func.body.is_empty());
+        let mut raw_frame = func.frame_size;
+        self.canary_slot = if use_sp {
+            raw_frame += 16;
+            Some(func.frame_size + 8)
+        } else {
+            None
+        };
+        let frame = if frameless && self.canary_slot.is_none() {
             0
         } else {
-            align_up(func.frame_size, self.b.frame_align())
+            align_up(raw_frame, self.b.frame_align())
         };
         let custom_sec = self.parser.syms[func.sym].section.clone();
         if let Some(ref sec) = custom_sec {
@@ -1363,8 +1431,21 @@ impl<'a> CodeGen<'a> {
                 sec,
                 self.b.elf_type_prefix()
             ));
+        } else if self.function_sections {
+            self.b.emit(format!(
+                ".section .text.{},\"ax\",{}progbits",
+                func.name,
+                self.b.elf_type_prefix()
+            ));
         }
         self.b.func_begin(&func.name, frame, func.is_static);
+        if let Some(cslot) = self.canary_slot {
+            self.b.global_load("__stack_chk_guard");
+            self.b.local_store(cslot);
+        }
+        if self.coverage && !is_rt_fn {
+            self.emit_cov_entry(&func.name);
+        }
         if let Some((n, _m)) = self.patchable_fn_entry {
             for _ in 0..n {
                 self.b.emit("nop".into());
@@ -1588,10 +1669,8 @@ impl<'a> CodeGen<'a> {
         }
         self.gen_stmts(&func.body);
         self.b.imm(0);
+        self.emit_canary_check(false);
         if self.struct_return_mem(self.parser.ty(func.ret)) {
-            // sret functions return via hidden pointer; backend ret() for a
-            // struct assumes register lanes (at most two eightbytes), so a
-            // trailing fallthrough epilogue must not pass the struct itself.
             self.b.ret(&Type::Ptr(self.parser.tref(func.ret).clone()));
         } else {
             self.b.ret(self.parser.ty(func.ret));
@@ -1600,7 +1679,7 @@ impl<'a> CodeGen<'a> {
         if self.debug_info {
             self.b.emit(".cfi_endproc".into());
         }
-        if self.parser.syms[func.sym].section.is_some() {
+        if self.parser.syms[func.sym].section.is_some() || self.function_sections {
             self.b.emit(".text".into());
         }
         let ptr_dir = self.b.ptr_directive();
@@ -1729,6 +1808,145 @@ impl<'a> CodeGen<'a> {
 
     pub(super) fn is_f128(&self, ty: &Type) -> bool {
         matches!(ty, Type::F80) && self.target.has_ieee_f128()
+    }
+
+    pub(super) fn emit_cov_entry(&mut self, fn_name: &str) {
+        self.cov_n += 1;
+        let cnt_lbl = format!(".Lcov_cnt_{}_{}", self.tu_id, self.cov_n);
+        let reg_lbl = format!(".Lcov_reg_{}_{}", self.tu_id, self.cov_n);
+        self.data_lines.push(format!(
+            ".section .bss,\"aw\",{}nobits",
+            self.b.elf_type_prefix()
+        ));
+        self.data_lines.push(".balign 8".into());
+        self.data_lines.push(format!("{}:", cnt_lbl));
+        self.data_lines.push(".zero 8".into());
+        self.data_lines.push(format!("{}:", reg_lbl));
+        self.data_lines.push(".zero 8".into());
+        self.data_lines.push(".section .data".into());
+        self.b.str_addr(&cnt_lbl);
+        self.b.load_ind(&Type::U64);
+        self.b.push();
+        self.b.imm(1);
+        self.b.pop_second();
+        self.b.binop(BinOp::Add, false, &Type::U64);
+        self.b.push();
+        self.b.str_addr(&cnt_lbl);
+        self.b.pop_second();
+        self.b.store_ind(&Type::U64);
+        let skip = self.new_label("cov_skip");
+        self.b.str_addr(&reg_lbl);
+        self.b.load_ind(&Type::U64);
+        self.b.jump_if_nonzero(&skip);
+        self.b.imm(1);
+        self.b.push();
+        self.b.str_addr(&reg_lbl);
+        self.b.pop_second();
+        self.b.store_ind(&Type::U64);
+        let name_lbl = self.gen_str(fn_name.as_bytes());
+        let args = [
+            Arg {
+                ty: Type::Ptr(std::rc::Rc::new(Type::I8)),
+                mem: false,
+                group: 0,
+            },
+            Arg {
+                ty: Type::Ptr(std::rc::Rc::new(Type::U64)),
+                mem: false,
+                group: 0,
+            },
+        ];
+        let saved_sp = self.sp_off;
+        self.align_stack_for_call();
+        let res = self.b.call_pre(&args, self.sp_off, false, false);
+        self.sp_off += res;
+        self.b.str_addr(&name_lbl);
+        self.b.push();
+        self.b.str_addr(&cnt_lbl);
+        self.b.push();
+        self.b.call_direct("__crusty_cov_register", &args, false);
+        self.b.after_call(&Type::Void);
+        self.sp_off = saved_sp;
+        self.b.label(&skip);
+    }
+
+    pub(super) fn emit_canary_check(&mut self, has_ret_val: bool) {
+        let Some(cslot) = self.canary_slot else {
+            return;
+        };
+        if has_ret_val {
+            self.b.local_store(cslot + 8);
+        }
+        let ok_lbl = self.new_label("chk_ok");
+        self.b.local_load(cslot);
+        self.b.push();
+        self.b.global_load("__stack_chk_guard");
+        self.b.pop_second();
+        self.b.compare(BinOp::Eq, false, &Type::U64);
+        self.b.jump_if_nonzero(&ok_lbl);
+        let saved_sp = self.sp_off;
+        self.align_stack_for_call();
+        let res = self.b.call_pre(&[], self.sp_off, false, false);
+        self.sp_off += res;
+        self.b.call_direct("__stack_chk_fail", &[], false);
+        self.b.after_call(&Type::Void);
+        self.sp_off = saved_sp;
+        self.b.label(&ok_lbl);
+        if has_ret_val {
+            self.b.local_load(cslot + 8);
+        }
+    }
+
+    pub(super) fn emit_ubsan_trap(&mut self, msg: &str) {
+        let msg_lbl = self.gen_str(msg.as_bytes());
+        let args = [Arg {
+            ty: Type::Ptr(std::rc::Rc::new(Type::I8)),
+            mem: false,
+            group: 0,
+        }];
+        let saved_sp = self.sp_off;
+        self.align_stack_for_call();
+        let res = self.b.call_pre(&args, self.sp_off, false, false);
+        self.sp_off += res;
+        self.b.str_addr(&msg_lbl);
+        self.b.push();
+        self.b.call_direct("__crusty_ubsan_abort", &args, false);
+        self.b.after_call(&Type::Void);
+        self.sp_off = saved_sp;
+    }
+
+    pub(super) fn emit_ubsan_nonnull_check(&mut self) {
+        let ok_lbl = self.new_label("ub_nn_ok");
+        self.b.push();
+        self.b.jump_if_nonzero(&ok_lbl);
+        self.emit_ubsan_trap("null pointer dereference");
+        self.b.label(&ok_lbl);
+        self.b.peek();
+        self.b.drop_slots(1);
+    }
+
+    pub(super) fn emit_ubsan_nonzero_check(&mut self) {
+        let ok_lbl = self.new_label("ub_nz_ok");
+        self.b.push();
+        self.b.jump_if_nonzero(&ok_lbl);
+        self.emit_ubsan_trap("division by zero");
+        self.b.label(&ok_lbl);
+        self.b.peek();
+        self.b.drop_slots(1);
+    }
+
+    pub(super) fn emit_ubsan_shift_check(&mut self, bits: i64) {
+        let ok_lbl = self.new_label("ub_sh_ok");
+        self.b.push();
+        self.b.push();
+        self.b.imm(bits);
+        self.b.pop_second();
+        self.b.compare(BinOp::Lt, false, &Type::U64);
+        self.b.jump_if_nonzero(&ok_lbl);
+        self.emit_ubsan_trap("shift exponent out of bounds");
+        self.b.label(&ok_lbl);
+        self.b.peek();
+        self.b.drop_slots(1);
     }
 
     /// Evaluate `e` as a real 80-bit `long double` temporary (address in acc).

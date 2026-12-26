@@ -106,7 +106,7 @@ completa ni inlining.
 
 - `cargo test --workspace --release`: 16 pruebas unitarias (15 en `crusty`, 1 en `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 regresiones, 14 negativas, `-M`/`-MM`, `-shared`, ABI mixta, `-std=*`, 7 destinos de ensamblado, 3 enlaces freestanding y `-O0`/`-O2`.
-- En `ppc64le`, la generación de objetos y ejecutables estáticos ELF64 ELFv2 se verifica con `readelf` (no hay `qemu-ppc64le` en el host).
+- La ejecución en vivo en `loongarch64` y `ppc64le` (`-O2`, `-nostdlib`, `fib(10) == 55`) está verificada bajo `qemu-loongarch64` y `qemu-ppc64le`.
 
 ## Licencia
 
