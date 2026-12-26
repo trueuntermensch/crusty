@@ -14,6 +14,7 @@ impl Parser {
         self.last_extern = false;
         self.last_auto = false;
         self.last_constexpr = false;
+        self.last_consteval = false;
         self.last_inline = false;
         self.last_register = false;
         self.last_gnu_inline = false;
@@ -39,6 +40,27 @@ impl Parser {
         let mut long_count = 0u8;
         let mut saw_double = false;
         loop {
+            if ty.is_none() {
+                if let Some((is_root, segs, end_pos)) = self.cxx_peek_qual_path(self.pos) {
+                    if let Some(id) = self.cxx_lookup_qualified(is_root, &segs) {
+                        if self.syms[id].is_typedef {
+                            self.pos = end_pos;
+                            ty = Some(self.resolve_ty(self.ty(self.syms[id].ty)));
+                            typedef_q = Some(self.syms[id].qnode.clone());
+                            if let Some(a) = self.syms[id].align {
+                                self.pending_align =
+                                    Some(self.pending_align.map_or(a, |x| x.max(a)));
+                            }
+                            saw = true;
+                            continue;
+                        }
+                    }
+                    // Fallback for `std::` C types (e.g. `std::size_t`).
+                    if !is_root && segs.len() == 2 && segs[0] == "std" {
+                        self.pos += 3;
+                    }
+                }
+            }
             self.skip_std_qualifier();
             let s = match self.cur() {
                 Some(Tok::Ident(s)) => s.clone(),
@@ -351,6 +373,27 @@ impl Parser {
                     self.last_constexpr = true;
                     saw_storage = true;
                     self.advance();
+                }
+                "consteval" if self.cxx_mode => {
+                    self.last_consteval = true;
+                    self.last_constexpr = true;
+                    saw_storage = true;
+                    self.advance();
+                }
+                "decltype" if self.cxx_mode => {
+                    self.advance();
+                    self.expect_punct("(")?;
+                    if self.is_kw("auto") {
+                        self.advance();
+                        self.expect_punct(")")?;
+                        auto_seen = true;
+                        saw = true;
+                    } else {
+                        let e = self.parse_expr()?;
+                        self.expect_punct(")")?;
+                        ty = Some(self.expr_type(&e));
+                        saw = true;
+                    }
                 }
                 "register" => {
                     self.last_register = true;
@@ -743,8 +786,13 @@ impl Parser {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
+            let full_tag = if self.cxx_mode {
+                self.cxx_qual_name(n)
+            } else {
+                n.clone()
+            };
             let ty = Type::Struct {
-                name: Some(n.clone()),
+                name: Some(full_tag),
                 fields: Some(f.clone()),
                 is_union,
                 align: ty_align,
@@ -786,6 +834,10 @@ impl Parser {
         let saved_packed = self.pending_packed;
         let saved_align = self.pending_align;
         self.expect_ident()?; // "enum"
+        let is_scoped = self.cxx_mode && (self.is_kw("class") || self.is_kw("struct"));
+        if is_scoped {
+            self.advance();
+        }
         let head_attrs = self.parse_gnu_attrs()?;
         let tag = if matches!(self.cur(), Some(Tok::Ident(_)))
             && !self.is_punct("{")
@@ -799,7 +851,9 @@ impl Parser {
         let mut fixed: Option<Type> = None;
         if self.is_punct(":") {
             self.advance();
-            self.require_std(5, "fixed underlying type of enum")?;
+            if !self.cxx_mode {
+                self.require_std(5, "fixed underlying type of enum")?;
+            }
             fixed = Some(self.parse_type_spec()?);
         }
         let mut repr = fixed.clone().unwrap_or_else(|| {
@@ -815,6 +869,7 @@ impl Parser {
             let mut max_val: i64 = 0;
             let mut saw_any = false;
             let mut sym_ids = Vec::new();
+            let mut scoped_members = HashMap::new();
             while !self.is_punct("}") && !self.at_end() {
                 self.consume_pragmas();
                 if self.is_punct("}") || self.at_end() {
@@ -841,15 +896,19 @@ impl Parser {
                         max_val = val;
                     }
                 }
-                let id2 = self.define(&id, repr.clone(), false);
-                if fixed.is_none()
-                    && !self.std_mode.is_gnu()
-                    && (val < i32::MIN as i64 || val > i32::MAX as i64)
-                {
-                    return Err(format!("overflow in enumeration value '{}'", id));
+                if is_scoped {
+                    scoped_members.insert(id.clone(), val);
+                } else {
+                    let id2 = self.define(&id, repr.clone(), false);
+                    if fixed.is_none()
+                        && !self.std_mode.is_gnu()
+                        && (val < i32::MIN as i64 || val > i32::MAX as i64)
+                    {
+                        return Err(format!("overflow in enumeration value '{}'", id));
+                    }
+                    self.syms[id2].const_value = Some(val);
+                    sym_ids.push(id2);
                 }
-                self.syms[id2].const_value = Some(val);
-                sym_ids.push(id2);
                 if self.is_punct(",") {
                     val = val
                         .checked_add(1)
@@ -886,6 +945,13 @@ impl Parser {
             if let Some(t) = &tag {
                 let tid = self.intern_ty(repr.clone());
                 self.enum_scopes.insert(t.clone(), tid);
+                if is_scoped {
+                    let qname = self.cxx_qual_name(t);
+                    self.scoped_enums.insert(qname, (tid, scoped_members));
+                    let td_id = self.define(t, repr.clone(), false);
+                    self.syms[td_id].is_typedef = true;
+                    self.cxx_register_ns_sym(t, td_id);
+                }
             }
         }
         self.last_extern = saved_extern;

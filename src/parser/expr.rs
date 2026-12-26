@@ -1262,6 +1262,25 @@ impl Parser {
                         }
                     }
                 }
+                if self.cxx_mode {
+                    if let Expr::Ident(fsym) = &e {
+                        let prks = self.syms[*fsym].param_ref_kinds.clone();
+                        let ptys = match self.sym_ty(*fsym) {
+                            Type::Func { params, .. } => params.clone(),
+                            _ => Vec::new(),
+                        };
+                        for (i, arg) in args.iter_mut().enumerate() {
+                            if prks.get(i).copied().unwrap_or(RefKind::None) != RefKind::None {
+                                let pty = ptys
+                                    .get(i)
+                                    .map(|tr| tr.as_ref().clone())
+                                    .unwrap_or(Type::Ptr(Rc::new(Type::I64)));
+                                let cur = std::mem::replace(arg, Expr::Int(0));
+                                *arg = self.cxx_bind_ref_expr(&pty, cur);
+                            }
+                        }
+                    }
+                }
                 // Materialize complex arguments into temp variables so
                 // the caller can load their halves from a stable slot
                 // (no stack temps interleaved with outgoing arg slots).
@@ -1372,6 +1391,16 @@ impl Parser {
     /// Handle the handful of `__builtin_*` calls that real code relies on.
     /// Returns `None` for unknown builtins so normal lookup can report them.
     pub(super) fn parse_primary(&mut self) -> Result<Expr, String> {
+        if let Some((is_root, segs, end_pos)) = self.cxx_peek_qual_path(self.pos) {
+            if let Some((val, tid)) = self.cxx_lookup_scoped_enum_val(is_root, &segs) {
+                self.pos = end_pos;
+                return Ok(Expr::Cast(tid, Box::new(Expr::Int(val))));
+            }
+            if let Some(id) = self.cxx_lookup_qualified(is_root, &segs) {
+                self.pos = end_pos;
+                return Ok(self.cxx_wrap_ref_ident(id));
+            }
+        }
         self.skip_std_qualifier();
         // `__has_*` feature-test macros are also accepted in expressions
         // by GCC (extension); mirror the preprocessor's answers.
@@ -1594,6 +1623,58 @@ impl Parser {
                 let id = match self.lookup(&name) {
                     Some(id) => id,
                     None => {
+                        // C++ Argument-Dependent Lookup (ADL) for unqualified calls `fn(args...)`.
+                        if self.cxx_mode
+                            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "(")
+                        {
+                            self.advance(); // ident
+                            self.advance(); // (
+                            let mut args = Vec::new();
+                            while !self.is_punct(")") && !self.at_end() {
+                                args.push(self.parse_assign()?);
+                                if self.is_punct(",") {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.expect_punct(")")?;
+                            if let Some(adl_id) = self.cxx_lookup_adl(&name, &args) {
+                                let prks = self.syms[adl_id].param_ref_kinds.clone();
+                                let ptys = match self.sym_ty(adl_id) {
+                                    Type::Func { params, .. } => params.clone(),
+                                    _ => Vec::new(),
+                                };
+                                for (i, arg) in args.iter_mut().enumerate() {
+                                    if prks.get(i).copied().unwrap_or(RefKind::None)
+                                        != RefKind::None
+                                    {
+                                        let pty = ptys
+                                            .get(i)
+                                            .map(|tr| tr.as_ref().clone())
+                                            .unwrap_or(Type::Ptr(Rc::new(Type::I64)));
+                                        let cur = std::mem::replace(arg, Expr::Int(0));
+                                        *arg = self.cxx_bind_ref_expr(&pty, cur);
+                                    }
+                                }
+                                let ret = match self.sym_ty(adl_id) {
+                                    Type::Func { ret, .. } => Some(ret.as_ref().clone()),
+                                    _ => None,
+                                };
+                                let ret_buf = match ret {
+                                    Some(t) if self.struct_return_mem(&t) => {
+                                        Some(self.alloc_local("", t))
+                                    }
+                                    _ => None,
+                                };
+                                return Ok(Expr::Call {
+                                    callee: Box::new(Expr::Ident(adl_id)),
+                                    args,
+                                    ret_buf,
+                                });
+                            }
+                            return Err(format!("undefined identifier: {}", name));
+                        }
                         if std::env::var_os("CRUSTY_DEBUG").is_some() {
                             let lo = self.pos.saturating_sub(30);
                             let hi = (self.pos + 25).min(self.toks.len());
@@ -1612,7 +1693,7 @@ impl Parser {
                     }
                 };
                 self.advance();
-                Ok(Expr::Ident(id))
+                Ok(self.cxx_wrap_ref_ident(id))
             }
             Some(Tok::Punct(_)) if self.is_punct("(") => {
                 self.advance();

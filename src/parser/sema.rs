@@ -4072,6 +4072,9 @@ impl Parser {
             visibility: None,
             section: None,
             decl_line: 0,
+            ref_kind: RefKind::None,
+            param_ref_kinds: Vec::new(),
+            ret_ref_kind: RefKind::None,
         };
         self.syms.push(ns);
         self.syms.len() - 1
@@ -6433,7 +6436,23 @@ impl Parser {
                 callee,
                 args,
                 ret_buf,
-            } if ret_buf.is_none() => self.eval_const_bit_builtin(callee, args),
+            } if ret_buf.is_none() => {
+                if let Some(v) = self.eval_const_bit_builtin(callee, args) {
+                    return Some(v);
+                }
+                if self.cxx_mode {
+                    if let Expr::Ident(fsym) = callee.as_ref() {
+                        if let Some(&fidx) = self.cxx_constexpr_fns.get(fsym) {
+                            let mut cargs = Vec::with_capacity(args.len());
+                            for a in args {
+                                cargs.push(self.const_eval(a)?);
+                            }
+                            return self.cxx_eval_constexpr_fn(fidx, &cargs, 0);
+                        }
+                    }
+                }
+                None
+            }
             Expr::BuiltinConstP(a) => {
                 if self.eval_builtin_const_p {
                     Some(

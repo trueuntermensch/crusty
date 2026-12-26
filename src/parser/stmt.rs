@@ -48,6 +48,8 @@ impl Parser {
         self.expect_punct("{")?;
         let mut stmts = vec![];
         self.scopes.push(HashMap::new());
+        self.using_namespaces.push(Vec::new());
+        self.using_decls.push(HashMap::new());
         self.cleanup_scopes.push(Vec::new());
         self.local_label_scopes.push(HashMap::new());
         while self.is_kw("__label__") {
@@ -79,6 +81,8 @@ impl Parser {
         }
         self.expect_punct("}")?;
         self.scopes.pop();
+        self.using_namespaces.pop();
+        self.using_decls.pop();
         self.local_label_scopes.pop();
         let cleanups = self.cleanup_scopes.pop().unwrap_or_default();
         Ok((stmts, cleanups))
@@ -462,6 +466,10 @@ impl Parser {
             seq.push(Stmt::Return(ret_expr));
             return Ok(Stmt::Seq(seq));
         }
+        if self.cxx_mode && self.is_kw("using") {
+            self.parse_cxx_using()?;
+            return Ok(Stmt::Empty);
+        }
         // local declaration?
         if self.peek_decl() {
             return self.parse_local_decl();
@@ -758,6 +766,9 @@ impl Parser {
                                 .get(self.pos)
                                 .map(|s| s.line as u32)
                                 .unwrap_or(1),
+                            ret_ref_kind: RefKind::None,
+                            is_constexpr: false,
+                            is_consteval: false,
                         });
                         self.scopes.pop();
                         self.frame_size = saved_frame;
@@ -801,6 +812,7 @@ impl Parser {
                 }
                 break;
             }
+            let ref_kind = self.last_ref_kind;
             let mut init = None;
             let mut ty = ty;
             // Make the name visible inside its own initializer (C scope rule).
@@ -839,7 +851,11 @@ impl Parser {
                 } else {
                     ty = self.complete_array(ty, &i);
                 }
-                init = Some(i);
+                init = Some(if ref_kind != RefKind::None {
+                    self.cxx_bind_ref_expr(&ty, i)
+                } else {
+                    i
+                });
             }
             let cexpr_val = if is_constexpr {
                 if matches!(ty, Type::Func { .. }) {
@@ -918,6 +934,7 @@ impl Parser {
                     None => self.alloc_local_aligned(name.as_deref().unwrap_or(""), ty, eff_align),
                 };
                 self.syms[sym].asm_name = asm_name;
+                self.syms[sym].ref_kind = ref_kind;
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
                     if let Some(v) = cexpr_val {

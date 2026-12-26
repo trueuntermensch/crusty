@@ -28,54 +28,34 @@ impl Parser {
             && matches!(self.toks.get(self.pos + 1), Some(Tok::Str(_)))
         {
             self.advance(); // extern
-            self.advance(); // "C" / "C++"
+            let is_c = matches!(self.advance(), Some(Tok::Str(s)) if s.as_slice() == b"C");
             if self.is_punct("{") {
+                let prev_ec = self.last_extern_c;
+                self.last_extern_c = is_c;
                 self.advance();
                 while !self.is_punct("}") && !self.at_end() {
-                    self.parse_item()?;
+                    if let Err(e) = self.parse_item() {
+                        self.last_extern_c = prev_ec;
+                        return Err(e);
+                    }
                 }
+                self.last_extern_c = prev_ec;
                 self.expect_punct("}")?;
                 return Ok(());
             }
         }
-        if self.cxx_mode && self.is_kw("namespace") {
-            self.advance();
-            if matches!(self.cur(), Some(Tok::Ident(_))) {
+        if self.cxx_mode
+            && ((self.is_kw("inline")
+                && matches!(self.toks.get(self.pos + 1), Some(Tok::Ident(k)) if k == "namespace"))
+                || self.is_kw("namespace"))
+        {
+            if self.is_kw("inline") {
                 self.advance();
             }
-            self.expect_punct("{")?;
-            while !self.is_punct("}") && !self.at_end() {
-                self.parse_item()?;
-            }
-            self.expect_punct("}")?;
-            return Ok(());
+            return self.parse_cxx_namespace();
         }
         if self.cxx_mode && self.is_kw("using") {
-            self.advance();
-            if self.is_kw("namespace") {
-                self.advance();
-                while matches!(self.cur(), Some(Tok::Ident(_))) {
-                    self.advance();
-                    if self.is_scope_op() {
-                        self.pos += 2;
-                    } else {
-                        break;
-                    }
-                }
-                self.expect_punct(";")?;
-                return Ok(());
-            }
-            if let Some(Tok::Ident(alias)) = self.cur().cloned() {
-                self.advance();
-                self.expect_punct("=")?;
-                let (ty, q, _attrs) = self.parse_type_name_q()?;
-                self.expect_punct(";")?;
-                let id = self.define(&alias, ty, false);
-                self.syms[id].is_typedef = true;
-                self.syms[id].qnode = q;
-                return Ok(());
-            }
-            return Err("expected 'namespace' or type alias after 'using'".into());
+            return self.parse_cxx_using();
         }
         if self.is_kw("typedef") {
             self.advance();
@@ -151,6 +131,7 @@ impl Parser {
         let is_static_decl = self.last_static;
         let is_tls_decl = self.last_tls;
         let is_constexpr = self.last_constexpr;
+        let _is_consteval = self.last_consteval;
         let is_inline_decl = self.last_inline;
         let is_register_decl = self.last_register;
         let is_gnu_inline_decl = self.last_gnu_inline;
@@ -374,6 +355,9 @@ impl Parser {
                                 .get(self.pos)
                                 .map(|s| s.line as u32)
                                 .unwrap_or(1),
+                            ret_ref_kind: RefKind::None,
+                            is_constexpr: false,
+                            is_consteval: false,
                         });
                         self.scopes.pop();
                         self.in_func = false;
@@ -442,7 +426,7 @@ impl Parser {
                     ret_q = QNode::wrap(pq, ret_q);
                 }
                 self.advance(); // name
-                if is_constexpr {
+                if is_constexpr && !self.cxx_mode {
                     return Err("'constexpr' cannot be used on a function declaration".into());
                 }
                 self.parse_func_def_full(
@@ -499,7 +483,16 @@ impl Parser {
             }
             self.syms[sym].align = eff_align;
             self.syms[sym].tls = eff_tls;
-            self.syms[sym].asm_name = asm_name;
+            self.syms[sym].asm_name = asm_name.or_else(|| {
+                let ln = self.cxx_link_name(&name);
+                if ln != name {
+                    Some(ln)
+                } else {
+                    None
+                }
+            });
+            self.syms[sym].ref_kind = self.last_ref_kind;
+            self.cxx_register_ns_sym(&name, sym);
             self.syms[sym].is_weak = is_weak_decl
                 || d_attrs.weak
                 || spec_attrs.weak
@@ -530,8 +523,11 @@ impl Parser {
             }
             if self.is_punct("=") {
                 self.advance();
-                let init = self.parse_initializer()?;
+                let mut init = self.parse_initializer()?;
                 ty = self.complete_array(ty, &init);
+                if self.syms[sym].ref_kind != RefKind::None {
+                    init = self.cxx_bind_ref_expr(&ty, init);
+                }
                 if is_constexpr {
                     self.check_constexpr_init(&ty, &init)?;
                     self.constexpr_syms.insert(sym);
@@ -594,6 +590,8 @@ impl Parser {
         spec_attrs: GnuAttrs,
     ) -> Result<(), String> {
         self.expect_punct("(")?;
+        let is_constexpr = self.last_constexpr;
+        let is_consteval = self.last_consteval;
         self.in_func = true;
         self.frame_size = 0;
         // Parameters live in their own scope so a parameter may shadow the
@@ -702,6 +700,7 @@ impl Parser {
                 };
                 let sym = self.alloc_local_aligned(_n.as_deref().unwrap_or(""), ty, palign);
                 self.syms[sym].qnode = pq;
+                self.syms[sym].ref_kind = self.last_ref_kind;
                 params.push(sym);
                 if self.is_punct(",") {
                     self.advance();
@@ -726,7 +725,9 @@ impl Parser {
             .get(&name)
             .and_then(|&id| self.syms[id].asm_name.clone());
         let asm_name = tail_attrs.asm_name.or(spec_asm_name).or(prior_asm);
-        let link_name = asm_name.clone().unwrap_or_else(|| name.clone());
+        let link_name = asm_name
+            .clone()
+            .unwrap_or_else(|| self.cxx_link_name(&name));
         self.cur_func = link_name.clone();
         if params.is_empty() {
             let (ul, uc) = self
@@ -828,6 +829,9 @@ impl Parser {
                         .get(self.pos)
                         .map(|s| s.line as u32)
                         .unwrap_or(1),
+                    ret_ref_kind: RefKind::None,
+                    is_constexpr: false,
+                    is_consteval: false,
                 });
             }
             self.scopes.pop();
@@ -909,7 +913,13 @@ impl Parser {
                 self.non_inline_decls.insert(link_name.clone());
             }
         }
+        self.syms[fsym].param_ref_kinds = params.iter().map(|&p| self.syms[p].ref_kind).collect();
+        self.cxx_register_ns_sym(&name, fsym);
         let ret_id = self.intern_ty(ret);
+        let fidx = self.funcs.len();
+        if is_constexpr || is_consteval {
+            self.cxx_constexpr_fns.insert(fsym, fidx);
+        }
         self.funcs.push(FuncDef {
             name: link_name,
             sym: fsym,
@@ -926,6 +936,9 @@ impl Parser {
             is_inline,
             noinline: tail_attrs.noinline || spec_attrs.noinline,
             line: fn_line,
+            ret_ref_kind: RefKind::None,
+            is_constexpr,
+            is_consteval,
         });
         self.scopes.pop();
         self.in_func = false;
@@ -940,6 +953,7 @@ impl Parser {
         let mut attrs = self.parse_gnu_attrs()?;
         let mut ty = base;
         let mut q = base_q;
+        self.last_ref_kind = RefKind::None;
         while self.is_punct("*") {
             self.advance();
             let mut pq = Quals::default();
@@ -974,6 +988,24 @@ impl Parser {
             }
             ty = Type::Ptr(Rc::new(ty));
             q = QNode::wrap(pq, q);
+        }
+        if self.cxx_mode {
+            if self.is_punct("&&") {
+                self.advance();
+                self.last_ref_kind = RefKind::RValue;
+                ty = Type::Ptr(Rc::new(ty));
+                q = QNode::wrap(Quals::default(), q);
+            } else if self.is_punct("&") {
+                self.advance();
+                if self.is_punct("&") {
+                    self.advance();
+                    self.last_ref_kind = RefKind::RValue;
+                } else {
+                    self.last_ref_kind = RefKind::LValue;
+                }
+                ty = Type::Ptr(Rc::new(ty));
+                q = QNode::wrap(Quals::default(), q);
+            }
         }
         if self.is_punct("(") {
             self.advance();

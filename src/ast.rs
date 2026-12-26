@@ -1025,6 +1025,14 @@ pub struct CaseDef {
     pub body: Stmt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RefKind {
+    #[default]
+    None,
+    LValue,
+    RValue,
+}
+
 #[derive(Debug, Clone)]
 pub struct Sym {
     pub name: String,
@@ -1057,6 +1065,12 @@ pub struct Sym {
     pub is_register: bool,
     /// Source declaration line (for DWARF).
     pub decl_line: u32,
+    /// C++ reference kind for variable/parameter symbols.
+    pub ref_kind: RefKind,
+    /// C++ parameter reference kinds for function symbols.
+    pub param_ref_kinds: Vec<RefKind>,
+    /// C++ return reference kind for function symbols.
+    pub ret_ref_kind: RefKind,
 }
 
 impl Sym {
@@ -1094,6 +1108,12 @@ pub struct FuncDef {
     pub noinline: bool,
     /// Source definition line (for DWARF).
     pub line: u32,
+    /// C++ return reference kind (`T&` / `T&&`).
+    pub ret_ref_kind: RefKind,
+    /// C++ `constexpr` function specifier.
+    pub is_constexpr: bool,
+    /// C++20 `consteval` function specifier.
+    pub is_consteval: bool,
 }
 
 #[derive(Debug, Clone)]

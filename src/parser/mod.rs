@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 mod attr;
+mod cxx;
 mod decl;
 mod expr;
 mod inline_asm;
@@ -58,6 +59,26 @@ pub struct Parser {
     last_auto: bool,
     /// C23 `constexpr` seen by the most recent parse_type_spec call.
     last_constexpr: bool,
+    /// C++20 `consteval` seen by the most recent parse_type_spec call.
+    last_consteval: bool,
+    /// True while inside `extern "C" { ... }` linkage specification.
+    last_extern_c: bool,
+    /// Active C++ namespace path stack (`namespace A { namespace B { ... } }`).
+    pub(super) ns_stack: Vec<String>,
+    /// Declared C++ namespaces (e.g. `"A"`, `"A::B"`).
+    pub(super) namespaces: HashSet<String>,
+    /// C++ namespace aliases (`namespace X = A::B;`), keyed by qualified alias name.
+    pub(super) ns_aliases: HashMap<String, String>,
+    /// Active `using namespace ...;` directives per lexical scope (parallel to `scopes`).
+    pub(super) using_namespaces: Vec<Vec<String>>,
+    /// Active `using N::x;` declarations per lexical scope.
+    pub(super) using_decls: Vec<HashMap<String, SymId>>,
+    /// C++11 scoped enums (`enum class Name : T { ... }`), keyed by qualified enum name.
+    pub(super) scoped_enums: HashMap<String, (TypeId, HashMap<String, i64>)>,
+    /// C++ `constexpr` / `consteval` functions (`SymId` -> `FuncDef` index).
+    pub(super) cxx_constexpr_fns: HashMap<SymId, usize>,
+    /// C++ reference kind parsed on the most recent declarator (`T&` / `T&&`).
+    pub(super) last_ref_kind: RefKind,
     /// `inline` seen by the most recent parse_type_spec call.
     last_inline: bool,
     last_register: bool,
@@ -334,6 +355,16 @@ impl Parser {
             last_extern: false,
             last_auto: false,
             last_constexpr: false,
+            last_consteval: false,
+            last_extern_c: false,
+            ns_stack: Vec::new(),
+            namespaces: HashSet::new(),
+            ns_aliases: HashMap::new(),
+            using_namespaces: vec![Vec::new()],
+            using_decls: vec![HashMap::new()],
+            scoped_enums: HashMap::new(),
+            cxx_constexpr_fns: HashMap::new(),
+            last_ref_kind: RefKind::None,
             last_inline: false,
             last_register: false,
             last_gnu_inline: false,
@@ -483,6 +514,9 @@ impl Parser {
 
     // ---------- symbols ----------
     pub(super) fn lookup(&self, name: &str) -> Option<SymId> {
+        if self.cxx_mode {
+            return self.cxx_lookup_unqualified(name);
+        }
         for s in self.scopes.iter().rev() {
             if let Some(id) = s.get(name) {
                 return Some(*id);
@@ -517,6 +551,9 @@ impl Parser {
                 .get(self.pos)
                 .map(|s| s.line as u32)
                 .unwrap_or(1),
+            ref_kind: RefKind::None,
+            param_ref_kinds: Vec::new(),
+            ret_ref_kind: RefKind::None,
         });
         let (dline, dcol) = self
             .tok_spans
@@ -557,11 +594,31 @@ impl Parser {
         }
     }
     pub(super) fn struct_lookup(&self, name: &str) -> Option<&Type> {
-        self.struct_scopes
+        if let Some(id) = self
+            .struct_scopes
             .iter()
             .rev()
             .find_map(|m| m.get(name).copied())
-            .map(|id| self.ty(id))
+        {
+            return Some(self.ty(id));
+        }
+        if self.cxx_mode {
+            for len in (1..=self.ns_stack.len()).rev() {
+                let q = format!("{}::{}", self.ns_stack[..len].join("::"), name);
+                if let Some(&id) = self.struct_scopes[0].get(&q) {
+                    return Some(self.ty(id));
+                }
+            }
+            for uns in self.using_namespaces.iter().rev() {
+                for ns in uns.iter().rev() {
+                    let q = format!("{}::{}", ns, name);
+                    if let Some(&id) = self.struct_scopes[0].get(&q) {
+                        return Some(self.ty(id));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Resolve a `struct S` reference that was parsed before S's definition
@@ -639,12 +696,17 @@ impl Parser {
         if let Some(sc) = self.struct_scopes.last_mut() {
             sc.insert(name.to_string(), tid);
         }
+        if self.cxx_mode && !self.ns_stack.is_empty() {
+            let q = self.cxx_qual_name(name);
+            self.struct_scopes[0].insert(q, tid);
+        }
         // In C, struct/union tags live in their own namespace separate from
         // variables, functions, and typedefs. Bare tag lookup without `struct`
         // is only allowed for C++ `class` or C++ source files.
         if also_typedef || self.is_cpp() {
             let id = self.define(name, ty, false);
             self.syms[id].is_typedef = true;
+            self.cxx_register_ns_sym(name, id);
         }
     }
     pub(super) fn define_outer(&mut self, name: &str, ty: Type) -> SymId {
@@ -681,6 +743,9 @@ impl Parser {
                 .get(self.pos)
                 .map(|s| s.line as u32)
                 .unwrap_or(1),
+            ref_kind: RefKind::None,
+            param_ref_kinds: Vec::new(),
+            ret_ref_kind: RefKind::None,
         });
         self.scopes[idx].insert(name.to_string(), id);
         id

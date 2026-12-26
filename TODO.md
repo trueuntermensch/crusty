@@ -56,9 +56,9 @@
 
 > Базовый C++ уже работает (`.cpp`/`.cc`/`.cxx`, `-x c++`, `-std=c++11..23`, `<c*>` заголовки, `extern "C"`, `namespace`, `using`, `class`, `new`/`delete`, `std::`, `bool`/`nullptr`/`noexcept`). Ниже — задачи до полноценного C++17/20/23.
 
-- [ ] **Пространства имён, ссылки и система типов**:
-  - Настоящие скоупы `namespace`, разрешение квалифицированных имён (`A::B::x`) и ADL.
-  - Lvalue/rvalue-ссылки (`T&`, `T&&`), `decltype`, `enum class`, `constexpr`/`consteval` функции.
+- [x] **Пространства имён, ссылки и система типов**:
+  - Настоящие скоупы `namespace` (вложенные `A::B`, анонимные, `inline namespace`, `namespace X = A::B`), разрешение квалифицированных имён (`A::B::x`, `::x`), `using` и ADL ([src/parser/cxx.rs](file:///home/darling/crusty/src/parser/cxx.rs)).
+  - Lvalue/rvalue-ссылки (`T&`, `T&&`), `decltype`, `enum class` / `enum struct`, `constexpr`/`consteval` функции и их compile-time вычисление ([src/parser/{decl,types,stmt,expr,sema}.rs](file:///home/darling/crusty/src/parser/cxx.rs)).
 - [ ] **Перегрузка и Itanium C++ ABI mangling**:
   - Перегрузка функций и операторов, аргументы по умолчанию, `= default` / `= delete`.
   - Полный Itanium ABI name mangling (`_Z...`) для совместимости объектных файлов с `g++`/`clang++` и `libstdc++`.
