@@ -1544,9 +1544,20 @@ pub fn emit_x86_64(
                         }
                     }
                 } else {
-                    let c64 = f.vreg_tys[*c].is_64();
+                    let cty = f.vreg_tys[*c];
+                    let c64 = cty.is_64();
                     load_val(&mut out, *c, "%rax", "%eax", c64);
-                    out.push(if c64 { "testq %rax, %rax" } else { "testl %eax, %eax" }.into());
+                    if cty.is_float() {
+                        out.push(if c64 { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
+                        out.push("xorpd %xmm1, %xmm1".into());
+                        out.push(if c64 { "ucomisd %xmm1, %xmm0" } else { "ucomiss %xmm1, %xmm0" }.into());
+                        out.push("setne %al".into());
+                        out.push("setp %cl".into());
+                        out.push("orb %cl, %al".into());
+                        out.push("testb %al, %al".into());
+                    } else {
+                        out.push(if c64 { "testq %rax, %rax" } else { "testl %eax, %eax" }.into());
+                    }
                     if fall_next == Some(*t) {
                         out.push(format!("je {}", lbl(&f.name, *el)));
                     } else {
