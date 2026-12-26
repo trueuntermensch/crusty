@@ -17,6 +17,57 @@ impl Parser {
             self.parse_static_assert()?;
             return Ok(());
         }
+        if self.cxx_mode && self.is_kw("extern") && matches!(self.toks.get(self.pos + 1), Some(Tok::Str(_))) {
+            self.advance(); // extern
+            self.advance(); // "C" / "C++"
+            if self.is_punct("{") {
+                self.advance();
+                while !self.is_punct("}") && !self.at_end() {
+                    self.parse_item()?;
+                }
+                self.expect_punct("}")?;
+                return Ok(());
+            }
+        }
+        if self.cxx_mode && self.is_kw("namespace") {
+            self.advance();
+            if matches!(self.cur(), Some(Tok::Ident(_))) {
+                self.advance();
+            }
+            self.expect_punct("{")?;
+            while !self.is_punct("}") && !self.at_end() {
+                self.parse_item()?;
+            }
+            self.expect_punct("}")?;
+            return Ok(());
+        }
+        if self.cxx_mode && self.is_kw("using") {
+            self.advance();
+            if self.is_kw("namespace") {
+                self.advance();
+                while matches!(self.cur(), Some(Tok::Ident(_))) {
+                    self.advance();
+                    if self.is_scope_op() {
+                        self.pos += 2;
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_punct(";")?;
+                return Ok(());
+            }
+            if let Some(Tok::Ident(alias)) = self.cur().cloned() {
+                self.advance();
+                self.expect_punct("=")?;
+                let (ty, q, _attrs) = self.parse_type_name_q()?;
+                self.expect_punct(";")?;
+                let id = self.define(&alias, ty, false);
+                self.syms[id].is_typedef = true;
+                self.syms[id].qnode = q;
+                return Ok(());
+            }
+            return Err("expected 'namespace' or type alias after 'using'".into());
+        }
         if self.is_kw("typedef") {
             self.advance();
             let (base, base_q) = self.parse_type_spec_q()?;
@@ -485,7 +536,10 @@ impl Parser {
                 break;
             }
             self.expect_punct(")")?;
-            self.parse_gnu_attrs()?
+            self.skip_cxx_fn_qualifiers();
+            let attrs = self.parse_gnu_attrs()?;
+            self.skip_cxx_fn_qualifiers();
+            attrs
         };
         let gnu_inline = gnu_inline || tail_attrs.gnu_inline;
         let is_weak = self.last_weak || tail_attrs.weak || spec_attrs.weak
@@ -768,10 +822,33 @@ impl Parser {
         }
         while self.is_punct("(") {
             let pl = self.parse_func_params()?;
+            self.skip_cxx_fn_qualifiers();
             ty = Type::Func { ret: Rc::new(ty), params: pl.types, varargs: pl.varargs };
             q = QNode { quals: Quals::default(), inner: Some(Box::new(q)), params: pl.quals };
         }
         Ok((ty, q))
+    }
+
+    pub(super) fn skip_cxx_fn_qualifiers(&mut self) {
+        if !self.cxx_mode { return; }
+        loop {
+            if self.is_kw("const") || self.is_kw("volatile") || self.is_kw("override") || self.is_kw("final") {
+                self.advance();
+            } else if self.is_kw("noexcept") || self.is_kw("throw") {
+                self.advance();
+                if self.is_punct("(") {
+                    self.advance();
+                    let mut depth = 1usize;
+                    while depth > 0 && !self.at_end() {
+                        if self.is_punct("(") { depth += 1; }
+                        else if self.is_punct(")") { depth -= 1; }
+                        self.advance();
+                    }
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub(super) fn parse_type_name(&mut self) -> Result<Type, String> {

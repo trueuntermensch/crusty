@@ -104,6 +104,8 @@ pub struct Cpp {
     no_builtininc: bool,
     /// Optional `--sysroot` prefix for system headers.
     sysroot: Option<PathBuf>,
+    /// Enable basic C++ preprocessing (e.g. `<cstdio>` -> `<stdio.h>`).
+    cxx_mode: bool,
     /// Headers opened while preprocessing, in discovery order. The `bool` is
     /// true for system headers (searched after the `-I` directories).
     deps: Vec<(PathBuf, bool)>,
@@ -1678,6 +1680,7 @@ impl Cpp {
             no_stdinc: false,
             no_builtininc: false,
             sysroot: None,
+            cxx_mode: false,
             deps: Vec::new(),
             deps_set: std::collections::HashSet::new(),
             depth: 0, counter: 0,
@@ -1687,6 +1690,7 @@ impl Cpp {
     pub fn set_no_stdinc(&mut self, v: bool) { self.no_stdinc = v; }
     pub fn set_no_builtininc(&mut self, v: bool) { self.no_builtininc = v; }
     pub fn set_sysroot(&mut self, sr: Option<PathBuf>) { self.sysroot = sr; }
+    pub fn set_cxx_mode(&mut self, v: bool) { self.cxx_mode = v; }
 
     pub fn undef_all(&mut self) {
         self.macros.retain(|k, _| matches!(k.as_str(),
@@ -2597,6 +2601,15 @@ static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
     }
 
     fn read_include(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
+        #[cfg(feature = "cxx")]
+        let mapped_name = if self.cxx_mode && !quoted {
+            crusty_cxx::map_cxx_std_header(name).unwrap_or(name)
+        } else {
+            name
+        };
+        #[cfg(not(feature = "cxx"))]
+        let mapped_name = name;
+        let name = mapped_name;
         if self.target == crate::backend::Target::X86_64 {
             let base = name.rsplit('/').next().unwrap_or(name);
             if matches!(base,

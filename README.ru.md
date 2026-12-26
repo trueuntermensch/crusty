@@ -5,7 +5,7 @@
   <h1>crusty — компактный C-компилятор на Rust</h1>
 </div>
 
-`crusty` — компактный C-компилятор на Rust (с опциональным C++20-фронтендом в `crates/crusty-cxx`)
+`crusty` — компактный C-компилятор на Rust (~69k строк вместе с семью бэкендами и базовой поддержкой C++)
 и полноценным token-stream препроцессором.
 Умеет генерировать машинный код ELF **напрямую из CFG IR** (в обход текстового `.s` через `src/ir_x86_emit.rs` для `x86-64` и `src/ir_direct.rs` для `aarch64`/`arm`/`i386`/`riscv64`/`loongarch64`/`ppc64le`),
 выдаёт GNU-ассемблер для **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** и **PowerPC64 LE**,
@@ -25,12 +25,12 @@
 
 Реальные C-проекты на Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (время компиляции / выполнения, медиана):
 
-| Проект (нагрузка) | `crusty` (компиляция / выполнение) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
-|---|---:|---:|---:|---:|---:|
-| **`sqlite3` 3.46.1** (сборка + 30k строк SQL) | **2 725 мс** / 208 мс | 3 413 мс / 161 мс | 25 026 мс / 42 мс | 844 мс / 118 мс | 12 018 мс / 46 мс |
-| **`miniz`** (4 файла + 20×256 КБ compress/decompress) | **310 мс** / 56 мс | 377 мс / 41 мс | 1 724 мс / 12 мс | 176 мс / 28 мс | 729 мс / 11 мс |
-| **`stb_image`** (512×512 PNG encode + 10× decode) | **346 мс** / 189 мс | 366 мс / 83 мс | 2 415 мс / 24 мс | 135 мс / 83 мс | 1 305 мс / 23 мс |
-| **`chibicc`** (сборка + полный `make test`) | **468 мс** / 2 151 мс | 466 мс / 2 020 мс | 1 747 мс / 1 990 мс | 251 мс / 2 204 мс | 831 мс / 2 161 мс |
+| Проект (нагрузка) | `crusty` (компиляция / выполнение) | `gcc -O2` | `clang -O2` |
+|---|---:|---:|---:|
+| **`sqlite3` 3.46.1** (сборка + 30k строк SQL) | **2 725 мс** / 208 мс | 25 026 мс / 42 мс | 12 018 мс / 46 мс |
+| **`miniz`** (4 файла + 20×256 КБ compress/decompress) | **310 мс** / 56 мс | 1 724 мс / 12 мс | 729 мс / 11 мс |
+| **`stb_image`** (512×512 PNG encode + 10× decode) | **346 мс** / 189 мс | 2 415 мс / 24 мс | 1 305 мс / 23 мс |
+| **`chibicc`** (сборка + полный `make test`) | **468 мс** / 2 151 мс | 1 747 мс / 1 990 мс | 831 мс / 2 161 мс |
 
 Коротко: компиляция **в 3.7×–9.2× быстрее `gcc -O2`** и **в 1.8×–4.4× быстрее `clang -O2`** на реальных кодовых базах (включая `sqlite3.c` на ~250k строк), а прогон `chibicc` (`make test`) уже на уровне/быстрее `clang -O2` (`2 151 мс` vs `2 161 мс`). В `0.12.0` (`TypeId`/`TypeInterner`, `AstArena`, `F32`/`F64` IR, параллельная компиляция TU) `sqlite3.c -O2` компилируется за **3.00 с** против **8.93 с** у `clang -O2` и **19.46 с** у `gcc -O2`.
 
@@ -94,6 +94,7 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 
 - **Цели (7)**: `x86_64`, `aarch64`, `arm` (AAPCS32), `i386` (ILP32), `riscv64` (LP64D), `loongarch64` (LP64D), **`ppc64le`** (ELFv2 ABI).
 - **Стандарт C**: ядро C99/C11/C17/C23 (`-std=c89|c99|c11|c17|c23|gnu*`) — скаляры, указатели, массивы, struct/union с выравниванием, designated- и compound-инициализаторы, bitfields, `goto`, VLA, `static`-локальные, указатели на функции, variadic-вызовы (`va_list` в определениях на x86-64/i386), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic`, `_Thread_local`, `_Complex`, `_BitInt(<=128)`, `__int128`, `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
+- **Базовый C++** (`--features cxx`, включён по умолчанию): `.cpp`/`.cc`/`.cxx`/`-x c++`, `-std=c++11..23`, `__cplusplus`, заголовки `<c*>` (`<cstdio>`, `<cstdint>` и др.), `extern "C"`, `namespace`, `using`, `class`, `new`/`delete`, `std::`, `bool`/`nullptr`/`noexcept`.
 - **Препроцессор**: полноценный token-stream (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
 - **Расширения**: GNU-builtins (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof` и др.), расширенный inline asm (вкл. `.pushsection`/`.popsection`/`.previous`), x86 SSE/SSE2 интринсики и `vector_size`.
 - **Оптимизатор и кодоген**: CFG IR-пайплайн (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`) с полным SSA `mem2reg_ssa` (`Phi`), `inline_ir_calls`, делением на константу `magic_u32`/`magic_i32`, GVN, TBAA, const/copy prop, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, прямой генерацией машинного кода x86-64 (`src/ir_x86_emit.rs` с 256-битной AVX2-векторизацией циклов, без текстового `.s` round-trip), callee-saved GPR regalloc (`nregs`), frameless листовыми функциями, tail-call elimination, `f32_round` и `alloca` на **всех 7 целях**; FP regalloc (`nfregs` и `fconst_save`) на 6 применимых целях (кроме x87 `i386`); 80-битный `long double` (`f80`) на `x86_64` и `i386`; секции `.bss`/`.rodata` с `.type`/`.size` (`%` на ARM32).
@@ -104,7 +105,7 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 
 ## Тесты
 
-- `cargo test --workspace --release`: 15 unit-тестов (лексер, препроцессор, layout, IR, `crusty-cxx`).
+- `cargo test --workspace --release`: 16 unit-тестов (15 в `crusty`, 1 в `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 регрессий, 14 негативных, `-M`/`-MM`, `-shared`, mixed ABI, `-std=*`, 7 проверок ассемблирования, 3 freestanding-линковки, `-O0`/`-O2`.
 - Для `ppc64le` генерация ELF64 ELFv2 объектника и статического бинарника проверена через `readelf` (на хосте нет `qemu-ppc64le`).
 

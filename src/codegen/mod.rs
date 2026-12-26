@@ -646,9 +646,12 @@ impl<'a> CodeGen<'a> {
                 Target::X86 => crate::ir_i386::emit_i386(irf, pic, &mut gen_str),
                 _ => return Err(format!("LTO re-emission not supported for {:?}", target)),
             };
-            rodata.extend(str_labels);
-            for line in lines {
-                a.feed_line(&line, &mut in_block_comment)?;
+            #[allow(unreachable_code)]
+            {
+                rodata.extend(str_labels);
+                for line in lines {
+                    a.feed_line(&line, &mut in_block_comment)?;
+                }
             }
         }
         if !rodata.is_empty() {

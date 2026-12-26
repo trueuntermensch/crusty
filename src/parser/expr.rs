@@ -645,6 +645,39 @@ impl Parser {
             self.advance();
             return self.parse_unary();
         }
+        if self.cxx_mode && self.is_kw("new") {
+            self.advance();
+            let base_ty = self.parse_type_name()?;
+            let mut count_expr = None;
+            if self.is_punct("[") {
+                self.advance();
+                count_expr = Some(self.parse_expr()?);
+                self.expect_punct("]")?;
+            }
+            let sz = self.type_size(&base_ty).max(1) as i64;
+            let calloc_sym = self.ensure_synthetic_fn("calloc", Type::Ptr(Rc::new(Type::Void)), vec![Type::U64, Type::U64]);
+            let ptr_ty = self.intern_ty(Type::Ptr(Rc::new(base_ty)));
+            let call = Expr::Call {
+                callee: Box::new(Expr::Ident(calloc_sym)),
+                args: vec![count_expr.unwrap_or(Expr::Int(1)), Expr::Int(sz)],
+                ret_buf: None,
+            };
+            return Ok(Expr::Cast(ptr_ty, Box::new(call)));
+        }
+        if self.cxx_mode && self.is_kw("delete") {
+            self.advance();
+            if self.is_punct("[") {
+                self.advance();
+                self.expect_punct("]")?;
+            }
+            let arg = self.parse_unary()?;
+            let free_sym = self.ensure_synthetic_fn("free", Type::Void, vec![Type::Ptr(Rc::new(Type::Void))]);
+            return Ok(Expr::Call {
+                callee: Box::new(Expr::Ident(free_sym)),
+                args: vec![arg],
+                ret_buf: None,
+            });
+        }
         // GNU statement expression `({ stmts; expr; })`.
         if self.is_punct("(") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "{") {
             self.advance();
@@ -996,6 +1029,7 @@ impl Parser {
 
 
     pub(super) fn parse_primary(&mut self) -> Result<Expr, String> {
+        self.skip_std_qualifier();
         // `__has_*` feature-test macros are also accepted in expressions
         // by GCC (extension); mirror the preprocessor's answers.
         if let Some(Tok::Ident(name)) = self.cur().cloned() {

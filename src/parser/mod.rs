@@ -38,6 +38,8 @@ pub struct Parser {
     pub in_func: bool,
     /// Target architecture for ABI layout (`sizeof`, `_Alignof`, struct layout).
     pub target: crate::backend::Target,
+    /// Enable basic C++ parsing extensions (`namespace`, `using`, `extern "C"`, `new`/`delete`, `std::`).
+    pub cxx_mode: bool,
     /// size of `long` in bytes (4 on ILP32 targets such as ARM32)
     pub long_size: usize,
     /// `static` seen by the most recent parse_type_spec call.
@@ -322,6 +324,7 @@ impl Parser {
             pack_stack: Vec::new(),
             local_label_scopes: Vec::new(),
             std_mode,
+            cxx_mode: false,
             top_asm: vec![],
             opt_level: 2,
             param_spans: vec![],
@@ -337,10 +340,20 @@ impl Parser {
     /// GNU modes and the permissive default allow everything; the
     /// `__`-prefixed GNU spellings are not gated (implementation namespace).
     pub(super) fn require_std(&self, min_rank: u8, feat: &str) -> Result<(), String> {
-        if self.std_mode.allows(min_rank) {
+        if self.std_mode.allows(min_rank) || self.cxx_mode {
             Ok(())
         } else {
             Err(format!("{} requires a newer C standard than -std={} provides", feat, self.std_mode.label()))
+        }
+    }
+
+    pub(super) fn is_scope_op(&self) -> bool {
+        self.is_punct(":") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":")
+    }
+
+    pub(super) fn skip_std_qualifier(&mut self) {
+        if self.cxx_mode && self.is_kw("std") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":") && matches!(self.toks.get(self.pos + 2), Some(Tok::Punct(p)) if p == ":") {
+            self.pos += 3;
         }
     }
 

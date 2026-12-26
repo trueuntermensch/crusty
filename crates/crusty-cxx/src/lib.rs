@@ -55,3 +55,48 @@ impl CxxMode {
         }
     }
 }
+
+/// Map standard C++ `<c*>` wrapper headers to their C standard library equivalents.
+pub fn map_cxx_std_header(name: &str) -> Option<&'static str> {
+    match name {
+        "cassert" => Some("assert.h"),
+        "cctype" => Some("ctype.h"),
+        "cerrno" => Some("errno.h"),
+        "cfloat" => Some("float.h"),
+        "cinttypes" => Some("inttypes.h"),
+        "climits" => Some("limits.h"),
+        "clocale" => Some("locale.h"),
+        "cmath" => Some("math.h"),
+        "csetjmp" => Some("setjmp.h"),
+        "csignal" => Some("signal.h"),
+        "cstdarg" => Some("stdarg.h"),
+        "cstdbool" => Some("stdbool.h"),
+        "cstddef" => Some("stddef.h"),
+        "cstdint" => Some("stdint.h"),
+        "cstdio" => Some("stdio.h"),
+        "cstdlib" => Some("stdlib.h"),
+        "cstring" => Some("string.h"),
+        "ctime" => Some("time.h"),
+        "cwchar" => Some("wchar.h"),
+        "cwctype" => Some("wctype.h"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cxx_extensions_and_modes() {
+        assert!(is_cxx_filename("foo.cpp"));
+        assert!(is_cxx_filename("bar.cc"));
+        assert!(is_cxx_filename("baz.cxx"));
+        assert!(!is_cxx_filename("main.c"));
+        assert!(is_cxx_lang_flag("c++"));
+        let m20 = CxxMode::from_std_name("c++20").unwrap();
+        assert_eq!(m20.cplusplus_macro(), "202002L");
+        assert_eq!(map_cxx_std_header("cstdio"), Some("stdio.h"));
+        assert_eq!(map_cxx_std_header("vector"), None);
+    }
+}

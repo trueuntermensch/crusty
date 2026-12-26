@@ -8,6 +8,21 @@ use std::fs;
 use std::path::Path;
 use std::process::{exit, Command};
 
+fn crusty_cxx_is_file(file_name: &str) -> bool {
+    #[cfg(feature = "cxx")]
+    { crusty_cxx::is_cxx_filename(file_name) }
+    #[cfg(not(feature = "cxx"))]
+    {
+        file_name.ends_with(".cpp")
+            || file_name.ends_with(".cc")
+            || file_name.ends_with(".cxx")
+            || file_name.ends_with(".C")
+            || file_name.ends_with(".hpp")
+            || file_name.ends_with(".hh")
+            || file_name.ends_with(".hxx")
+    }
+}
+
 fn main() {
     // Run on a thread with a large stack: recursive descent, codegen and
     // dropping deeply nested ASTs recurse in proportion to input nesting
@@ -85,6 +100,8 @@ fn run_driver() {
     let mut forced_includes: Vec<std::path::PathBuf> = Vec::new();
     let mut warned_ignored = false;
     let mut std_mode = cpp::StdMode::default_permissive();
+    #[cfg(feature = "cxx")]
+    let mut cxx_std_mode = crusty_cxx::CxxMode::default();
     let mut verbose = false;
     let mut dry_run = false;
     let mut save_temps = false;
@@ -373,11 +390,27 @@ fn run_driver() {
                 || s.starts_with("-std=") || s.starts_with("-pedantic") || s == "-pipe"
                 || s.starts_with("-m") || s.starts_with("-f") || s == "-w" => {
                 if let Some(stdv) = s.strip_prefix("-std=") {
-                    match cpp::StdMode::from_name(stdv) {
-                        Some(m) => std_mode = m,
-                        None => {
-                            eprintln!("crusty: unknown -std value: {} (supported: c89, c99, c11, c17, c23 and gnu* spellings)", stdv);
-                            exit(2);
+                    #[cfg(feature = "cxx")]
+                    let matched_cxx = if let Some(cm) = crusty_cxx::CxxMode::from_std_name(stdv) {
+                        cxx_std_mode = cm;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "cxx"))]
+                    let matched_cxx = false;
+                    if !matched_cxx {
+                        match cpp::StdMode::from_name(stdv) {
+                            Some(m) => std_mode = m,
+                            None => {
+                                #[cfg(not(feature = "cxx"))]
+                                if stdv.starts_with("c++") || stdv.starts_with("gnu++") {
+                                    eprintln!("crusty: C++ support is disabled (rebuild with `--features cxx`)");
+                                    exit(2);
+                                }
+                                eprintln!("crusty: unknown -std value: {} (supported: c89, c99, c11, c17, c23, c++11..23 and gnu* spellings)", stdv);
+                                exit(2);
+                            }
                         }
                     }
                 }
@@ -739,6 +772,13 @@ fn run_driver() {
             };
             let src = read_input_source(input);
             let mut pp = make_pp();
+            if matches!(lang_override.as_deref(), Some("c++" | "c++-header")) || crusty_cxx_is_file(input) {
+                #[cfg(feature = "cxx")]
+                {
+                    pp.set_cxx_mode(true);
+                    pp.define("__cplusplus", cxx_std_mode.cplusplus_macro());
+                }
+            }
             if ext == "S" || ext == "s" {
                 pp.define("__ASSEMBLER__", "1");
             }
@@ -775,6 +815,13 @@ fn run_driver() {
             if ext == "o" || ext == "a" || ext == "so" { continue; }
             let src = read_input_source(input);
             let mut pp = make_pp();
+            if matches!(lang_override.as_deref(), Some("c++" | "c++-header")) || crusty_cxx_is_file(input) {
+                #[cfg(feature = "cxx")]
+                {
+                    pp.set_cxx_mode(true);
+                    pp.define("__cplusplus", cxx_std_mode.cplusplus_macro());
+                }
+            }
             if ext == "S" || ext == "s" {
                 pp.define("__ASSEMBLER__", "1");
             }
@@ -864,8 +911,10 @@ fn run_driver() {
             return false;
         }
         let src = read_input_source(input);
-        let is_asm = matches!(lang_opt.as_deref(), Some("assembler" | "assembler-with-cpp"))
-            || ext == "s" || ext == "S";
+        let is_cxx = matches!(lang_opt.as_deref(), Some("c++" | "c++-header"))
+            || crusty_cxx_is_file(input);
+        let is_asm = !is_cxx && (matches!(lang_opt.as_deref(), Some("assembler" | "assembler-with-cpp"))
+            || ext == "s" || ext == "S");
         let is_asm_cpp = matches!(lang_opt.as_deref(), Some("assembler-with-cpp")) || ext == "S";
         let path_opt = if input == "-" { None } else { Some(std::path::PathBuf::from(input)) };
 
@@ -893,6 +942,18 @@ fn run_driver() {
             }
         } else {
             let mut pp = make_pp();
+            if is_cxx {
+                #[cfg(feature = "cxx")]
+                {
+                    pp.set_cxx_mode(true);
+                    pp.define("__cplusplus", cxx_std_mode.cplusplus_macro());
+                }
+                #[cfg(not(feature = "cxx"))]
+                {
+                    eprintln!("crusty: C++ support is disabled (rebuild with `--features cxx`)");
+                    exit(2);
+                }
+            }
             let pp_text = match pp.run(&src, path_opt.as_deref()) {
                 Ok(t) => t,
                 Err(e) => { eprintln!("crusty: preprocessor error: {}", e); exit(1); }
@@ -903,6 +964,7 @@ fn run_driver() {
                 Ok(p) => p,
                 Err(e) => { eprintln!("crusty: lexer error: {}", e); exit(1); }
             };
+            parser.cxx_mode = is_cxx;
             parser.opt_level = opt_level;
             match codegen::catch_panics(|| parser.parse_program()) {
                 Ok(Ok(())) => {}

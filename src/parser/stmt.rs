@@ -296,9 +296,10 @@ impl Parser {
             self.expect_punct(";")?;
             return Ok(Stmt::Goto { label });
         }
-        // C label: IDENT ':' stmt
+        // C label: IDENT ':' stmt (not `::`)
         if matches!(self.cur(), Some(Tok::Ident(_)))
             && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":")
+            && !matches!(self.toks.get(self.pos + 2), Some(Tok::Punct(p)) if p == ":")
         {
             let raw = self.expect_ident()?;
             let name = self.resolve_label(&raw);

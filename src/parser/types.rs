@@ -37,6 +37,7 @@ impl Parser {
         let mut long_count = 0u8;
         let mut saw_double = false;
         loop {
+            self.skip_std_qualifier();
             let s = match self.cur() {
                 Some(Tok::Ident(s)) => s.clone(),
                 _ => break,
@@ -192,13 +193,14 @@ impl Parser {
                 }
                 // `_Bool` (C99) / `bool` (C23); stored as 1-byte int.
                 "_Bool" => { ty = Some(Type::Bool); saw = true; self.advance(); }
-                "bool" if !saw && self.std_mode.allows(5) => {
+                "bool" if !saw && (self.std_mode.allows(5) || self.cxx_mode) => {
                     ty = Some(Type::Bool); saw = true; self.advance();
                 }
                 "__int128" | "__int128_t" => { ty = Some(Type::I128); saw = true; self.advance(); }
                 "__uint128_t" | "__unsigned_int128" => { ty = Some(Type::U128); saw = true; self.advance(); }
-                "__float128" | "_Float128" | "_Float64" | "_Float64x" => { ty = Some(Type::F64); saw = true; self.advance(); }
-                "_Float32" | "_Float32x" | "_Float16" | "__fp16" | "__bf16" => { ty = Some(Type::F32); saw = true; self.advance(); }
+                "__float128" => { ty = Some(Type::F64); saw = true; self.advance(); }
+                "_Float128" | "_Float64" | "_Float64x" if !saw => { ty = Some(Type::F64); saw = true; self.advance(); }
+                "_Float32" | "_Float32x" | "_Float16" | "__fp16" | "__bf16" if !saw => { ty = Some(Type::F32); saw = true; self.advance(); }
                 "static" => { self.last_static = true; saw_storage = true; self.advance(); }
                 "extern" => { self.last_extern = true; saw_storage = true; self.advance(); }
                 "auto" => {

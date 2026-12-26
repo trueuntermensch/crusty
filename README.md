@@ -5,7 +5,7 @@
   <h1>crusty — a compact C compiler in Rust</h1>
 </div>
 
-`crusty` is a compact C compiler written in Rust (with an optional C++20 frontend in `crates/crusty-cxx`), featuring a full token-stream preprocessor. It emits direct
+`crusty` is a compact C compiler written in Rust (~69k lines including seven backends and basic C++ support), featuring a full token-stream preprocessor. It emits direct
 ELF machine code from CFG IR (bypassing `.s` text round-trips for `-c`/linking via `src/ir_x86_emit.rs` on x86-64 and `src/ir_direct.rs` across AArch64/ARM32/i386/RISC-V64/LoongArch64/PPC64LE),
 and GNU assembly for **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** and **PowerPC64 LE**, assembles
 its own output with a built-in assembler (ELF objects written directly, including x86 VEX/EVEX for AVX/AVX2/AVX-512), links
@@ -24,12 +24,12 @@ i'll try to reach gcc's performance with a smaller codebase, but i'm still far f
 
 Real-world C projects on Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (compile time / execution time, median):
 
-| Project (workload) | `crusty` (compile / exec) | `gcc -O0` | `gcc -O2` | `clang -O0` | `clang -O2` |
-|---|---:|---:|---:|---:|---:|
-| **`sqlite3` 3.46.1** (compile + 30k rows SQL) | **2,725 ms** / 208 ms | 3,413 ms / 161 ms | 25,026 ms / 42 ms | 844 ms / 118 ms | 12,018 ms / 46 ms |
-| **`miniz`** (4 TUs + 20×256 KB compress/decompress) | **310 ms** / 56 ms | 377 ms / 41 ms | 1,724 ms / 12 ms | 176 ms / 28 ms | 729 ms / 11 ms |
-| **`stb_image`** (512×512 PNG encode + 10× decode) | **346 ms** / 189 ms | 366 ms / 83 ms | 2,415 ms / 24 ms | 135 ms / 83 ms | 1,305 ms / 23 ms |
-| **`chibicc`** (build + full `make test` suite) | **468 ms** / 2,151 ms | 466 ms / 2,020 ms | 1,747 ms / 1,990 ms | 251 ms / 2,204 ms | 831 ms / 2,161 ms |
+| Project (workload) | `crusty` (compile / exec) | `gcc -O2` | `clang -O2` |
+|---|---:|---:|---:|
+| **`sqlite3` 3.46.1** (compile + 30k rows SQL) | **2,725 ms** / 208 ms | 25,026 ms / 42 ms | 12,018 ms / 46 ms |
+| **`miniz`** (4 TUs + 20×256 KB compress/decompress) | **310 ms** / 56 ms | 1,724 ms / 12 ms | 729 ms / 11 ms |
+| **`stb_image`** (512×512 PNG encode + 10× decode) | **346 ms** / 189 ms | 2,415 ms / 24 ms | 1,305 ms / 23 ms |
+| **`chibicc`** (build + full `make test` suite) | **468 ms** / 2,151 ms | 1,747 ms / 1,990 ms | 831 ms / 2,161 ms |
 
 Highlights: **3.7×–9.2× faster compilation** than `gcc -O2` and **1.8×–4.4× faster** than `clang -O2` across real codebases (including 250K-LoC `sqlite3.c`), and `chibicc` test suite execution already matches/beats `clang -O2` (`2,151 ms` vs `2,161 ms`). In `0.12.0` (`TypeId`/`TypeInterner`, `AstArena`, `F32`/`F64` IR, parallel TUs), `sqlite3.c -O2` compiles in **3.00s** vs `clang -O2` **8.93s** and `gcc -O2` **19.46s**.
 
@@ -105,6 +105,7 @@ generated code close to `gcc -O0`.
 
 - **Targets (7)**: `x86_64`, `aarch64`, `arm` (AAPCS32), `i386`/`x86` (ILP32), `riscv64` (LP64D), `loongarch64` (LP64D), **`ppc64le`** (ELFv2 ABI).
 - **C standard**: C99/C11/C17/C23 core (`-std=c89|c99|c11|c17|c23|gnu*`) — scalars, pointers, arrays, structs/unions with padding, designated & compound initializers, bitfields, `goto`, VLAs, `static` locals, function pointers, variadic functions (`va_list` on all 7 targets), `_Bool`, `_Static_assert`, `_Alignas`/`_Alignof`, `_Generic`, `_Atomic` (all 7 targets), `_Thread_local` (all 7 targets), `_Complex`, `_BitInt(<=128)`, `__int128` (all 64-bit targets + ARM32), `auto`, `constexpr`, `typeof`, `nullptr`, `[[...]]`, `__attribute__`, `_Decimal32/64/128`.
+- **Basic C++** (`--features cxx`, enabled by default): `.cpp`/`.cc`/`.cxx`/`-x c++`, `-std=c++11..23`, `__cplusplus`, `<c*>` wrapper headers (`<cstdio>`, `<cstdint>`, etc.), `extern "C"`, `namespace`, `using`, `class`, `new`/`delete`, `std::`, `bool`/`nullptr`/`noexcept`.
 - **Preprocessor**: full token-stream preprocessor (`#if`/`#elif`, `__VA_ARGS__`/`__VA_OPT__`, `#`/`##`, `#embed`, `#pragma once`, `__has_include`/`__has_attribute`/`__has_builtin`, `-M`/`-MM`/`-MD`/`-MMD`, `-E -dM`).
 - **Extensions**: GNU builtins (`__builtin_expect`, `__builtin_constant_p`, `__builtin_object_size`, `__builtin_offsetof`, etc.), extended inline asm (incl. `.pushsection`/`.popsection`/`.previous`), x86 SSE/SSE2/AVX/AVX2/AVX-512/FMA3/BMI1/2 & `vector_size`.
 - **Optimizer & codegen**: CFG IR pipeline (`src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`) with full SSA `mem2reg_ssa` (`Phi`), `inline_ir_calls`, `magic_u32`/`magic_i32` constant division, GVN, TBAA, const/copy prop, strength reduction, DSE, CSE, DCE, LICM, `CRUSTY_IR_STATS=1`, direct x86-64 machine-code emission (`src/ir_x86_emit.rs` with 256-bit AVX2 loop vectorization, bypassing `.s` text round-trips), callee-saved GPR regalloc (`nregs`), frameless leaf functions, tail-call elimination, `f32_round`, and `alloca` on **all 7 targets**; callee-saved FP regalloc (`nfregs` & `fconst_save`) on all 6 applicable targets (excl. x87-only `i386`); 80-bit `long double` (`f80`) on `x86_64` and `i386`; `.bss`/`.rodata` sections with `.type`/`.size` (`%` on ARM32).
@@ -115,7 +116,7 @@ See [docs/DETAILS.md](docs/DETAILS.md) for per-target ABI notes, preprocessor de
 
 ## Tests
 
-- `cargo test --workspace --release`: 15 unit tests (lexer, cpp, layout, IR, `crusty-cxx`).
+- `cargo test --workspace --release`: 16 unit tests (15 in `crusty`, 1 in `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 regression tests, 14 negative tests, `-M`/`-MM`, `-shared`, mixed ABI, `-std=*`, 7 assembly checks, 3 freestanding link checks, `-O0`/`-O2` checks.
 - On `ppc64le`, ELF64 ELFv2 object and static executable generation is verified with `readelf` (no `qemu-ppc64le` on host).
 
