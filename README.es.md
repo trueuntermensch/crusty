@@ -102,8 +102,6 @@ completa ni inlining.
 - **Toolchain**: ensamblador ELF integrado para los 7 destinos (incl. x86 VEX/EVEX en `src/asm/x86_vex.rs` y relocalizaciones GOT en AArch64), DWARF v4 completo (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_aranges`) + `.eh_frame` en **los 7 destinos** (`-g`), enlazador estático integrado con `--gc-sections` nativo (`-nostdlib`), `-fPIC` en los 7 destinos, `-shared` en x86-64, feature flags de Cargo para omitir destinos no usados, y flags del kernel Linux (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
 - **100% independiente de `libgcc`**: los helpers `__int128`, div/mod de 64 bits en i386, `u64->f64` en ARM, división `_Complex` y `_Decimal32/64/128` (`src/decimal_rt.rs`) son autónomos — cero dependencias de `libgcc` en tiempo de ejecución.
 
-Consulta [docs/DETAILS.md](docs/DETAILS.md) para los detalles de ABI, preprocesador y limitaciones conocidas.
-
 ## Pruebas
 
 - `cargo test --workspace --release`: 16 pruebas unitarias (15 en `crusty`, 1 en `crusty-cxx`).

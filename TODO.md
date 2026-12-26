@@ -19,8 +19,9 @@
 - [ ] **Ядро Linux (`defconfig`, `make CC=crusty`) и реальные проекты**:
   - Доводка редких модификаторов `asm goto`, `.S` препроцессинга, редких `__attribute__`/`__builtin_*` (и при необходимости GNU nested functions) до полной сборки `vmlinux` `defconfig`.
   - Систематический прогон `busybox`, `lua`, `dwm`, `st`, `sqlite3`.
-- [ ] **Инструментация и PCH**:
-  - Реальная реализация `-fsanitize=...` (ASan/UBSan/TSan/MSan) + `cargo-fuzz`, `--coverage` и бинарных `.gch` PCH (сейчас флаги без рантайм-инструментации).
+- [ ] **Инструментация, PCH и флаги без поддержки**:
+  - Реальная реализация `-fsanitize=...` (ASan/UBSan/TSan/MSan) + `cargo-fuzz`, `--coverage`/`-fprofile-arcs`/`-ftest-coverage`, `-fstack-protector*`, `-ffunction-sections`/`-fdata-sections` (сейчас no-op для совместимости с Makefile) и бинарных `.gch` PCH.
+  - Реализация/поддержка редких флагов вроде `-fms-anonymous-structs` (сейчас игнорируются с предупреждением).
 
 ---
 
@@ -56,10 +57,9 @@
 
 - [x] **Усилить `.github/workflows/ci.yml`**:
   - Добавлены `cargo fmt --all -- --check` и `cargo clippy --workspace --all-targets -- -D warnings` (и `[lints.clippy]` в `Cargo.toml`).
-- [ ] **Гигиена, безопасность и документация**:
+- [ ] **Гигиена и безопасность**:
   - Ротация GitHub-токена и переход на SSH-ключи; удалить локальный `push_token.md`.
-  - Почистить `tmp/` (**1.9 ГБ**), сжать `cool-logo.webp` (**999 КБ**).
-  - Актуализировать `docs/DETAILS.md` под `v0.12.0`.
+  - Почистить `tmp/` (`cool-logo.webp` сжат, `docs/` удалена).
 
 ---
 

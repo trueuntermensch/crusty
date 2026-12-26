@@ -101,8 +101,6 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 - **Тулчейн**: встроенный ELF-ассемблер для всех 7 целей (вкл. x86 VEX/EVEX в `src/asm/x86_vex.rs` и GOT-релокации AArch64), полноценный DWARF v4 (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_aranges`) + `.eh_frame` для **всех 7 целей** (`-g`), встроенный статический линкер с нативным `--gc-sections` (`-nostdlib`), `-fPIC` на всех 7 целях, `-shared` на x86-64, Cargo feature-флаги для вырезания ненужных целей, плюс флаги ядра Linux (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
 - **100% независимость от `libgcc`**: `__int128`, 64-битные `div`/`mod` на i386, `u64->f64` на ARM, деление `_Complex` и `_Decimal32/64/128` (`src/decimal_rt.rs`) реализованы напрямую — ноль рантайм-зависимостей от `libgcc`.
 
-Подробности по ABI, препроцессору и ограничениям вынесены в [docs/DETAILS.md](docs/DETAILS.md).
-
 ## Тесты
 
 - `cargo test --workspace --release`: 16 unit-тестов (15 в `crusty`, 1 в `crusty-cxx`).

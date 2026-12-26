@@ -777,7 +777,10 @@ fn run_driver() {
                     && s != "-pipe"
                     && !warned_ignored
                 {
-                    eprintln!("crusty: warning: ignoring unsupported compiler options (first: {}); crusty has no optimisation/debug levels yet", s);
+                    eprintln!(
+                        "crusty: warning: ignoring unsupported compiler option (first: {})",
+                        s
+                    );
                     warned_ignored = true;
                 }
             }

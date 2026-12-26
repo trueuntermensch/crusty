@@ -112,8 +112,6 @@ generated code close to `gcc -O0`.
 - **Toolchain**: built-in ELF assembler for all 7 targets (incl. x86 VEX/EVEX in `src/asm/x86_vex.rs` and AArch64 GOT relocations), full DWARF v4 (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_aranges`) + `.eh_frame` across **all 7 targets** (`-g`), built-in static linker with native `--gc-sections` (`-nostdlib`), `-fPIC` on all 7 targets, x86-64 `-shared`, Cargo feature flags to strip unused targets, plus kernel/freestanding flags (`-mno-sse`, `-mno-mmx`, `-mgeneral-regs-only`, `-mno-red-zone`, `-mcmodel=kernel`, `-fpatchable-function-entry`, `-r`, `-T`).
 - **100% `libgcc`-independent**: `__int128` helpers, i386 64-bit div/mod, ARM `u64->f64`, `_Complex` division, and `_Decimal32/64/128` (`src/decimal_rt.rs`) are all self-contained — zero runtime dependency on `libgcc`.
 
-See [docs/DETAILS.md](docs/DETAILS.md) for per-target ABI notes, preprocessor details, and known limitations.
-
 ## Tests
 
 - `cargo test --workspace --release`: 16 unit tests (15 in `crusty`, 1 in `crusty-cxx`).
