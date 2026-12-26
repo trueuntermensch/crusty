@@ -144,7 +144,9 @@ fn j_type(rd: u32, imm: i64) -> u32 {
 fn mem_op(s: &str) -> Result<(i64, u32), String> {
     // "8(sp)" / "-16(s0)" / "(a0)"
     let s = s.trim();
-    let p = s.find('(').ok_or_else(|| format!("bad mem operand {}", s))?;
+    let p = s
+        .find('(')
+        .ok_or_else(|| format!("bad mem operand {}", s))?;
     let imm_s = s[..p].trim();
     let base = s[p + 1..].trim().trim_end_matches(')');
     let imm = if imm_s.is_empty() { 0 } else { imm12(imm_s)? };
@@ -226,7 +228,9 @@ fn emit_li(a: &mut Asm, rd: u32, v: i64) {
 
 fn branch_fix(a: &mut Asm, off: u64, kind: Kind, target: &str) -> Result<(), String> {
     let e = parse_expr(target)?;
-    let sym = e.sym.ok_or_else(|| format!("branch to immediate {}", target))?;
+    let sym = e
+        .sym
+        .ok_or_else(|| format!("branch to immediate {}", target))?;
     let f = a.fix(off, off, 0, 32, kind, sym, e.add, 0);
     a.add_fix(f);
     Ok(())
@@ -237,7 +241,13 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         let mask = |s: &str| -> u32 {
             let mut m = 0u32;
             for c in s.chars() {
-                m |= match c { 'i' => 8, 'o' => 4, 'r' => 2, 'w' => 1, _ => 0 };
+                m |= match c {
+                    'i' => 8,
+                    'o' => 4,
+                    'r' => 2,
+                    'w' => 1,
+                    _ => 0,
+                };
             }
             m
         };
@@ -303,13 +313,25 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             Ok(())
         }
         "addiw" => {
-            a.emit_u32(i_type(0x1b, reg(&ops[0])?, 0, reg(&ops[1])?, imm12(&ops[2])?));
+            a.emit_u32(i_type(
+                0x1b,
+                reg(&ops[0])?,
+                0,
+                reg(&ops[1])?,
+                imm12(&ops[2])?,
+            ));
             Ok(())
         }
         "slli" | "srli" | "srai" | "slliw" | "srliw" | "sraiw" => {
             let word = mn.ends_with('w');
             let sh = imm12(&ops[2])? as u32;
-            let (op, f3) = if word { (0x1b, 1) } else if mn == "slli" { (0x13, 1) } else { (0x13, 5) };
+            let (op, f3) = if word {
+                (0x1b, 1)
+            } else if mn == "slli" {
+                (0x13, 1)
+            } else {
+                (0x13, 5)
+            };
             let top: u32 = if mn.starts_with("sra") { 0x400 } else { 0 };
             let imm = top | (sh & (if word { 0x1f } else { 0x3f }));
             a.emit_u32(i_type(op, reg(&ops[0])?, f3, reg(&ops[1])?, imm as i64));
@@ -381,7 +403,13 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 let (imm, rs1) = mem_op(&ops[1])?;
                 a.emit_u32(i_type(0x67, reg(&ops[0])?, 0, rs1, imm));
             } else {
-                a.emit_u32(i_type(0x67, reg(&ops[0])?, 0, reg(&ops[1])?, imm12(&ops[2])?));
+                a.emit_u32(i_type(
+                    0x67,
+                    reg(&ops[0])?,
+                    0,
+                    reg(&ops[1])?,
+                    imm12(&ops[2])?,
+                ));
             }
             Ok(())
         }
@@ -395,10 +423,28 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             let e = parse_expr(&ops[1])?;
             let sym = e.sym.ok_or("la needs symbol")?;
             let hi_off = a.emit_u32(u_type(0x17, rd, 0));
-            let f1 = a.fix(hi_off, hi_off, 12, 20, Kind::RvPcrelHi20, sym.clone(), e.add, 0);
+            let f1 = a.fix(
+                hi_off,
+                hi_off,
+                12,
+                20,
+                Kind::RvPcrelHi20,
+                sym.clone(),
+                e.add,
+                0,
+            );
             a.add_fix(f1);
             let lo_off = a.emit_u32(i_type(0x13, rd, 0, rd, 0));
-            let f2 = a.fix(lo_off, lo_off, 20, 12, Kind::RvPcrelLo12, sym, e.add, hi_off);
+            let f2 = a.fix(
+                lo_off,
+                lo_off,
+                20,
+                12,
+                Kind::RvPcrelLo12,
+                sym,
+                e.add,
+                hi_off,
+            );
             a.add_fix(f2);
             Ok(())
         }
@@ -482,7 +528,11 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 Err("li with symbol not supported".into())
             }
         }
-        mn if mn.starts_with("lr.w") || mn.starts_with("lr.d") || mn.starts_with("sc.w") || mn.starts_with("sc.d") => {
+        mn if mn.starts_with("lr.w")
+            || mn.starts_with("lr.d")
+            || mn.starts_with("sc.w")
+            || mn.starts_with("sc.d") =>
+        {
             // lr.{w,d}[.aq][.rl] rd, (rs1) ; sc.{w,d}[.aq][.rl] rd, rs2, (rs1)
             let mut parts = mn.split('.');
             let op_name = parts.next().unwrap();
@@ -525,7 +575,14 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 "fmul" => 0x08,
                 _ => 0x0c,
             };
-            a.emit_u32(r(0x53, freg(&ops[0])?, 7, freg(&ops[1])?, freg(&ops[2])?, f7base | fmt));
+            a.emit_u32(r(
+                0x53,
+                freg(&ops[0])?,
+                7,
+                freg(&ops[1])?,
+                freg(&ops[2])?,
+                f7base | fmt,
+            ));
             Ok(())
         }
         "fneg.s" | "fneg.d" => {
@@ -541,13 +598,30 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 "flt" => 1,
                 _ => 2,
             };
-            a.emit_u32(r(0x53, reg(&ops[0])?, f3, freg(&ops[1])?, freg(&ops[2])?, 0x50 | fmt));
+            a.emit_u32(r(
+                0x53,
+                reg(&ops[0])?,
+                f3,
+                freg(&ops[1])?,
+                freg(&ops[2])?,
+                0x50 | fmt,
+            ));
             Ok(())
         }
         "fcvt.s.d" | "fcvt.d.s" => {
-            let (out_fmt, in_fmt) = if mn == "fcvt.s.d" { (0u32, 1u32) } else { (1, 0) };
+            let (out_fmt, in_fmt) = if mn == "fcvt.s.d" {
+                (0u32, 1u32)
+            } else {
+                (1, 0)
+            };
             let rm: u32 = if mn == "fcvt.d.s" { 0 } else { 7 };
-            let word = (0x08u32 << 27) | (out_fmt << 25) | (in_fmt << 20) | (freg(&ops[1])? << 15) | (rm << 12) | (freg(&ops[0])? << 7) | 0x53;
+            let word = (0x08u32 << 27)
+                | (out_fmt << 25)
+                | (in_fmt << 20)
+                | (freg(&ops[1])? << 15)
+                | (rm << 12)
+                | (freg(&ops[0])? << 7)
+                | 0x53;
             a.emit_u32(word);
             Ok(())
         }
@@ -573,7 +647,13 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                         _ => 3,
                     };
                     // [31:27]=11000 [26:25]=fmt [24:20]=dest type [19:15]=rs [14:12]=rm(7=RTZ)
-                    (0x18u32 << 27) | (fmt << 25) | (tocode << 20) | (rs << 15) | (7 << 12) | (rd << 7) | 0x53
+                    (0x18u32 << 27)
+                        | (fmt << 25)
+                        | (tocode << 20)
+                        | (rs << 15)
+                        | (7 << 12)
+                        | (rd << 7)
+                        | 0x53
                 } else {
                     let fmt: u32 = if to == "d" { 1 } else { 0 };
                     let rs2 = match from {
@@ -583,7 +663,13 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                         _ => 3,
                     };
                     // [31:27]=11010 [26:25]=fmt [24:20]=from [19:15]=rs1(int reg) [14:12]=rm(7)
-                    (0x1au32 << 27) | (fmt << 25) | (rs2 << 20) | (rs << 15) | (7 << 12) | (rd << 7) | 0x53
+                    (0x1au32 << 27)
+                        | (fmt << 25)
+                        | (rs2 << 20)
+                        | (rs << 15)
+                        | (7 << 12)
+                        | (rd << 7)
+                        | 0x53
                 }
             };
             if to_int {
@@ -595,7 +681,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         }
         "fmv.x.d" | "fmv.x.w" => {
             let fmt: u32 = if mn.ends_with('d') { 1 } else { 0 };
-            let f7 = (0x38 << 1) | 0; // 11100 ..
+            let f7 = 0x38 << 1; // 11100 ..
             let _ = f7;
             // [31:25]=1110 00f? FMV.X: funct7 = 1110001 (d) / 1110000 (w)
             let w = ((0x70 | fmt) << 25) | (freg(&ops[1])? << 15) | (reg(&ops[0])? << 7) | 0x53;
@@ -666,7 +752,12 @@ pub fn patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String
         Kind::RvPcrelLo12 => {
             let v = soff - f.aux as i64;
             let w = get_word(a, f.sec, f.field_off);
-            put_word(a, f.sec, f.field_off, set_bits(w, 20, 12, (lo12_of(v) as u32) & 0xfff));
+            put_word(
+                a,
+                f.sec,
+                f.field_off,
+                set_bits(w, 20, 12, (lo12_of(v) as u32) & 0xfff),
+            );
             Ok(true)
         }
         Kind::RvCall => {
@@ -674,7 +765,12 @@ pub fn patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String
             let w1 = get_word(a, f.sec, f.field_off);
             put_word(a, f.sec, f.field_off, set_bits(w1, 12, 20, hi20_of(v)));
             let w2 = get_word(a, f.sec, f.field_off + 4);
-            put_word(a, f.sec, f.field_off + 4, set_bits(w2, 20, 12, (lo12_of(v) as u32) & 0xfff));
+            put_word(
+                a,
+                f.sec,
+                f.field_off + 4,
+                set_bits(w2, 20, 12, (lo12_of(v) as u32) & 0xfff),
+            );
             Ok(true)
         }
         _ => Ok(false),

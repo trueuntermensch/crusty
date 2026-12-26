@@ -3,10 +3,27 @@ use super::*;
 impl<'a> CodeGen<'a> {
     // ---------- globals ----------
     pub(super) fn gen_globals(&mut self, used_syms: &HashSet<SymId>) {
-        if self.parser.globals.is_empty() && self.parser.aliases.is_empty() && self.parser.weak_externs.is_empty() {
+        if self.parser.globals.is_empty()
+            && self.parser.aliases.is_empty()
+            && self.parser.weak_externs.is_empty()
+        {
             return;
         }
-        let globals: Vec<(String, Type, Option<Expr>, Option<usize>, bool, bool, bool, Option<String>, Option<String>, bool)> = self.parser.globals.iter()
+        let globals: Vec<(
+            String,
+            Type,
+            Option<Expr>,
+            Option<usize>,
+            bool,
+            bool,
+            bool,
+            Option<String>,
+            Option<String>,
+            bool,
+        )> = self
+            .parser
+            .globals
+            .iter()
             .filter(|g| {
                 let sym = &self.parser.syms[g.sym];
                 !sym.name.starts_with("__crusty_static_")
@@ -15,29 +32,60 @@ impl<'a> CodeGen<'a> {
             })
             .map(|g| {
                 let sym = &self.parser.syms[g.sym];
-                let is_ro = sym.qnode.quals.is_const && !sym.qnode.quals.is_volatile
+                let is_ro = sym.qnode.quals.is_const
+                    && !sym.qnode.quals.is_volatile
                     && (!self.pic || is_scalar_int_or_float_ty(self.parser.ty(sym.ty)));
-                (sym.link_name().to_string(), self.parser.ty(sym.ty).clone(), g.init.clone(), sym.align, g.is_static, g.tls, sym.is_weak, sym.visibility.clone(), sym.section.clone(), is_ro)
+                (
+                    sym.link_name().to_string(),
+                    self.parser.ty(sym.ty).clone(),
+                    g.init.clone(),
+                    sym.align,
+                    g.is_static,
+                    g.tls,
+                    sym.is_weak,
+                    sym.visibility.clone(),
+                    sym.section.clone(),
+                    is_ro,
+                )
             })
             .collect();
         #[derive(PartialEq, Eq)]
-        enum Sec { Data, Bss, Rodata, Tdata, Tbss, Custom(String) }
+        enum Sec {
+            Data,
+            Bss,
+            Rodata,
+            Tdata,
+            Tbss,
+            Custom(String),
+        }
         let mut cur_sec = Sec::Data;
-        for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section, is_ro) in globals {
+        for (name, ty, init, explicit_align, is_static, tls, is_weak, visibility, section, is_ro) in
+            globals
+        {
             #[cfg(feature = "dwarf")]
             if self.emit_dwarf_meta && !tls && !name.is_empty() {
-                let decl_line = self.parser.globals.iter()
+                let decl_line = self
+                    .parser
+                    .globals
+                    .iter()
                     .find(|g| self.parser.syms[g.sym].link_name() == name)
                     .map(|g| self.parser.syms[g.sym].decl_line)
                     .unwrap_or(1)
                     .max(1);
                 let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(&ty));
-                self.data_lines.push(format!(".crusty_dbg_global {} {} {} {}", name, decl_line, tdesc, is_static as u8));
+                self.data_lines.push(format!(
+                    ".crusty_dbg_global {} {} {} {}",
+                    name, decl_line, tdesc, is_static as u8
+                ));
             }
             let target_sec = if let Some(sec_name) = section {
                 Sec::Custom(sec_name)
             } else if tls {
-                if init.is_some() { Sec::Tdata } else { Sec::Tbss }
+                if init.is_some() {
+                    Sec::Tdata
+                } else {
+                    Sec::Tbss
+                }
             } else if init.is_none() {
                 Sec::Bss
             } else if is_ro {
@@ -50,19 +98,37 @@ impl<'a> CodeGen<'a> {
                     Sec::Data => self.data_lines.push(".section .data".into()),
                     Sec::Bss => self.data_lines.push(".section .bss".into()),
                     Sec::Rodata => self.data_lines.push(".section .rodata".into()),
-                    Sec::Tdata => self.data_lines.push(format!(".section .tdata,\"awT\",{}progbits", self.b.elf_type_prefix())),
-                    Sec::Tbss => self.data_lines.push(format!(".section .tbss,\"awT\",{}nobits", self.b.elf_type_prefix())),
-                    Sec::Custom(sec_name) => self.data_lines.push(format!(".section {},\"aw\",{}progbits", sec_name, self.b.elf_type_prefix())),
+                    Sec::Tdata => self.data_lines.push(format!(
+                        ".section .tdata,\"awT\",{}progbits",
+                        self.b.elf_type_prefix()
+                    )),
+                    Sec::Tbss => self.data_lines.push(format!(
+                        ".section .tbss,\"awT\",{}nobits",
+                        self.b.elf_type_prefix()
+                    )),
+                    Sec::Custom(sec_name) => self.data_lines.push(format!(
+                        ".section {},\"aw\",{}progbits",
+                        sec_name,
+                        self.b.elf_type_prefix()
+                    )),
                 }
                 cur_sec = target_sec;
             }
-            let align = explicit_align.unwrap_or_else(|| self.type_align(&ty)).max(1);
+            let align = explicit_align
+                .unwrap_or_else(|| self.type_align(&ty))
+                .max(1);
             self.data_lines.push(format!(".balign {}", align));
             if !is_static {
                 let dir = if is_weak { ".weak" } else { ".globl" };
                 self.data_lines.push(format!("{} {}", dir, name));
             }
-            let eff_vis = visibility.as_deref().or_else(|| if !is_static { self.default_visibility.as_deref() } else { None });
+            let eff_vis = visibility.as_deref().or({
+                if !is_static {
+                    self.default_visibility.as_deref()
+                } else {
+                    None
+                }
+            });
             if let Some(vis) = eff_vis {
                 match vis {
                     "hidden" => self.data_lines.push(format!(".hidden {}", name)),
@@ -71,20 +137,33 @@ impl<'a> CodeGen<'a> {
                     _ => {}
                 }
             }
-            self.data_lines.push(format!(".type {}, {}object", name, self.b.elf_type_prefix()));
+            self.data_lines.push(format!(
+                ".type {}, {}object",
+                name,
+                self.b.elf_type_prefix()
+            ));
             let obj_sz = self.type_size(&ty).max(1);
             match init {
                 Some(init) => self.emit_global_init(&name, &ty, &init),
                 None => {
-                    let sz = if tls { self.type_size(&ty) } else { self.type_size(&ty).max(8) };
+                    let sz = if tls {
+                        self.type_size(&ty)
+                    } else {
+                        self.type_size(&ty).max(8)
+                    };
                     self.data_lines.push(format!("{}: .zero {}", name, sz));
                 }
             }
             self.data_lines.push(format!(".size {}, {}", name, obj_sz));
         }
         for (alias_name, target_name, is_weak) in &self.parser.aliases {
-            self.data_lines.push(format!("{} {}", if *is_weak { ".weak" } else { ".globl" }, alias_name));
-            self.data_lines.push(format!(".set {}, {}", alias_name, target_name));
+            self.data_lines.push(format!(
+                "{} {}",
+                if *is_weak { ".weak" } else { ".globl" },
+                alias_name
+            ));
+            self.data_lines
+                .push(format!(".set {}, {}", alias_name, target_name));
         }
         for w in &self.parser.weak_externs {
             self.data_lines.push(format!(".weak {}", w));
@@ -100,19 +179,32 @@ impl<'a> CodeGen<'a> {
         // Scalar `float`: stored as a rounded double in an 8-byte cell.
         if matches!(ty, Type::F32) {
             let v = self.float_const(init).unwrap_or(0.0);
-            self.data_lines.push(format!("{}: .long {}", name, (v as f32).to_bits()));
+            self.data_lines
+                .push(format!("{}: .long {}", name, (v as f32).to_bits()));
             return;
         }
         // Wide string array: emit code units directly.
         if let (Type::Array(elem, Some(n)), Expr::WStr(s, kind)) = (ty, init) {
             let units = crate::ast::wstr_units(s, *kind);
             let esz = self.type_size(elem);
-            let dir = if esz == 2 { ".word" } else if esz == 4 { ".long" } else { ".quad" };
+            let dir = if esz == 2 {
+                ".word"
+            } else if esz == 4 {
+                ".long"
+            } else {
+                ".quad"
+            };
             let mut vals: Vec<String> = Vec::new();
             for i in 0..*n {
-                vals.push(units.get(i).map(|u| u.to_string()).unwrap_or_else(|| "0".to_string()));
+                vals.push(
+                    units
+                        .get(i)
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| "0".to_string()),
+                );
             }
-            self.data_lines.push(format!("{}: {} {}", name, dir, vals.join(", ")));
+            self.data_lines
+                .push(format!("{}: {} {}", name, dir, vals.join(", ")));
             return;
         }
         // `char s[] = "..."` / `char s[N] = "..."`: emit the bytes directly.
@@ -123,7 +215,8 @@ impl<'a> CodeGen<'a> {
                     let b = if i < bytes.len() { bytes[i] } else { 0 };
                     vals.push(b.to_string());
                 }
-                self.data_lines.push(format!("{}: .byte {}", name, vals.join(", ")));
+                self.data_lines
+                    .push(format!("{}: .byte {}", name, vals.join(", ")));
                 return;
             }
         }
@@ -143,13 +236,16 @@ impl<'a> CodeGen<'a> {
                 let (re, im) = match self.cx_static_parts(&val, &std::collections::HashMap::new()) {
                     Some((r, i)) => (Expr::Float(r), Expr::Float(i)),
                     None => match &val {
-                    Expr::ComplexLit { re, im, .. } => ((**re).clone(), (**im).clone()),
-                    Expr::InitList(entries) => {
-                        let mut parts: Vec<Expr> = entries.iter().map(|e| e.value.clone()).collect();
-                        while parts.len() < 2 { parts.push(Expr::Float(0.0)); }
-                        (parts[0].clone(), parts[1].clone())
-                    }
-                    other => (other.clone(), Expr::Float(0.0)),
+                        Expr::ComplexLit { re, im, .. } => ((**re).clone(), (**im).clone()),
+                        Expr::InitList(entries) => {
+                            let mut parts: Vec<Expr> =
+                                entries.iter().map(|e| e.value.clone()).collect();
+                            while parts.len() < 2 {
+                                parts.push(Expr::Float(0.0));
+                            }
+                            (parts[0].clone(), parts[1].clone())
+                        }
+                        other => (other.clone(), Expr::Float(0.0)),
                     },
                 };
                 expanded.push((off, el.as_ref().clone(), re, bit));
@@ -170,7 +266,11 @@ impl<'a> CodeGen<'a> {
                     scalars.insert(off, (lty, val));
                 }
                 Some((bit_off, width)) => {
-                    let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+                    let mask = if width >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << width) - 1
+                    };
                     let v = ((self.int_const(&val) as u64 & mask) as u128) << bit_off;
                     let field_bits = if width >= 64 { u64::MAX } else { mask };
                     let field_mask = (field_bits as u128) << bit_off;
@@ -257,13 +357,14 @@ impl<'a> CodeGen<'a> {
     /// One `.data` directive for a scalar leaf. Returns (text, bytes covered).
     pub(super) fn directive_for(&mut self, ty: &Type, val: &Expr) -> Option<(String, usize)> {
         match ty {
-            Type::Bool | Type::I8 | Type::U8 => {
-                Some((format!(".byte {}", self.int_const(val)), 1))
-            }
+            Type::Bool | Type::I8 | Type::U8 => Some((format!(".byte {}", self.int_const(val)), 1)),
             Type::I16 | Type::U16 => Some((format!(".word {}", self.int_const(val)), 2)),
             Type::I32 | Type::U32 => Some((format!(".long {}", self.int_const(val)), 4)),
             Type::F32 => {
-                let bits = self.float_const(val).map(|f| (f as f32).to_bits()).unwrap_or(0);
+                let bits = self
+                    .float_const(val)
+                    .map(|f| (f as f32).to_bits())
+                    .unwrap_or(0);
                 Some((format!(".long {}", bits), 4))
             }
             Type::F64 => {
@@ -287,18 +388,38 @@ impl<'a> CodeGen<'a> {
                         let f = self.float_const(val).unwrap_or(0.0);
                         f64_to_ieee128(f)
                     };
-                    Some((format!(".quad {}\n.quad {}", bits as u64 as i64, (bits >> 64) as u64 as i64), 16))
+                    Some((
+                        format!(
+                            ".quad {}\n.quad {}",
+                            bits as u64 as i64,
+                            (bits >> 64) as u64 as i64
+                        ),
+                        16,
+                    ))
                 } else {
                     // ARM32: long double is 64-bit IEEE double.
                     let bits = self.float_const(val).map(f64::to_bits).unwrap_or(0);
                     Some((format!(".quad {}", bits), 8))
                 }
             }
-            Type::Decimal32 => Some((format!(".long {}", self.decimal_bits_const(val, 32) as u32), 4)),
-            Type::Decimal64 => Some((format!(".quad {}", self.decimal_bits_const(val, 64) as u64 as i64), 8)),
+            Type::Decimal32 => Some((
+                format!(".long {}", self.decimal_bits_const(val, 32) as u32),
+                4,
+            )),
+            Type::Decimal64 => Some((
+                format!(".quad {}", self.decimal_bits_const(val, 64) as u64 as i64),
+                8,
+            )),
             Type::Decimal128 => {
                 let b = self.decimal_bits_const(val, 128);
-                Some((format!(".quad {}\n.quad {}", b as u64 as i64, (b >> 64) as u64 as i64), 16))
+                Some((
+                    format!(
+                        ".quad {}\n.quad {}",
+                        b as u64 as i64,
+                        (b >> 64) as u64 as i64
+                    ),
+                    16,
+                ))
             }
             Type::I64 | Type::U64 => Some((format!(".quad {}", self.int_const(val)), 8)),
             Type::Ptr(_) | Type::Func { .. } => {
@@ -307,7 +428,11 @@ impl<'a> CodeGen<'a> {
                     Expr::Str(s) => Some(self.gen_str(s)),
                     Expr::WStr(s, kind) => Some(self.gen_wstr(s, *kind)),
                     other => self.sym_addr(other).map(|(name, off)| {
-                        if off == 0 { name } else { format!("{}{:+}", name, off) }
+                        if off == 0 {
+                            name
+                        } else {
+                            format!("{}{:+}", name, off)
+                        }
                     }),
                 };
                 match label {
@@ -332,7 +457,10 @@ impl<'a> CodeGen<'a> {
     }
 
     pub(super) fn emit_global_addr(&mut self, sym: SymId, name: &str) {
-        if matches!(self.parser.syms[sym].visibility.as_deref(), Some("hidden" | "internal")) {
+        if matches!(
+            self.parser.syms[sym].visibility.as_deref(),
+            Some("hidden" | "internal")
+        ) {
             self.b.str_addr(name);
         } else {
             self.b.global_addr(name);
@@ -354,7 +482,9 @@ impl<'a> CodeGen<'a> {
     /// Resolve a constant address expression to `(symbol, byte offset)`.
     pub(super) fn sym_addr(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
-            Expr::CompoundLit { sym, .. } => Some((self.parser.syms[*sym].link_name().to_string(), 0)),
+            Expr::CompoundLit { sym, .. } => {
+                Some((self.parser.syms[*sym].link_name().to_string(), 0))
+            }
             Expr::Ident(sym) => Some((self.parser.syms[*sym].link_name().to_string(), 0)),
             Expr::Str(_) => None,
             Expr::UnaryOp(UnOp::Addr, inner) => self.sym_addr_lvalue(inner),
@@ -386,7 +516,9 @@ impl<'a> CodeGen<'a> {
     pub(super) fn sym_addr_value(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
             Expr::Ident(sym) => Some((self.parser.syms[*sym].link_name().to_string(), 0)),
-            Expr::Field(..) if matches!(self.parser.expr_type(e), Type::Array(..)) => self.sym_addr_lvalue(e),
+            Expr::Field(..) if matches!(self.parser.expr_type(e), Type::Array(..)) => {
+                self.sym_addr_lvalue(e)
+            }
             Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
             Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.sym_addr_value(inner),
             other => self.sym_addr(other),
@@ -395,7 +527,9 @@ impl<'a> CodeGen<'a> {
 
     pub(super) fn sym_addr_lvalue(&self, e: &Expr) -> Option<(String, i64)> {
         match e {
-            Expr::CompoundLit { sym, .. } => Some((self.parser.syms[*sym].link_name().to_string(), 0)),
+            Expr::CompoundLit { sym, .. } => {
+                Some((self.parser.syms[*sym].link_name().to_string(), 0))
+            }
             Expr::Ident(sym) => Some((self.parser.syms[*sym].link_name().to_string(), 0)),
             Expr::Index(base, idx) => {
                 let (name, off) = self.sym_addr_value(base)?;
@@ -428,7 +562,11 @@ impl<'a> CodeGen<'a> {
     /// Constant-evaluate a static-initializer complex expression,
     /// following parser desugaring (materialized temps in StmtExpr
     /// assigns, `__real__`/`__imag__` parts over those temps).
-    pub(super) fn cx_static_parts(&self, e: &Expr, env: &std::collections::HashMap<SymId, (f64, f64)>) -> Option<(f64, f64)> {
+    pub(super) fn cx_static_parts(
+        &self,
+        e: &Expr,
+        env: &std::collections::HashMap<SymId, (f64, f64)>,
+    ) -> Option<(f64, f64)> {
         match e {
             Expr::ComplexLit { re, im, .. } => {
                 Some((self.scalar_static(re, env)?, self.scalar_static(im, env)?))
@@ -439,7 +577,8 @@ impl<'a> CodeGen<'a> {
                     match stmt {
                         Stmt::Expr(Expr::Assign(AssignOp::Set, l, r)) => {
                             if let Expr::Ident(sym) = l.as_ref() {
-                                let v = self.cx_static_parts(r, &env)
+                                let v = self
+                                    .cx_static_parts(r, &env)
                                     .or_else(|| self.scalar_static(r, &env).map(|x| (x, 0.0)))?;
                                 env.insert(*sym, v);
                             } else {
@@ -462,13 +601,21 @@ impl<'a> CodeGen<'a> {
             Expr::Qual(_, inner) => self.cx_static_parts(inner, env),
             Expr::Cond(c, a, b) => {
                 let cv = self.scalar_static(c, env)?;
-                if cv != 0.0 { self.cx_static_parts(a, env) } else { self.cx_static_parts(b, env) }
+                if cv != 0.0 {
+                    self.cx_static_parts(a, env)
+                } else {
+                    self.cx_static_parts(b, env)
+                }
             }
             other => self.scalar_static(other, env).map(|v| (v, 0.0)),
         }
     }
 
-    pub(super) fn scalar_static(&self, e: &Expr, env: &std::collections::HashMap<SymId, (f64, f64)>) -> Option<f64> {
+    pub(super) fn scalar_static(
+        &self,
+        e: &Expr,
+        env: &std::collections::HashMap<SymId, (f64, f64)>,
+    ) -> Option<f64> {
         // Pure constant subexpressions go through the parser evaluator
         // (exact integer semantics included).
         fn has_env_ref(e: &Expr) -> bool {
@@ -522,7 +669,11 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::Cond(c, a, b) => {
-                if self.scalar_static(c, env)? != 0.0 { self.scalar_static(a, env) } else { self.scalar_static(b, env) }
+                if self.scalar_static(c, env)? != 0.0 {
+                    self.scalar_static(a, env)
+                } else {
+                    self.scalar_static(b, env)
+                }
             }
             _ => None,
         }
@@ -549,7 +700,10 @@ impl<'a> CodeGen<'a> {
                 crate::ast::encode_bid_digits(*v < 0, &d, 0, width)
             }
             Expr::F80Lit(b) => crate::ast::encode_bid_from_f64(crate::ast::f80_to_f64(b), width),
-            _ => self.float_const(val).map(|f| crate::ast::encode_bid_from_f64(f, width)).unwrap_or(0),
+            _ => self
+                .float_const(val)
+                .map(|f| crate::ast::encode_bid_from_f64(f, width))
+                .unwrap_or(0),
         }
     }
 
@@ -586,7 +740,10 @@ impl<'a> CodeGen<'a> {
     /// bitfield (bit offset in byte, width)). Bitfields must use the same
     /// layout as member access, otherwise an initializer would store the
     /// value at a byte boundary instead of packing the bits.
-    pub(super) fn subobjects(&self, ty: &Type) -> Vec<(usize, Type, DesignatorStep, Option<(usize, usize)>)> {
+    pub(super) fn subobjects(
+        &self,
+        ty: &Type,
+    ) -> Vec<(usize, Type, DesignatorStep, Option<(usize, usize)>)> {
         match ty {
             Type::Array(elem, Some(n)) => {
                 let es = self.type_size(elem);
@@ -602,10 +759,14 @@ impl<'a> CodeGen<'a> {
             }
             Type::Struct { .. } => {
                 let (is_union, packed) = match ty {
-                    Type::Struct { is_union, packed, .. } => (*is_union, *packed),
+                    Type::Struct {
+                        is_union, packed, ..
+                    } => (*is_union, *packed),
                     _ => (false, false),
                 };
-                let Some(fields) = self.parser.resolve_struct(ty) else { return vec![] };
+                let Some(fields) = self.parser.resolve_struct(ty) else {
+                    return vec![];
+                };
                 self.compute_layout(&fields, is_union, packed)
                     .into_iter()
                     .map(|l| (l.byte_off, l.ty, DesignatorStep::Field(l.name), l.bit))
@@ -634,7 +795,12 @@ impl<'a> CodeGen<'a> {
                         if let Expr::Str(bytes) = &ent.value {
                             for i in 0..*n {
                                 let b = if i < bytes.len() { bytes[i] } else { 0 };
-                                out.push((base_off + i, (**elem).clone(), Expr::Char(b as i64), None));
+                                out.push((
+                                    base_off + i,
+                                    (**elem).clone(),
+                                    Expr::Char(b as i64),
+                                    None,
+                                ));
                             }
                             *idx += 1;
                             return;
@@ -667,7 +833,10 @@ impl<'a> CodeGen<'a> {
                 if rest.is_empty() {
                     self.assign_one(&sty, base_off + off, bit, &ent.value, out);
                 } else {
-                    let e2 = InitEntry { designator: rest.to_vec(), value: ent.value.clone() };
+                    let e2 = InitEntry {
+                        designator: rest.to_vec(),
+                        value: ent.value.clone(),
+                    };
                     let mut j = 0;
                     self.lower_init(&sty, base_off + off, &[e2], &mut j, out);
                 }
@@ -686,7 +855,8 @@ impl<'a> CodeGen<'a> {
                     self.lower_init(&sty, base_off + off, inner, &mut j, out);
                 }
                 _ if is_aggregate(&sty)
-                    && (matches!(ent.value, Expr::Str(_)) || !is_aggregate(&self.parser.expr_type(&ent.value))) =>
+                    && (matches!(ent.value, Expr::Str(_))
+                        || !is_aggregate(&self.parser.expr_type(&ent.value))) =>
                 {
                     // Braces omitted: the following entries initialize this
                     // subobject's members.
@@ -723,7 +893,10 @@ impl<'a> CodeGen<'a> {
                 if matches!(value, Expr::Str(_)) {
                     // A string literal initializing a char array subobject is
                     // expanded to per-byte stores by lower_init.
-                    let e = InitEntry { designator: vec![], value: value.clone() };
+                    let e = InitEntry {
+                        designator: vec![],
+                        value: value.clone(),
+                    };
                     let mut j = 0;
                     self.lower_init(ty, off, &[e], &mut j, out);
                 } else {
@@ -765,9 +938,14 @@ impl<'a> CodeGen<'a> {
         if is_aggregate(ty) {
             let by_addr = matches!(
                 val,
-                Expr::Ident(_) | Expr::Index(..) | Expr::Field(..) | Expr::PtrField(..)
-                    | Expr::UnaryOp(UnOp::Deref, _) | Expr::Str(_)
-                    | Expr::CompoundLit { .. } | Expr::StmtExpr { .. }
+                Expr::Ident(_)
+                    | Expr::Index(..)
+                    | Expr::Field(..)
+                    | Expr::PtrField(..)
+                    | Expr::UnaryOp(UnOp::Deref, _)
+                    | Expr::Str(_)
+                    | Expr::CompoundLit { .. }
+                    | Expr::StmtExpr { .. }
             ) || matches!(val, Expr::Call { .. });
             if by_addr {
                 self.eval_lvalue(val);
@@ -790,7 +968,9 @@ impl<'a> CodeGen<'a> {
             self.pop_second();
             self.b.copy_ind(ty);
             let leaked = self.sp_off - sp_before;
-            if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
+            if leaked > 0 {
+                self.drop_slots(leaked / self.b.slot());
+            }
             return;
         }
         if self.is_f80(ty) {
@@ -817,14 +997,20 @@ impl<'a> CodeGen<'a> {
         self.b.local_addr(slot);
         self.b.add_const(off);
         self.b.pop_second();
-        let sty = if matches!(ty, Type::Bool) { Type::U8 } else { ty.clone() };
+        let sty = if matches!(ty, Type::Bool) {
+            Type::U8
+        } else {
+            ty.clone()
+        };
         self.b.store_ind(&sty);
     }
 
     /// Emit zeroing + element stores for a local aggregate initializer.
     pub(super) fn emit_local_init(&mut self, sym: SymId, init: &Expr) {
         let ty = self.parser.ty(self.parser.syms[sym].ty).clone();
-        let Some(slot) = self.parser.syms[sym].slot else { return };
+        let Some(slot) = self.parser.syms[sym].slot else {
+            return;
+        };
         let size = self.type_size(&ty);
         self.zero_local(slot, size);
         let entries: Vec<InitEntry> = match init {
@@ -840,16 +1026,14 @@ impl<'a> CodeGen<'a> {
                     })
                     .collect()
             }
-            Expr::WStr(s, kind) => {
-                crate::ast::wstr_units(s, *kind)
-                    .iter()
-                    .enumerate()
-                    .map(|(i, u)| InitEntry {
-                        designator: vec![DesignatorStep::Index(i)],
-                        value: Expr::Int(*u as i64),
-                    })
-                    .collect()
-            }
+            Expr::WStr(s, kind) => crate::ast::wstr_units(s, *kind)
+                .iter()
+                .enumerate()
+                .map(|(i, u)| InitEntry {
+                    designator: vec![DesignatorStep::Index(i)],
+                    value: Expr::Int(*u as i64),
+                })
+                .collect(),
             other => {
                 let ety = self.parser.expr_type(other);
                 self.eval(other);
@@ -876,7 +1060,6 @@ impl<'a> CodeGen<'a> {
         self.rodata.push((label.clone(), s.to_vec()));
         label
     }
-
 }
 
 fn f64_to_ieee128(d: f64) -> u128 {

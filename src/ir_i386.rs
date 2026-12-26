@@ -47,11 +47,7 @@ fn lbl(name: &str, id: usize) -> String {
     format!(".Lir_{}_{}", name, id)
 }
 
-pub fn emit_i386(
-    f: &IrFunc,
-    _pic: bool,
-    gen_str: &mut dyn FnMut(&[u8]) -> String,
-) -> Vec<String> {
+pub fn emit_i386(f: &IrFunc, _pic: bool, gen_str: &mut dyn FnMut(&[u8]) -> String) -> Vec<String> {
     let mut out = Vec::new();
     let mut const_vals: HashMap<VReg, i64> = HashMap::new();
     let mut str_labels: HashMap<VReg, String> = HashMap::new();
@@ -142,7 +138,8 @@ pub fn emit_i386(
         }
     }
     for v in 0..f.vreg_tys.len() {
-        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v) {
+        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v)
+        {
             continue;
         }
         if use_count[v] == 0 {
@@ -357,9 +354,16 @@ pub fn emit_i386(
                                 BinOp::BitXor => out.push("xor eax, ecx".into()),
                                 BinOp::Shl => out.push("shl eax, cl".into()),
                                 BinOp::Shr => {
-                                    out.push(if signed { "sar eax, cl" } else { "shr eax, cl" }.into());
+                                    out.push(
+                                        if signed { "sar eax, cl" } else { "shr eax, cl" }.into(),
+                                    );
                                 }
-                                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                                BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge => {
                                     out.push("cmp eax, ecx".into());
                                     let cc = match (op, signed) {
                                         (BinOp::Eq, _) => "sete",

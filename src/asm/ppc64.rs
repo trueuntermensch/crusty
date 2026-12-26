@@ -58,12 +58,22 @@ fn enc_ds(opcd: u32, rt: u32, ra: u32, d: i32, xo: u32) -> u32 {
 
 // X-form: opcd[0:5] | rs[6:10] | ra[11:15] | rb[16:20] | xo[21:30] | rc[31]
 fn enc_x(opcd: u32, rs: u32, ra: u32, rb: u32, xo: u32, rc: u32) -> u32 {
-    (opcd << 26) | ((rs & 31) << 21) | ((ra & 31) << 16) | ((rb & 31) << 11) | ((xo & 0x3ff) << 1) | (rc & 1)
+    (opcd << 26)
+        | ((rs & 31) << 21)
+        | ((ra & 31) << 16)
+        | ((rb & 31) << 11)
+        | ((xo & 0x3ff) << 1)
+        | (rc & 1)
 }
 
 // XO-form: opcd[0:5] | rt[6:10] | ra[11:15] | rb[16:20] | oe[21] | xo[22:30] | rc[31]
 fn enc_xo(opcd: u32, rt: u32, ra: u32, rb: u32, xo: u32, rc: u32) -> u32 {
-    (opcd << 26) | ((rt & 31) << 21) | ((ra & 31) << 16) | ((rb & 31) << 11) | ((xo & 0x1ff) << 1) | (rc & 1)
+    (opcd << 26)
+        | ((rt & 31) << 21)
+        | ((ra & 31) << 16)
+        | ((rb & 31) << 11)
+        | ((xo & 0x1ff) << 1)
+        | (rc & 1)
 }
 
 // A-form (FP): opcd[0:5] | frt[6:10] | fra[11:15] | frb[16:20] | frc[21:25] | xo[26:30] | rc[31]
@@ -120,7 +130,16 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 let off = a.off();
                 let w = enc_d(15, rt, 0, 0);
                 emit_w(a, w);
-                let f = a.fix(off, off, 0, 16, Kind::Abs32, sym.to_string(), 0, R_PPC64_ADDR16_HA as u64);
+                let f = a.fix(
+                    off,
+                    off,
+                    0,
+                    16,
+                    Kind::Abs32,
+                    sym.to_string(),
+                    0,
+                    R_PPC64_ADDR16_HA as u64,
+                );
                 a.add_fix(f);
                 return Ok(());
             }
@@ -128,7 +147,16 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 let off = a.off();
                 let w = enc_d(15, rt, 0, 0);
                 emit_w(a, w);
-                let f = a.fix(off, off, 0, 16, Kind::Abs32, sym.to_string(), 0, R_PPC64_ADDR16_HI as u64);
+                let f = a.fix(
+                    off,
+                    off,
+                    0,
+                    16,
+                    Kind::Abs32,
+                    sym.to_string(),
+                    0,
+                    R_PPC64_ADDR16_HI as u64,
+                );
                 a.add_fix(f);
                 return Ok(());
             }
@@ -148,7 +176,16 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 let off = a.off();
                 let w = enc_d(14, rt, ra, 0);
                 emit_w(a, w);
-                let f = a.fix(off, off, 0, 16, Kind::Abs32, sym.to_string(), 0, R_PPC64_ADDR16_LO as u64);
+                let f = a.fix(
+                    off,
+                    off,
+                    0,
+                    16,
+                    Kind::Abs32,
+                    sym.to_string(),
+                    0,
+                    R_PPC64_ADDR16_LO as u64,
+                );
                 a.add_fix(f);
                 return Ok(());
             }
@@ -206,25 +243,82 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         // Compares (CR0..CR7)
         "cmpw" => enc_x(31, reg(&ops[0])? << 2, reg(&ops[1])?, reg(&ops[2])?, 0, 0),
         "cmplw" => enc_x(31, reg(&ops[0])? << 2, reg(&ops[1])?, reg(&ops[2])?, 32, 0),
-        "cmpd" => enc_x(31, (reg(&ops[0])? << 2) | 1, reg(&ops[1])?, reg(&ops[2])?, 0, 0),
-        "cmpld" => enc_x(31, (reg(&ops[0])? << 2) | 1, reg(&ops[1])?, reg(&ops[2])?, 32, 0),
+        "cmpd" => enc_x(
+            31,
+            (reg(&ops[0])? << 2) | 1,
+            reg(&ops[1])?,
+            reg(&ops[2])?,
+            0,
+            0,
+        ),
+        "cmpld" => enc_x(
+            31,
+            (reg(&ops[0])? << 2) | 1,
+            reg(&ops[1])?,
+            reg(&ops[2])?,
+            32,
+            0,
+        ),
         "cmpwi" => enc_d(11, reg(&ops[0])? << 2, reg(&ops[1])?, imm(&ops[2])? as i32),
         "cmplwi" => enc_d(10, reg(&ops[0])? << 2, reg(&ops[1])?, imm(&ops[2])? as i32),
-        "cmpdi" => enc_d(11, (reg(&ops[0])? << 2) | 1, reg(&ops[1])?, imm(&ops[2])? as i32),
-        "cmpldi" => enc_d(10, (reg(&ops[0])? << 2) | 1, reg(&ops[1])?, imm(&ops[2])? as i32),
+        "cmpdi" => enc_d(
+            11,
+            (reg(&ops[0])? << 2) | 1,
+            reg(&ops[1])?,
+            imm(&ops[2])? as i32,
+        ),
+        "cmpldi" => enc_d(
+            10,
+            (reg(&ops[0])? << 2) | 1,
+            reg(&ops[1])?,
+            imm(&ops[2])? as i32,
+        ),
 
         // Loads / stores
-        "lbz" => { let (d, b) = mem_op(&ops[1])?; enc_d(34, reg(&ops[0])?, b, imm(d)? as i32) }
-        "lhz" => { let (d, b) = mem_op(&ops[1])?; enc_d(40, reg(&ops[0])?, b, imm(d)? as i32) }
-        "lha" => { let (d, b) = mem_op(&ops[1])?; enc_d(42, reg(&ops[0])?, b, imm(d)? as i32) }
-        "lwz" => { let (d, b) = mem_op(&ops[1])?; enc_d(32, reg(&ops[0])?, b, imm(d)? as i32) }
-        "lwa" => { let (d, b) = mem_op(&ops[1])?; enc_ds(58, reg(&ops[0])?, b, imm(d)? as i32, 2) }
-        "ld" => { let (d, b) = mem_op(&ops[1])?; enc_ds(58, reg(&ops[0])?, b, imm(d)? as i32, 0) }
-        "stb" => { let (d, b) = mem_op(&ops[1])?; enc_d(38, reg(&ops[0])?, b, imm(d)? as i32) }
-        "sth" => { let (d, b) = mem_op(&ops[1])?; enc_d(44, reg(&ops[0])?, b, imm(d)? as i32) }
-        "stw" => { let (d, b) = mem_op(&ops[1])?; enc_d(36, reg(&ops[0])?, b, imm(d)? as i32) }
-        "std" => { let (d, b) = mem_op(&ops[1])?; enc_ds(62, reg(&ops[0])?, b, imm(d)? as i32, 0) }
-        "stdu" => { let (d, b) = mem_op(&ops[1])?; enc_ds(62, reg(&ops[0])?, b, imm(d)? as i32, 1) }
+        "lbz" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(34, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "lhz" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(40, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "lha" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(42, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "lwz" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(32, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "lwa" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_ds(58, reg(&ops[0])?, b, imm(d)? as i32, 2)
+        }
+        "ld" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_ds(58, reg(&ops[0])?, b, imm(d)? as i32, 0)
+        }
+        "stb" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(38, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "sth" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(44, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "stw" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(36, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "std" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_ds(62, reg(&ops[0])?, b, imm(d)? as i32, 0)
+        }
+        "stdu" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_ds(62, reg(&ops[0])?, b, imm(d)? as i32, 1)
+        }
 
         "lbzx" => enc_x(31, reg(&ops[0])?, reg(&ops[1])?, reg(&ops[2])?, 87, 0),
         "lhzx" => enc_x(31, reg(&ops[0])?, reg(&ops[1])?, reg(&ops[2])?, 279, 0),
@@ -239,10 +333,22 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         "stdux" => enc_x(31, reg(&ops[0])?, reg(&ops[1])?, reg(&ops[2])?, 181, 0),
 
         // Floating-point
-        "lfs" => { let (d, b) = mem_op(&ops[1])?; enc_d(48, reg(&ops[0])?, b, imm(d)? as i32) }
-        "lfd" => { let (d, b) = mem_op(&ops[1])?; enc_d(50, reg(&ops[0])?, b, imm(d)? as i32) }
-        "stfs" => { let (d, b) = mem_op(&ops[1])?; enc_d(52, reg(&ops[0])?, b, imm(d)? as i32) }
-        "stfd" => { let (d, b) = mem_op(&ops[1])?; enc_d(54, reg(&ops[0])?, b, imm(d)? as i32) }
+        "lfs" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(48, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "lfd" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(50, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "stfs" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(52, reg(&ops[0])?, b, imm(d)? as i32)
+        }
+        "stfd" => {
+            let (d, b) = mem_op(&ops[1])?;
+            enc_d(54, reg(&ops[0])?, b, imm(d)? as i32)
+        }
         "fmr" => enc_x(63, reg(&ops[0])?, 0, reg(&ops[1])?, 72, 0),
         "fneg" => enc_x(63, reg(&ops[0])?, 0, reg(&ops[1])?, 40, 0),
         "frsp" => enc_x(63, reg(&ops[0])?, 0, reg(&ops[1])?, 12, 0),

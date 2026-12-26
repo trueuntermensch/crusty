@@ -15,7 +15,7 @@ const LEAF_REGS: [&str; 4] = ["t3", "t4", "t5", "t6"]; // t0/t1/t2 reserved as t
 #[derive(Clone, Copy)]
 enum Loc {
     Reg(&'static str), // reg_name
-    Spill(i32),              // negative offset from s0 (below saved regs)
+    Spill(i32),        // negative offset from s0 (below saved regs)
 }
 
 fn emit_li(out: &mut Vec<String>, dst: &str, v: i64) {
@@ -67,7 +67,11 @@ fn lbl(name: &str, id: usize) -> String {
 }
 
 fn try_emit_rvv_reduction(f: &IrFunc) -> Option<Vec<String>> {
-    if f.has_calls || f.blocks.len() < 3 || f.params.len() != 2 || !matches!(f.ret_ty, Some(IrTy::I32 | IrTy::U32)) {
+    if f.has_calls
+        || f.blocks.len() < 3
+        || f.params.len() != 2
+        || !matches!(f.ret_ty, Some(IrTy::I32 | IrTy::U32))
+    {
         return None;
     }
     let p_ty = f.sym_tys.get(&f.params[0]).copied()?;
@@ -92,14 +96,20 @@ fn try_emit_rvv_reduction(f: &IrFunc) -> Option<Vec<String>> {
                     load_count += 1;
                 }
                 IrOp::BinOp(BinOp::Lt, _, _) => has_lt = true,
-                IrOp::BinOp(op @ (BinOp::Add | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr), a, b) => {
+                IrOp::BinOp(
+                    op @ (BinOp::Add | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr),
+                    a,
+                    b,
+                ) => {
                     if let Some(ld) = load_dst {
                         if *a == ld || *b == ld {
                             red_op = Some(*op);
                         }
                     }
                 }
-                IrOp::BinOp(op, _, _) if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) => {
+                IrOp::BinOp(op, _, _)
+                    if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) =>
+                {
                     return None;
                 }
                 _ => {}
@@ -262,7 +272,8 @@ pub fn emit_riscv64(
         }
     }
     for v in 0..f.vreg_tys.len() {
-        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v) {
+        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v)
+        {
             continue;
         }
         if use_count[v] == 0 {
@@ -292,7 +303,7 @@ pub fn emit_riscv64(
         0
     };
     let spill_bytes = (-spill_off) as usize;
-    let frame = ((save_bytes + spill_bytes + 15) / 16) * 16;
+    let frame = (save_bytes + spill_bytes).div_ceil(16) * 16;
     let spill_base = -((2 + saved_callee.len()) as i32 * 8);
 
     out.push(".text".into());
@@ -477,7 +488,9 @@ pub fn emit_riscv64(
                             load_v(&mut out, *s, "t0");
                             let is32 = !f.vreg_tys[d].is_64();
                             match op {
-                                UnOp::Neg => out.push(if is32 { "negw t0, t0" } else { "neg t0, t0" }.into()),
+                                UnOp::Neg => {
+                                    out.push(if is32 { "negw t0, t0" } else { "neg t0, t0" }.into())
+                                }
                                 UnOp::BitNot => out.push("not t0, t0".into()),
                                 UnOp::Not => out.push("seqz t0, t0".into()),
                                 _ => {}
@@ -539,17 +552,29 @@ pub fn emit_riscv64(
                                     out.push("snez t0, t0".into());
                                 }
                                 BinOp::Lt => {
-                                    out.push(format!("{} t0, t0, t1", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} t0, t0, t1",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                 }
                                 BinOp::Gt => {
-                                    out.push(format!("{} t0, t1, t0", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} t0, t1, t0",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                 }
                                 BinOp::Le => {
-                                    out.push(format!("{} t0, t1, t0", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} t0, t1, t0",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                     out.push("xori t0, t0, 1".into());
                                 }
                                 BinOp::Ge => {
-                                    out.push(format!("{} t0, t0, t1", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} t0, t0, t1",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                     out.push("xori t0, t0, 1".into());
                                 }
                                 _ => {}
@@ -560,7 +585,7 @@ pub fn emit_riscv64(
                 }
                 IrOp::Call { name, args, .. } => {
                     let extra = args.len().saturating_sub(8);
-                    let stack_push = ((extra * 8 + 15) / 16) * 16;
+                    let stack_push = (extra * 8).div_ceil(16) * 16;
                     if stack_push > 0 {
                         out.push(format!("addi sp, sp, -{}", stack_push));
                         for (ei, &arg) in args[8..].iter().enumerate() {

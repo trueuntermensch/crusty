@@ -69,11 +69,7 @@ fn lbl(name: &str, id: usize) -> String {
     format!(".Lir_{}_{}", name, id)
 }
 
-pub fn emit_arm(
-    f: &IrFunc,
-    _pic: bool,
-    gen_str: &mut dyn FnMut(&[u8]) -> String,
-) -> Vec<String> {
+pub fn emit_arm(f: &IrFunc, _pic: bool, gen_str: &mut dyn FnMut(&[u8]) -> String) -> Vec<String> {
     let mut out = Vec::new();
     let mut const_vals: HashMap<VReg, i64> = HashMap::new();
     let mut str_labels: HashMap<VReg, String> = HashMap::new();
@@ -172,7 +168,8 @@ pub fn emit_arm(
         }
     }
     for v in 0..f.vreg_tys.len() {
-        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v) {
+        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v)
+        {
             continue;
         }
         if use_count[v] == 0 {
@@ -201,7 +198,7 @@ pub fn emit_arm(
     push_regs.push("fp");
     push_regs.push("lr");
     // Keep 8-byte stack alignment
-    let need_pad = (push_regs.len() % 2) != 0;
+    let need_pad = !push_regs.len().is_multiple_of(2);
     if need_pad {
         push_regs.push("r3");
     }
@@ -419,9 +416,21 @@ pub fn emit_arm(
                                 BinOp::BitXor => out.push("eor r0, r0, r1".into()),
                                 BinOp::Shl => out.push("lsl r0, r0, r1".into()),
                                 BinOp::Shr => {
-                                    out.push(if signed { "asr r0, r0, r1" } else { "lsr r0, r0, r1" }.into());
+                                    out.push(
+                                        if signed {
+                                            "asr r0, r0, r1"
+                                        } else {
+                                            "lsr r0, r0, r1"
+                                        }
+                                        .into(),
+                                    );
                                 }
-                                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                                BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge => {
                                     out.push("cmp r0, r1".into());
                                     let cc = match (op, signed) {
                                         (BinOp::Eq, _) => "eq",
@@ -447,7 +456,7 @@ pub fn emit_arm(
                 }
                 IrOp::Call { name, args, .. } => {
                     let extra = args.len().saturating_sub(4);
-                    let stack_push = ((extra * 4 + 7) / 8) * 8;
+                    let stack_push = (extra * 4).div_ceil(8) * 8;
                     if stack_push > 0 {
                         out.push(format!("sub sp, sp, #{}", stack_push));
                         for (ei, &arg) in args[4..].iter().enumerate() {

@@ -27,7 +27,9 @@ pub(super) struct GnuAttrs {
 
 impl GnuAttrs {
     pub(super) fn merge(&mut self, other: GnuAttrs) {
-        if let Some(v) = other.vector_size { self.vector_size = Some(v); }
+        if let Some(v) = other.vector_size {
+            self.vector_size = Some(v);
+        }
         self.packed |= other.packed;
         self.gnu_inline |= other.gnu_inline;
         self.weak |= other.weak;
@@ -40,24 +42,41 @@ impl GnuAttrs {
         self.warn_unused_result |= other.warn_unused_result;
         self.transparent_union |= other.transparent_union;
         self.may_alias |= other.may_alias;
-        if let Some(a) = other.alias { self.alias = Some(a); }
-        if let Some(v) = other.visibility { self.visibility = Some(v); }
-        if let Some(s) = other.section { self.section = Some(s); }
-        if let Some(c) = other.constructor { self.constructor = Some(c); }
-        if let Some(d) = other.destructor { self.destructor = Some(d); }
-        if let Some(m) = other.mode { self.mode = Some(m); }
-        if let Some(c) = other.cleanup { self.cleanup = Some(c); }
+        if let Some(a) = other.alias {
+            self.alias = Some(a);
+        }
+        if let Some(v) = other.visibility {
+            self.visibility = Some(v);
+        }
+        if let Some(s) = other.section {
+            self.section = Some(s);
+        }
+        if let Some(c) = other.constructor {
+            self.constructor = Some(c);
+        }
+        if let Some(d) = other.destructor {
+            self.destructor = Some(d);
+        }
+        if let Some(m) = other.mode {
+            self.mode = Some(m);
+        }
+        if let Some(c) = other.cleanup {
+            self.cleanup = Some(c);
+        }
         if let Some(a) = other.aligned {
             self.aligned = Some(self.aligned.map_or(a, |x| x.max(a)));
         }
-        if let Some(s) = other.asm_name { self.asm_name = Some(s); }
+        if let Some(s) = other.asm_name {
+            self.asm_name = Some(s);
+        }
     }
 }
 
-
 impl Parser {
     pub(super) fn parse_attr_str_arg(&mut self) -> Option<String> {
-        if !self.is_punct("(") { return None; }
+        if !self.is_punct("(") {
+            return None;
+        }
         self.advance();
         let mut bytes: Vec<u8> = Vec::new();
         while let Some(Tok::Str(b)) = self.cur().cloned() {
@@ -66,77 +85,160 @@ impl Parser {
         }
         let mut d2 = 1i32;
         while !self.at_end() && d2 > 0 {
-            if self.is_punct("(") { d2 += 1; }
-            if self.is_punct(")") { d2 -= 1; }
+            if self.is_punct("(") {
+                d2 += 1;
+            }
+            if self.is_punct(")") {
+                d2 -= 1;
+            }
             self.advance();
         }
         let s = String::from_utf8_lossy(&bytes).into_owned();
-        if s.is_empty() { None } else { Some(s) }
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
 
     pub(super) fn parse_attr_int_arg(&mut self) -> Option<i64> {
-        if !self.is_punct("(") { return None; }
+        if !self.is_punct("(") {
+            return None;
+        }
         self.advance();
         let val = if !self.is_punct(")") {
-            self.parse_assign().ok().and_then(|e| self.const_eval_ice(&e))
+            self.parse_assign()
+                .ok()
+                .and_then(|e| self.const_eval_ice(&e))
         } else {
             None
         };
         let mut d2 = 1i32;
         while !self.at_end() && d2 > 0 {
-            if self.is_punct("(") { d2 += 1; }
-            if self.is_punct(")") { d2 -= 1; }
+            if self.is_punct("(") {
+                d2 += 1;
+            }
+            if self.is_punct(")") {
+                d2 -= 1;
+            }
             self.advance();
         }
         val
     }
 
     pub(super) fn skip_attr_parens(&mut self) {
-        if !self.is_punct("(") { return; }
+        if !self.is_punct("(") {
+            return;
+        }
         self.advance();
         let mut d2 = 1i32;
         while !self.at_end() && d2 > 0 {
-            if self.is_punct("(") { d2 += 1; }
-            if self.is_punct(")") { d2 -= 1; }
+            if self.is_punct("(") {
+                d2 += 1;
+            }
+            if self.is_punct(")") {
+                d2 -= 1;
+            }
             self.advance();
         }
     }
 
     pub(super) fn parse_single_attr_item(&mut self, cname: &str, out: &mut GnuAttrs) -> bool {
         match cname {
-            "packed" => { out.packed = true; self.advance(); true }
-            "gnu_inline" => { out.gnu_inline = true; self.advance(); true }
-            "weak" => { out.weak = true; self.advance(); true }
-            "always_inline" => { out.always_inline = true; self.advance(); true }
-            "noinline" => { out.noinline = true; self.advance(); true }
-            "noreturn" | "Noreturn" => { out.noreturn = true; self.advance(); true }
-            "used" => { out.used = true; self.advance(); true }
-            "unused" | "maybe_unused" => { out.unused = true; self.advance(); true }
-            "deprecated" => { out.deprecated = true; self.advance(); self.skip_attr_parens(); true }
-            "warn_unused_result" | "nodiscard" => { out.warn_unused_result = true; self.advance(); self.skip_attr_parens(); true }
-            "transparent_union" => { out.transparent_union = true; self.advance(); true }
-            "may_alias" => { out.may_alias = true; self.advance(); true }
-            "fallthrough" => { self.advance(); true }
+            "packed" => {
+                out.packed = true;
+                self.advance();
+                true
+            }
+            "gnu_inline" => {
+                out.gnu_inline = true;
+                self.advance();
+                true
+            }
+            "weak" => {
+                out.weak = true;
+                self.advance();
+                true
+            }
+            "always_inline" => {
+                out.always_inline = true;
+                self.advance();
+                true
+            }
+            "noinline" => {
+                out.noinline = true;
+                self.advance();
+                true
+            }
+            "noreturn" | "Noreturn" => {
+                out.noreturn = true;
+                self.advance();
+                true
+            }
+            "used" => {
+                out.used = true;
+                self.advance();
+                true
+            }
+            "unused" | "maybe_unused" => {
+                out.unused = true;
+                self.advance();
+                true
+            }
+            "deprecated" => {
+                out.deprecated = true;
+                self.advance();
+                self.skip_attr_parens();
+                true
+            }
+            "warn_unused_result" | "nodiscard" => {
+                out.warn_unused_result = true;
+                self.advance();
+                self.skip_attr_parens();
+                true
+            }
+            "transparent_union" => {
+                out.transparent_union = true;
+                self.advance();
+                true
+            }
+            "may_alias" => {
+                out.may_alias = true;
+                self.advance();
+                true
+            }
+            "fallthrough" => {
+                self.advance();
+                true
+            }
             "alias" => {
                 self.advance();
-                if let Some(s) = self.parse_attr_str_arg() { out.alias = Some(s); }
+                if let Some(s) = self.parse_attr_str_arg() {
+                    out.alias = Some(s);
+                }
                 true
             }
             "visibility" => {
                 self.advance();
-                if let Some(s) = self.parse_attr_str_arg() { out.visibility = Some(s); }
+                if let Some(s) = self.parse_attr_str_arg() {
+                    out.visibility = Some(s);
+                }
                 true
             }
             "section" => {
                 self.advance();
-                if let Some(s) = self.parse_attr_str_arg() { out.section = Some(s); }
+                if let Some(s) = self.parse_attr_str_arg() {
+                    out.section = Some(s);
+                }
                 true
             }
             "constructor" => {
                 self.advance();
                 let prio = if self.is_punct("(") {
                     self.parse_attr_int_arg().map(|v| v.max(0) as u32)
-                } else { None };
+                } else {
+                    None
+                };
                 out.constructor = Some(prio);
                 true
             }
@@ -144,7 +246,9 @@ impl Parser {
                 self.advance();
                 let prio = if self.is_punct("(") {
                     self.parse_attr_int_arg().map(|v| v.max(0) as u32)
-                } else { None };
+                } else {
+                    None
+                };
                 out.destructor = Some(prio);
                 true
             }
@@ -157,8 +261,12 @@ impl Parser {
                     }
                     let mut d2 = 1i32;
                     while !self.at_end() && d2 > 0 {
-                        if self.is_punct("(") { d2 += 1; }
-                        if self.is_punct(")") { d2 -= 1; }
+                        if self.is_punct("(") {
+                            d2 += 1;
+                        }
+                        if self.is_punct(")") {
+                            d2 -= 1;
+                        }
                         self.advance();
                     }
                 }
@@ -173,8 +281,12 @@ impl Parser {
                     }
                     let mut d2 = 1i32;
                     while !self.at_end() && d2 > 0 {
-                        if self.is_punct("(") { d2 += 1; }
-                        if self.is_punct(")") { d2 -= 1; }
+                        if self.is_punct("(") {
+                            d2 += 1;
+                        }
+                        if self.is_punct(")") {
+                            d2 -= 1;
+                        }
                         self.advance();
                     }
                 }
@@ -203,8 +315,8 @@ impl Parser {
                 true
             }
             "format" | "nonnull" | "malloc" | "pure" | "const" | "cold" | "hot"
-            | "returns_twice" | "nothrow" | "leaf" | "artificial" | "format_arg"
-            | "alloc_size" | "sentinel" | "flatten" => {
+            | "returns_twice" | "nothrow" | "leaf" | "artificial" | "format_arg" | "alloc_size"
+            | "sentinel" | "flatten" => {
                 self.advance();
                 self.skip_attr_parens();
                 true
@@ -229,11 +341,15 @@ impl Parser {
                                 }
                             }
                         }
-                        if self.is_punct("(") { depth += 1; }
+                        if self.is_punct("(") {
+                            depth += 1;
+                        }
                         if self.is_punct(")") {
                             depth -= 1;
                             self.advance();
-                            if depth == 0 { break; }
+                            if depth == 0 {
+                                break;
+                            }
                             continue;
                         }
                         self.advance();
@@ -256,8 +372,12 @@ impl Parser {
                     }
                     let mut d = 1i32;
                     while !self.at_end() && d > 0 {
-                        if self.is_punct("(") { d += 1; }
-                        if self.is_punct(")") { d -= 1; }
+                        if self.is_punct("(") {
+                            d += 1;
+                        }
+                        if self.is_punct(")") {
+                            d -= 1;
+                        }
                         self.advance();
                     }
                     if saw_str {
@@ -280,21 +400,27 @@ impl Parser {
         if let Some(bytes) = self.pending_vector.take() {
             let esz = self.type_size(&ty);
             if esz == 0 || bytes == 0 || bytes % esz != 0 {
-                return Err(format!("vector_size({}) is not a multiple of the element size", bytes));
+                return Err(format!(
+                    "vector_size({}) is not a multiple of the element size",
+                    bytes
+                ));
             }
             return Ok(Type::Vector(Rc::new(ty), bytes / esz));
         }
         Ok(ty)
     }
 
-
     pub(super) fn parse_c23_attr_into(&mut self, out: &mut GnuAttrs) -> Result<bool, String> {
-        if self.is_punct("[") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[") {
+        if self.is_punct("[")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[")
+        {
             self.require_std(5, "[[...]] attributes")?;
             self.advance();
             self.advance();
             while !self.at_end() {
-                if self.is_punct("]") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]") {
+                if self.is_punct("]")
+                    && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]")
+                {
                     self.advance();
                     self.advance();
                     break;
@@ -336,7 +462,8 @@ impl Parser {
                 self.advance();
             }
             Ok(true)
-        } else { Ok(false) }
+        } else {
+            Ok(false)
+        }
     }
-
 }

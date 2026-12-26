@@ -8,8 +8,8 @@ use crate::ir::{IrFunc, IrOp, IrTerm, IrTy, VReg};
 use std::collections::HashMap;
 
 const CALLEE_REGS: [&str; 17] = [
-    "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28",
-    "29", "30",
+    "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29",
+    "30",
 ];
 
 #[derive(Clone, Copy)]
@@ -189,7 +189,8 @@ pub fn emit_ppc64le(
         }
     }
     for v in 0..f.vreg_tys.len() {
-        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v) {
+        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v)
+        {
             continue;
         }
         if use_count[v] == 0 {
@@ -205,14 +206,20 @@ pub fn emit_ppc64le(
     }
 
     let saved_callee: Vec<&'static str> = CALLEE_REGS[..next_reg.min(CALLEE_REGS.len())].to_vec();
-    let extra_call_args = f.blocks.iter().flat_map(|b| b.insts.iter()).filter_map(|i| match &i.op {
-        IrOp::Call { args, .. } => Some(args.len().saturating_sub(8) * 8),
-        _ => None,
-    }).max().unwrap_or(0);
+    let extra_call_args = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match &i.op {
+            IrOp::Call { args, .. } => Some(args.len().saturating_sub(8) * 8),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
     // ELFv2 minimum frame: 32 bytes param save + LR/CR/r31 + saved_callee + spills
     let save_bytes = (saved_callee.len() + 4) * 8 + extra_call_args;
     let spill_bytes = (-spill_off) as usize;
-    let frame = ((save_bytes + spill_bytes + 32 + 15) / 16) * 16;
+    let frame = (save_bytes + spill_bytes + 32).div_ceil(16) * 16;
     let spill_base = 0i32; // spill_off is negative relative to r31 (which points near top of frame)
 
     out.push(".text".into());
@@ -337,7 +344,9 @@ pub fn emit_ppc64le(
                                 IrTy::U16 => out.push("lhz 11, 0(11)".into()),
                                 IrTy::I32 => out.push("lwa 11, 0(11)".into()),
                                 IrTy::U32 | IrTy::F32 => out.push("lwz 11, 0(11)".into()),
-                                IrTy::I64 | IrTy::U64 | IrTy::F64 => out.push("ld 11, 0(11)".into()),
+                                IrTy::I64 | IrTy::U64 | IrTy::F64 => {
+                                    out.push("ld 11, 0(11)".into())
+                                }
                             }
                             store_loc(&mut out, dloc, "11", spill_base);
                         }
@@ -403,7 +412,14 @@ pub fn emit_ppc64le(
                             match op {
                                 BinOp::Add => out.push("add 11, 11, 12".into()),
                                 BinOp::Sub => out.push("subf 11, 12, 11".into()),
-                                BinOp::Mul => out.push(if is64 { "mulld 11, 11, 12" } else { "mullw 11, 11, 12" }.into()),
+                                BinOp::Mul => out.push(
+                                    if is64 {
+                                        "mulld 11, 11, 12"
+                                    } else {
+                                        "mullw 11, 11, 12"
+                                    }
+                                    .into(),
+                                ),
                                 BinOp::Div => {
                                     let mn = match (is64, signed) {
                                         (true, true) => "divd",
@@ -428,7 +444,14 @@ pub fn emit_ppc64le(
                                 BinOp::BitAnd => out.push("and 11, 11, 12".into()),
                                 BinOp::BitOr => out.push("or 11, 11, 12".into()),
                                 BinOp::BitXor => out.push("xor 11, 11, 12".into()),
-                                BinOp::Shl => out.push(if is64 { "sld 11, 11, 12" } else { "slw 11, 11, 12" }.into()),
+                                BinOp::Shl => out.push(
+                                    if is64 {
+                                        "sld 11, 11, 12"
+                                    } else {
+                                        "slw 11, 11, 12"
+                                    }
+                                    .into(),
+                                ),
                                 BinOp::Shr => {
                                     let mn = match (is64, signed) {
                                         (true, true) => "srad",
@@ -438,7 +461,12 @@ pub fn emit_ppc64le(
                                     };
                                     out.push(format!("{} 11, 11, 12", mn));
                                 }
-                                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                                BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge => {
                                     let cmp = match (is64, signed) {
                                         (true, true) => "cmpd",
                                         (true, false) => "cmpld",

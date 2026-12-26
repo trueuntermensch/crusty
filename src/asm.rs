@@ -8,6 +8,8 @@ use crate::backend::Target;
 use crate::elf;
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "aarch64")]
+pub mod aarch64;
 #[cfg(feature = "arm")]
 pub mod arm;
 #[cfg(feature = "loongarch64")]
@@ -18,10 +20,12 @@ pub mod ppc64;
 pub mod riscv;
 #[cfg(any(feature = "x86_64", feature = "i386"))]
 pub mod x86;
-#[cfg(all(any(feature = "x86_64", feature = "i386"), feature = "vex", not(feature = "no-vex")))]
+#[cfg(all(
+    any(feature = "x86_64", feature = "i386"),
+    feature = "vex",
+    not(feature = "no-vex")
+))]
 pub mod x86_vex;
-#[cfg(feature = "aarch64")]
-pub mod aarch64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -216,14 +220,26 @@ pub fn parse_expr(s: &str) -> Result<Expr, String> {
             break;
         }
         let start = i;
-        let ndig0 = s[start..].chars().take_while(|c| c.is_ascii_digit()).count();
+        let ndig0 = s[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
         let is_numref = bytes[i].is_ascii_digit()
             && ndig0 > 0
-            && s.as_bytes().get(start + ndig0).map(|&c| c == b'b' || c == b'f').unwrap_or(false)
-            && s.as_bytes().get(start + ndig0 + 1).map(|&c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$')).unwrap_or(true);
+            && s.as_bytes()
+                .get(start + ndig0)
+                .map(|&c| c == b'b' || c == b'f')
+                .unwrap_or(false)
+            && s.as_bytes()
+                .get(start + ndig0 + 1)
+                .map(|&c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$'))
+                .unwrap_or(true);
         if is_numref {
             // numeric local label reference like 1b / 2f
-            let ndig = s[start..].chars().take_while(|c| c.is_ascii_digit()).count();
+            let ndig = s[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
             let name = &s[start..start + ndig + 1];
             if sym.is_some() {
                 return Err(format!("multiple symbols in {}", s));
@@ -234,16 +250,25 @@ pub fn parse_expr(s: &str) -> Result<Expr, String> {
             sym = Some(name.to_string());
             i = start + ndig + 1;
         } else if bytes[i].is_ascii_digit()
-            || (bytes[i] == b'0' && i + 1 < bytes.len() && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X'))
+            || (bytes[i] == b'0'
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X'))
         {
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let n = parse_num(&s[start..i]).ok_or_else(|| format!("bad number in {}", s))?;
             add = add.wrapping_add(sign.wrapping_mul(n));
-        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'.' || bytes[i] == b'$' {
+        } else if bytes[i].is_ascii_alphabetic()
+            || bytes[i] == b'_'
+            || bytes[i] == b'.'
+            || bytes[i] == b'$'
+        {
             while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.' || bytes[i] == b'$')
+                && (bytes[i].is_ascii_alphanumeric()
+                    || bytes[i] == b'_'
+                    || bytes[i] == b'.'
+                    || bytes[i] == b'$')
             {
                 i += 1;
             }
@@ -303,8 +328,14 @@ fn sec_defaults(name: &str) -> (u32, u64) {
         ".data" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_WRITE),
         ".bss" => (elf::SHT_NOBITS, elf::SHF_ALLOC | elf::SHF_WRITE),
         ".rodata" => (elf::SHT_PROGBITS, elf::SHF_ALLOC),
-        ".tdata" => (elf::SHT_PROGBITS, elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS),
-        ".tbss" => (elf::SHT_NOBITS, elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS),
+        ".tdata" => (
+            elf::SHT_PROGBITS,
+            elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS,
+        ),
+        ".tbss" => (
+            elf::SHT_NOBITS,
+            elf::SHF_ALLOC | elf::SHF_WRITE | elf::SHF_TLS,
+        ),
         _ => (elf::SHT_PROGBITS, elf::SHF_ALLOC),
     }
 }
@@ -345,9 +376,9 @@ impl Asm {
             // Tag_ABI_VFP_args=1. Without this, objdump/ld default to ARMv4
             // and reject movw/strd/VFP instructions.
             let data: Vec<u8> = vec![
-                0x41, 0x20, 0x00, 0x00, 0x00, b'a', b'e', b'a', b'b', b'i', 0x00, 0x01, 0x16,
-                0x00, 0x00, 0x00, 0x05, b'7', b'-', b'A', 0x00, 0x06, 0x0a, 0x07, 0x41, 0x08,
-                0x01, 0x09, 0x02, 0x0a, 0x04, 0x22, 0x01,
+                0x41, 0x20, 0x00, 0x00, 0x00, b'a', b'e', b'a', b'b', b'i', 0x00, 0x01, 0x16, 0x00,
+                0x00, 0x00, 0x05, b'7', b'-', b'A', 0x00, 0x06, 0x0a, 0x07, 0x41, 0x08, 0x01, 0x09,
+                0x02, 0x0a, 0x04, 0x22, 0x01,
             ];
             let i = a.secs.len();
             a.secs.push(Sec {
@@ -468,7 +499,11 @@ impl Asm {
         }
         let o = field_off as usize;
         let cur = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-        let mask: u32 = if blen >= 32 { u32::MAX } else { ((1u64 << blen) - 1) as u32 };
+        let mask: u32 = if blen >= 32 {
+            u32::MAX
+        } else {
+            ((1u64 << blen) - 1) as u32
+        };
         let new = (cur & !(mask << bits)) | (((val as u32) & mask) << bits);
         data[o..o + 4].copy_from_slice(&new.to_le_bytes());
     }
@@ -585,7 +620,8 @@ impl Asm {
             "set" | "equ" => {
                 let parts = split_ops(rest);
                 if parts.len() >= 2 {
-                    self.aliases.push((parts[0].trim().to_string(), parts[1].trim().to_string()));
+                    self.aliases
+                        .push((parts[0].trim().to_string(), parts[1].trim().to_string()));
                 }
                 Ok(())
             }
@@ -618,10 +654,15 @@ impl Asm {
                 let mut parts = split_ops(rest);
                 if parts.len() < 2 {
                     let ws: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
-                    if ws.len() >= 2 { parts = ws; }
+                    if ws.len() >= 2 {
+                        parts = ws;
+                    }
                 }
                 if parts.len() >= 2 {
-                    let t = parts[1].trim().trim_start_matches('@').trim_start_matches('%');
+                    let t = parts[1]
+                        .trim()
+                        .trim_start_matches('@')
+                        .trim_start_matches('%');
                     let v = match t {
                         "function" | "STT_FUNC" => elf::STT_FUNC,
                         "object" | "STT_OBJECT" => elf::STT_OBJECT,
@@ -663,7 +704,10 @@ impl Asm {
             }
             "p2align" => {
                 let parts = split_ops(rest);
-                let p = parts.first().and_then(|s| parse_num(s.trim())).ok_or("bad .p2align")? as u32;
+                let p = parts
+                    .first()
+                    .and_then(|s| parse_num(s.trim()))
+                    .ok_or("bad .p2align")? as u32;
                 if p < 30 {
                     self.pad_to(1u64 << p);
                 }
@@ -678,9 +722,12 @@ impl Asm {
                         loop {
                             let byte = (val & 0x7f) as u8;
                             val >>= 7;
-                            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+                            let done = (val == 0 && (byte & 0x40) == 0)
+                                || (val == -1 && (byte & 0x40) != 0);
                             self.emit(&[if done { byte } else { byte | 0x80 }]);
-                            if done { break; }
+                            if done {
+                                break;
+                            }
                         }
                     } else {
                         let mut val = v as u64;
@@ -688,7 +735,9 @@ impl Asm {
                             let byte = (val & 0x7f) as u8;
                             val >>= 7;
                             self.emit(&[if val == 0 { byte } else { byte | 0x80 }]);
-                            if val == 0 { break; }
+                            if val == 0 {
+                                break;
+                            }
                         }
                     }
                 }
@@ -743,7 +792,9 @@ impl Asm {
                     if item.is_empty() {
                         continue;
                     }
-                    let v: f64 = item.parse::<f64>().map_err(|_| format!("bad float {}", item))?;
+                    let v: f64 = item
+                        .parse::<f64>()
+                        .map_err(|_| format!("bad float {}", item))?;
                     match name {
                         "double" => {
                             self.emit(&v.to_bits().to_le_bytes());
@@ -806,12 +857,14 @@ impl Asm {
             "loc" => {
                 #[cfg(feature = "dwarf")]
                 {
-                    let nums: Vec<u32> = rest.split_whitespace()
+                    let nums: Vec<u32> = rest
+                        .split_whitespace()
                         .filter_map(|t| t.parse::<u32>().ok())
                         .collect();
                     if nums.len() >= 2 {
                         let col = nums.get(2).copied().unwrap_or(0);
-                        self.dwarf_locs.push((self.cur, self.off(), nums[0], nums[1], col));
+                        self.dwarf_locs
+                            .push((self.cur, self.off(), nums[0], nums[1], col));
                     }
                 }
                 #[cfg(not(feature = "dwarf"))]
@@ -877,8 +930,8 @@ impl Asm {
                 }
                 Ok(())
             }
-            "intel_syntax" | "syntax" | "arch" | "fpu" | "code" | "thumb" | "arm" | "thumb_func"
-            | "eabi_attribute" | "ident" | "cfi_sections" => Ok(()),
+            "intel_syntax" | "syntax" | "arch" | "fpu" | "code" | "thumb" | "arm"
+            | "thumb_func" | "eabi_attribute" | "ident" | "cfi_sections" => Ok(()),
             s if s.starts_with("cfi_") => Ok(()),
             _ => Err(format!("unsupported directive .{}", name)),
         }
@@ -899,7 +952,10 @@ impl Asm {
             #[cfg(feature = "arm")]
             Target::Arm => arm::encode(self, mn, ops, line),
             #[allow(unreachable_patterns)]
-            _ => Err(format!("internal assembler for target '{}' is not enabled in this build", self.target.name())),
+            _ => Err(format!(
+                "internal assembler for target '{}' is not enabled in this build",
+                self.target.name()
+            )),
         }
     }
 }
@@ -919,7 +975,11 @@ fn encode_f80(v: f64) -> [u8; 10] {
     if bexp == 0x7ff {
         // inf / nan
         exp = 0x7fff;
-        mant = if frac == 0 { 0x8000_0000_0000_0000 } else { 0xc000_0000_0000_0000 | (frac << 11) };
+        mant = if frac == 0 {
+            0x8000_0000_0000_0000
+        } else {
+            0xc000_0000_0000_0000 | (frac << 11)
+        };
     } else if bexp == 0 {
         // subnormal f64: normalize
         let mut f = frac;
@@ -932,7 +992,7 @@ fn encode_f80(v: f64) -> [u8; 10] {
         mant = f << 11;
     } else {
         exp = (bexp - 1023 + 16383) as u16;
-        mant = ((1u64 << 63) | (frac << 11)) as u64;
+        mant = (1u64 << 63) | (frac << 11);
     }
     let _ = &mut exp;
     let _ = &mut mant;
@@ -1007,8 +1067,7 @@ pub fn parse_gas_string(s: &str) -> Result<Vec<u8>, String> {
                 let mut v: u32 = 0;
                 let mut any = false;
                 while i < b.len() && (b[i] as char).is_ascii_hexdigit() {
-                    v = v.wrapping_mul(16)
-                        + (b[i] as char).to_digit(16).unwrap();
+                    v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap();
                     i += 1;
                     any = true;
                 }
@@ -1027,11 +1086,19 @@ pub fn parse_gas_string(s: &str) -> Result<Vec<u8>, String> {
 
 fn is_label_start(s: &str) -> Option<(String, &str)> {
     let b = s.as_bytes();
-    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_' || b[0] == b'.' || b[0] == b'$' || b[0].is_ascii_digit()) {
+    if b.is_empty()
+        || !(b[0].is_ascii_alphabetic()
+            || b[0] == b'_'
+            || b[0] == b'.'
+            || b[0] == b'$'
+            || b[0].is_ascii_digit())
+    {
         return None;
     }
     let mut i = 0;
-    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' || b[i] == b'$') {
+    while i < b.len()
+        && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' || b[i] == b'$')
+    {
         i += 1;
     }
     if i < b.len() && b[i] == b':' {
@@ -1087,7 +1154,9 @@ fn strip_asm_comments(raw: &str, in_block: &mut bool) -> String {
         if c == b'#' {
             let at_start = out.trim().is_empty();
             let after_ws_comment = (i == 0 || bytes[i - 1].is_ascii_whitespace())
-                && (i + 1 >= bytes.len() || bytes[i + 1].is_ascii_whitespace() || bytes[i + 1] == b'!');
+                && (i + 1 >= bytes.len()
+                    || bytes[i + 1].is_ascii_whitespace()
+                    || bytes[i + 1] == b'!');
             if at_start || after_ws_comment {
                 break;
             }
@@ -1180,8 +1249,13 @@ impl Asm {
         while i < bytes.len() {
             let c = bytes[i];
             if in_str {
-                if c == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
-                if c == b'"' { in_str = false; }
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'"' {
+                    in_str = false;
+                }
             } else if c == b'"' {
                 in_str = true;
             } else if c == b';' {
@@ -1256,7 +1330,10 @@ pub fn assemble(target: Target, text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn rela_target(t: Target) -> bool {
-    matches!(t, Target::X86_64 | Target::Aarch64 | Target::RiscV64 | Target::LoongArch64 | Target::Ppc64)
+    matches!(
+        t,
+        Target::X86_64 | Target::Aarch64 | Target::RiscV64 | Target::LoongArch64 | Target::Ppc64
+    )
 }
 
 fn arch_patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String> {
@@ -1274,7 +1351,10 @@ fn arch_patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, Strin
         #[cfg(feature = "arm")]
         Target::Arm => arm::patch_local(a, f, target_off),
         #[allow(unreachable_patterns)]
-        _ => Err(format!("internal assembler for target '{}' is not enabled in this build", a.target.name())),
+        _ => Err(format!(
+            "internal assembler for target '{}' is not enabled in this build",
+            a.target.name()
+        )),
     }
 }
 fn arch_reloc(a: &Asm, f: &Fix) -> (u32, i64) {
@@ -1312,7 +1392,10 @@ fn resolve_sym(a: &Asm, f: &Fix) -> Option<(usize, u64)> {
     if bytes.len() >= 2 {
         let last = bytes[bytes.len() - 1];
         let digits = &s[..s.len() - 1];
-        if (last == b'b' || last == b'f') && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        if (last == b'b' || last == b'f')
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+        {
             let n: u32 = digits.parse().ok()?;
             let backward = last == b'b';
             let mut best: Option<u64> = None;
@@ -1355,7 +1438,9 @@ fn push_sleb128(out: &mut Vec<u8>, mut val: i64) {
         val >>= 7;
         let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
         out.push(if done { byte } else { byte | 0x80 });
-        if done { break; }
+        if done {
+            break;
+        }
     }
 }
 
@@ -1364,7 +1449,9 @@ fn push_uleb128(out: &mut Vec<u8>, mut val: u64) {
         let byte = (val & 0x7f) as u8;
         val >>= 7;
         out.push(if val == 0 { byte } else { byte | 0x80 });
-        if val == 0 { break; }
+        if val == 0 {
+            break;
+        }
     }
 }
 
@@ -1388,7 +1475,7 @@ fn dwarf_arch(target: Target) -> DwarfArch {
             sp_reg: 7,        // RSP
             init_cfa_off: 8,
             has_lr_stack_slot: true,
-            fp_reg: 6,        // RBP
+            fp_reg: 6, // RBP
         },
         Target::X86 => DwarfArch {
             is64: false,
@@ -1397,7 +1484,7 @@ fn dwarf_arch(target: Target) -> DwarfArch {
             sp_reg: 4,        // ESP
             init_cfa_off: 4,
             has_lr_stack_slot: true,
-            fp_reg: 5,        // EBP
+            fp_reg: 5, // EBP
         },
         Target::Aarch64 => DwarfArch {
             is64: true,
@@ -1406,7 +1493,7 @@ fn dwarf_arch(target: Target) -> DwarfArch {
             sp_reg: 31,  // SP
             init_cfa_off: 0,
             has_lr_stack_slot: false,
-            fp_reg: 29,  // X29 (FP)
+            fp_reg: 29, // X29 (FP)
         },
         Target::Arm => DwarfArch {
             is64: false,
@@ -1415,7 +1502,7 @@ fn dwarf_arch(target: Target) -> DwarfArch {
             sp_reg: 13,  // R13 (SP)
             init_cfa_off: 0,
             has_lr_stack_slot: false,
-            fp_reg: 11,  // R11 (FP)
+            fp_reg: 11, // R11 (FP)
         },
         Target::RiscV64 => DwarfArch {
             is64: true,
@@ -1424,7 +1511,7 @@ fn dwarf_arch(target: Target) -> DwarfArch {
             sp_reg: 2,  // x2 (sp)
             init_cfa_off: 0,
             has_lr_stack_slot: false,
-            fp_reg: 8,  // x8 (s0/fp)
+            fp_reg: 8, // x8 (s0/fp)
         },
         Target::LoongArch64 => DwarfArch {
             is64: true,
@@ -1442,7 +1529,7 @@ fn dwarf_arch(target: Target) -> DwarfArch {
             sp_reg: 1,   // r1 (SP)
             init_cfa_off: 0,
             has_lr_stack_slot: false,
-            fp_reg: 31,  // r31 (FP)
+            fp_reg: 31, // r31 (FP)
         },
     }
 }
@@ -1581,98 +1668,150 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         push_uleb128(&mut da, 1);
         push_uleb128(&mut da, 0x11);
         da.push(1);
-        push_uleb128(&mut da, 0x25); push_uleb128(&mut da, 0x08); // DW_AT_producer, string
-        push_uleb128(&mut da, 0x13); push_uleb128(&mut da, 0x05); // DW_AT_language, data2
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
-        push_uleb128(&mut da, 0x10); push_uleb128(&mut da, 0x17); // DW_AT_stmt_list, sec_offset
-        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
-        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x25);
+        push_uleb128(&mut da, 0x08); // DW_AT_producer, string
+        push_uleb128(&mut da, 0x13);
+        push_uleb128(&mut da, 0x05); // DW_AT_language, data2
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x10);
+        push_uleb128(&mut da, 0x17); // DW_AT_stmt_list, sec_offset
+        push_uleb128(&mut da, 0x11);
+        push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
+        push_uleb128(&mut da, 0x12);
+        push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
+        da.push(0);
+        da.push(0);
 
         // Abbrev 2: DW_TAG_base_type (0x24), DW_CHILDREN_no (0)
         push_uleb128(&mut da, 2);
         push_uleb128(&mut da, 0x24);
         da.push(0);
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
-        push_uleb128(&mut da, 0x3e); push_uleb128(&mut da, 0x0b); // DW_AT_encoding, data1
-        push_uleb128(&mut da, 0x0b); push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3e);
+        push_uleb128(&mut da, 0x0b); // DW_AT_encoding, data1
+        push_uleb128(&mut da, 0x0b);
+        push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
+        da.push(0);
+        da.push(0);
 
         // Abbrev 3: DW_TAG_pointer_type (0x0f), DW_CHILDREN_no (0) -> typed
         push_uleb128(&mut da, 3);
         push_uleb128(&mut da, 0x0f);
         da.push(0);
-        push_uleb128(&mut da, 0x0b); push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
-        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x0b);
+        push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
+        push_uleb128(&mut da, 0x49);
+        push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        da.push(0);
+        da.push(0);
 
         // Abbrev 4: DW_TAG_subprogram (0x2e), DW_CHILDREN_yes (1) -> with return type
         push_uleb128(&mut da, 4);
         push_uleb128(&mut da, 0x2e);
         da.push(1);
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
-        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
-        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
-        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
-        push_uleb128(&mut da, 0x3f); push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
-        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
-        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
-        push_uleb128(&mut da, 0x40); push_uleb128(&mut da, 0x18); // DW_AT_frame_base, exprloc
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a);
+        push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b);
+        push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49);
+        push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x3f);
+        push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
+        push_uleb128(&mut da, 0x11);
+        push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
+        push_uleb128(&mut da, 0x12);
+        push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
+        push_uleb128(&mut da, 0x40);
+        push_uleb128(&mut da, 0x18); // DW_AT_frame_base, exprloc
+        da.push(0);
+        da.push(0);
 
         // Abbrev 5: DW_TAG_subprogram (0x2e), DW_CHILDREN_yes (1) -> void return
         push_uleb128(&mut da, 5);
         push_uleb128(&mut da, 0x2e);
         da.push(1);
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
-        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
-        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
-        push_uleb128(&mut da, 0x3f); push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
-        push_uleb128(&mut da, 0x11); push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
-        push_uleb128(&mut da, 0x12); push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
-        push_uleb128(&mut da, 0x40); push_uleb128(&mut da, 0x18); // DW_AT_frame_base, exprloc
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a);
+        push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b);
+        push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x3f);
+        push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
+        push_uleb128(&mut da, 0x11);
+        push_uleb128(&mut da, 0x01); // DW_AT_low_pc, addr
+        push_uleb128(&mut da, 0x12);
+        push_uleb128(&mut da, high_pc_form); // DW_AT_high_pc
+        push_uleb128(&mut da, 0x40);
+        push_uleb128(&mut da, 0x18); // DW_AT_frame_base, exprloc
+        da.push(0);
+        da.push(0);
 
         // Abbrev 6: DW_TAG_formal_parameter (0x05), DW_CHILDREN_no (0)
         push_uleb128(&mut da, 6);
         push_uleb128(&mut da, 0x05);
         da.push(0);
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
-        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
-        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
-        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
-        push_uleb128(&mut da, 0x02); push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a);
+        push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b);
+        push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49);
+        push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x02);
+        push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
+        da.push(0);
+        da.push(0);
 
         // Abbrev 7: DW_TAG_variable (0x34), DW_CHILDREN_no (0) -> stack local
         push_uleb128(&mut da, 7);
         push_uleb128(&mut da, 0x34);
         da.push(0);
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
-        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
-        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
-        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
-        push_uleb128(&mut da, 0x02); push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a);
+        push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b);
+        push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49);
+        push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x02);
+        push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
+        da.push(0);
+        da.push(0);
 
         // Abbrev 8: DW_TAG_variable (0x34), DW_CHILDREN_no (0) -> global variable
         push_uleb128(&mut da, 8);
         push_uleb128(&mut da, 0x34);
         da.push(0);
-        push_uleb128(&mut da, 0x03); push_uleb128(&mut da, 0x08); // DW_AT_name, string
-        push_uleb128(&mut da, 0x3a); push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
-        push_uleb128(&mut da, 0x3b); push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
-        push_uleb128(&mut da, 0x49); push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
-        push_uleb128(&mut da, 0x3f); push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
-        push_uleb128(&mut da, 0x02); push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x3a);
+        push_uleb128(&mut da, 0x0b); // DW_AT_decl_file, data1
+        push_uleb128(&mut da, 0x3b);
+        push_uleb128(&mut da, 0x06); // DW_AT_decl_line, data4
+        push_uleb128(&mut da, 0x49);
+        push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x3f);
+        push_uleb128(&mut da, 0x0c); // DW_AT_external, flag
+        push_uleb128(&mut da, 0x02);
+        push_uleb128(&mut da, 0x18); // DW_AT_location, exprloc
+        da.push(0);
+        da.push(0);
 
         // Abbrev 9: DW_TAG_pointer_type (0x0f), DW_CHILDREN_no (0) -> void* (no DW_AT_type)
         push_uleb128(&mut da, 9);
         push_uleb128(&mut da, 0x0f);
         da.push(0);
-        push_uleb128(&mut da, 0x0b); push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
-        da.push(0); da.push(0);
+        push_uleb128(&mut da, 0x0b);
+        push_uleb128(&mut da, 0x0b); // DW_AT_byte_size, data1
+        da.push(0);
+        da.push(0);
 
         da.push(0); // end of abbrev table
         a.secs[da_sec].data = da;
@@ -1739,16 +1878,16 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
                 return Some(off);
             }
             let (name, enc, sz): (&str, u8, u8) = match desc {
-                "bool" => ("_Bool", 0x02, 1),          // DW_ATE_boolean
-                "i8" => ("signed char", 0x06, 1),      // DW_ATE_signed_char
-                "u8" => ("unsigned char", 0x08, 1),    // DW_ATE_unsigned_char
-                "i16" => ("short", 0x05, 2),           // DW_ATE_signed
-                "u16" => ("unsigned short", 0x07, 2),  // DW_ATE_unsigned
+                "bool" => ("_Bool", 0x02, 1),         // DW_ATE_boolean
+                "i8" => ("signed char", 0x06, 1),     // DW_ATE_signed_char
+                "u8" => ("unsigned char", 0x08, 1),   // DW_ATE_unsigned_char
+                "i16" => ("short", 0x05, 2),          // DW_ATE_signed
+                "u16" => ("unsigned short", 0x07, 2), // DW_ATE_unsigned
                 "i32" => ("int", 0x05, 4),
                 "u32" => ("unsigned int", 0x07, 4),
                 "i64" => ("long", 0x05, 8),
                 "u64" => ("unsigned long", 0x07, 8),
-                "f32" => ("float", 0x04, 4),           // DW_ATE_float
+                "f32" => ("float", 0x04, 4), // DW_ATE_float
                 "f64" => ("double", 0x04, 8),
                 "f80" => ("long double", 0x04, 16),
                 _ => {
@@ -1940,7 +2079,7 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         push_uleb128(&mut eh, da_info.ret_reg as u64);
         eh.push(1);
         eh.push(0x1b); // DW_EH_PE_pcrel | DW_EH_PE_sdata4
-        // Initial CFA rule: DW_CFA_def_cfa(sp_reg, init_cfa_off)
+                       // Initial CFA rule: DW_CFA_def_cfa(sp_reg, init_cfa_off)
         eh.push(0x0c);
         push_uleb128(&mut eh, da_info.sp_reg as u64);
         push_uleb128(&mut eh, da_info.init_cfa_off as u64);
@@ -2005,7 +2144,10 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
     // Global symbols referenced but never defined become undefined externs.
     let mut named_syms: Vec<elf::Symbol> = Vec::new();
     let mut named_index: HashMap<String, usize> = HashMap::new();
-    let get_named = |name: &str, named_syms: &mut Vec<elf::Symbol>, named_index: &mut HashMap<String, usize>| -> usize {
+    let get_named = |name: &str,
+                     named_syms: &mut Vec<elf::Symbol>,
+                     named_index: &mut HashMap<String, usize>|
+     -> usize {
         if let Some(&i) = named_index.get(name) {
             return i;
         }
@@ -2033,9 +2175,11 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         if f.kind == Kind::RvPcrelLo12 {
             // Synthetic local symbol at the partner hi20 instruction, like
             // GAS's .Lpcrel_hiN (ld.bfd rejects section+addend here).
-            if !pcrel_hi_syms.contains_key(&(f.sec, f.aux)) {
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                pcrel_hi_syms.entry((f.sec, f.aux))
+            {
                 let name = format!(".Lpcrel_hi{}", f.aux);
-                pcrel_hi_syms.insert((f.sec, f.aux), local_syms.len());
+                e.insert(local_syms.len());
                 local_syms.push(elf::Symbol {
                     name,
                     bind: elf::STB_LOCAL,
@@ -2054,7 +2198,7 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         if let Some((dsec, doff)) = resolve_sym(a, f) {
             if !local_index.contains_key(&f.sym) {
                 let is_tls = a.secs[dsec].flags & elf::SHF_TLS != 0;
-                let typ = *a.sym_types.get(&f.sym).unwrap_or(&0) as u8;
+                let typ = *a.sym_types.get(&f.sym).unwrap_or(&0);
                 let typ = if typ == 0 && is_tls { 6 } else { typ };
                 local_index.insert(f.sym.clone(), local_syms.len());
                 local_syms.push(elf::Symbol {
@@ -2102,17 +2246,14 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         }
     }
     let nlocals = local_syms.len();
-    let fixups = fixups;
     for f in &fixups {
         let defined = resolve_sym(a, f);
         let is_glob = a.globals.contains(&f.sym);
         // Locally resolvable?
         if !is_glob {
             if let Some((dsec, doff)) = defined {
-                if dsec == f.sec {
-                    if arch_patch_local(a, f, doff)? {
-                        continue;
-                    }
+                if dsec == f.sec && arch_patch_local(a, f, doff)? {
+                    continue;
                 }
             }
         }
@@ -2171,7 +2312,13 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
                     }
                 }
                 _ => {
-                    let w = if f.blen == 64 { 64 } else if f.blen == 0 { 32 } else { f.blen };
+                    let w = if f.blen == 64 {
+                        64
+                    } else if f.blen == 0 {
+                        32
+                    } else {
+                        f.blen
+                    };
                     a.patch_bits(f.sec, f.field_off, f.bits, w, total as u64);
                 }
             }
@@ -2230,7 +2377,11 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         }
     }
     // Defined-but-unreferenced globals also emitted (appended; unreferenced).
-    let mut extra: Vec<&String> = a.globals.iter().filter(|g| !named_index.contains_key(*g)).collect();
+    let mut extra: Vec<&String> = a
+        .globals
+        .iter()
+        .filter(|g| !named_index.contains_key(*g))
+        .collect();
     extra.sort();
     for g in extra {
         if let Some(&(sec, off)) = a.labels.get(g) {
@@ -2240,7 +2391,11 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
             }
             syms.push(elf::Symbol {
                 name: g.clone(),
-                bind: if a.weaks.contains(g) { elf::STB_WEAK } else { elf::STB_GLOBAL },
+                bind: if a.weaks.contains(g) {
+                    elf::STB_WEAK
+                } else {
+                    elf::STB_GLOBAL
+                },
                 typ,
                 other: if a.hidden.contains(g) { 2 } else { 0 },
                 sec: Some(sec),
@@ -2268,9 +2423,11 @@ fn finish(a: &mut Asm) -> Result<Vec<u8>, String> {
         Target::Aarch64 => (true, elf::EM_AARCH64, 0),
         Target::RiscV64 => (true, elf::EM_RISCV, 0x5), // EF_RISCV_RVC | double-float ABI
         Target::LoongArch64 => (true, elf::EM_LOONGARCH, 0x43), // DOUBLE-FLOAT | OBJ-v1
-        Target::Ppc64 => (true, elf::EM_PPC64, 2), // ELFv2 ABI
+        Target::Ppc64 => (true, elf::EM_PPC64, 2),     // ELFv2 ABI
         Target::Arm => (false, elf::EM_ARM, 0x0500_0000),
         Target::X86 => (false, elf::EM_386, 0),
     };
-    Ok(elf::write(is64, machine, flags, &secs, &syms, &relocs, rela))
+    Ok(elf::write(
+        is64, machine, flags, &secs, &syms, &relocs, rela,
+    ))
 }

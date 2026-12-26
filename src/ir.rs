@@ -1,7 +1,9 @@
 //! CFG Intermediate Representation and optimization passes
 //! (Constant/Copy Propagation, CSE, DCE, Loop-Invariant Code Motion).
 
-use crate::ast::{AssignOp, BinOp, DesignatorStep, Expr, FuncDef, InitEntry, Stmt, SymId, Type, UnOp};
+use crate::ast::{
+    AssignOp, BinOp, DesignatorStep, Expr, FuncDef, InitEntry, Stmt, SymId, Type, UnOp,
+};
 use crate::parser::Parser;
 use std::collections::{HashMap, HashSet};
 
@@ -53,7 +55,10 @@ impl IrTy {
     }
 
     pub fn is_signed(self) -> bool {
-        matches!(self, IrTy::I8 | IrTy::I16 | IrTy::I32 | IrTy::I64 | IrTy::F32 | IrTy::F64)
+        matches!(
+            self,
+            IrTy::I8 | IrTy::I16 | IrTy::I32 | IrTy::I64 | IrTy::F32 | IrTy::F64
+        )
     }
 
     pub fn promote(self) -> IrTy {
@@ -177,7 +182,10 @@ impl<'a> IrBuilder<'a> {
 
     /// Same as `try_lower_func`, returning a short reason string on fallback
     /// for `CRUSTY_IR_STATS=1` diagnostics.
-    pub fn try_lower_func_with_reason(f: &FuncDef, parser: &'a Parser) -> Result<IrFunc, &'static str> {
+    pub fn try_lower_func_with_reason(
+        f: &FuncDef,
+        parser: &'a Parser,
+    ) -> Result<IrFunc, &'static str> {
         if f.sret.is_some() {
             return Err("sret");
         }
@@ -187,7 +195,10 @@ impl<'a> IrBuilder<'a> {
         if f.params.len() > 6 {
             return Err("params>6");
         }
-        let ptr_is_64 = !matches!(parser.target, crate::backend::Target::Arm | crate::backend::Target::X86);
+        let ptr_is_64 = !matches!(
+            parser.target,
+            crate::backend::Target::Arm | crate::backend::Target::X86
+        );
         let ret_ty = match parser.ty(f.ret) {
             Type::Void => None,
             t => Some(IrTy::from_type_ptr(t, ptr_is_64).ok_or("ret_ty")?),
@@ -369,7 +380,10 @@ impl<'a> IrBuilder<'a> {
                 }
                 true
             }
-            Type::Struct { fields: Some(fields), .. } => {
+            Type::Struct {
+                fields: Some(fields),
+                ..
+            } => {
                 let mut cur_fi = 0usize;
                 for en in entries {
                     if en.designator.len() > 1 {
@@ -476,7 +490,11 @@ impl<'a> IrBuilder<'a> {
                         if sz > 4096 {
                             return self.reject("agg_size");
                         }
-                        let pty = if self.func.ptr_is_64 { IrTy::U64 } else { IrTy::U32 };
+                        let pty = if self.func.ptr_is_64 {
+                            IrTy::U64
+                        } else {
+                            IrTy::U32
+                        };
                         let pv = self.func.fresh_vreg(pty);
                         self.emit(Some(pv), pty, IrOp::Alloca(sz));
                         self.alloca_locals.insert(vd.sym, pv);
@@ -624,7 +642,12 @@ impl<'a> IrBuilder<'a> {
                 self.terminated = false;
                 Some(())
             }
-            Stmt::For { init, cond, step, body } => {
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 if let Some(i) = init {
                     self.lower_stmt(i)?;
                     if self.terminated {
@@ -738,7 +761,8 @@ impl<'a> IrBuilder<'a> {
                         let cmp = self.func.fresh_vreg(IrTy::I32);
                         self.emit(Some(cmp), IrTy::I32, IrOp::BinOp(BinOp::Eq, lv, cv));
                         let next_b = self.new_block();
-                        self.func.blocks[self.cur_block].term = IrTerm::Branch(cmp, target_b, next_b);
+                        self.func.blocks[self.cur_block].term =
+                            IrTerm::Branch(cmp, target_b, next_b);
                         self.cur_block = next_b;
                         self.terminated = false;
                     }
@@ -746,7 +770,11 @@ impl<'a> IrBuilder<'a> {
                 self.func.blocks[self.cur_block].term = IrTerm::Jump(fallback_b);
 
                 // Lower case bodies in order with C fallthrough semantics.
-                let encl_cont = self.loop_stack.last().map(|&(_, cont)| cont).unwrap_or(exit_b);
+                let encl_cont = self
+                    .loop_stack
+                    .last()
+                    .map(|&(_, cont)| cont)
+                    .unwrap_or(exit_b);
                 self.loop_stack.push((exit_b, encl_cont));
                 for (i, c) in cases.iter().enumerate() {
                     self.cur_block = case_blocks[i];
@@ -852,7 +880,9 @@ impl<'a> IrBuilder<'a> {
                     Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
                     _ => return self.reject_v("deref"),
                 };
-                let ir_elem = IrTy::from_type(elem).ok_or_else(|| self.reject_v("deref_ty")).ok()?;
+                let ir_elem = IrTy::from_type(elem)
+                    .ok_or_else(|| self.reject_v("deref_ty"))
+                    .ok()?;
                 let pv = self.lower_expr(ptr)?;
                 let d = self.func.fresh_vreg(ir_elem);
                 self.emit(Some(d), ir_elem, IrOp::LoadPtr(ir_elem, pv));
@@ -864,7 +894,9 @@ impl<'a> IrBuilder<'a> {
                     Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
                     _ => return self.reject_v("index"),
                 };
-                let ir_elem = IrTy::from_type(elem).ok_or_else(|| self.reject_v("index_ty")).ok()?;
+                let ir_elem = IrTy::from_type(elem)
+                    .ok_or_else(|| self.reject_v("index_ty"))
+                    .ok()?;
                 let esz = crate::ast::type_size_for(crate::backend::Target::X86_64, elem) as i64;
                 let bv = self.lower_expr(base)?;
                 let iv = self.lower_expr(idx)?;
@@ -888,15 +920,25 @@ impl<'a> IrBuilder<'a> {
             }
             Expr::Field(base, fname) => {
                 let bty = self.parser.expr_type(base);
-                let (off, lay) = self.parser.find_field(&bty, fname).ok_or_else(|| self.reject_v("field")).ok()?;
+                let (off, lay) = self
+                    .parser
+                    .find_field(&bty, fname)
+                    .ok_or_else(|| self.reject_v("field"))
+                    .ok()?;
                 if lay.bit.is_some() {
                     return self.reject_v("bitfield");
                 }
                 let bv = match base.as_ref() {
-                    Expr::Ident(sym) if self.alloca_locals.contains_key(sym) => self.alloca_locals[sym],
+                    Expr::Ident(sym) if self.alloca_locals.contains_key(sym) => {
+                        self.alloca_locals[sym]
+                    }
                     _ => return self.reject_v("field"),
                 };
-                let pty = if self.func.ptr_is_64 { IrTy::U64 } else { IrTy::U32 };
+                let pty = if self.func.ptr_is_64 {
+                    IrTy::U64
+                } else {
+                    IrTy::U32
+                };
                 let bv_p = self.maybe_cast(bv, pty);
                 let addr = if off == 0 {
                     bv_p
@@ -910,7 +952,9 @@ impl<'a> IrBuilder<'a> {
                 if matches!(lay.ty, Type::Array(..)) {
                     return Some(addr);
                 }
-                let ir_ft = IrTy::from_type_ptr(&lay.ty, self.func.ptr_is_64).ok_or_else(|| self.reject_v("field_ty")).ok()?;
+                let ir_ft = IrTy::from_type_ptr(&lay.ty, self.func.ptr_is_64)
+                    .ok_or_else(|| self.reject_v("field_ty"))
+                    .ok()?;
                 let d = self.func.fresh_vreg(ir_ft);
                 self.emit(Some(d), ir_ft, IrOp::LoadPtr(ir_ft, addr));
                 Some(d)
@@ -921,7 +965,11 @@ impl<'a> IrBuilder<'a> {
                     Type::Ptr(s) => s.as_ref(),
                     _ => return self.reject_v("field"),
                 };
-                let (off, lay) = self.parser.find_field(sty, fname).ok_or_else(|| self.reject_v("field")).ok()?;
+                let (off, lay) = self
+                    .parser
+                    .find_field(sty, fname)
+                    .ok_or_else(|| self.reject_v("field"))
+                    .ok()?;
                 if lay.bit.is_some() {
                     return self.reject_v("bitfield");
                 }
@@ -939,7 +987,9 @@ impl<'a> IrBuilder<'a> {
                 if matches!(lay.ty, Type::Array(..)) {
                     return Some(addr);
                 }
-                let ir_ft = IrTy::from_type(&lay.ty).ok_or_else(|| self.reject_v("field_ty")).ok()?;
+                let ir_ft = IrTy::from_type(&lay.ty)
+                    .ok_or_else(|| self.reject_v("field_ty"))
+                    .ok()?;
                 let d = self.func.fresh_vreg(ir_ft);
                 self.emit(Some(d), ir_ft, IrOp::LoadPtr(ir_ft, addr));
                 Some(d)
@@ -950,7 +1000,7 @@ impl<'a> IrBuilder<'a> {
                         return Some(pv);
                     }
                 }
-                return self.reject_v("addrof");
+                self.reject_v("addrof")
             }
             Expr::UnaryOp(op @ (UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot), a) => {
                 let av = self.lower_expr(a)?;
@@ -978,7 +1028,11 @@ impl<'a> IrBuilder<'a> {
                 self.cur_block = short_b;
                 self.terminated = false;
                 let sc = self.func.fresh_vreg(IrTy::I32);
-                self.emit(Some(sc), IrTy::I32, IrOp::Const(if *op == BinOp::LogAnd { 0 } else { 1 }));
+                self.emit(
+                    Some(sc),
+                    IrTy::I32,
+                    IrOp::Const(if *op == BinOp::LogAnd { 0 } else { 1 }),
+                );
                 self.emit(None, IrTy::I32, IrOp::StoreLocal(tmp, sc));
                 self.func.blocks[self.cur_block].term = IrTerm::Jump(join_b);
 
@@ -1064,7 +1118,9 @@ impl<'a> IrBuilder<'a> {
                             Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
                             _ => return self.reject_v("deref_store"),
                         };
-                        let ir_elem = IrTy::from_type(elem).ok_or_else(|| self.reject_v("deref_store_ty")).ok()?;
+                        let ir_elem = IrTy::from_type(elem)
+                            .ok_or_else(|| self.reject_v("deref_store_ty"))
+                            .ok()?;
                         let pv = self.lower_expr(ptr)?;
                         let rv = self.lower_expr(r)?;
                         let val = self.maybe_cast(rv, ir_elem);
@@ -1077,8 +1133,11 @@ impl<'a> IrBuilder<'a> {
                             Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
                             _ => return self.reject_v("index_store"),
                         };
-                        let ir_elem = IrTy::from_type(elem).ok_or_else(|| self.reject_v("index_store_ty")).ok()?;
-                        let esz = crate::ast::type_size_for(crate::backend::Target::X86_64, elem) as i64;
+                        let ir_elem = IrTy::from_type(elem)
+                            .ok_or_else(|| self.reject_v("index_store_ty"))
+                            .ok()?;
+                        let esz =
+                            crate::ast::type_size_for(crate::backend::Target::X86_64, elem) as i64;
                         let bv = self.lower_expr(base)?;
                         let iv = self.lower_expr(idx)?;
                         let iv64 = self.maybe_cast(iv, IrTy::I64);
@@ -1102,16 +1161,28 @@ impl<'a> IrBuilder<'a> {
                     }
                     if let Expr::Field(base, fname) = l.as_ref() {
                         let bty = self.parser.expr_type(base);
-                        let (off, lay) = self.parser.find_field(&bty, fname).ok_or_else(|| self.reject_v("field_store")).ok()?;
+                        let (off, lay) = self
+                            .parser
+                            .find_field(&bty, fname)
+                            .ok_or_else(|| self.reject_v("field_store"))
+                            .ok()?;
                         if lay.bit.is_some() {
                             return self.reject_v("bitfield");
                         }
-                        let ir_ft = IrTy::from_type_ptr(&lay.ty, self.func.ptr_is_64).ok_or_else(|| self.reject_v("field_store_ty")).ok()?;
+                        let ir_ft = IrTy::from_type_ptr(&lay.ty, self.func.ptr_is_64)
+                            .ok_or_else(|| self.reject_v("field_store_ty"))
+                            .ok()?;
                         let bv = match base.as_ref() {
-                            Expr::Ident(sym) if self.alloca_locals.contains_key(sym) => self.alloca_locals[sym],
+                            Expr::Ident(sym) if self.alloca_locals.contains_key(sym) => {
+                                self.alloca_locals[sym]
+                            }
                             _ => return self.reject_v("field_store"),
                         };
-                        let pty = if self.func.ptr_is_64 { IrTy::U64 } else { IrTy::U32 };
+                        let pty = if self.func.ptr_is_64 {
+                            IrTy::U64
+                        } else {
+                            IrTy::U32
+                        };
                         let bv_p = self.maybe_cast(bv, pty);
                         let addr = if off == 0 {
                             bv_p
@@ -1133,11 +1204,17 @@ impl<'a> IrBuilder<'a> {
                             Type::Ptr(s) => s.as_ref(),
                             _ => return self.reject_v("field_store"),
                         };
-                        let (off, lay) = self.parser.find_field(sty, fname).ok_or_else(|| self.reject_v("field_store")).ok()?;
+                        let (off, lay) = self
+                            .parser
+                            .find_field(sty, fname)
+                            .ok_or_else(|| self.reject_v("field_store"))
+                            .ok()?;
                         if lay.bit.is_some() {
                             return self.reject_v("bitfield");
                         }
-                        let ir_ft = IrTy::from_type(&lay.ty).ok_or_else(|| self.reject_v("field_store_ty")).ok()?;
+                        let ir_ft = IrTy::from_type(&lay.ty)
+                            .ok_or_else(|| self.reject_v("field_store_ty"))
+                            .ok()?;
                         let bv = self.lower_expr(base)?;
                         let bv64 = self.maybe_cast(bv, IrTy::U64);
                         let addr = if off == 0 {
@@ -1306,7 +1383,13 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::BuiltinConstP(inner) => {
-                let v = if self.parser.const_eval_ice(inner).is_some() || self.parser.const_eval_f64(inner).is_some() { 1 } else { 0 };
+                let v = if self.parser.const_eval_ice(inner).is_some()
+                    || self.parser.const_eval_f64(inner).is_some()
+                {
+                    1
+                } else {
+                    0
+                };
                 let d = self.func.fresh_vreg(IrTy::I32);
                 self.emit(Some(d), IrTy::I32, IrOp::Const(v));
                 Some(d)
@@ -1380,7 +1463,8 @@ pub fn inline_ir_calls_with_budget(
             {
                 if name != &f.name {
                     if let Some(callee) = pool.get(name) {
-                        let callee_insts: usize = callee.blocks.iter().map(|cb| cb.insts.len()).sum();
+                        let callee_insts: usize =
+                            callee.blocks.iter().map(|cb| cb.insts.len()).sum();
                         if callee_insts <= max_callee_insts
                             && args.len() == callee.params.len()
                             && !callee.blocks.is_empty()
@@ -1432,7 +1516,11 @@ pub fn inline_ir_calls_with_budget(
         let mut entry_prefix = Vec::with_capacity(args.len());
         for (pi, &param_sym) in callee.params.iter().enumerate() {
             if let Some(&new_sym) = sym_map.get(&param_sym) {
-                let p_ty = callee.sym_tys.get(&param_sym).copied().unwrap_or(f.vreg_tys[args[pi]]);
+                let p_ty = callee
+                    .sym_tys
+                    .get(&param_sym)
+                    .copied()
+                    .unwrap_or(f.vreg_tys[args[pi]]);
                 let mut av = args[pi];
                 if f.vreg_tys[av] != p_ty {
                     let cast_v = f.fresh_vreg(p_ty);
@@ -1502,7 +1590,9 @@ pub fn inline_ir_calls_with_budget(
             }
             let term = match cb.term {
                 IrTerm::Jump(t) => IrTerm::Jump(t + block_base),
-                IrTerm::Branch(c, t, e) => IrTerm::Branch(c + vreg_base, t + block_base, e + block_base),
+                IrTerm::Branch(c, t, e) => {
+                    IrTerm::Branch(c + vreg_base, t + block_base, e + block_base)
+                }
                 IrTerm::Return(rv) => {
                     if let (Some(dst), Some(r)) = (call_dst, rv) {
                         let rv_mapped = r + vreg_base;
@@ -1583,8 +1673,16 @@ pub fn reorder_blocks_rpo(f: &mut IrFunc) {
         blk.term = match blk.term {
             IrTerm::Jump(t) if t < n && old_to_new[t] != usize::MAX => IrTerm::Jump(old_to_new[t]),
             IrTerm::Branch(c, t, e) => {
-                let nt = if t < n && old_to_new[t] != usize::MAX { old_to_new[t] } else { 0 };
-                let ne = if e < n && old_to_new[e] != usize::MAX { old_to_new[e] } else { 0 };
+                let nt = if t < n && old_to_new[t] != usize::MAX {
+                    old_to_new[t]
+                } else {
+                    0
+                };
+                let ne = if e < n && old_to_new[e] != usize::MAX {
+                    old_to_new[e]
+                } else {
+                    0
+                };
                 IrTerm::Branch(c, nt, ne)
             }
             IrTerm::Return(v) => IrTerm::Return(v),
@@ -1609,7 +1707,7 @@ pub fn has_alloca(f: &IrFunc) -> bool {
 }
 
 pub fn has_float(f: &IrFunc) -> bool {
-    f.ret_ty.map_or(false, |t| t.is_float())
+    f.ret_ty.is_some_and(|t| t.is_float())
         || f.sym_tys.values().any(|t| t.is_float())
         || f.vreg_tys.iter().any(|t| t.is_float())
 }
@@ -1674,7 +1772,9 @@ pub fn sroa_pass(f: &mut IrFunc) {
                     if let Some(d) = inst.dst {
                         if let (Some(&(base, off)), Some(&c)) = (ptr_map.get(a), consts.get(b)) {
                             ptr_map.insert(d, (base, off + c));
-                        } else if let (Some(&c), Some(&(base, off))) = (consts.get(a), ptr_map.get(b)) {
+                        } else if let (Some(&c), Some(&(base, off))) =
+                            (consts.get(a), ptr_map.get(b))
+                        {
                             ptr_map.insert(d, (base, off + c));
                         }
                     }
@@ -1805,8 +1905,12 @@ pub fn if_convert_select(f: &mut IrFunc) {
         match blk.term {
             IrTerm::Jump(t) if t < n => pred_count[t] += 1,
             IrTerm::Branch(_, t, e) => {
-                if t < n { pred_count[t] += 1; }
-                if e < n { pred_count[e] += 1; }
+                if t < n {
+                    pred_count[t] += 1;
+                }
+                if e < n {
+                    pred_count[e] += 1;
+                }
             }
             _ => {}
         }
@@ -1815,7 +1919,11 @@ pub fn if_convert_select(f: &mut IrFunc) {
         blk.insts.len() <= 3
             && blk.insts.iter().all(|i| match &i.op {
                 IrOp::BinOp(op, _, _) => !matches!(op, BinOp::Div | BinOp::Mod),
-                IrOp::Const(_) | IrOp::Copy(_) | IrOp::UnaryOp(..) | IrOp::Cast(..) | IrOp::Select(..) => true,
+                IrOp::Const(_)
+                | IrOp::Copy(_)
+                | IrOp::UnaryOp(..)
+                | IrOp::Cast(..)
+                | IrOp::Select(..) => true,
                 _ => false,
             })
     };
@@ -1831,10 +1939,14 @@ pub fn if_convert_select(f: &mut IrFunc) {
             (IrTerm::Jump(j1), IrTerm::Jump(j2)) if j1 == j2 && *j1 < n && *j1 != bi => *j1,
             _ => continue,
         };
-        if pred_count[join_b] != 2 || !is_pure_block(&f.blocks[tb]) || !is_pure_block(&f.blocks[eb]) {
+        if pred_count[join_b] != 2 || !is_pure_block(&f.blocks[tb]) || !is_pure_block(&f.blocks[eb])
+        {
             continue;
         }
-        let has_phi = f.blocks[join_b].insts.iter().any(|i| matches!(i.op, IrOp::Phi(_)));
+        let has_phi = f.blocks[join_b]
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Phi(_)));
         if !has_phi {
             continue;
         }
@@ -2274,7 +2386,11 @@ pub fn mem2reg_local(f: &mut IrFunc) {
                     ptr_cur.push((p, ty, v));
                 }
                 IrOp::LoadPtr(ty, p) => {
-                    if let Some(&(_, _, v)) = ptr_cur.iter().rev().find(|&&(pp, pt, _)| pp == p && pt == ty) {
+                    if let Some(&(_, _, v)) = ptr_cur
+                        .iter()
+                        .rev()
+                        .find(|&&(pp, pt, _)| pp == p && pt == ty)
+                    {
                         inst.op = IrOp::Copy(v);
                     } else if let Some(d) = inst.dst {
                         ptr_cur.push((p, ty, d));
@@ -2449,16 +2565,40 @@ pub fn strength_reduce(f: &mut IrFunc) {
                             let a64 = f.fresh_vreg(IrTy::U64);
                             let mc = f.fresh_vreg(IrTy::U64);
                             let prod = f.fresh_vreg(IrTy::U64);
-                            seq.push(IrInst { dst: Some(a64), ty: IrTy::U64, op: IrOp::Cast(IrTy::U64, a) });
-                            seq.push(IrInst { dst: Some(mc), ty: IrTy::U64, op: IrOp::Const(m as i64) });
-                            seq.push(IrInst { dst: Some(prod), ty: IrTy::U64, op: IrOp::BinOp(BinOp::Mul, a64, mc) });
+                            seq.push(IrInst {
+                                dst: Some(a64),
+                                ty: IrTy::U64,
+                                op: IrOp::Cast(IrTy::U64, a),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(mc),
+                                ty: IrTy::U64,
+                                op: IrOp::Const(m as i64),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(prod),
+                                ty: IrTy::U64,
+                                op: IrOp::BinOp(BinOp::Mul, a64, mc),
+                            });
                             let q_u32 = if !add_ind {
                                 let shc = f.fresh_vreg(IrTy::U64);
                                 let q64 = f.fresh_vreg(IrTy::U64);
                                 let q32 = f.fresh_vreg(IrTy::U32);
-                                seq.push(IrInst { dst: Some(shc), ty: IrTy::U64, op: IrOp::Const((32 + sh) as i64) });
-                                seq.push(IrInst { dst: Some(q64), ty: IrTy::U64, op: IrOp::BinOp(BinOp::Shr, prod, shc) });
-                                seq.push(IrInst { dst: Some(q32), ty: IrTy::U32, op: IrOp::Cast(IrTy::U32, q64) });
+                                seq.push(IrInst {
+                                    dst: Some(shc),
+                                    ty: IrTy::U64,
+                                    op: IrOp::Const((32 + sh) as i64),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(q64),
+                                    ty: IrTy::U64,
+                                    op: IrOp::BinOp(BinOp::Shr, prod, shc),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(q32),
+                                    ty: IrTy::U32,
+                                    op: IrOp::Cast(IrTy::U32, q64),
+                                });
                                 q32
                             } else {
                                 let c32 = f.fresh_vreg(IrTy::U64);
@@ -2470,15 +2610,51 @@ pub fn strength_reduce(f: &mut IrFunc) {
                                 let sum = f.fresh_vreg(IrTy::U32);
                                 let csh = f.fresh_vreg(IrTy::U32);
                                 let q32 = f.fresh_vreg(IrTy::U32);
-                                seq.push(IrInst { dst: Some(c32), ty: IrTy::U64, op: IrOp::Const(32) });
-                                seq.push(IrInst { dst: Some(t64), ty: IrTy::U64, op: IrOp::BinOp(BinOp::Shr, prod, c32) });
-                                seq.push(IrInst { dst: Some(t32), ty: IrTy::U32, op: IrOp::Cast(IrTy::U32, t64) });
-                                seq.push(IrInst { dst: Some(diff), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Sub, a, t32) });
-                                seq.push(IrInst { dst: Some(c1), ty: IrTy::U32, op: IrOp::Const(1) });
-                                seq.push(IrInst { dst: Some(half), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Shr, diff, c1) });
-                                seq.push(IrInst { dst: Some(sum), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Add, half, t32) });
-                                seq.push(IrInst { dst: Some(csh), ty: IrTy::U32, op: IrOp::Const((sh - 1) as i64) });
-                                seq.push(IrInst { dst: Some(q32), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Shr, sum, csh) });
+                                seq.push(IrInst {
+                                    dst: Some(c32),
+                                    ty: IrTy::U64,
+                                    op: IrOp::Const(32),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(t64),
+                                    ty: IrTy::U64,
+                                    op: IrOp::BinOp(BinOp::Shr, prod, c32),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(t32),
+                                    ty: IrTy::U32,
+                                    op: IrOp::Cast(IrTy::U32, t64),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(diff),
+                                    ty: IrTy::U32,
+                                    op: IrOp::BinOp(BinOp::Sub, a, t32),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(c1),
+                                    ty: IrTy::U32,
+                                    op: IrOp::Const(1),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(half),
+                                    ty: IrTy::U32,
+                                    op: IrOp::BinOp(BinOp::Shr, diff, c1),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(sum),
+                                    ty: IrTy::U32,
+                                    op: IrOp::BinOp(BinOp::Add, half, t32),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(csh),
+                                    ty: IrTy::U32,
+                                    op: IrOp::Const((sh - 1) as i64),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(q32),
+                                    ty: IrTy::U32,
+                                    op: IrOp::BinOp(BinOp::Shr, sum, csh),
+                                });
                                 q32
                             };
                             let final_op = if kind == BinOp::Div {
@@ -2486,8 +2662,16 @@ pub fn strength_reduce(f: &mut IrFunc) {
                             } else {
                                 let dc = f.fresh_vreg(IrTy::U32);
                                 let mul = f.fresh_vreg(IrTy::U32);
-                                seq.push(IrInst { dst: Some(dc), ty: IrTy::U32, op: IrOp::Const(d as i64) });
-                                seq.push(IrInst { dst: Some(mul), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Mul, q_u32, dc) });
+                                seq.push(IrInst {
+                                    dst: Some(dc),
+                                    ty: IrTy::U32,
+                                    op: IrOp::Const(d as i64),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(mul),
+                                    ty: IrTy::U32,
+                                    op: IrOp::BinOp(BinOp::Mul, q_u32, dc),
+                                });
                                 IrOp::BinOp(BinOp::Sub, a, mul)
                             };
                             f.blocks[bi].insts[i].op = final_op;
@@ -2509,23 +2693,59 @@ pub fn strength_reduce(f: &mut IrFunc) {
                             let c32 = f.fresh_vreg(IrTy::I64);
                             let hi64 = f.fresh_vreg(IrTy::I64);
                             let mut q32 = f.fresh_vreg(IrTy::I32);
-                            seq.push(IrInst { dst: Some(a64), ty: IrTy::I64, op: IrOp::Cast(IrTy::I64, a) });
-                            seq.push(IrInst { dst: Some(mc), ty: IrTy::I64, op: IrOp::Const(m as i32 as i64) });
-                            seq.push(IrInst { dst: Some(prod), ty: IrTy::I64, op: IrOp::BinOp(BinOp::Mul, a64, mc) });
-                            seq.push(IrInst { dst: Some(c32), ty: IrTy::I64, op: IrOp::Const(32) });
-                            seq.push(IrInst { dst: Some(hi64), ty: IrTy::I64, op: IrOp::BinOp(BinOp::Shr, prod, c32) });
-                            seq.push(IrInst { dst: Some(q32), ty: IrTy::I32, op: IrOp::Cast(IrTy::I32, hi64) });
+                            seq.push(IrInst {
+                                dst: Some(a64),
+                                ty: IrTy::I64,
+                                op: IrOp::Cast(IrTy::I64, a),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(mc),
+                                ty: IrTy::I64,
+                                op: IrOp::Const(m as i32 as i64),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(prod),
+                                ty: IrTy::I64,
+                                op: IrOp::BinOp(BinOp::Mul, a64, mc),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(c32),
+                                ty: IrTy::I64,
+                                op: IrOp::Const(32),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(hi64),
+                                ty: IrTy::I64,
+                                op: IrOp::BinOp(BinOp::Shr, prod, c32),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(q32),
+                                ty: IrTy::I32,
+                                op: IrOp::Cast(IrTy::I32, hi64),
+                            });
                             if m < 0 {
                                 // Unsigned m >= 2^31 treated as negative i32: add `a`.
                                 let q_add = f.fresh_vreg(IrTy::I32);
-                                seq.push(IrInst { dst: Some(q_add), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Add, q32, a) });
+                                seq.push(IrInst {
+                                    dst: Some(q_add),
+                                    ty: IrTy::I32,
+                                    op: IrOp::BinOp(BinOp::Add, q32, a),
+                                });
                                 q32 = q_add;
                             }
                             if sh > 0 {
                                 let csh = f.fresh_vreg(IrTy::I32);
                                 let q_sh = f.fresh_vreg(IrTy::I32);
-                                seq.push(IrInst { dst: Some(csh), ty: IrTy::I32, op: IrOp::Const(sh as i64) });
-                                seq.push(IrInst { dst: Some(q_sh), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Shr, q32, csh) });
+                                seq.push(IrInst {
+                                    dst: Some(csh),
+                                    ty: IrTy::I32,
+                                    op: IrOp::Const(sh as i64),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(q_sh),
+                                    ty: IrTy::I32,
+                                    op: IrOp::BinOp(BinOp::Shr, q32, csh),
+                                });
                                 q32 = q_sh;
                             }
                             let qu = f.fresh_vreg(IrTy::U32);
@@ -2533,18 +2753,46 @@ pub fn strength_reduce(f: &mut IrFunc) {
                             let sign_bit = f.fresh_vreg(IrTy::U32);
                             let sign_i = f.fresh_vreg(IrTy::I32);
                             let q_final = f.fresh_vreg(IrTy::I32);
-                            seq.push(IrInst { dst: Some(qu), ty: IrTy::U32, op: IrOp::Cast(IrTy::U32, q32) });
-                            seq.push(IrInst { dst: Some(c31), ty: IrTy::U32, op: IrOp::Const(31) });
-                            seq.push(IrInst { dst: Some(sign_bit), ty: IrTy::U32, op: IrOp::BinOp(BinOp::Shr, qu, c31) });
-                            seq.push(IrInst { dst: Some(sign_i), ty: IrTy::I32, op: IrOp::Cast(IrTy::I32, sign_bit) });
-                            seq.push(IrInst { dst: Some(q_final), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Add, q32, sign_i) });
+                            seq.push(IrInst {
+                                dst: Some(qu),
+                                ty: IrTy::U32,
+                                op: IrOp::Cast(IrTy::U32, q32),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(c31),
+                                ty: IrTy::U32,
+                                op: IrOp::Const(31),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(sign_bit),
+                                ty: IrTy::U32,
+                                op: IrOp::BinOp(BinOp::Shr, qu, c31),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(sign_i),
+                                ty: IrTy::I32,
+                                op: IrOp::Cast(IrTy::I32, sign_bit),
+                            });
+                            seq.push(IrInst {
+                                dst: Some(q_final),
+                                ty: IrTy::I32,
+                                op: IrOp::BinOp(BinOp::Add, q32, sign_i),
+                            });
                             let final_op = if kind == BinOp::Div {
                                 IrOp::Copy(q_final)
                             } else {
                                 let dc = f.fresh_vreg(IrTy::I32);
                                 let mul = f.fresh_vreg(IrTy::I32);
-                                seq.push(IrInst { dst: Some(dc), ty: IrTy::I32, op: IrOp::Const(d as i64) });
-                                seq.push(IrInst { dst: Some(mul), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Mul, q_final, dc) });
+                                seq.push(IrInst {
+                                    dst: Some(dc),
+                                    ty: IrTy::I32,
+                                    op: IrOp::Const(d as i64),
+                                });
+                                seq.push(IrInst {
+                                    dst: Some(mul),
+                                    ty: IrTy::I32,
+                                    op: IrOp::BinOp(BinOp::Mul, q_final, dc),
+                                });
                                 IrOp::BinOp(BinOp::Sub, a, mul)
                             };
                             f.blocks[bi].insts[i].op = final_op;
@@ -2730,7 +2978,8 @@ pub fn copy_and_const_prop(f: &mut IrFunc) {
                 IrOp::BinOp(op, a, b) => {
                     *a = resolve(*a, &copies);
                     *b = resolve(*b, &copies);
-                    if inst.ty.is_float() || f.vreg_tys[*a].is_float() || f.vreg_tys[*b].is_float() {
+                    if inst.ty.is_float() || f.vreg_tys[*a].is_float() || f.vreg_tys[*b].is_float()
+                    {
                         continue;
                     }
                     if let (Some(&va), Some(&vb), Some(d)) =
@@ -2786,8 +3035,12 @@ pub fn copy_and_const_prop(f: &mut IrFunc) {
                         }
                     } else if let Some(&vb) = consts.get(b) {
                         let simplify = match op {
-                            BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::BitXor
-                            | BinOp::Shl | BinOp::Shr
+                            BinOp::Add
+                            | BinOp::Sub
+                            | BinOp::BitOr
+                            | BinOp::BitXor
+                            | BinOp::Shl
+                            | BinOp::Shr
                                 if vb == 0 =>
                             {
                                 Some(IrOp::Copy(*a))
@@ -2812,7 +3065,9 @@ pub fn copy_and_const_prop(f: &mut IrFunc) {
                         }
                     } else if let Some(&va) = consts.get(a) {
                         let simplify = match op {
-                            BinOp::Add | BinOp::BitOr | BinOp::BitXor if va == 0 => Some(IrOp::Copy(*b)),
+                            BinOp::Add | BinOp::BitOr | BinOp::BitXor if va == 0 => {
+                                Some(IrOp::Copy(*b))
+                            }
                             BinOp::Mul if va == 1 => Some(IrOp::Copy(*b)),
                             BinOp::Mul | BinOp::BitAnd if va == 0 => Some(IrOp::Const(0)),
                             _ => None,
@@ -2900,7 +3155,10 @@ pub fn cse(f: &mut IrFunc) {
     for blk in &mut f.blocks {
         let mut expr_map: HashMap<(IrTy, IrOp), VReg> = HashMap::new();
         for inst in &mut blk.insts {
-            let pure = matches!(inst.op, IrOp::BinOp(..) | IrOp::UnaryOp(..) | IrOp::Cast(..));
+            let pure = matches!(
+                inst.op,
+                IrOp::BinOp(..) | IrOp::UnaryOp(..) | IrOp::Cast(..)
+            );
             if pure {
                 let key = (inst.ty, inst.op.clone());
                 if let Some(&prev_v) = expr_map.get(&key) {
@@ -2973,7 +3231,7 @@ pub fn dce(f: &mut IrFunc) {
                     | IrOp::Alloca(_)
                     | IrOp::LoadLocal(_)
             );
-            !pure || inst.dst.map_or(false, |d| used.contains(&d))
+            !pure || inst.dst.is_some_and(|d| used.contains(&d))
         });
     }
 }
@@ -3311,11 +3569,31 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst { dst: Some(0), ty: IrTy::I32, op: IrOp::Const(10) },
-                    IrInst { dst: Some(1), ty: IrTy::I32, op: IrOp::Const(20) },
-                    IrInst { dst: Some(2), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Add, 0, 1) },
-                    IrInst { dst: Some(3), ty: IrTy::I32, op: IrOp::BinOp(BinOp::Add, 0, 1) }, // CSE
-                    IrInst { dst: Some(4), ty: IrTy::I32, op: IrOp::Const(999) }, // DCE
+                    IrInst {
+                        dst: Some(0),
+                        ty: IrTy::I32,
+                        op: IrOp::Const(10),
+                    },
+                    IrInst {
+                        dst: Some(1),
+                        ty: IrTy::I32,
+                        op: IrOp::Const(20),
+                    },
+                    IrInst {
+                        dst: Some(2),
+                        ty: IrTy::I32,
+                        op: IrOp::BinOp(BinOp::Add, 0, 1),
+                    },
+                    IrInst {
+                        dst: Some(3),
+                        ty: IrTy::I32,
+                        op: IrOp::BinOp(BinOp::Add, 0, 1),
+                    }, // CSE
+                    IrInst {
+                        dst: Some(4),
+                        ty: IrTy::I32,
+                        op: IrOp::Const(999),
+                    }, // DCE
                 ],
                 term: IrTerm::Return(Some(3)),
             }],
@@ -3326,8 +3604,14 @@ mod tests {
             ptr_is_64: true,
         };
         optimize_ir(&mut f);
-        assert!(f.blocks[0].insts.iter().any(|i| matches!(i.op, IrOp::Const(30))));
-        assert!(!f.blocks[0].insts.iter().any(|i| matches!(i.op, IrOp::Const(999))));
+        assert!(f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Const(30))));
+        assert!(!f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Const(999))));
     }
 
     #[test]
@@ -3373,33 +3657,63 @@ mod tests {
                 BasicBlock {
                     id: 0,
                     insts: vec![
-                        IrInst { dst: Some(0), ty: IrTy::I32, op: IrOp::Const(1) },
-                        IrInst { dst: Some(1), ty: IrTy::I32, op: IrOp::Const(10) },
-                        IrInst { dst: None, ty: IrTy::I32, op: IrOp::StoreLocal(10, 1) },
+                        IrInst {
+                            dst: Some(0),
+                            ty: IrTy::I32,
+                            op: IrOp::Const(1),
+                        },
+                        IrInst {
+                            dst: Some(1),
+                            ty: IrTy::I32,
+                            op: IrOp::Const(10),
+                        },
+                        IrInst {
+                            dst: None,
+                            ty: IrTy::I32,
+                            op: IrOp::StoreLocal(10, 1),
+                        },
                     ],
                     term: IrTerm::Branch(0, 1, 2),
                 },
                 BasicBlock {
                     id: 1,
                     insts: vec![
-                        IrInst { dst: Some(2), ty: IrTy::I32, op: IrOp::Const(20) },
-                        IrInst { dst: None, ty: IrTy::I32, op: IrOp::StoreLocal(10, 2) },
+                        IrInst {
+                            dst: Some(2),
+                            ty: IrTy::I32,
+                            op: IrOp::Const(20),
+                        },
+                        IrInst {
+                            dst: None,
+                            ty: IrTy::I32,
+                            op: IrOp::StoreLocal(10, 2),
+                        },
                     ],
                     term: IrTerm::Jump(3),
                 },
                 BasicBlock {
                     id: 2,
                     insts: vec![
-                        IrInst { dst: Some(3), ty: IrTy::I32, op: IrOp::Const(30) },
-                        IrInst { dst: None, ty: IrTy::I32, op: IrOp::StoreLocal(10, 3) },
+                        IrInst {
+                            dst: Some(3),
+                            ty: IrTy::I32,
+                            op: IrOp::Const(30),
+                        },
+                        IrInst {
+                            dst: None,
+                            ty: IrTy::I32,
+                            op: IrOp::StoreLocal(10, 3),
+                        },
                     ],
                     term: IrTerm::Jump(3),
                 },
                 BasicBlock {
                     id: 3,
-                    insts: vec![
-                        IrInst { dst: Some(4), ty: IrTy::I32, op: IrOp::LoadLocal(10) },
-                    ],
+                    insts: vec![IrInst {
+                        dst: Some(4),
+                        ty: IrTy::I32,
+                        op: IrOp::LoadLocal(10),
+                    }],
                     term: IrTerm::Return(Some(4)),
                 },
             ],
@@ -3412,7 +3726,10 @@ mod tests {
         optimize_ir(&mut f);
         // After SSA mem2reg + out-of-SSA, no StoreLocal/LoadLocal remains for sym 10!
         for blk in &f.blocks {
-            assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::StoreLocal(..) | IrOp::LoadLocal(..))));
+            assert!(!blk
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, IrOp::StoreLocal(..) | IrOp::LoadLocal(..))));
             assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::Phi(_))));
         }
     }

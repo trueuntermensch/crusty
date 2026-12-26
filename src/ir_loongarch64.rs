@@ -196,7 +196,8 @@ pub fn emit_loongarch64(
         }
     }
     for v in 0..f.vreg_tys.len() {
-        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v) {
+        if const_vals.contains_key(&v) || str_labels.contains_key(&v) || fused_cmp.contains_key(&v)
+        {
             continue;
         }
         if use_count[v] == 0 {
@@ -226,7 +227,7 @@ pub fn emit_loongarch64(
         0
     };
     let spill_bytes = (-spill_off) as usize;
-    let frame = ((save_bytes + spill_bytes + 15) / 16) * 16;
+    let frame = (save_bytes + spill_bytes).div_ceil(16) * 16;
     let spill_base = -((2 + saved_callee.len()) as i32 * 8);
 
     out.push(".text".into());
@@ -396,7 +397,14 @@ pub fn emit_loongarch64(
                             load_v(&mut out, *s, "$t0");
                             let is32 = !f.vreg_tys[d].is_64();
                             match op {
-                                UnOp::Neg => out.push(if is32 { "sub.w $t0, $zero, $t0" } else { "sub.d $t0, $zero, $t0" }.into()),
+                                UnOp::Neg => out.push(
+                                    if is32 {
+                                        "sub.w $t0, $zero, $t0"
+                                    } else {
+                                        "sub.d $t0, $zero, $t0"
+                                    }
+                                    .into(),
+                                ),
                                 UnOp::BitNot => out.push("nor $t0, $t0, $zero".into()),
                                 UnOp::Not => out.push("sltui $t0, $t0, 1".into()),
                                 _ => {}
@@ -458,17 +466,29 @@ pub fn emit_loongarch64(
                                     out.push("sltu $t0, $zero, $t0".into());
                                 }
                                 BinOp::Lt => {
-                                    out.push(format!("{} $t0, $t0, $t1", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} $t0, $t0, $t1",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                 }
                                 BinOp::Gt => {
-                                    out.push(format!("{} $t0, $t1, $t0", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} $t0, $t1, $t0",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                 }
                                 BinOp::Le => {
-                                    out.push(format!("{} $t0, $t1, $t0", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} $t0, $t1, $t0",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                     out.push("xori $t0, $t0, 1".into());
                                 }
                                 BinOp::Ge => {
-                                    out.push(format!("{} $t0, $t0, $t1", if signed { "slt" } else { "sltu" }));
+                                    out.push(format!(
+                                        "{} $t0, $t0, $t1",
+                                        if signed { "slt" } else { "sltu" }
+                                    ));
                                     out.push("xori $t0, $t0, 1".into());
                                 }
                                 _ => {}
@@ -479,7 +499,7 @@ pub fn emit_loongarch64(
                 }
                 IrOp::Call { name, args, .. } => {
                     let extra = args.len().saturating_sub(8);
-                    let stack_push = ((extra * 8 + 15) / 16) * 16;
+                    let stack_push = (extra * 8).div_ceil(16) * 16;
                     if stack_push > 0 {
                         out.push(format!("addi.d $sp, $sp, -{}", stack_push));
                         for (ei, &arg) in args[8..].iter().enumerate() {

@@ -66,7 +66,9 @@ fn strip_deco(s: &str) -> (&str, MaskDeco) {
     loop {
         if let Some(open) = rest.rfind('{') {
             if rest.ends_with('}') && open < rest.len() - 1 {
-                let inner = rest[open + 1..rest.len() - 1].trim().trim_start_matches('%');
+                let inner = rest[open + 1..rest.len() - 1]
+                    .trim()
+                    .trim_start_matches('%');
                 if inner == "z" {
                     deco.z = true;
                     rest = rest[..open].trim();
@@ -78,11 +80,35 @@ fn strip_deco(s: &str) -> (&str, MaskDeco) {
                     continue;
                 }
                 match inner {
-                    "sae" => { deco.b_bit = true; rest = rest[..open].trim(); continue; }
-                    "rn-sae" => { deco.b_bit = true; deco.ll_override = Some(0); rest = rest[..open].trim(); continue; }
-                    "rd-sae" => { deco.b_bit = true; deco.ll_override = Some(1); rest = rest[..open].trim(); continue; }
-                    "ru-sae" => { deco.b_bit = true; deco.ll_override = Some(2); rest = rest[..open].trim(); continue; }
-                    "rz-sae" => { deco.b_bit = true; deco.ll_override = Some(3); rest = rest[..open].trim(); continue; }
+                    "sae" => {
+                        deco.b_bit = true;
+                        rest = rest[..open].trim();
+                        continue;
+                    }
+                    "rn-sae" => {
+                        deco.b_bit = true;
+                        deco.ll_override = Some(0);
+                        rest = rest[..open].trim();
+                        continue;
+                    }
+                    "rd-sae" => {
+                        deco.b_bit = true;
+                        deco.ll_override = Some(1);
+                        rest = rest[..open].trim();
+                        continue;
+                    }
+                    "ru-sae" => {
+                        deco.b_bit = true;
+                        deco.ll_override = Some(2);
+                        rest = rest[..open].trim();
+                        continue;
+                    }
+                    "rz-sae" => {
+                        deco.b_bit = true;
+                        deco.ll_override = Some(3);
+                        rest = rest[..open].trim();
+                        continue;
+                    }
                     _ => {}
                 }
                 if let Some(num) = inner.strip_prefix('k') {
@@ -123,7 +149,13 @@ fn op_is_mem(op: &Op) -> bool {
 }
 
 fn need_evex(spec: VexSpec, ops: &[&Op], l: u8, deco: MaskDeco) -> bool {
-    if spec.force_evex || l >= 2 || deco.k != 0 || deco.z || deco.b_bit || deco.ll_override.is_some() {
+    if spec.force_evex
+        || l >= 2
+        || deco.k != 0
+        || deco.z
+        || deco.b_bit
+        || deco.ll_override.is_some()
+    {
         return true;
     }
     for o in ops {
@@ -150,7 +182,10 @@ fn build_vex_rm(reg: u32, rm: &Op) -> Result<(Vec<u8>, Option<(Disp, u32)>, bool
     }
 }
 
-fn build_vex_mem(reg: u32, mem: &Mem) -> Result<(Vec<u8>, Option<(Disp, u32)>, bool, bool), String> {
+fn build_vex_mem(
+    reg: u32,
+    mem: &Mem,
+) -> Result<(Vec<u8>, Option<(Disp, u32)>, bool, bool), String> {
     let mut out = Vec::new();
     let mut x_bit = false;
     let mut b_bit = false;
@@ -179,7 +214,9 @@ fn build_vex_mem(reg: u32, mem: &Mem) -> Result<(Vec<u8>, Option<(Disp, u32)>, b
     if mem.index.is_some() && idx_code >= 8 {
         x_bit = true;
     }
-    let needs_sib = mem.index.is_some() || mem.base.map(|b| (b & 7) == 4).unwrap_or(false) || mem.base.is_none();
+    let needs_sib = mem.index.is_some()
+        || mem.base.map(|b| (b & 7) == 4).unwrap_or(false)
+        || mem.base.is_none();
     let base_is_bp = mem.base.map(|b| (b & 7) == 5).unwrap_or(false);
     let mod_bits: u8 = if mem.base.is_none() {
         0
@@ -193,8 +230,16 @@ fn build_vex_mem(reg: u32, mem: &Mem) -> Result<(Vec<u8>, Option<(Disp, u32)>, b
     let rm_field: u8 = if needs_sib { 4 } else { (base_code & 7) as u8 };
     out.push((mod_bits << 6) | (((reg & 7) as u8) << 3) | rm_field);
     if needs_sib {
-        let i = if mem.index.is_some() { (idx_code & 7) as u8 } else { 4 };
-        let b = if mem.base.is_some() { (base_code & 7) as u8 } else { 5 };
+        let i = if mem.index.is_some() {
+            (idx_code & 7) as u8
+        } else {
+            4
+        };
+        let b = if mem.base.is_some() {
+            (base_code & 7) as u8
+        } else {
+            5
+        };
         out.push((scale_bits << 6) | (i << 3) | b);
     }
     let disp_info = if mem.base.is_none() {
@@ -212,12 +257,7 @@ fn build_vex_mem(reg: u32, mem: &Mem) -> Result<(Vec<u8>, Option<(Disp, u32)>, b
     Ok((out, disp_info, x_bit, b_bit))
 }
 
-fn emit_disp_and_imm(
-    a: &mut Asm,
-    disp_off: u64,
-    disp: Option<(Disp, u32)>,
-    imm: Option<u8>,
-) {
+fn emit_disp_and_imm(a: &mut Asm, disp_off: u64, disp: Option<(Disp, u32)>, imm: Option<u8>) {
     if let Some((d, dl)) = disp {
         match d {
             Disp::Num(v) => {
@@ -268,7 +308,11 @@ fn emit_vex_or_evex(
         if let Op::Mem(mem) = rm {
             if let Disp::Num(d) = mem.disp {
                 let n_scale: i64 = if deco.b_bit {
-                    if spec.w != 0 { 8 } else { 4 }
+                    if spec.w != 0 {
+                        8
+                    } else {
+                        4
+                    }
                 } else {
                     16i64 << (l.min(2))
                 };
@@ -301,7 +345,11 @@ fn emit_vex_or_evex(
         let eff_l = deco.ll_override.unwrap_or(l);
         let p0 = (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (rp_inv << 4) | (spec.map & 0x03);
         let p1 = ((spec.w & 1) << 7) | (vvvv_inv << 3) | (1 << 2) | (spec.pp & 0x03);
-        let p2 = ((deco.z as u8) << 7) | ((eff_l & 0x03) << 5) | ((deco.b_bit as u8) << 4) | (vp_inv << 3) | (deco.k & 0x07);
+        let p2 = ((deco.z as u8) << 7)
+            | ((eff_l & 0x03) << 5)
+            | ((deco.b_bit as u8) << 4)
+            | (vp_inv << 3)
+            | (deco.k & 0x07);
         buf.push(0x62);
         buf.push(p0);
         buf.push(p1);
@@ -615,10 +663,38 @@ fn lookup_3op_imm(mn: &str) -> Option<VexSpec> {
         "vdpps" => v(3, 1, 0, 0x40),
         "vdppd" => v(3, 1, 0, 0x41),
         "vpalignr" => v(3, 1, 0, 0x0f),
-        "vperm2i128" => VexSpec { map: 3, pp: 1, w: 0, op: 0x46, force_evex: false, force_l: Some(1) },
-        "vperm2f128" => VexSpec { map: 3, pp: 1, w: 0, op: 0x06, force_evex: false, force_l: Some(1) },
-        "vinserti128" => VexSpec { map: 3, pp: 1, w: 0, op: 0x38, force_evex: false, force_l: Some(1) },
-        "vinsertf128" => VexSpec { map: 3, pp: 1, w: 0, op: 0x18, force_evex: false, force_l: Some(1) },
+        "vperm2i128" => VexSpec {
+            map: 3,
+            pp: 1,
+            w: 0,
+            op: 0x46,
+            force_evex: false,
+            force_l: Some(1),
+        },
+        "vperm2f128" => VexSpec {
+            map: 3,
+            pp: 1,
+            w: 0,
+            op: 0x06,
+            force_evex: false,
+            force_l: Some(1),
+        },
+        "vinserti128" => VexSpec {
+            map: 3,
+            pp: 1,
+            w: 0,
+            op: 0x38,
+            force_evex: false,
+            force_l: Some(1),
+        },
+        "vinsertf128" => VexSpec {
+            map: 3,
+            pp: 1,
+            w: 0,
+            op: 0x18,
+            force_evex: false,
+            force_l: Some(1),
+        },
         "vinsertps" => v(3, 1, 0, 0x21),
         "vpclmulqdq" => v(3, 1, 0, 0x44),
         "vpternlogd" => ve(3, 1, 0, 0x25),
@@ -682,8 +758,22 @@ fn lookup_2op(mn: &str) -> Option<VexSpec> {
         "vpbroadcastq" => v(2, 1, 0, 0x59),
         "vbroadcastss" => v(2, 1, 0, 0x18),
         "vbroadcastsd" => v(2, 1, 0, 0x19),
-        "vbroadcasti128" => VexSpec { map: 2, pp: 1, w: 0, op: 0x5a, force_evex: false, force_l: Some(1) },
-        "vbroadcastf128" => VexSpec { map: 2, pp: 1, w: 0, op: 0x1a, force_evex: false, force_l: Some(1) },
+        "vbroadcasti128" => VexSpec {
+            map: 2,
+            pp: 1,
+            w: 0,
+            op: 0x5a,
+            force_evex: false,
+            force_l: Some(1),
+        },
+        "vbroadcastf128" => VexSpec {
+            map: 2,
+            pp: 1,
+            w: 0,
+            op: 0x1a,
+            force_evex: false,
+            force_l: Some(1),
+        },
         "vptest" => v(2, 1, 0, 0x17),
         "vmovmskps" => v(1, 0, 0, 0x50),
         "vmovmskpd" => v(1, 1, 0, 0x50),
@@ -757,20 +847,71 @@ fn encode_bmi(
     parse: &dyn Fn(&str) -> Result<Op, String>,
 ) -> Option<Result<(), String>> {
     let (mn_base, suffix_w) = match mn.strip_suffix('q') {
-        Some(b) if matches!(b, "andn" | "bextr" | "blsi" | "blsmsk" | "blsr" | "bzhi" | "mulx" | "pdep" | "pext" | "rorx" | "sarx" | "shlx" | "shrx") => (b, Some(1u8)),
+        Some(b)
+            if matches!(
+                b,
+                "andn"
+                    | "bextr"
+                    | "blsi"
+                    | "blsmsk"
+                    | "blsr"
+                    | "bzhi"
+                    | "mulx"
+                    | "pdep"
+                    | "pext"
+                    | "rorx"
+                    | "sarx"
+                    | "shlx"
+                    | "shrx"
+            ) =>
+        {
+            (b, Some(1u8))
+        }
         _ => match mn.strip_suffix('l') {
-            Some(b) if matches!(b, "andn" | "bextr" | "blsi" | "blsmsk" | "blsr" | "bzhi" | "mulx" | "pdep" | "pext" | "rorx" | "sarx" | "shlx" | "shrx") => (b, Some(0u8)),
+            Some(b)
+                if matches!(
+                    b,
+                    "andn"
+                        | "bextr"
+                        | "blsi"
+                        | "blsmsk"
+                        | "blsr"
+                        | "bzhi"
+                        | "mulx"
+                        | "pdep"
+                        | "pext"
+                        | "rorx"
+                        | "sarx"
+                        | "shlx"
+                        | "shrx"
+                ) =>
+            {
+                (b, Some(0u8))
+            }
             _ => (mn, None),
         },
     };
-    let is_bmi = matches!(mn_base, "andn" | "bextr" | "blsi" | "blsmsk" | "blsr" | "bzhi" | "mulx" | "pdep" | "pext" | "rorx" | "sarx" | "shlx" | "shrx");
+    let is_bmi = matches!(
+        mn_base,
+        "andn"
+            | "bextr"
+            | "blsi"
+            | "blsmsk"
+            | "blsr"
+            | "bzhi"
+            | "mulx"
+            | "pdep"
+            | "pext"
+            | "rorx"
+            | "sarx"
+            | "shlx"
+            | "shrx"
+    );
     if !is_bmi {
         return None;
     }
 
-    let parse_all = || -> Result<Vec<Op>, String> {
-        ops.iter().map(|s| parse(s)).collect()
-    };
+    let parse_all = || -> Result<Vec<Op>, String> { ops.iter().map(|s| parse(s)).collect() };
     let parsed = match parse_all() {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
@@ -779,8 +920,16 @@ fn encode_bmi(
         if let Some(sw) = suffix_w {
             sw
         } else if let Op::Reg(_, sz) = dst {
-            if *sz == 8 { 1 } else { 0 }
-        } else if mode64 { 1 } else { 0 }
+            if *sz == 8 {
+                1
+            } else {
+                0
+            }
+        } else if mode64 {
+            1
+        } else {
+            0
+        }
     };
 
     // 2-op single-register digit ops: blsi (/3), blsmsk (/2), blsr (/1)
@@ -788,7 +937,11 @@ fn encode_bmi(
         if parsed.len() != 2 {
             return Some(Err(format!("{} expects 2 operands", mn)));
         }
-        let (src, dst) = if mode64 { (&parsed[0], &parsed[1]) } else { (&parsed[1], &parsed[0]) };
+        let (src, dst) = if mode64 {
+            (&parsed[0], &parsed[1])
+        } else {
+            (&parsed[1], &parsed[0])
+        };
         let w = infer_w(dst);
         let digit = match mn_base {
             "blsr" => 1,
@@ -796,7 +949,17 @@ fn encode_bmi(
             _ => 3,
         };
         let spec = v(2, 0, w, 0xf3);
-        return Some(emit_vex_or_evex(a, spec, digit, op_code(dst), src, 0, MaskDeco::default(), false, None));
+        return Some(emit_vex_or_evex(
+            a,
+            spec,
+            digit,
+            op_code(dst),
+            src,
+            0,
+            MaskDeco::default(),
+            false,
+            None,
+        ));
     }
 
     // rorx: imm8, src/rm, dst/reg (0F 3A F2 /r ib)
@@ -815,7 +978,17 @@ fn encode_bmi(
         };
         let w = infer_w(dst);
         let spec = v(3, 3, w, 0xf0);
-        return Some(emit_vex_or_evex(a, spec, op_code(dst), 0, src, 0, MaskDeco::default(), false, Some(imm)));
+        return Some(emit_vex_or_evex(
+            a,
+            spec,
+            op_code(dst),
+            0,
+            src,
+            0,
+            MaskDeco::default(),
+            false,
+            Some(imm),
+        ));
     }
 
     // 3-op BMI1/BMI2
@@ -842,7 +1015,17 @@ fn encode_bmi(
         "shrx" => (v(2, 3, w, 0xf7), op_code(a0), a1),
         _ => return None,
     };
-    Some(emit_vex_or_evex(a, spec, op_code(dst), vvvv, rm, 0, MaskDeco::default(), false, None))
+    Some(emit_vex_or_evex(
+        a,
+        spec,
+        op_code(dst),
+        vvvv,
+        rm,
+        0,
+        MaskDeco::default(),
+        false,
+        None,
+    ))
 }
 
 /// Encode AVX-512 opmask instructions (`kmov*`, `kand*`, `kor*`, `kxor*`, `knot*`, `kadd*`, `ktest*`, `kortest*`, `kshiftl*`, `kshiftr*`).
@@ -885,12 +1068,35 @@ fn encode_kmask(
         if ops.len() != 3 {
             return Some(Err(format!("{} expects 3 operands", mn)));
         }
-        let p0 = match parse(&ops[0]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let p1 = match parse(&ops[1]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let p2 = match parse(&ops[2]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let (src2, src1, dst) = if mode64 { (&p0, &p1, &p2) } else { (&p2, &p1, &p0) };
+        let p0 = match parse(&ops[0]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let p1 = match parse(&ops[1]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let p2 = match parse(&ops[2]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let (src2, src1, dst) = if mode64 {
+            (&p0, &p1, &p2)
+        } else {
+            (&p2, &p1, &p0)
+        };
         let spec = v(map, pp, w, op);
-        return Some(emit_vex_or_evex(a, spec, op_code(dst), op_code(src1), src2, l, MaskDeco::default(), false, None));
+        return Some(emit_vex_or_evex(
+            a,
+            spec,
+            op_code(dst),
+            op_code(src1),
+            src2,
+            l,
+            MaskDeco::default(),
+            false,
+            None,
+        ));
     }
 
     // 2-op: knot*, ktest*, kortest*
@@ -913,11 +1119,27 @@ fn encode_kmask(
         if ops.len() != 2 {
             return Some(Err(format!("{} expects 2 operands", mn)));
         }
-        let p0 = match parse(&ops[0]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let p1 = match parse(&ops[1]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
+        let p0 = match parse(&ops[0]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let p1 = match parse(&ops[1]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
         let (src, dst) = if mode64 { (&p0, &p1) } else { (&p1, &p0) };
         let spec = v(map, pp, w, op);
-        return Some(emit_vex_or_evex(a, spec, op_code(dst), 0, src, l, MaskDeco::default(), false, None));
+        return Some(emit_vex_or_evex(
+            a,
+            spec,
+            op_code(dst),
+            0,
+            src,
+            l,
+            MaskDeco::default(),
+            false,
+            None,
+        ));
     }
 
     // kshiftl* / kshiftr* (imm8, k, k)
@@ -936,13 +1158,39 @@ fn encode_kmask(
         if ops.len() != 3 {
             return Some(Err(format!("{} expects 3 operands", mn)));
         }
-        let p0 = match parse(&ops[0]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let p1 = match parse(&ops[1]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let p2 = match parse(&ops[2]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let (imm_op, src, dst) = if mode64 { (&p0, &p1, &p2) } else { (&p2, &p1, &p0) };
-        let imm = match parse_imm8(imm_op) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+        let p0 = match parse(&ops[0]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let p1 = match parse(&ops[1]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let p2 = match parse(&ops[2]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let (imm_op, src, dst) = if mode64 {
+            (&p0, &p1, &p2)
+        } else {
+            (&p2, &p1, &p0)
+        };
+        let imm = match parse_imm8(imm_op) {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
         let spec = v(3, pp, w, op);
-        return Some(emit_vex_or_evex(a, spec, op_code(dst), 0, src, 0, MaskDeco::default(), false, Some(imm)));
+        return Some(emit_vex_or_evex(
+            a,
+            spec,
+            op_code(dst),
+            0,
+            src,
+            0,
+            MaskDeco::default(),
+            false,
+            Some(imm),
+        ));
     }
 
     // kmov{b,w,d,q}
@@ -957,25 +1205,61 @@ fn encode_kmask(
         if ops.len() != 2 {
             return Some(Err(format!("{} expects 2 operands", mn)));
         }
-        let p0 = match parse(&ops[0]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-        let p1 = match parse(&ops[1]) { Ok(x) => x, Err(e) => return Some(Err(e)) };
+        let p0 = match parse(&ops[0]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let p1 = match parse(&ops[1]) {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
         let (src, dst) = if mode64 { (&p0, &p1) } else { (&p1, &p0) };
         let spec = match (src, dst) {
             (Op::K(_), Op::K(_)) | (Op::Mem(_), Op::K(_)) => v(1, pp, w, 0x90),
-            (Op::K(_), Op::Mem(_)) => return Some(emit_vex_or_evex(a, v(1, pp, w, 0x91), op_code(src), 0, dst, 0, MaskDeco::default(), false, None)),
+            (Op::K(_), Op::Mem(_)) => {
+                return Some(emit_vex_or_evex(
+                    a,
+                    v(1, pp, w, 0x91),
+                    op_code(src),
+                    0,
+                    dst,
+                    0,
+                    MaskDeco::default(),
+                    false,
+                    None,
+                ))
+            }
             (Op::Reg(_, _), Op::K(_)) => {
-                let rpp = if mn == "kmovd" || mn == "kmovq" { 3 } else { pp };
+                let rpp = if mn == "kmovd" || mn == "kmovq" {
+                    3
+                } else {
+                    pp
+                };
                 let rw = if mn == "kmovq" { 1 } else { 0 };
                 v(1, rpp, rw, 0x92)
             }
             (Op::K(_), Op::Reg(_, _)) => {
-                let rpp = if mn == "kmovd" || mn == "kmovq" { 3 } else { pp };
+                let rpp = if mn == "kmovd" || mn == "kmovq" {
+                    3
+                } else {
+                    pp
+                };
                 let rw = if mn == "kmovq" { 1 } else { 0 };
                 v(1, rpp, rw, 0x93)
             }
             _ => return Some(Err(format!("unsupported {} operands", mn))),
         };
-        return Some(emit_vex_or_evex(a, spec, op_code(dst), 0, src, 0, MaskDeco::default(), false, None));
+        return Some(emit_vex_or_evex(
+            a,
+            spec,
+            op_code(dst),
+            0,
+            src,
+            0,
+            MaskDeco::default(),
+            false,
+            None,
+        ));
     }
     None
 }
@@ -1023,10 +1307,18 @@ pub(crate) fn encode_vex_evex(
     let mut deco = MaskDeco::default();
     for s in ops.iter() {
         let (clean, d) = strip_deco(s);
-        if d.k != 0 { deco.k = d.k; }
-        if d.z { deco.z = true; }
-        if d.b_bit { deco.b_bit = true; }
-        if d.ll_override.is_some() { deco.ll_override = d.ll_override; }
+        if d.k != 0 {
+            deco.k = d.k;
+        }
+        if d.z {
+            deco.z = true;
+        }
+        if d.b_bit {
+            deco.b_bit = true;
+        }
+        if d.ll_override.is_some() {
+            deco.ll_override = d.ll_override;
+        }
         if clean.is_empty() {
             continue;
         }
@@ -1041,15 +1333,53 @@ pub(crate) fn encode_vex_evex(
         if parsed.len() != 2 {
             return Some(Err(format!("{} expects 2 operands", mn)));
         }
-        let (src, dst) = if mode64 { (&parsed[0], &parsed[1]) } else { (&parsed[1], &parsed[0]) };
+        let (src, dst) = if mode64 {
+            (&parsed[0], &parsed[1])
+        } else {
+            (&parsed[1], &parsed[0])
+        };
         let l = infer_l(v(1, pp, w, load_op), &[src, dst]);
         let evex = force_evex || need_evex(v(1, pp, w, load_op), &[src, dst], l, deco);
         return if op_is_mem(dst) {
-            let spec = VexSpec { map: 1, pp, w, op: store_op, force_evex: evex, force_l: None };
-            Some(emit_vex_or_evex(a, spec, op_code(src), 0, dst, l, deco, evex, None))
+            let spec = VexSpec {
+                map: 1,
+                pp,
+                w,
+                op: store_op,
+                force_evex: evex,
+                force_l: None,
+            };
+            Some(emit_vex_or_evex(
+                a,
+                spec,
+                op_code(src),
+                0,
+                dst,
+                l,
+                deco,
+                evex,
+                None,
+            ))
         } else {
-            let spec = VexSpec { map: 1, pp, w, op: load_op, force_evex: evex, force_l: None };
-            Some(emit_vex_or_evex(a, spec, op_code(dst), 0, src, l, deco, evex, None))
+            let spec = VexSpec {
+                map: 1,
+                pp,
+                w,
+                op: load_op,
+                force_evex: evex,
+                force_l: None,
+            };
+            Some(emit_vex_or_evex(
+                a,
+                spec,
+                op_code(dst),
+                0,
+                src,
+                l,
+                deco,
+                evex,
+                None,
+            ))
         };
     }
 
@@ -1058,7 +1388,11 @@ pub(crate) fn encode_vex_evex(
         if parsed.len() != 2 {
             return Some(Err(format!("{} expects 2 operands", mn)));
         }
-        let (src, dst) = if mode64 { (&parsed[0], &parsed[1]) } else { (&parsed[1], &parsed[0]) };
+        let (src, dst) = if mode64 {
+            (&parsed[0], &parsed[1])
+        } else {
+            (&parsed[1], &parsed[0])
+        };
         let is_q = mn == "vmovq";
         let (pp, w, load_op, store_op) = match (src, dst) {
             (Op::Reg(_, _), Op::Xmm(_)) | (Op::Mem(_), Op::Xmm(_)) if !is_q => (1, 0, 0x6e, 0x7e),
@@ -1083,12 +1417,36 @@ pub(crate) fn encode_vex_evex(
     if mn == "vmovss" || mn == "vmovsd" {
         let pp = if mn == "vmovss" { 2 } else { 3 };
         if parsed.len() == 2 {
-            let (src, dst) = if mode64 { (&parsed[0], &parsed[1]) } else { (&parsed[1], &parsed[0]) };
+            let (src, dst) = if mode64 {
+                (&parsed[0], &parsed[1])
+            } else {
+                (&parsed[1], &parsed[0])
+            };
             let evex = need_evex(v(1, pp, 0, 0x10), &[src, dst], 0, deco);
             return if op_is_mem(dst) {
-                Some(emit_vex_or_evex(a, v(1, pp, 0, 0x11), op_code(src), 0, dst, 0, deco, evex, None))
+                Some(emit_vex_or_evex(
+                    a,
+                    v(1, pp, 0, 0x11),
+                    op_code(src),
+                    0,
+                    dst,
+                    0,
+                    deco,
+                    evex,
+                    None,
+                ))
             } else {
-                Some(emit_vex_or_evex(a, v(1, pp, 0, 0x10), op_code(dst), 0, src, 0, deco, evex, None))
+                Some(emit_vex_or_evex(
+                    a,
+                    v(1, pp, 0, 0x10),
+                    op_code(dst),
+                    0,
+                    src,
+                    0,
+                    deco,
+                    evex,
+                    None,
+                ))
             };
         }
         if parsed.len() == 3 {
@@ -1098,7 +1456,17 @@ pub(crate) fn encode_vex_evex(
                 (&parsed[2], &parsed[1], &parsed[0])
             };
             let evex = need_evex(v(1, pp, 0, 0x10), &[src2, src1, dst], 0, deco);
-            return Some(emit_vex_or_evex(a, v(1, pp, 0, 0x10), op_code(dst), op_code(src1), src2, 0, deco, evex, None));
+            return Some(emit_vex_or_evex(
+                a,
+                v(1, pp, 0, 0x10),
+                op_code(dst),
+                op_code(src1),
+                src2,
+                0,
+                deco,
+                evex,
+                None,
+            ));
         }
     }
 
@@ -1107,12 +1475,29 @@ pub(crate) fn encode_vex_evex(
         let imm_candidate = if mode64 { &parsed[0] } else { &parsed[2] };
         if matches!(imm_candidate, Op::Imm(_)) {
             if let Some((map, pp, op, digit)) = lookup_vshift_imm(mn) {
-                let (src, dst) = if mode64 { (&parsed[1], &parsed[2]) } else { (&parsed[1], &parsed[0]) };
-                let imm = match parse_imm8(imm_candidate) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+                let (src, dst) = if mode64 {
+                    (&parsed[1], &parsed[2])
+                } else {
+                    (&parsed[1], &parsed[0])
+                };
+                let imm = match parse_imm8(imm_candidate) {
+                    Ok(i) => i,
+                    Err(e) => return Some(Err(e)),
+                };
                 let l = infer_l(v(map, pp, 0, op), &[src, dst]);
                 let w = if mn == "vpsraq" { 1 } else { 0 };
                 let evex = mn == "vpsraq" || need_evex(v(map, pp, w, op), &[src, dst], l, deco);
-                return Some(emit_vex_or_evex(a, v(map, pp, w, op), digit, op_code(dst), src, l, deco, evex, Some(imm)));
+                return Some(emit_vex_or_evex(
+                    a,
+                    v(map, pp, w, op),
+                    digit,
+                    op_code(dst),
+                    src,
+                    l,
+                    deco,
+                    evex,
+                    Some(imm),
+                ));
             }
         }
     }
@@ -1127,9 +1512,22 @@ pub(crate) fn encode_vex_evex(
         } else {
             (&parsed[2], &parsed[1], &parsed[0])
         };
-        let imm = match parse_imm8(imm_op) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+        let imm = match parse_imm8(imm_op) {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
         let op = if mn == "vextracti128" { 0x39 } else { 0x19 };
-        return Some(emit_vex_or_evex(a, v(3, 1, 0, op), op_code(src), 0, dst, 1, deco, false, Some(imm)));
+        return Some(emit_vex_or_evex(
+            a,
+            v(3, 1, 0, op),
+            op_code(src),
+            0,
+            dst,
+            1,
+            deco,
+            false,
+            Some(imm),
+        ));
     }
 
     // ---- vblendvps / vblendvpd / vpblendvb (4 operands: mask, src2, src1, dst) ----
@@ -1146,7 +1544,17 @@ pub(crate) fn encode_vex_evex(
         };
         let l = infer_l(v(3, 1, 0, op), &[src2, src1, dst]);
         let imm = ((op_code(mask) & 0x0f) << 4) as u8;
-        return Some(emit_vex_or_evex(a, v(3, 1, 0, op), op_code(dst), op_code(src1), src2, l, MaskDeco::default(), false, Some(imm)));
+        return Some(emit_vex_or_evex(
+            a,
+            v(3, 1, 0, op),
+            op_code(dst),
+            op_code(src1),
+            src2,
+            l,
+            MaskDeco::default(),
+            false,
+            Some(imm),
+        ));
     }
 
     // ---- vcvtps2ph (imm8, src, dst) ----
@@ -1156,10 +1564,23 @@ pub(crate) fn encode_vex_evex(
         } else {
             (&parsed[2], &parsed[1], &parsed[0])
         };
-        let imm = match parse_imm8(imm_op) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+        let imm = match parse_imm8(imm_op) {
+            Ok(i) => i,
+            Err(e) => return Some(Err(e)),
+        };
         let l = infer_l(v(3, 1, 0, 0x1d), &[src, dst]);
         let evex = need_evex(v(3, 1, 0, 0x1d), &[src, dst], l, deco);
-        return Some(emit_vex_or_evex(a, v(3, 1, 0, 0x1d), op_code(src), 0, dst, l, deco, evex, Some(imm)));
+        return Some(emit_vex_or_evex(
+            a,
+            v(3, 1, 0, 0x1d),
+            op_code(src),
+            0,
+            dst,
+            l,
+            deco,
+            evex,
+            Some(imm),
+        ));
     }
 
     // ---- 3-operand + imm8 ----
@@ -1170,10 +1591,23 @@ pub(crate) fn encode_vex_evex(
             } else {
                 (&parsed[3], &parsed[2], &parsed[1], &parsed[0])
             };
-            let imm = match parse_imm8(imm_op) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+            let imm = match parse_imm8(imm_op) {
+                Ok(i) => i,
+                Err(e) => return Some(Err(e)),
+            };
             let l = infer_l(spec, &[src2, src1, dst]);
             let evex = need_evex(spec, &[src2, src1, dst], l, deco);
-            return Some(emit_vex_or_evex(a, spec, op_code(dst), op_code(src1), src2, l, deco, evex, Some(imm)));
+            return Some(emit_vex_or_evex(
+                a,
+                spec,
+                op_code(dst),
+                op_code(src1),
+                src2,
+                l,
+                deco,
+                evex,
+                Some(imm),
+            ));
         }
     }
 
@@ -1187,7 +1621,17 @@ pub(crate) fn encode_vex_evex(
             };
             let l = infer_l(spec, &[src2, src1, dst]);
             let evex = need_evex(spec, &[src2, src1, dst], l, deco);
-            return Some(emit_vex_or_evex(a, spec, op_code(dst), op_code(src1), src2, l, deco, evex, None));
+            return Some(emit_vex_or_evex(
+                a,
+                spec,
+                op_code(dst),
+                op_code(src1),
+                src2,
+                l,
+                deco,
+                evex,
+                None,
+            ));
         }
     }
 
@@ -1199,20 +1643,47 @@ pub(crate) fn encode_vex_evex(
             } else {
                 (&parsed[2], &parsed[1], &parsed[0])
             };
-            let imm = match parse_imm8(imm_op) { Ok(i) => i, Err(e) => return Some(Err(e)) };
+            let imm = match parse_imm8(imm_op) {
+                Ok(i) => i,
+                Err(e) => return Some(Err(e)),
+            };
             let l = infer_l(spec, &[src, dst]);
             let evex = need_evex(spec, &[src, dst], l, deco);
-            return Some(emit_vex_or_evex(a, spec, op_code(dst), 0, src, l, deco, evex, Some(imm)));
+            return Some(emit_vex_or_evex(
+                a,
+                spec,
+                op_code(dst),
+                0,
+                src,
+                l,
+                deco,
+                evex,
+                Some(imm),
+            ));
         }
     }
 
     // ---- 2-operand ----
     if parsed.len() == 2 {
         if let Some(spec) = lookup_2op(mn) {
-            let (src, dst) = if mode64 { (&parsed[0], &parsed[1]) } else { (&parsed[1], &parsed[0]) };
+            let (src, dst) = if mode64 {
+                (&parsed[0], &parsed[1])
+            } else {
+                (&parsed[1], &parsed[0])
+            };
             let l = infer_l(spec, &[src, dst]);
             let evex = need_evex(spec, &[src, dst], l, deco);
-            return Some(emit_vex_or_evex(a, spec, op_code(dst), 0, src, l, deco, evex, None));
+            return Some(emit_vex_or_evex(
+                a,
+                spec,
+                op_code(dst),
+                0,
+                src,
+                l,
+                deco,
+                evex,
+                None,
+            ));
         }
     }
 

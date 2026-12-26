@@ -1,23 +1,32 @@
-use super::*;
 use super::attr::GnuAttrs;
 use super::types::*;
+use super::*;
 
 impl Parser {
     pub(super) fn parse_item(&mut self) -> Result<(), String> {
         while self.skip_c23_attr()? {}
-        while self.is_kw("__extension__") { self.advance(); }
+        while self.is_kw("__extension__") {
+            self.advance();
+        }
         if self.at_asm_keyword() {
             let template = self.parse_asm_body()?;
-            if self.is_punct(";") { self.advance(); }
+            if self.is_punct(";") {
+                self.advance();
+            }
             self.top_asm.push(template);
             return Ok(());
         }
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
-            if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
+            if self.is_kw("_Static_assert") {
+                self.require_std(3, "_Static_assert")?;
+            }
             self.parse_static_assert()?;
             return Ok(());
         }
-        if self.cxx_mode && self.is_kw("extern") && matches!(self.toks.get(self.pos + 1), Some(Tok::Str(_))) {
+        if self.cxx_mode
+            && self.is_kw("extern")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Str(_)))
+        {
             self.advance(); // extern
             self.advance(); // "C" / "C++"
             if self.is_punct("{") {
@@ -79,30 +88,47 @@ impl Parser {
                 return Err("'constexpr' cannot be used in a typedef".into());
             }
             loop {
-                let (name, ty, q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
+                let (name, ty, q, d_attrs) =
+                    self.parse_declarator_q(base.clone(), base_q.clone())?;
                 let name = name.ok_or("typedef without name")?;
                 let id = self.define(&name, ty, false);
-            self.syms[id].is_typedef = true;
-            self.syms[id].qnode = q;
-            self.syms[id].align = match (spec_align, d_attrs.aligned) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            if d_attrs.transparent_union || self.last_attrs.transparent_union {
-                if let Type::Struct { name: un, fields, is_union: true, align, packed } = self.ty(self.syms[id].ty).clone() {
-                    let eff_name = if un.is_none() {
-                        self.static_counter += 1;
-                        let n = format!("__anon_tu_{}", self.static_counter);
-                        let new_tid = self.intern_ty(Type::Struct { name: Some(n.clone()), fields, is_union: true, align, packed });
-                        self.syms[id].ty = new_tid;
-                        n
-                    } else {
-                        un.unwrap_or_default()
-                    };
-                    self.transparent_unions.insert(eff_name);
+                self.syms[id].is_typedef = true;
+                self.syms[id].qnode = q;
+                self.syms[id].align = match (spec_align, d_attrs.aligned) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if d_attrs.transparent_union || self.last_attrs.transparent_union {
+                    if let Type::Struct {
+                        name: un,
+                        fields,
+                        is_union: true,
+                        align,
+                        packed,
+                    } = self.ty(self.syms[id].ty).clone()
+                    {
+                        let eff_name = if un.is_none() {
+                            self.static_counter += 1;
+                            let n = format!("__anon_tu_{}", self.static_counter);
+                            let new_tid = self.intern_ty(Type::Struct {
+                                name: Some(n.clone()),
+                                fields,
+                                is_union: true,
+                                align,
+                                packed,
+                            });
+                            self.syms[id].ty = new_tid;
+                            n
+                        } else {
+                            un.unwrap_or_default()
+                        };
+                        self.transparent_unions.insert(eff_name);
+                    }
                 }
-            }
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             self.expect_punct(";")?;
@@ -111,7 +137,15 @@ impl Parser {
         let save = self.pos;
         let (base, base_q) = match self.parse_type_spec_q() {
             Ok(t) => t,
-            Err(_) => { if std::env::var_os("CRUSTY_DEBUG").is_some() { let lo = self.pos.saturating_sub(10); let hi = (self.pos + 10).min(self.toks.len()); eprintln!("decl start fail at {}: {:?}", self.pos, &self.toks[lo..hi]); } self.pos = save; return Err("expected a declaration or function definition".into()); }
+            Err(_) => {
+                if std::env::var_os("CRUSTY_DEBUG").is_some() {
+                    let lo = self.pos.saturating_sub(10);
+                    let hi = (self.pos + 10).min(self.toks.len());
+                    eprintln!("decl start fail at {}: {:?}", self.pos, &self.toks[lo..hi]);
+                }
+                self.pos = save;
+                return Err("expected a declaration or function definition".into());
+            }
         };
         let is_extern = self.last_extern;
         let is_static_decl = self.last_static;
@@ -157,15 +191,23 @@ impl Parser {
             self.syms[sym].qnode = QNode::from_quals(base_q.quals);
             self.syms[sym].asm_name = d_attrs.asm_name.or(spec_asm_name);
             self.syms[sym].is_weak = is_weak_decl || d_attrs.weak || spec_attrs.weak;
-            self.syms[sym].visibility = d_attrs.visibility.or_else(|| spec_attrs.visibility.clone());
+            self.syms[sym].visibility =
+                d_attrs.visibility.or_else(|| spec_attrs.visibility.clone());
             self.syms[sym].section = d_attrs.section.or_else(|| spec_attrs.section.clone());
             self.syms[sym].is_noreturn = d_attrs.noreturn || spec_attrs.noreturn;
             if is_constexpr {
                 self.check_constexpr_init(&ty, &init)?;
                 self.constexpr_syms.insert(sym);
-                if let Some(v) = self.const_eval_ice(&init) { self.syms[sym].const_value = Some(v); }
+                if let Some(v) = self.const_eval_ice(&init) {
+                    self.syms[sym].const_value = Some(v);
+                }
             }
-            self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: is_tls_decl });
+            self.globals.push(GlobalVar {
+                sym,
+                init: Some(init),
+                is_static: is_static_decl,
+                tls: is_tls_decl,
+            });
             self.expect_punct(";")?;
             return Ok(());
         }
@@ -189,9 +231,24 @@ impl Parser {
             );
             self.param_spans.clear();
             let trial = self.parse_declarator_q(base.clone(), base_q.clone());
-            if let Ok((Some(name), Type::Func { ret, params: ptypes, varargs }, _, trial_attrs)) = &trial {
+            if let Ok((
+                Some(name),
+                Type::Func {
+                    ret,
+                    params: ptypes,
+                    varargs,
+                },
+                _,
+                trial_attrs,
+            )) = &trial
+            {
                 if self.is_punct("{") {
-                    if let Some((span_pos, _)) = self.param_spans.iter().find(|(_, ts)| *ts == *ptypes).cloned() {
+                    if let Some((span_pos, _)) = self
+                        .param_spans
+                        .iter()
+                        .find(|(_, ts)| *ts == *ptypes)
+                        .cloned()
+                    {
                         let ret = (**ret).clone();
                         let varargs = *varargs;
                         let trial_asm = trial_attrs.asm_name.clone();
@@ -211,7 +268,9 @@ impl Parser {
                         self.pos = save2;
                         self.in_func = true;
                         self.frame_size = 0;
-                        let prior_asm = self.scopes[0].get(name).and_then(|&id| self.syms[id].asm_name.clone());
+                        let prior_asm = self.scopes[0]
+                            .get(name)
+                            .and_then(|&id| self.syms[id].asm_name.clone());
                         let asm_name = trial_asm.or(lasm).or(prior_asm);
                         let link_name = asm_name.clone().unwrap_or_else(|| name.clone());
                         self.cur_func = link_name.clone();
@@ -228,19 +287,34 @@ impl Parser {
                             .cloned()
                             .filter(|p| !matches!(self.sym_ty(*p), Type::Void))
                             .collect();
-                        let param_types: Vec<TRef> =
-                            params.iter().map(|p| self.tref(self.syms[*p].ty).clone()).collect();
+                        let param_types: Vec<TRef> = params
+                            .iter()
+                            .map(|p| self.tref(self.syms[*p].ty).clone())
+                            .collect();
                         let fsym = self.define_outer(
                             name,
-                            Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs },
+                            Type::Func {
+                                ret: Rc::new(ret.clone()),
+                                params: param_types,
+                                varargs,
+                            },
                         );
                         self.syms[fsym].is_func = true;
                         self.syms[fsym].defined = true;
                         self.syms[fsym].asm_name = asm_name;
-                        let prior_weak = self.scopes[0].get(name).map_or(false, |&id| self.syms[id].is_weak);
-                        self.syms[fsym].is_weak = is_weak_decl || trial_attrs.weak || spec_attrs.weak || prior_weak;
-                        self.syms[fsym].visibility = trial_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone());
-                        self.syms[fsym].section = trial_attrs.section.clone().or_else(|| spec_attrs.section.clone());
+                        let prior_weak = self.scopes[0]
+                            .get(name)
+                            .is_some_and(|&id| self.syms[id].is_weak);
+                        self.syms[fsym].is_weak =
+                            is_weak_decl || trial_attrs.weak || spec_attrs.weak || prior_weak;
+                        self.syms[fsym].visibility = trial_attrs
+                            .visibility
+                            .clone()
+                            .or_else(|| spec_attrs.visibility.clone());
+                        self.syms[fsym].section = trial_attrs
+                            .section
+                            .clone()
+                            .or_else(|| spec_attrs.section.clone());
                         self.syms[fsym].is_noreturn = trial_attrs.noreturn || spec_attrs.noreturn;
                         let sret = if self.struct_return_mem(&ret) {
                             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
@@ -248,17 +322,23 @@ impl Parser {
                             None
                         };
                         let va_area = if varargs {
-                            Some(self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(self.va_area_bytes()))))
+                            Some(self.alloc_local(
+                                "",
+                                Type::Array(Rc::new(Type::U8), Some(self.va_area_bytes())),
+                            ))
                         } else {
                             None
                         };
-        let body = self.parse_block()?;
+                        let body = self.parse_block()?;
                         let mut body = match body {
                             Stmt::Block(v) => v,
                             other => vec![other],
                         };
                         if !param_vla.is_empty() {
-                            let pdefs = param_vla.into_iter().map(|(sym, e)| VarDef { sym, init: Some(e) }).collect();
+                            let pdefs = param_vla
+                                .into_iter()
+                                .map(|(sym, e)| VarDef { sym, init: Some(e) })
+                                .collect();
                             body.insert(0, Stmt::Decl(pdefs));
                         }
                         let fidx = self.funcs.len();
@@ -289,7 +369,11 @@ impl Parser {
                             always_inline: trial_attrs.always_inline || spec_attrs.always_inline,
                             is_inline: is_inline_decl,
                             noinline: trial_attrs.noinline || spec_attrs.noinline,
-                            line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
+                            line: self
+                                .tok_spans
+                                .get(self.pos)
+                                .map(|s| s.line as u32)
+                                .unwrap_or(1),
                         });
                         self.scopes.pop();
                         self.in_func = false;
@@ -319,12 +403,21 @@ impl Parser {
             let mut pq = Quals::default();
             loop {
                 if self.is_kw("const") || self.is_kw("__const") || self.is_kw("__const__") {
-                    pq.is_const = true; self.advance();
-                } else if self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") {
-                    pq.is_volatile = true; self.advance();
-                } else if self.is_kw("restrict") || self.is_kw("__restrict")
-                    || self.is_kw("__restrict__") || self.is_kw("__restrict_arr") {
-                    pq.is_restrict = true; self.advance();
+                    pq.is_const = true;
+                    self.advance();
+                } else if self.is_kw("volatile")
+                    || self.is_kw("__volatile")
+                    || self.is_kw("__volatile__")
+                {
+                    pq.is_volatile = true;
+                    self.advance();
+                } else if self.is_kw("restrict")
+                    || self.is_kw("__restrict")
+                    || self.is_kw("__restrict__")
+                    || self.is_kw("__restrict_arr")
+                {
+                    pq.is_restrict = true;
+                    self.advance();
                 } else if self.is_kw("__attribute__") || self.is_kw("__attribute") {
                     let a = self.parse_gnu_attrs()?;
                     spec_attrs.merge(a);
@@ -335,7 +428,12 @@ impl Parser {
             ret_quals_list.push(pq);
         }
         if let Some(Tok::Ident(name)) = self.cur() {
-            if self.toks.get(self.pos + 1).map(|t| t == &Tok::Punct("(".to_string())).unwrap_or(false) {
+            if self
+                .toks
+                .get(self.pos + 1)
+                .map(|t| t == &Tok::Punct("(".to_string()))
+                .unwrap_or(false)
+            {
                 let fname = name.clone();
                 let mut ret = base.clone();
                 let mut ret_q = base_q.clone();
@@ -348,7 +446,15 @@ impl Parser {
                     return Err("'constexpr' cannot be used on a function declaration".into());
                 }
                 self.parse_func_def_full(
-                    ret, fname, is_static_decl, is_extern, is_inline_decl, is_gnu_inline_decl, ret_q, spec_asm_name.clone(), spec_attrs.clone(),
+                    ret,
+                    fname,
+                    is_static_decl,
+                    is_extern,
+                    is_inline_decl,
+                    is_gnu_inline_decl,
+                    ret_q,
+                    spec_asm_name.clone(),
+                    spec_attrs.clone(),
                 )?;
                 if self.is_punct(",") {
                     self.advance();
@@ -363,16 +469,22 @@ impl Parser {
         // global var decl list
         let align = self.pending_align;
         loop {
-            let (name, ty, mut q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
-            let Some(name) = name else { break; }; // struct/enum definitions, etc.
+            let (name, ty, mut q, d_attrs) =
+                self.parse_declarator_q(base.clone(), base_q.clone())?;
+            let Some(name) = name else {
+                break;
+            }; // struct/enum definitions, etc.
             let prior = self.scopes[0].get(&name).copied();
             let eff_align = match (align, d_attrs.aligned) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
             let prior_asm = prior.and_then(|pid| self.syms[pid].asm_name.clone());
-            let asm_name = d_attrs.asm_name.or_else(|| spec_asm_name.clone()).or(prior_asm);
-            let eff_tls = is_tls_decl || prior.map_or(false, |pid| self.syms[pid].tls);
+            let asm_name = d_attrs
+                .asm_name
+                .or_else(|| spec_asm_name.clone())
+                .or(prior_asm);
+            let eff_tls = is_tls_decl || prior.is_some_and(|pid| self.syms[pid].tls);
             let mut ty = ty;
             if matches!(ty, Type::Array(_, None)) {
                 if let Some(pid) = prior {
@@ -388,13 +500,21 @@ impl Parser {
             self.syms[sym].align = eff_align;
             self.syms[sym].tls = eff_tls;
             self.syms[sym].asm_name = asm_name;
-            self.syms[sym].is_weak = is_weak_decl || d_attrs.weak || spec_attrs.weak || prior.map_or(false, |pid| self.syms[pid].is_weak);
-            self.syms[sym].visibility = d_attrs.visibility.or_else(|| spec_attrs.visibility.clone())
+            self.syms[sym].is_weak = is_weak_decl
+                || d_attrs.weak
+                || spec_attrs.weak
+                || prior.is_some_and(|pid| self.syms[pid].is_weak);
+            self.syms[sym].visibility = d_attrs
+                .visibility
+                .or_else(|| spec_attrs.visibility.clone())
                 .or_else(|| prior.and_then(|pid| self.syms[pid].visibility.clone()));
-            self.syms[sym].section = d_attrs.section.or_else(|| spec_attrs.section.clone())
+            self.syms[sym].section = d_attrs
+                .section
+                .or_else(|| spec_attrs.section.clone())
                 .or_else(|| prior.and_then(|pid| self.syms[pid].section.clone()));
-            self.syms[sym].is_noreturn = d_attrs.noreturn || spec_attrs.noreturn
-                || prior.map_or(false, |pid| self.syms[pid].is_noreturn);
+            self.syms[sym].is_noreturn = d_attrs.noreturn
+                || spec_attrs.noreturn
+                || prior.is_some_and(|pid| self.syms[pid].is_noreturn);
             if is_register_decl {
                 self.syms[sym].is_register = true;
             }
@@ -404,7 +524,8 @@ impl Parser {
                     self.syms[sym].defined = self.syms[pid].defined;
                 }
                 if !is_static_decl && (!is_inline_decl || (is_extern && !is_gnu_inline_decl)) {
-                    self.non_inline_decls.insert(self.syms[sym].link_name().to_string());
+                    self.non_inline_decls
+                        .insert(self.syms[sym].link_name().to_string());
                 }
             }
             if self.is_punct("=") {
@@ -414,26 +535,46 @@ impl Parser {
                 if is_constexpr {
                     self.check_constexpr_init(&ty, &init)?;
                     self.constexpr_syms.insert(sym);
-                    if let Some(v) = self.const_eval_ice(&init) { self.syms[sym].const_value = Some(v); }
+                    if let Some(v) = self.const_eval_ice(&init) {
+                        self.syms[sym].const_value = Some(v);
+                    }
                     q.quals.is_const = true;
                 }
                 self.syms[sym].ty = self.intern_ty(ty);
                 self.syms[sym].qnode = q;
-                self.globals.push(GlobalVar { sym, init: Some(init), is_static: is_static_decl, tls: eff_tls });
+                self.globals.push(GlobalVar {
+                    sym,
+                    init: Some(init),
+                    is_static: is_static_decl,
+                    tls: eff_tls,
+                });
             } else if is_constexpr {
                 return Err("'constexpr' requires an initialized declaration".into());
             } else {
                 self.syms[sym].qnode = q;
                 let is_w = self.syms[sym].is_weak;
                 if let Some(target) = d_attrs.alias.or_else(|| spec_alias.clone()) {
-                    self.aliases.push((self.syms[sym].link_name().to_string(), target, is_w));
+                    self.aliases
+                        .push((self.syms[sym].link_name().to_string(), target, is_w));
                 } else if is_w && (is_extern || matches!(self.sym_ty(sym), Type::Func { .. })) {
-                    self.weak_externs.push(self.syms[sym].link_name().to_string());
-                } else if !is_extern && !is_register_decl && !matches!(self.sym_ty(sym), Type::Func { .. }) {
-                    self.globals.push(GlobalVar { sym, init: None, is_static: is_static_decl, tls: eff_tls });
+                    self.weak_externs
+                        .push(self.syms[sym].link_name().to_string());
+                } else if !is_extern
+                    && !is_register_decl
+                    && !matches!(self.sym_ty(sym), Type::Func { .. })
+                {
+                    self.globals.push(GlobalVar {
+                        sym,
+                        init: None,
+                        is_static: is_static_decl,
+                        tls: eff_tls,
+                    });
                 }
             }
-            if self.is_punct(",") { self.advance(); continue; }
+            if self.is_punct(",") {
+                self.advance();
+                continue;
+            }
             break;
         }
         self.expect_punct(";")?;
@@ -467,22 +608,36 @@ impl Parser {
         let tail_attrs = if is_kr {
             let mut kr_names = Vec::new();
             loop {
-                if self.is_punct(")") { break; }
+                if self.is_punct(")") {
+                    break;
+                }
                 kr_names.push(self.expect_ident()?);
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             self.expect_punct(")")?;
             let ta = self.parse_gnu_attrs()?;
             let mut kr_types: HashMap<String, (Type, QNode, Option<usize>)> = HashMap::new();
-            while !self.is_punct("{") && !self.is_punct(";") && !self.is_punct(",") && !self.at_end() {
+            while !self.is_punct("{")
+                && !self.is_punct(";")
+                && !self.is_punct(",")
+                && !self.at_end()
+            {
                 let (kbase, kbase_q) = self.parse_type_spec_q()?;
                 let kspec_align = self.pending_align;
                 loop {
-                    let (kname, kty, kq, kd_attrs) = self.parse_declarator_q(kbase.clone(), kbase_q.clone())?;
+                    let (kname, kty, kq, kd_attrs) =
+                        self.parse_declarator_q(kbase.clone(), kbase_q.clone())?;
                     let (kty, kq) = match kty {
-                        Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(Quals::default(), kq.child())),
-                        Type::Func { .. } => (Type::Ptr(Rc::new(kty)), QNode::wrap(Quals::default(), kq)),
+                        Type::Array(e, _) => {
+                            (Type::Ptr(e), QNode::wrap(Quals::default(), kq.child()))
+                        }
+                        Type::Func { .. } => {
+                            (Type::Ptr(Rc::new(kty)), QNode::wrap(Quals::default(), kq))
+                        }
                         other => (other, kq),
                     };
                     let kalign = match (kspec_align, kd_attrs.aligned) {
@@ -492,14 +647,19 @@ impl Parser {
                     if let Some(kn) = kname {
                         kr_types.insert(kn, (kty, kq, kalign));
                     }
-                    if self.is_punct(",") { self.advance(); continue; }
+                    if self.is_punct(",") {
+                        self.advance();
+                        continue;
+                    }
                     break;
                 }
                 self.expect_punct(";")?;
             }
             for kn in kr_names {
-                let (kty, kq, kalign) = kr_types.remove(&kn)
-                    .unwrap_or((Type::I32, QNode::default(), None));
+                let (kty, kq, kalign) =
+                    kr_types
+                        .remove(&kn)
+                        .unwrap_or((Type::I32, QNode::default(), None));
                 let sym = self.alloc_local_aligned(&kn, kty, kalign);
                 self.syms[sym].qnode = kq;
                 params.push(sym);
@@ -507,9 +667,18 @@ impl Parser {
             ta
         } else {
             loop {
-                if self.is_punct(")") { break; }
-                if self.is_punct("...") { self.advance(); varargs = true; break; }
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(")") {
+                    break;
+                }
+                if self.is_punct("...") {
+                    self.advance();
+                    varargs = true;
+                    break;
+                }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 let (ty, pq) = self.parse_type_spec_q()?;
                 let spec_align = self.pending_align;
                 if self.last_auto {
@@ -522,7 +691,9 @@ impl Parser {
                 // Array and function parameters adjust to pointers.
                 let (ty, pq) = match ty {
                     Type::Array(e, _) => (Type::Ptr(e), QNode::wrap(Quals::default(), pq.child())),
-                    Type::Func { .. } => (Type::Ptr(Rc::new(ty)), QNode::wrap(Quals::default(), pq)),
+                    Type::Func { .. } => {
+                        (Type::Ptr(Rc::new(ty)), QNode::wrap(Quals::default(), pq))
+                    }
                     other => (other, pq),
                 };
                 let palign = match (spec_align, d_attrs.aligned) {
@@ -532,7 +703,10 @@ impl Parser {
                 let sym = self.alloc_local_aligned(_n.as_deref().unwrap_or(""), ty, palign);
                 self.syms[sym].qnode = pq;
                 params.push(sym);
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             self.expect_punct(")")?;
@@ -542,9 +716,15 @@ impl Parser {
             attrs
         };
         let gnu_inline = gnu_inline || tail_attrs.gnu_inline;
-        let is_weak = self.last_weak || tail_attrs.weak || spec_attrs.weak
-            || self.scopes[0].get(&name).map_or(false, |&id| self.syms[id].is_weak);
-        let prior_asm = self.scopes[0].get(&name).and_then(|&id| self.syms[id].asm_name.clone());
+        let is_weak = self.last_weak
+            || tail_attrs.weak
+            || spec_attrs.weak
+            || self.scopes[0]
+                .get(&name)
+                .is_some_and(|&id| self.syms[id].is_weak);
+        let prior_asm = self.scopes[0]
+            .get(&name)
+            .and_then(|&id| self.syms[id].asm_name.clone());
         let asm_name = tail_attrs.asm_name.or(spec_asm_name).or(prior_asm);
         let link_name = asm_name.clone().unwrap_or_else(|| name.clone());
         self.cur_func = link_name.clone();
@@ -571,19 +751,54 @@ impl Parser {
             if self.is_punct(";") {
                 self.advance();
             }
-            let (fsym, already_defined) = if let Some(&prev_id) = self.scopes[0].get(&name).filter(|&&id| self.syms[id].defined) {
+            let (fsym, already_defined) = if let Some(&prev_id) = self.scopes[0]
+                .get(&name)
+                .filter(|&&id| self.syms[id].defined)
+            {
                 (prev_id, true)
             } else {
-                (self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types.clone(), varargs }), false)
+                (
+                    self.define_outer(
+                        &name,
+                        Type::Func {
+                            ret: Rc::new(ret.clone()),
+                            params: param_types.clone(),
+                            varargs,
+                        },
+                    ),
+                    false,
+                )
             };
-            self.record_file_decl(&name, is_static, is_extern, &Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs })?;
+            self.record_file_decl(
+                &name,
+                is_static,
+                is_extern,
+                &Type::Func {
+                    ret: Rc::new(ret.clone()),
+                    params: param_types,
+                    varargs,
+                },
+            )?;
             self.syms[fsym].is_func = true;
             self.syms[fsym].asm_name = asm_name;
             self.syms[fsym].is_weak = is_weak;
-            self.syms[fsym].visibility = tail_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone()).or_else(|| self.syms[fsym].visibility.clone());
-            self.syms[fsym].section = tail_attrs.section.clone().or_else(|| spec_attrs.section.clone()).or_else(|| self.syms[fsym].section.clone());
-            self.syms[fsym].is_noreturn = self.syms[fsym].is_noreturn || tail_attrs.noreturn || spec_attrs.noreturn;
-            if let Some(target) = tail_attrs.alias.clone().or_else(|| spec_attrs.alias.clone()) {
+            self.syms[fsym].visibility = tail_attrs
+                .visibility
+                .clone()
+                .or_else(|| spec_attrs.visibility.clone())
+                .or_else(|| self.syms[fsym].visibility.clone());
+            self.syms[fsym].section = tail_attrs
+                .section
+                .clone()
+                .or_else(|| spec_attrs.section.clone())
+                .or_else(|| self.syms[fsym].section.clone());
+            self.syms[fsym].is_noreturn =
+                self.syms[fsym].is_noreturn || tail_attrs.noreturn || spec_attrs.noreturn;
+            if let Some(target) = tail_attrs
+                .alias
+                .clone()
+                .or_else(|| spec_attrs.alias.clone())
+            {
                 self.aliases.push((link_name.clone(), target, is_weak));
             } else if is_weak {
                 self.weak_externs.push(link_name.clone());
@@ -608,7 +823,11 @@ impl Parser {
                     always_inline: tail_attrs.always_inline || spec_attrs.always_inline,
                     is_inline,
                     noinline: tail_attrs.noinline || spec_attrs.noinline,
-                    line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
+                    line: self
+                        .tok_spans
+                        .get(self.pos)
+                        .map(|s| s.line as u32)
+                        .unwrap_or(1),
                 });
             }
             self.scopes.pop();
@@ -617,14 +836,36 @@ impl Parser {
         }
         // definition: skip `void` params (no slots)
         let params: Vec<SymId> = visible;
-        let fsym = self.define_outer(&name, Type::Func { ret: Rc::new(ret.clone()), params: param_types.clone(), varargs });
-        self.record_file_decl(&name, is_static, is_extern, &Type::Func { ret: Rc::new(ret.clone()), params: param_types, varargs })?;
+        let fsym = self.define_outer(
+            &name,
+            Type::Func {
+                ret: Rc::new(ret.clone()),
+                params: param_types.clone(),
+                varargs,
+            },
+        );
+        self.record_file_decl(
+            &name,
+            is_static,
+            is_extern,
+            &Type::Func {
+                ret: Rc::new(ret.clone()),
+                params: param_types,
+                varargs,
+            },
+        )?;
         self.syms[fsym].is_func = true;
         self.syms[fsym].defined = true;
         self.syms[fsym].asm_name = asm_name;
         self.syms[fsym].is_weak = is_weak;
-        self.syms[fsym].visibility = tail_attrs.visibility.clone().or_else(|| spec_attrs.visibility.clone());
-        self.syms[fsym].section = tail_attrs.section.clone().or_else(|| spec_attrs.section.clone());
+        self.syms[fsym].visibility = tail_attrs
+            .visibility
+            .clone()
+            .or_else(|| spec_attrs.visibility.clone());
+        self.syms[fsym].section = tail_attrs
+            .section
+            .clone()
+            .or_else(|| spec_attrs.section.clone());
         self.syms[fsym].is_noreturn = tail_attrs.noreturn || spec_attrs.noreturn;
         let sret = if self.struct_return_mem(&ret) {
             Some(self.alloc_local("", Type::Ptr(Rc::new(ret.clone()))))
@@ -632,19 +873,29 @@ impl Parser {
             None
         };
         let va_area = if varargs {
-            Some(self.alloc_local("", Type::Array(Rc::new(Type::U8), Some(self.va_area_bytes()))))
+            Some(self.alloc_local(
+                "",
+                Type::Array(Rc::new(Type::U8), Some(self.va_area_bytes())),
+            ))
         } else {
             None
         };
         let param_vla = std::mem::take(&mut self.pending_vla);
-        let fn_line = self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1);
+        let fn_line = self
+            .tok_spans
+            .get(self.pos)
+            .map(|s| s.line as u32)
+            .unwrap_or(1);
         let body = self.parse_block()?;
         let mut body = match body {
             Stmt::Block(v) => v,
             other => vec![other],
         };
         if !param_vla.is_empty() {
-            let pdefs = param_vla.into_iter().map(|(sym, e)| VarDef { sym, init: Some(e) }).collect();
+            let pdefs = param_vla
+                .into_iter()
+                .map(|(sym, e)| VarDef { sym, init: Some(e) })
+                .collect();
             body.insert(0, Stmt::Decl(pdefs));
         }
         let fidx = self.funcs.len();
@@ -681,7 +932,6 @@ impl Parser {
         Ok(())
     }
 
-
     pub(super) fn parse_declarator_q(
         &mut self,
         base: Type,
@@ -695,15 +945,26 @@ impl Parser {
             let mut pq = Quals::default();
             loop {
                 if self.is_kw("const") || self.is_kw("__const") || self.is_kw("__const__") {
-                    pq.is_const = true; self.advance();
-                } else if self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") {
-                    pq.is_volatile = true; self.advance();
-                } else if self.is_kw("restrict") || self.is_kw("__restrict")
-                    || self.is_kw("__restrict__") || self.is_kw("__restrict_arr") {
-                    pq.is_restrict = true; self.advance();
+                    pq.is_const = true;
+                    self.advance();
+                } else if self.is_kw("volatile")
+                    || self.is_kw("__volatile")
+                    || self.is_kw("__volatile__")
+                {
+                    pq.is_volatile = true;
+                    self.advance();
+                } else if self.is_kw("restrict")
+                    || self.is_kw("__restrict")
+                    || self.is_kw("__restrict__")
+                    || self.is_kw("__restrict_arr")
+                {
+                    pq.is_restrict = true;
+                    self.advance();
                 } else if self.is_kw("_Atomic") {
                     self.advance();
-                    if self.is_punct("(") { self.skip_parens()?; }
+                    if self.is_punct("(") {
+                        self.skip_parens()?;
+                    }
                 } else if self.is_kw("__attribute__") || self.is_kw("__attribute") {
                     let a = self.parse_gnu_attrs()?;
                     attrs.merge(a);
@@ -725,7 +986,8 @@ impl Parser {
                 align: None,
                 packed: false,
             };
-            let (name, inner_ty, inner_q, inner_attrs) = self.parse_declarator_q(placeholder, QNode::default())?;
+            let (name, inner_ty, inner_q, inner_attrs) =
+                self.parse_declarator_q(placeholder, QNode::default())?;
             attrs.merge(inner_attrs);
             self.expect_punct(")")?;
             let (outer_ty, outer_q) = self.parse_suffixes_q(ty, q)?;
@@ -738,7 +1000,9 @@ impl Parser {
         }
         let name = if matches!(self.cur(), Some(Tok::Ident(_))) {
             Some(self.expect_ident()?)
-        } else { None };
+        } else {
+            None
+        };
         let (ty, q) = self.parse_suffixes_q(ty, q)?;
         let tail_attrs = self.parse_gnu_attrs()?;
         attrs.merge(tail_attrs);
@@ -749,19 +1013,62 @@ impl Parser {
     }
 
     pub(super) fn apply_mode_attr(&self, ty: Type, mode: Option<&str>) -> Type {
-        let Some(m) = mode else { return ty; };
-        let unsigned = matches!(ty, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 | Type::Bool);
+        let Some(m) = mode else {
+            return ty;
+        };
+        let unsigned = matches!(
+            ty,
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 | Type::Bool
+        );
         match m {
-            "QI" | "byte" => if unsigned { Type::U8 } else { Type::I8 },
-            "HI" => if unsigned { Type::U16 } else { Type::I16 },
-            "SI" => if unsigned { Type::U32 } else { Type::I32 },
-            "DI" => if unsigned { Type::U64 } else { Type::I64 },
-            "TI" => if unsigned { Type::U128 } else { Type::I128 },
+            "QI" | "byte" => {
+                if unsigned {
+                    Type::U8
+                } else {
+                    Type::I8
+                }
+            }
+            "HI" => {
+                if unsigned {
+                    Type::U16
+                } else {
+                    Type::I16
+                }
+            }
+            "SI" => {
+                if unsigned {
+                    Type::U32
+                } else {
+                    Type::I32
+                }
+            }
+            "DI" => {
+                if unsigned {
+                    Type::U64
+                } else {
+                    Type::I64
+                }
+            }
+            "TI" => {
+                if unsigned {
+                    Type::U128
+                } else {
+                    Type::I128
+                }
+            }
             "word" | "pointer" => {
                 if self.long_size == 4 {
-                    if unsigned { Type::U32 } else { Type::I32 }
+                    if unsigned {
+                        Type::U32
+                    } else {
+                        Type::I32
+                    }
                 } else {
-                    if unsigned { Type::U64 } else { Type::I64 }
+                    if unsigned {
+                        Type::U64
+                    } else {
+                        Type::I64
+                    }
                 }
             }
             "SF" => Type::F32,
@@ -778,13 +1085,22 @@ impl Parser {
             let mut aq = Quals::default();
             loop {
                 if self.is_kw("const") || self.is_kw("__const") || self.is_kw("__const__") {
-                    aq.is_const = true; self.advance();
-                } else if self.is_kw("volatile") || self.is_kw("__volatile") || self.is_kw("__volatile__") {
-                    aq.is_volatile = true; self.advance();
-                } else if self.is_kw("restrict") || self.is_kw("__restrict")
-                    || self.is_kw("__restrict__") || self.is_kw("__restrict_arr")
-                    || self.is_kw("_Restrict") {
-                    aq.is_restrict = true; self.advance();
+                    aq.is_const = true;
+                    self.advance();
+                } else if self.is_kw("volatile")
+                    || self.is_kw("__volatile")
+                    || self.is_kw("__volatile__")
+                {
+                    aq.is_volatile = true;
+                    self.advance();
+                } else if self.is_kw("restrict")
+                    || self.is_kw("__restrict")
+                    || self.is_kw("__restrict__")
+                    || self.is_kw("__restrict_arr")
+                    || self.is_kw("_Restrict")
+                {
+                    aq.is_restrict = true;
+                    self.advance();
                 } else if self.is_kw("static") {
                     self.advance();
                 } else {
@@ -793,7 +1109,9 @@ impl Parser {
             }
             let mut size: Option<usize> = None;
             let mut vla_dim: Option<SymId> = None;
-            if self.is_punct("*") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]") {
+            if self.is_punct("*")
+                && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "]")
+            {
                 self.advance();
             } else if !self.is_punct("]") {
                 let e = self.parse_expr()?;
@@ -823,16 +1141,30 @@ impl Parser {
         while self.is_punct("(") {
             let pl = self.parse_func_params()?;
             self.skip_cxx_fn_qualifiers();
-            ty = Type::Func { ret: Rc::new(ty), params: pl.types, varargs: pl.varargs };
-            q = QNode { quals: Quals::default(), inner: Some(Box::new(q)), params: pl.quals };
+            ty = Type::Func {
+                ret: Rc::new(ty),
+                params: pl.types,
+                varargs: pl.varargs,
+            };
+            q = QNode {
+                quals: Quals::default(),
+                inner: Some(Box::new(q)),
+                params: pl.quals,
+            };
         }
         Ok((ty, q))
     }
 
     pub(super) fn skip_cxx_fn_qualifiers(&mut self) {
-        if !self.cxx_mode { return; }
+        if !self.cxx_mode {
+            return;
+        }
         loop {
-            if self.is_kw("const") || self.is_kw("volatile") || self.is_kw("override") || self.is_kw("final") {
+            if self.is_kw("const")
+                || self.is_kw("volatile")
+                || self.is_kw("override")
+                || self.is_kw("final")
+            {
                 self.advance();
             } else if self.is_kw("noexcept") || self.is_kw("throw") {
                 self.advance();
@@ -840,8 +1172,11 @@ impl Parser {
                     self.advance();
                     let mut depth = 1usize;
                     while depth > 0 && !self.at_end() {
-                        if self.is_punct("(") { depth += 1; }
-                        else if self.is_punct(")") { depth -= 1; }
+                        if self.is_punct("(") {
+                            depth += 1;
+                        } else if self.is_punct(")") {
+                            depth -= 1;
+                        }
                         self.advance();
                     }
                 }
@@ -901,16 +1236,30 @@ impl Parser {
         let mut pquals: Vec<QNode> = vec![];
         let mut varargs = false;
         loop {
-            if self.is_punct(")") { break; }
-            if self.is_punct("...") { self.advance(); varargs = true; break; }
-            if self.is_punct(",") { self.advance(); continue; }
+            if self.is_punct(")") {
+                break;
+            }
+            if self.is_punct("...") {
+                self.advance();
+                varargs = true;
+                break;
+            }
+            if self.is_punct(",") {
+                self.advance();
+                continue;
+            }
             let (ty, base_q) = self.parse_type_spec_q()?;
             let spec_align = self.pending_align;
             let (pname, pty, pq, d_attrs) = self.parse_declarator_q(ty, base_q)?;
             if self.collect_params_at == Some(open_pos) {
                 let (adj, adj_q) = match pty.clone() {
-                    Type::Array(e, _) | Type::Vla(e, _) => (Type::Ptr(e), QNode::wrap(pq.quals, pq.child())),
-                    Type::Func { .. } => (Type::Ptr(Rc::new(pty.clone())), QNode::wrap(Quals::default(), pq.clone())),
+                    Type::Array(e, _) | Type::Vla(e, _) => {
+                        (Type::Ptr(e), QNode::wrap(pq.quals, pq.child()))
+                    }
+                    Type::Func { .. } => (
+                        Type::Ptr(Rc::new(pty.clone())),
+                        QNode::wrap(Quals::default(), pq.clone()),
+                    ),
                     other => (other, pq.clone()),
                 };
                 let palign = match (spec_align, d_attrs.aligned) {
@@ -923,7 +1272,10 @@ impl Parser {
             }
             types.push(Rc::new(pty));
             pquals.push(pq);
-            if self.is_punct(",") { self.advance(); continue; }
+            if self.is_punct(",") {
+                self.advance();
+                continue;
+            }
             break;
         }
         self.expect_punct(")")?;
@@ -932,7 +1284,10 @@ impl Parser {
             pquals.clear();
         }
         self.param_spans.push((open_pos, types.clone()));
-        Ok(ParamList { types, quals: pquals, varargs })
+        Ok(ParamList {
+            types,
+            quals: pquals,
+            varargs,
+        })
     }
-
 }

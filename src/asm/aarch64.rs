@@ -31,7 +31,9 @@ fn freg(s: &str) -> Result<(u32, u32), String> {
     // returns (number, type-code): b=0? use layout type field: s=0,d=1,q=2(via size),h=3
     let s = s.trim();
     let b = s.as_bytes();
-    if b.len() >= 2 && (b[0] == b's' || b[0] == b'd' || b[0] == b'q' || b[0] == b'h' || b[0] == b'b') {
+    if b.len() >= 2
+        && (b[0] == b's' || b[0] == b'd' || b[0] == b'q' || b[0] == b'h' || b[0] == b'b')
+    {
         if let Ok(n) = s[1..].parse::<u32>() {
             if n < 32 {
                 let ty = match b[0] {
@@ -122,7 +124,11 @@ fn decode_bitmask(n: u32, immr: u32, imms: u32, size: u32) -> Option<u64> {
     }
     let s = imms & levels;
     let r = immr & levels;
-    let elem_mask: u64 = if s + 1 >= 64 { u64::MAX } else { (1u64 << (s + 1)) - 1 };
+    let elem_mask: u64 = if s + 1 >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << (s + 1)) - 1
+    };
     let mut elem = elem_mask.rotate_right(r);
     // replicate elem across size
     let mut v: u64 = 0;
@@ -138,7 +144,11 @@ fn decode_bitmask(n: u32, immr: u32, imms: u32, size: u32) -> Option<u64> {
 fn encode_bitmask(value: u64, size: u32) -> Result<(u32, u32, u32), String> {
     // brute force over (N, imms, immr), preferring larger element sizes first
     // (matches canonical assembler choices for the common constants).
-    let mask: u64 = if size == 64 { u64::MAX } else { (1u64 << size) - 1 };
+    let mask: u64 = if size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << size) - 1
+    };
     let v = value & mask;
     if v == 0 || v == mask {
         return Err("logical immediate cannot encode 0/all-ones".into());
@@ -229,7 +239,9 @@ fn branch_fix(a: &mut Asm, off: u64, kind: Kind, target: &str) -> Result<(), Str
 fn branch_fix_aux(a: &mut Asm, off: u64, kind: Kind, target: &str, aux: u64) -> Result<(), String> {
     let t = target.trim();
     let e = parse_expr(t)?;
-    let sym = e.sym.ok_or_else(|| format!("branch to immediate {}", target))?;
+    let sym = e
+        .sym
+        .ok_or_else(|| format!("branch to immediate {}", target))?;
     let f = a.fix(off, off, 0, 32, kind, sym, e.add, aux);
     a.add_fix(f);
     Ok(())
@@ -258,7 +270,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             let mut hw = 0u32;
             if ops.len() >= 3 {
                 // `lsl #n`
-                let sh = parse_imm(&ops[2].split_whitespace().last().unwrap_or("#0"))?;
+                let sh = parse_imm(ops[2].split_whitespace().last().unwrap_or("#0"))?;
                 hw = (sh / 16) as u32;
             }
             let opc: u32 = match mn {
@@ -266,7 +278,12 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 "movz" => 2,
                 _ => 3,
             };
-            let w = (sf << 31) | (opc << 29) | (0b100101 << 23) | (hw << 21) | (((imm as u64) & 0xffff) as u32) << 5 | rd;
+            let w = (sf << 31)
+                | (opc << 29)
+                | (0b100101 << 23)
+                | (hw << 21)
+                | (((imm as u64) & 0xffff) as u32) << 5
+                | rd;
             a.emit_u32(w);
             return Ok(());
         }
@@ -278,7 +295,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                     a.emit_u32((sf << 31) | (2 << 29) | (0b100101 << 23) | (imm as u32) << 5 | rd);
                 } else if (imm as u64) >> 16 == 0xffff {
                     let v = (!imm as u64) & 0xffff;
-                    a.emit_u32((sf << 31) | (0 << 29) | (0b100101 << 23) | (v as u32) << 5 | rd);
+                    a.emit_u32((sf << 31) | (0b100101 << 23) | (v as u32) << 5 | rd);
                 } else {
                     return Err("mov immediate out of range for single movz".into());
                 }
@@ -286,8 +303,10 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             }
             // register move: orr rd, xzr, rn; with SP involved GNU uses ADD
             let rn = reg64(&ops[1])?;
-            let involves_sp = ops[0].trim() == "sp" || ops[0].trim() == "wsp"
-                || ops[1].trim() == "sp" || ops[1].trim() == "wsp";
+            let involves_sp = ops[0].trim() == "sp"
+                || ops[0].trim() == "wsp"
+                || ops[1].trim() == "sp"
+                || ops[1].trim() == "wsp";
             if involves_sp {
                 a.emit_u32((sf << 31) | (0b10001 << 24) | (rn << 5) | rd);
             } else {
@@ -327,25 +346,37 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 _ => (0, 1),
             };
             let is_cmp = mn == "cmp" || mn == "cmn";
-            let rd_s = if is_cmp { "xzr".to_string() } else { ops[0].clone() };
-            let sf = if is_cmp { sf_of(&ops[0])? } else { sf_of(&rd_s)? };
+            let rd_s = if is_cmp {
+                "xzr".to_string()
+            } else {
+                ops[0].clone()
+            };
+            let sf = if is_cmp {
+                sf_of(&ops[0])?
+            } else {
+                sf_of(&rd_s)?
+            };
             let rd = reg64(&rd_s)?;
             let rn_idx = if is_cmp { 0 } else { 1 };
             let rn = reg64(&ops[rn_idx])?;
             let immop = &ops[rn_idx + 1];
             if let Some(sym) = immop.trim().strip_prefix(":lo12:") {
-                let w = (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b10001 << 24) | (rn << 5) | rd;
+                let w =
+                    (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b10001 << 24) | (rn << 5) | rd;
                 let off = a.emit_u32(w);
                 let f = a.fix(off, off, 10, 12, Kind::A64AddLo12, sym.to_string(), 0, 0);
                 a.add_fix(f);
                 return Ok(());
             }
-            if let Some(sym) = immop.trim().strip_prefix(":tls_gd_lo12:")
+            if let Some(sym) = immop
+                .trim()
+                .strip_prefix(":tls_gd_lo12:")
                 .or_else(|| immop.trim().strip_prefix(":tlsdesc_lo12:"))
                 .or_else(|| immop.trim().strip_prefix(":tprel_lo12_nc:"))
                 .or_else(|| immop.trim().strip_prefix(":tprel_lo12:"))
             {
-                let w = (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b10001 << 24) | (rn << 5) | rd;
+                let w =
+                    (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b10001 << 24) | (rn << 5) | rd;
                 let off = a.emit_u32(w);
                 let f = a.fix(off, off, 10, 12, Kind::A64TlsGdLo12, sym.to_string(), 0, 0);
                 a.add_fix(f);
@@ -354,52 +385,72 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             if !immop.trim().starts_with('#') {
                 // register form: handled by the shifted/extended match below
             } else {
-            let imm = parse_imm(immop)?;
-            let mut sh = 0u32;
-            let mut v = imm as u64;
-            if ops.len() > rn_idx + 2 {
-                // `lsl #12`
-                let t = &ops[rn_idx + 2];
-                if t.trim() == "lsl #12" {
-                    sh = 1;
-                    v = imm as u64 >> 12;
-                } else {
-                    return Err(format!("unsupported shift {}", t));
+                let imm = parse_imm(immop)?;
+                let mut sh = 0u32;
+                let mut v = imm as u64;
+                if ops.len() > rn_idx + 2 {
+                    // `lsl #12`
+                    let t = &ops[rn_idx + 2];
+                    if t.trim() == "lsl #12" {
+                        sh = 1;
+                        v = imm as u64 >> 12;
+                    } else {
+                        return Err(format!("unsupported shift {}", t));
+                    }
                 }
-            }
-            if v > 0xfff && sh == 0 {
-                if v & 0xfff == 0 && (v >> 12) <= 0xfff {
-                    sh = 1;
-                    v >>= 12;
-                } else {
-                    return Err("add/sub imm out of range".into());
+                if v > 0xfff && sh == 0 {
+                    if v & 0xfff == 0 && (v >> 12) <= 0xfff {
+                        sh = 1;
+                        v >>= 12;
+                    } else {
+                        return Err("add/sub imm out of range".into());
+                    }
                 }
-            }
-            let w = (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b10001 << 24) | (sh << 22)
-                | (((v & 0xfff) as u32) << 10) | (rn << 5) | rd;
-            a.emit_u32(w);
-            return Ok(());
+                let w = (sf << 31)
+                    | (op_bit << 30)
+                    | (s_bit << 29)
+                    | (0b10001 << 24)
+                    | (sh << 22)
+                    | (((v & 0xfff) as u32) << 10)
+                    | (rn << 5)
+                    | rd;
+                a.emit_u32(w);
+                return Ok(());
             }
         }
         _ => {}
     }
     // ---- add/sub/logical shifted & extended registers ----
     match mn {
-        "add" | "adds" | "sub" | "subs" | "cmp" | "cmn" | "and" | "orr" | "eor" | "ands" | "tst" | "bic" | "orn" | "eon" | "bics" => {
+        "add" | "adds" | "sub" | "subs" | "cmp" | "cmn" | "and" | "orr" | "eor" | "ands"
+        | "tst" | "bic" | "orn" | "eon" | "bics" => {
             let is_cmp = mn == "cmp" || mn == "cmn" || mn == "tst";
-            let rd_s = if is_cmp { "xzr".to_string() } else { ops[0].clone() };
+            let rd_s = if is_cmp {
+                "xzr".to_string()
+            } else {
+                ops[0].clone()
+            };
             let rn_idx = if is_cmp { 0 } else { 1 };
             let immop = &ops[rn_idx + 1];
             if immop.trim().starts_with('#') {
                 // logical immediate
-                let sf = if is_cmp { sf_of(&ops[rn_idx])? } else { sf_of(&rd_s)? };
+                let sf = if is_cmp {
+                    sf_of(&ops[rn_idx])?
+                } else {
+                    sf_of(&rd_s)?
+                };
                 let rd = reg64(&rd_s)?;
                 let rn = reg64(&ops[rn_idx])?;
                 let imm = parse_imm(immop)?;
                 let size = if sf == 1 { 64 } else { 32 };
                 // bic #imm encodes as AND with the inverted mask
                 let v = if mn == "bic" {
-                    (!imm as u64) & if size == 64 { u64::MAX } else { (1u64 << 32) - 1 }
+                    (!imm as u64)
+                        & if size == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << 32) - 1
+                        }
                 } else {
                     imm as u64
                 };
@@ -410,7 +461,14 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                     "eor" => 2,
                     _ => 3, // ands/tst
                 };
-                let w = (sf << 31) | (opc << 29) | (0b100100 << 23) | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd;
+                let w = (sf << 31)
+                    | (opc << 29)
+                    | (0b100100 << 23)
+                    | (n << 22)
+                    | (immr << 16)
+                    | (imms << 10)
+                    | (rn << 5)
+                    | rd;
                 a.emit_u32(w);
                 return Ok(());
             }
@@ -419,7 +477,10 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             let rd = reg64(&rd_s)?;
             let rn = reg64(&ops[rn_idx])?;
             let rm = reg64(immop)?;
-            let is_logical = matches!(mn, "and" | "orr" | "eor" | "ands" | "tst" | "bic" | "orn" | "eon" | "bics");
+            let is_logical = matches!(
+                mn,
+                "and" | "orr" | "eor" | "ands" | "tst" | "bic" | "orn" | "eon" | "bics"
+            );
             let mut shtype = 0u32;
             let mut shiftamt = 0u32;
             let mut extended = false;
@@ -433,7 +494,11 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                         shiftamt = amt as u32;
                     }
                 }
-                if matches!(toks[0], "uxtb" | "uxth" | "uxtw" | "uxtx" | "sxtb" | "sxth" | "sxtw" | "sxtx") && !is_logical {
+                if matches!(
+                    toks[0],
+                    "uxtb" | "uxth" | "uxtw" | "uxtx" | "sxtb" | "sxth" | "sxtw" | "sxtx"
+                ) && !is_logical
+                {
                     extended = true;
                     extopt = ext_option(toks[0])?;
                 } else {
@@ -447,9 +512,20 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                     "eor" | "eon" => 2,
                     _ => 3,
                 };
-                let neg: u32 = if matches!(mn, "bic" | "orn" | "eon" | "bics") { 1 } else { 0 };
-                (sf << 31) | (opc << 29) | (0b01010 << 24) | (shtype << 22) | (neg << 21) | (rm << 16)
-                    | (shiftamt << 10) | (rn << 5) | rd
+                let neg: u32 = if matches!(mn, "bic" | "orn" | "eon" | "bics") {
+                    1
+                } else {
+                    0
+                };
+                (sf << 31)
+                    | (opc << 29)
+                    | (0b01010 << 24)
+                    | (shtype << 22)
+                    | (neg << 21)
+                    | (rm << 16)
+                    | (shiftamt << 10)
+                    | (rn << 5)
+                    | rd
             } else {
                 let (op_bit, s_bit) = match mn {
                     "add" => (0, 0),
@@ -464,11 +540,26 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 if extended || involves_sp {
                     let eo = if extended { extopt } else { 3 }; // uxtx
                     let ia = if extended || shtype == 0 { shiftamt } else { 0 };
-                    (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b01011 << 24) | (1 << 21)
-                        | (rm << 16) | (eo << 13) | (ia << 10) | (rn << 5) | rd
+                    (sf << 31)
+                        | (op_bit << 30)
+                        | (s_bit << 29)
+                        | (0b01011 << 24)
+                        | (1 << 21)
+                        | (rm << 16)
+                        | (eo << 13)
+                        | (ia << 10)
+                        | (rn << 5)
+                        | rd
                 } else {
-                    (sf << 31) | (op_bit << 30) | (s_bit << 29) | (0b01011 << 24) | (shtype << 22)
-                        | (rm << 16) | (shiftamt << 10) | (rn << 5) | rd
+                    (sf << 31)
+                        | (op_bit << 30)
+                        | (s_bit << 29)
+                        | (0b01011 << 24)
+                        | (shtype << 22)
+                        | (rm << 16)
+                        | (shiftamt << 10)
+                        | (rn << 5)
+                        | rd
                 }
             };
             a.emit_u32(w);
@@ -505,7 +596,10 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         "adrp" => {
             let rd = reg64(&ops[0])?;
             let target = ops[1].trim();
-            if let Some(sym) = target.strip_prefix(":tls_gd:").or_else(|| target.strip_prefix(":tlsdesc:")) {
+            if let Some(sym) = target
+                .strip_prefix(":tls_gd:")
+                .or_else(|| target.strip_prefix(":tlsdesc:"))
+            {
                 let off = a.emit_u32(0x90000000 | rd);
                 let f = a.fix(off, off, 5, 21, Kind::A64TlsGdAdrP, sym.to_string(), 0, 0);
                 a.add_fix(f);
@@ -545,8 +639,12 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 "sbc" => 2,
                 _ => 3,
             };
-            let w = (sf << 31) | 0x1a000000 | (var << 29)
-                | (reg64(&ops[2])? << 16) | (reg64(&ops[1])? << 5) | reg64(&ops[0])?;
+            let w = (sf << 31)
+                | 0x1a000000
+                | (var << 29)
+                | (reg64(&ops[2])? << 16)
+                | (reg64(&ops[1])? << 5)
+                | reg64(&ops[0])?;
             a.emit_u32(w);
             return Ok(());
         }
@@ -577,8 +675,14 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                     "asr" => (0, amt % size, size - 1),
                     _ => return Err("ror immediate not supported".into()),
                 };
-                let w = (sf << 31) | (opc << 29) | (0b100110 << 23) | (n_bit << 22)
-                    | (immr << 16) | (imms << 10) | (rn << 5) | rd;
+                let w = (sf << 31)
+                    | (opc << 29)
+                    | (0b100110 << 23)
+                    | (n_bit << 22)
+                    | (immr << 16)
+                    | (imms << 10)
+                    | (rn << 5)
+                    | rd;
                 a.emit_u32(w);
                 return Ok(());
             }
@@ -597,7 +701,12 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
         }
         "mul" => {
             let sf = sf_of(&ops[0])?;
-            let w = (sf << 31) | (0x1b000000) | (reg64(&ops[2])? << 16) | (31 << 10) | (reg64(&ops[1])? << 5) | reg64(&ops[0])?;
+            let w = (sf << 31)
+                | (0x1b000000)
+                | (reg64(&ops[2])? << 16)
+                | (31 << 10)
+                | (reg64(&ops[1])? << 5)
+                | reg64(&ops[0])?;
             a.emit_u32(w);
             return Ok(());
         }
@@ -608,19 +717,27 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             let rm = reg64(&ops[2])?;
             let ra = reg64(&ops[3])?;
             let o0: u32 = if mn == "msub" { 1 } else { 0 };
-            let w = (sf << 31) | (0x1b000000) | (rm << 16) | (o0 << 15) | (ra << 10) | (rn << 5) | rd;
+            let w =
+                (sf << 31) | (0x1b000000) | (rm << 16) | (o0 << 15) | (ra << 10) | (rn << 5) | rd;
             a.emit_u32(w);
             return Ok(());
         }
         "neg" => {
             let sf = sf_of(&ops[0])?;
-            let w = (sf << 31) | (1 << 30) | (0b01011 << 24) | (0 << 22) | (reg64(&ops[1])? << 16) | (31 << 5) | reg64(&ops[0])?;
+            let w = ((sf << 31) | (1 << 30) | (0b01011 << 24))
+                | (reg64(&ops[1])? << 16)
+                | (31 << 5)
+                | reg64(&ops[0])?;
             a.emit_u32(w);
             return Ok(());
         }
         "mvn" => {
             let sf = sf_of(&ops[0])?;
-            let w = (sf << 31) | (1 << 29) | (0b01010 << 24) | (0 << 22) | (1 << 21) | (reg64(&ops[1])? << 16) | (31 << 5) | reg64(&ops[0])?;
+            let w = ((sf << 31) | (1 << 29) | (0b01010 << 24))
+                | (1 << 21)
+                | (reg64(&ops[1])? << 16)
+                | (31 << 5)
+                | reg64(&ops[0])?;
             a.emit_u32(w);
             return Ok(());
         }
@@ -634,8 +751,14 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
                 _ => (0, 31),
             };
             let base_opc: u32 = if mn.starts_with('s') { 0 } else { 2 }; // SBFM=00, UBFM=10
-            let w = (sf << 31) | (base_opc << 29) | (0b100110 << 23) | (n_bit << 22) | (immr << 16)
-                | (imms << 10) | (reg64(&ops[1])? << 5) | reg64(&ops[0])?;
+            let w = (sf << 31)
+                | (base_opc << 29)
+                | (0b100110 << 23)
+                | (n_bit << 22)
+                | (immr << 16)
+                | (imms << 10)
+                | (reg64(&ops[1])? << 5)
+                | reg64(&ops[0])?;
             a.emit_u32(w);
             return Ok(());
         }
@@ -662,15 +785,48 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
 fn is_ldst(mn: &str) -> bool {
     matches!(
         mn,
-        "ldr" | "str" | "ldrb" | "strb" | "ldrh" | "strh" | "ldrsb" | "ldrsh" | "ldrsw" | "ldur"
-            | "stur" | "ldurb" | "sturb" | "ldurh" | "sturh" | "ldursb" | "ldursw" | "ldp" | "stp"
-            | "ldaxr" | "stlxr" | "ldaxrb" | "stlxrb" | "ldaxrh" | "stlxrh" | "ldar" | "stlr"
-            | "ldarb" | "stlrb" | "ldarh" | "stlrh" | "ldaxp" | "stlxp"
+        "ldr"
+            | "str"
+            | "ldrb"
+            | "strb"
+            | "ldrh"
+            | "strh"
+            | "ldrsb"
+            | "ldrsh"
+            | "ldrsw"
+            | "ldur"
+            | "stur"
+            | "ldurb"
+            | "sturb"
+            | "ldurh"
+            | "sturh"
+            | "ldursb"
+            | "ldursw"
+            | "ldp"
+            | "stp"
+            | "ldaxr"
+            | "stlxr"
+            | "ldaxrb"
+            | "stlxrb"
+            | "ldaxrh"
+            | "stlxrh"
+            | "ldar"
+            | "stlr"
+            | "ldarb"
+            | "stlrb"
+            | "ldarh"
+            | "stlrh"
+            | "ldaxp"
+            | "stlxp"
     )
 }
 
 fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
-    let is_fp_reg = ops[0].chars().next().map(|c| matches!(c, 's' | 'd' | 'q' | 'h' | 'b')).unwrap_or(false);
+    let is_fp_reg = ops[0]
+        .chars()
+        .next()
+        .map(|c| matches!(c, 's' | 'd' | 'q' | 'h' | 'b'))
+        .unwrap_or(false);
     // Determine access: (size_log2, is_load, sign_extend_to: 0=none,9=by dest width)
     let (sz, load, sx): (u32, bool, u32) = {
         let l = mn.starts_with('l');
@@ -695,7 +851,11 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
     if ops.len() == 2 && !ops[1].trim().starts_with('[') && (mn == "ldr" || mn == "ldur") {
         let e = parse_expr(&ops[1])?;
         let sym = e.sym.ok_or("literal load needs symbol")?;
-        let (rt, _ty) = if is_fp_reg { freg(&ops[0])? } else { (reg64(&ops[0])?, 0) };
+        let (rt, _ty) = if is_fp_reg {
+            freg(&ops[0])?
+        } else {
+            (reg64(&ops[0])?, 0)
+        };
         let w = if is_fp_reg {
             let opc: u32 = match ops[0].chars().next().unwrap() {
                 's' => 0,
@@ -716,8 +876,16 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
     // pair
     if mn == "ldp" || mn == "stp" {
         let load = mn == "ldp";
-        let (rt, ty) = if is_fp_reg { freg(&ops[0])? } else { (reg64(&ops[0])?, 0) };
-        let (rt2, _) = if is_fp_reg { freg(&ops[1])? } else { (reg64(&ops[1])?, 0) };
+        let (rt, ty) = if is_fp_reg {
+            freg(&ops[0])?
+        } else {
+            (reg64(&ops[0])?, 0)
+        };
+        let (rt2, _) = if is_fp_reg {
+            freg(&ops[1])?
+        } else {
+            (reg64(&ops[1])?, 0)
+        };
         let mem = parse_mem(ops, 2)?;
         let pair_sz: u32 = if is_fp_reg {
             fsize_log(ty, ops[0].as_bytes()[0])
@@ -729,9 +897,9 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         let (rn, imm7v, mode) = pair_fields(&mem, pair_sz, is_fp_reg)?;
         let sizef: u32 = if is_fp_reg {
             match ty {
-                0 => 0,  // s
-                1 => 1,  // d
-                _ => 2,  // q
+                0 => 0, // s
+                1 => 1, // d
+                _ => 2, // q
             }
         } else if reg(&ops[0])?.1 {
             2
@@ -739,8 +907,15 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             0
         };
         let vr: u32 = if is_fp_reg { 1 } else { 0 };
-        let mut w = (sizef << 30) | (0b101 << 27) | (vr << 26) | (mode << 23) | ((load as u32) << 22)
-            | (((imm7v as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt;
+        let mut w = (sizef << 30)
+            | (0b101 << 27)
+            | (vr << 26)
+            | (mode << 23)
+            | ((load as u32) << 22)
+            | (((imm7v as u32) & 0x7f) << 15)
+            | (rt2 << 10)
+            | (rn << 5)
+            | rt;
         if is_fp_reg {
             // FP pair size lives in bits31:30 only for GP; for FP the same
             // field position encodes size (s=00,d=01,q=10) - already set.
@@ -750,8 +925,14 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         return Ok(());
     }
     // exclusives / acquire-release
-    if mn.starts_with("ldax") || mn.starts_with("stlx") || mn == "ldar" || mn == "stlr"
-        || mn.starts_with("ldarb") || mn.starts_with("stlrb") || mn.starts_with("ldarh") || mn.starts_with("stlrh")
+    if mn.starts_with("ldax")
+        || mn.starts_with("stlx")
+        || mn == "ldar"
+        || mn == "stlr"
+        || mn.starts_with("ldarb")
+        || mn.starts_with("stlrb")
+        || mn.starts_with("ldarh")
+        || mn.starts_with("stlrh")
     {
         let size: u32 = if mn.ends_with('b') {
             0
@@ -791,16 +972,20 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         return Ok(());
     }
     // single register load/store
-    let rt = if is_fp_reg { freg(&ops[0])?.0 } else { reg64(&ops[0])? };
+    let rt = if is_fp_reg {
+        freg(&ops[0])?.0
+    } else {
+        reg64(&ops[0])?
+    };
     let mem = parse_mem(ops, 1)?;
     let vr: u32 = if is_fp_reg { 1 } else { 0 };
     let (sizef, opc): (u32, u32) = if is_fp_reg {
         let ty = freg(&ops[0])?.1;
         let sz = match ty {
-            0 => 2,  // s
-            1 => 3,  // d
-            2 => 0,  // q
-            _ => 1,  // h
+            0 => 2, // s
+            1 => 3, // d
+            2 => 0, // q
+            _ => 1, // h
         };
         (sz, if load { 1 } else { 0 })
     } else if sx == 9 {
@@ -811,7 +996,13 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         (sz, if load { 1 } else { 0 })
     };
     if let Mem::Lo12(rn, sym) = mem {
-        let w = (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b01 << 24) | (opc << 22) | (rn << 5) | rt;
+        let w = (sizef << 30)
+            | (0b111 << 27)
+            | (vr << 26)
+            | (0b01 << 24)
+            | (opc << 22)
+            | (rn << 5)
+            | rt;
         let off = a.emit_u32(w);
         // aux = access-size log2 + 1 selects the LDST*_ABS_LO12_NC reloc kind
         let f = a.fix(off, off, 10, 12, Kind::A64AddLo12, sym, 0, sz as u64 + 1);
@@ -819,7 +1010,13 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if let Mem::GotLo12(rn, sym) = mem {
-        let w = (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b01 << 24) | (opc << 22) | (rn << 5) | rt;
+        let w = (sizef << 30)
+            | (0b111 << 27)
+            | (vr << 26)
+            | (0b01 << 24)
+            | (opc << 22)
+            | (rn << 5)
+            | rt;
         let off = a.emit_u32(w);
         let f = a.fix(off, off, 10, 12, Kind::A64GotLo12, sym, 0, 0);
         a.add_fix(f);
@@ -830,28 +1027,54 @@ fn encode_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             // scaled unsigned: only if divisible
             if (imm as u64) & ((1u64 << sz) - 1) != 0 && sz != 0 {
                 // fall through to unscaled encoding below via re-dispatch
-                ((sizef) << 30) | (0b111 << 27) | (vr << 26) | (0b00 << 24) | (opc << 22)
-                    | ((((imm as u32) & 0x1ff) as u32) << 12) | (rn << 5) | rt
+                (((sizef) << 30) | (0b111 << 27) | (vr << 26))
+                    | (opc << 22)
+                    | (((imm as u32) & 0x1ff) << 12)
+                    | (rn << 5)
+                    | rt
             } else {
-                (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b01 << 24) | (opc << 22)
-                    | ((((imm as u64) >> sz) as u32 & 0xfff) << 10) | (rn << 5) | rt
+                (sizef << 30)
+                    | (0b111 << 27)
+                    | (vr << 26)
+                    | (0b01 << 24)
+                    | (opc << 22)
+                    | ((((imm as u64) >> sz) as u32 & 0xfff) << 10)
+                    | (rn << 5)
+                    | rt
             }
         }
         Mem::Unsigned(rn, imm) | Mem::Unscaled(rn, imm) => {
-            (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b00 << 24) | (opc << 22)
-                | ((((imm as i64) & 0x1ff) as u32) << 12) | (rn << 5) | rt
+            ((sizef << 30) | (0b111 << 27) | (vr << 26))
+                | (opc << 22)
+                | (((imm & 0x1ff) as u32) << 12)
+                | (rn << 5)
+                | rt
         }
         Mem::Pre(rn, imm) => {
-            (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b00 << 24) | (opc << 22)
-                | ((((imm as i64) & 0x1ff) as u32) << 12) | (0b11 << 10) | (rn << 5) | rt
+            ((sizef << 30) | (0b111 << 27) | (vr << 26))
+                | (opc << 22)
+                | (((imm & 0x1ff) as u32) << 12)
+                | (0b11 << 10)
+                | (rn << 5)
+                | rt
         }
         Mem::Post(rn, imm) => {
-            (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b00 << 24) | (opc << 22)
-                | ((((imm as i64) & 0x1ff) as u32) << 12) | (0b01 << 10) | (rn << 5) | rt
+            ((sizef << 30) | (0b111 << 27) | (vr << 26))
+                | (opc << 22)
+                | (((imm & 0x1ff) as u32) << 12)
+                | (0b01 << 10)
+                | (rn << 5)
+                | rt
         }
         Mem::Reg(rn, rm, opt, sh) => {
-            (sizef << 30) | (0b111 << 27) | (vr << 26) | (0b00 << 24) | (opc << 22) | (1 << 21)
-                | (rm << 16) | (opt << 13) | (sh << 12) | (rn << 5) | rt
+            ((sizef << 30) | (0b111 << 27) | (vr << 26))
+                | (opc << 22)
+                | (1 << 21)
+                | (rm << 16)
+                | (opt << 13)
+                | (sh << 12)
+                | (rn << 5)
+                | rt
         }
         Mem::Lo12(..) | Mem::GotLo12(..) => unreachable!(),
     };
@@ -881,8 +1104,21 @@ fn pair_fields(mem: &Mem, sz: u32, _fp: bool) -> Result<(u32, i64, u32), String>
 fn is_fp(mn: &str) -> bool {
     matches!(
         mn,
-        "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" | "fmov" | "fcvt" | "fcmp" | "fcvtzs" | "fcvtzu"
-            | "scvtf" | "ucvtf" | "fabs" | "fsqrt" | "fcsel"
+        "fadd"
+            | "fsub"
+            | "fmul"
+            | "fdiv"
+            | "fneg"
+            | "fmov"
+            | "fcvt"
+            | "fcmp"
+            | "fcvtzs"
+            | "fcvtzu"
+            | "scvtf"
+            | "ucvtf"
+            | "fabs"
+            | "fsqrt"
+            | "fcsel"
     )
 }
 
@@ -904,12 +1140,24 @@ fn encode_fp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
         }
         "fmov" => {
             // forms: fmov d0, d1 | fmov d0, x0 | fmov x0, d0 | fmov s0, #imm | fmov d0, #imm
-            let dst_is_fp = ops[0].chars().next().map(|c| matches!(c, 's' | 'd' | 'q' | 'h')).unwrap_or(false);
-            let src_is_fp = ops[1].chars().next().map(|c| matches!(c, 's' | 'd' | 'q' | 'h')).unwrap_or(false);
+            let dst_is_fp = ops[0]
+                .chars()
+                .next()
+                .map(|c| matches!(c, 's' | 'd' | 'q' | 'h'))
+                .unwrap_or(false);
+            let src_is_fp = ops[1]
+                .chars()
+                .next()
+                .map(|c| matches!(c, 's' | 'd' | 'q' | 'h'))
+                .unwrap_or(false);
             let src_is_imm = ops[1].trim().starts_with('#');
             if src_is_imm {
                 let (rd, ty) = freg(&ops[0])?;
-                let v: f64 = ops[1].trim().trim_start_matches('#').parse().map_err(|_| "bad fmov imm")?;
+                let v: f64 = ops[1]
+                    .trim()
+                    .trim_start_matches('#')
+                    .parse()
+                    .map_err(|_| "bad fmov imm")?;
                 let i8 = encode_fp_imm8(v)?;
                 let w = 0x1e201000 | (ty << 22) | ((i8 as u32) << 13) | rd;
                 a.emit_u32(w);
@@ -926,7 +1174,8 @@ fn encode_fp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             if dst_is_fp {
                 let (rd, ty) = freg(&ops[0])?;
                 let (rn, is64) = reg(&ops[1])?;
-                let w = ((is64 as u32) << 31) | 0x1e200000 | (ty << 22) | (7 << 16) | (rn << 5) | rd;
+                let w =
+                    ((is64 as u32) << 31) | 0x1e200000 | (ty << 22) | (7 << 16) | (rn << 5) | rd;
                 a.emit_u32(w);
             } else {
                 let rd = reg64(&ops[0])?;
@@ -964,7 +1213,11 @@ fn encode_fp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             let mut rm = 0u32;
             let mut opbits = 0u32;
             if ops[1].trim().starts_with('#') {
-                let v: f64 = ops[1].trim().trim_start_matches('#').parse().map_err(|_| "bad fcmp imm")?;
+                let v: f64 = ops[1]
+                    .trim()
+                    .trim_start_matches('#')
+                    .parse()
+                    .map_err(|_| "bad fcmp imm")?;
                 if v != 0.0 {
                     return Err("fcmp immediate must be 0.0".into());
                 }
@@ -996,13 +1249,18 @@ fn encode_fp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
                 rn = freg(&ops[1])?.0;
             }
             let sf = if to_fp {
-                if reg(&ops[1])?.1 { 1 } else { 0 }
+                if reg(&ops[1])?.1 {
+                    1
+                } else {
+                    0
+                }
             } else if reg(&ops[0])?.1 {
                 1
             } else {
                 0
             };
-            let w = (sf << 31) | 0x1e200000 | (ty << 22) | (rmode << 19) | (opc << 16) | (rn << 5) | rd;
+            let w =
+                (sf << 31) | 0x1e200000 | (ty << 22) | (rmode << 19) | (opc << 16) | (rn << 5) | rd;
             a.emit_u32(w);
             Ok(())
         }
@@ -1019,7 +1277,7 @@ fn encode_fp_imm8(v: f64) -> Result<u8, String> {
     let e = av.log2().floor() as i32;
     let fracf = (av / 2f64.powi(e) - 1.0) * 16.0;
     let frac = fracf.round() as i64;
-    if frac < 0 || frac > 15 || (1.0 + frac as f64 / 16.0) * 2f64.powi(e) != av {
+    if !(0..=15).contains(&frac) || (1.0 + frac as f64 / 16.0) * 2f64.powi(e) != av {
         return Err(format!("fmov immediate {} not representable", v));
     }
     let exp3 = ((e - 1) & 7) as u32;
@@ -1064,7 +1322,7 @@ pub fn patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String
                 nw = set_bits(nw, 5, 19, disp & 0x7ffff);
                 put_word(a, f.sec, f.field_off, nw);
             } else {
-                let disp = (soff as i64) - ((f.off as i64) & !0xfff);
+                let disp = soff - ((f.off as i64) & !0xfff);
                 let page = ((disp >> 12) as u32) & 0x1fffff;
                 let mut nw = set_bits(w, 29, 2, (page >> 19) & 3);
                 nw = set_bits(nw, 5, 19, page & 0x7ffff);
@@ -1075,7 +1333,12 @@ pub fn patch_local(a: &mut Asm, f: &Fix, target_off: u64) -> Result<bool, String
         Kind::A64AddLo12 => {
             let w = word_at(a, f.sec, f.field_off);
             let shift = if f.aux == 0 { 0 } else { f.aux - 1 };
-            put_word(a, f.sec, f.field_off, set_bits(w, 10, 12, ((soff as u64 >> shift) as u32) & 0xfff));
+            put_word(
+                a,
+                f.sec,
+                f.field_off,
+                set_bits(w, 10, 12, ((soff as u64 >> shift) as u32) & 0xfff),
+            );
             Ok(true)
         }
         Kind::A64LdrLit19 => {
@@ -1128,4 +1391,3 @@ pub fn reloc(f: &Fix) -> (u32, i64) {
         _ => (0, 0),
     }
 }
-

@@ -137,29 +137,79 @@ impl RiscV64 {
         }
     }
     fn update_extra_off(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
-        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let c = if self.nconst_regs == 0 {
+            0
+        } else if self.nconst_regs <= 2 {
+            16
+        } else {
+            32
+        };
         self.extra_off = g + f + c;
     }
     fn save_callee_regs(&mut self) {
         for i in 0..self.nregs {
             self.e(format!("sd {}, -{}(s0)", RV_CREGS[i], 8 * (i + 1)));
         }
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nfregs {
             self.e(format!("fsd {}, -{}(s0)", RV_FREGS[i], g + 8 * (i + 1)));
         }
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nconst_regs {
-            self.e(format!("fsd {}, -{}(s0)", RV_FCONST[i], g + f + 8 * (i + 1)));
+            self.e(format!(
+                "fsd {}, -{}(s0)",
+                RV_FCONST[i],
+                g + f + 8 * (i + 1)
+            ));
         }
     }
     fn restore_callee_regs(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nconst_regs {
-            self.e(format!("fld {}, -{}(s0)", RV_FCONST[i], g + f + 8 * (i + 1)));
+            self.e(format!(
+                "fld {}, -{}(s0)",
+                RV_FCONST[i],
+                g + f + 8 * (i + 1)
+            ));
         }
         for i in 0..self.nfregs {
             self.e(format!("fld {}, -{}(s0)", RV_FREGS[i], g + 8 * (i + 1)));
@@ -223,6 +273,12 @@ impl RiscV64 {
     }
 }
 
+impl Default for RiscV64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backend for RiscV64 {
     fn emit(&mut self, s: String) {
         self.asm.push(s);
@@ -239,11 +295,21 @@ impl Backend for RiscV64 {
     fn asm_gp_name(&self, root: &str, _ty_size: usize, _modc: Option<char>) -> String {
         format!("%{}", root.trim_start_matches('%'))
     }
-    fn asm_mem_text(&self, scratch: &str) -> String { format!("({})", scratch) }
-    fn asm_imm_text(&self, v: i128) -> String { v.to_string() }
-    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mv a0, {}", reg) }
+    fn asm_mem_text(&self, scratch: &str) -> String {
+        format!("({})", scratch)
+    }
+    fn asm_imm_text(&self, v: i128) -> String {
+        v.to_string()
+    }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String {
+        format!("mv a0, {}", reg)
+    }
     fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
-        if reg == "a0" { None } else { Some(format!("mv {}, a0", reg)) }
+        if reg == "a0" {
+            None
+        } else {
+            Some(format!("mv {}, a0", reg))
+        }
     }
     fn vec16_load_from_acc(&mut self) {
         self.emit("fld fa0, 0(a0)".into());
@@ -345,7 +411,12 @@ impl Backend for RiscV64 {
         }
         self.e(format!(".type {}, @function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
+        self.frameless = self.no_frame
+            && frame == 0
+            && self.va_save == 0
+            && self.nregs == 0
+            && self.nfregs == 0
+            && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
@@ -416,7 +487,9 @@ impl Backend for RiscV64 {
         self.load_ind(ty);
     }
 
-    fn trap(&mut self) { self.e("ebreak"); }
+    fn trap(&mut self) {
+        self.e("ebreak");
+    }
 
     fn imm(&mut self, v: i64) {
         self.e(format!("li a0, {}", v));
@@ -652,7 +725,11 @@ impl Backend for RiscV64 {
         let lbl = self.lbl();
         match size {
             8 | 4 => {
-                let (lr, sc) = if size == 8 { ("lr.d.aqrl", "sc.d.rl") } else { ("lr.w.aqrl", "sc.w.rl") };
+                let (lr, sc) = if size == 8 {
+                    ("lr.d.aqrl", "sc.d.rl")
+                } else {
+                    ("lr.w.aqrl", "sc.w.rl")
+                };
                 self.e(format!("{}:", lbl));
                 self.e(format!("{} t0, 0(a0)", lr));
                 self.e(alu);
@@ -787,13 +864,25 @@ impl Backend for RiscV64 {
             BinOp::Add => self.e("add a0, a1, a0"),
             BinOp::Sub => self.e("sub a0, a1, a0"),
             BinOp::Mul => self.e("mul a0, a1, a0"),
-            BinOp::Div => self.e(if signed { "div a0, a1, a0" } else { "divu a0, a1, a0" }),
-            BinOp::Mod => self.e(if signed { "rem a0, a1, a0" } else { "remu a0, a1, a0" }),
+            BinOp::Div => self.e(if signed {
+                "div a0, a1, a0"
+            } else {
+                "divu a0, a1, a0"
+            }),
+            BinOp::Mod => self.e(if signed {
+                "rem a0, a1, a0"
+            } else {
+                "remu a0, a1, a0"
+            }),
             BinOp::BitAnd => self.e("and a0, a1, a0"),
             BinOp::BitOr => self.e("or a0, a1, a0"),
             BinOp::BitXor => self.e("xor a0, a1, a0"),
             BinOp::Shl => self.e("sll a0, a1, a0"),
-            BinOp::Shr => self.e(if signed { "sra a0, a1, a0" } else { "srl a0, a1, a0" }),
+            BinOp::Shr => self.e(if signed {
+                "sra a0, a1, a0"
+            } else {
+                "srl a0, a1, a0"
+            }),
             _ => {}
         }
     }
@@ -873,7 +962,11 @@ impl Backend for RiscV64 {
                 self.e("fmv.d.x fa0, t0");
                 self.e("li t1, 4607182418800017408");
                 self.e("fmv.d.x fa1, t1");
-                self.e(if inc { "fadd.d fa0, fa0, fa1" } else { "fsub.d fa0, fa0, fa1" });
+                self.e(if inc {
+                    "fadd.d fa0, fa0, fa1"
+                } else {
+                    "fsub.d fa0, fa0, fa1"
+                });
                 self.e("fmv.x.d t1, fa0");
                 self.e("sd t1, 0(a2)");
                 self.e(format!("mv a0, {}", if pre { "t1" } else { "t0" }));
@@ -883,7 +976,11 @@ impl Backend for RiscV64 {
                 self.e("fmv.w.x fa0, t0");
                 self.e("li t1, 1065353216");
                 self.e("fmv.w.x fa1, t1");
-                self.e(if inc { "fadd.s fa0, fa0, fa1" } else { "fsub.s fa0, fa0, fa1" });
+                self.e(if inc {
+                    "fadd.s fa0, fa0, fa1"
+                } else {
+                    "fsub.s fa0, fa0, fa1"
+                });
                 self.e("fmv.x.w t1, fa0");
                 self.e("sw t1, 0(a2)");
                 self.e(format!("mv a0, {}", if pre { "t1" } else { "t0" }));
@@ -1113,8 +1210,10 @@ impl Backend for RiscV64 {
 
     fn ret(&mut self, ret: &Type) {
         if let Type::Struct { .. } = ret {
-            let lanes = (type_size(ret) + 7) / 8;
-            let fl: Vec<bool> = (0..lanes).map(|k| chunk_float_ty(ret, k).is_some()).collect();
+            let lanes = type_size(ret).div_ceil(8);
+            let fl: Vec<bool> = (0..lanes)
+                .map(|k| chunk_float_ty(ret, k).is_some())
+                .collect();
             for k in (0..lanes).rev() {
                 let di = fl[..k].iter().filter(|f| **f).count();
                 let ic = k - di;
@@ -1198,7 +1297,14 @@ impl Backend for RiscV64 {
     fn i128_from_double(&mut self, signed: bool) {
         self.need_i128_helpers = true;
         self.e("fmv.d.x fa0, a0");
-        self.e(format!("call {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.e(format!(
+            "call {}",
+            if signed {
+                ".Lcrc_fixdfti"
+            } else {
+                ".Lcrc_fixunsdfti"
+            }
+        ));
         self.e("addi sp, sp, -16");
         self.e("sd a0, 0(sp)");
         self.e("sd a1, 8(sp)");
@@ -1209,7 +1315,14 @@ impl Backend for RiscV64 {
         self.need_i128_helpers = true;
         self.e("ld a1, 8(a0)");
         self.e("ld a0, 0(a0)");
-        self.e(format!("call {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.e(format!(
+            "call {}",
+            if signed {
+                ".Lcrc_floattidf"
+            } else {
+                ".Lcrc_floatuntidf"
+            }
+        ));
         self.e("fmv.x.d a0, fa0");
     }
 

@@ -29,19 +29,37 @@ fn width_of(ty: &Type) -> usize {
 }
 
 fn is_signed_int(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128)
-        || matches!(ty, Type::BitInt(_, true))
+    matches!(
+        ty,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128
+    ) || matches!(ty, Type::BitInt(_, true))
 }
 
 fn storage_ty(bits: u16, signed: bool) -> Type {
     if bits <= 8 {
-        if signed { Type::I8 } else { Type::U8 }
+        if signed {
+            Type::I8
+        } else {
+            Type::U8
+        }
     } else if bits <= 16 {
-        if signed { Type::I16 } else { Type::U16 }
+        if signed {
+            Type::I16
+        } else {
+            Type::U16
+        }
     } else if bits <= 32 {
-        if signed { Type::I32 } else { Type::U32 }
+        if signed {
+            Type::I32
+        } else {
+            Type::U32
+        }
     } else if bits <= 64 {
-        if signed { Type::I64 } else { Type::U64 }
+        if signed {
+            Type::I64
+        } else {
+            Type::U64
+        }
     } else if signed {
         Type::I128
     } else {
@@ -334,6 +352,12 @@ impl I386 {
     }
 }
 
+impl Default for I386 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backend for I386 {
     fn emit(&mut self, s: String) {
         self.asm.push(s);
@@ -347,8 +371,12 @@ impl Backend for I386 {
     fn frame_align(&self) -> usize {
         16
     }
-    fn ptr_directive(&self) -> &'static str { ".long" }
-    fn ptr_align(&self) -> usize { 4 }
+    fn ptr_directive(&self) -> &'static str {
+        ".long"
+    }
+    fn ptr_align(&self) -> usize {
+        4
+    }
     fn asm_canonical_reg(&self, r: &str) -> String {
         let s = r.trim().trim_start_matches('%').to_ascii_lowercase();
         match s.as_str() {
@@ -362,9 +390,18 @@ impl Backend for I386 {
         }
     }
     fn asm_gp_name(&self, root: &str, ty_size: usize, modc: Option<char>) -> String {
-        let default_bits = match ty_size { 1 => 8u8, 2 => 16, 4 => 32, _ => 64 };
+        let default_bits = match ty_size {
+            1 => 8u8,
+            2 => 16,
+            4 => 32,
+            _ => 64,
+        };
         let canon = self.asm_canonical_reg(root);
-        let bits = match modc { Some('b') => 8, Some('w') => 16, _ => default_bits.min(32) };
+        let bits = match modc {
+            Some('b') => 8,
+            Some('w') => 16,
+            _ => default_bits.min(32),
+        };
         let (r32, r16, r8lo, r8hi) = match canon.as_str() {
             "eax" => ("eax", "ax", "al", "ah"),
             "ebx" => ("ebx", "bx", "bl", "bh"),
@@ -374,16 +411,36 @@ impl Backend for I386 {
             "edi" => ("edi", "di", "dil", "dil"),
             other => panic!("inline asm: unknown x86 register {}", other),
         };
-        let nm = if modc == Some('h') { r8hi } else { match bits { 8 => r8lo, 16 => r16, _ => r32 } };
+        let nm = if modc == Some('h') {
+            r8hi
+        } else {
+            match bits {
+                8 => r8lo,
+                16 => r16,
+                _ => r32,
+            }
+        };
         format!("%{}", nm)
     }
-    fn asm_mem_text(&self, scratch: &str) -> String { format!("[{}]", scratch) }
-    fn asm_imm_text(&self, v: i128) -> String { format!("${}", v) }
-    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mov eax, {}", reg) }
-    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
-        if reg == "eax" { None } else { Some(format!("mov {}, eax", reg)) }
+    fn asm_mem_text(&self, scratch: &str) -> String {
+        format!("[{}]", scratch)
     }
-    fn vec16_load_from_acc(&mut self) { self.emit("movups xmm0, [eax]".into()); }
+    fn asm_imm_text(&self, v: i128) -> String {
+        format!("${}", v)
+    }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String {
+        format!("mov eax, {}", reg)
+    }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "eax" {
+            None
+        } else {
+            Some(format!("mov {}, eax", reg))
+        }
+    }
+    fn vec16_load_from_acc(&mut self) {
+        self.emit("movups xmm0, [eax]".into());
+    }
     fn finish(&mut self) {
         self.append_div_helpers();
     }
@@ -981,7 +1038,11 @@ impl Backend for I386 {
                 self.e("fstp qword ptr [esp]");
                 self.e("fld qword ptr [esp]");
                 self.e("fld1");
-                self.e(if inc { "faddp st(1), st(0)" } else { "fsubp st(1), st(0)" });
+                self.e(if inc {
+                    "faddp st(1), st(0)"
+                } else {
+                    "fsubp st(1), st(0)"
+                });
                 self.e("fstp qword ptr [esi]");
                 if pre {
                     self.e("mov eax, [esi]");
@@ -998,7 +1059,11 @@ impl Backend for I386 {
                 self.e("fstp dword ptr [esp]");
                 self.e("fld dword ptr [esp]");
                 self.e("fld1");
-                self.e(if inc { "faddp st(1), st(0)" } else { "fsubp st(1), st(0)" });
+                self.e(if inc {
+                    "faddp st(1), st(0)"
+                } else {
+                    "fsubp st(1), st(0)"
+                });
                 self.e("fstp dword ptr [esi]");
                 if pre {
                     self.e("mov eax, [esi]");
@@ -1118,10 +1183,13 @@ impl Backend for I386 {
                 self.e("add edx, esi");
             }
             AssignOp::Div | AssignOp::Mod => {
-                let name = Self::divmod_name(match op {
-                    AssignOp::Div => BinOp::Div,
-                    _ => BinOp::Mod,
-                }, ty);
+                let name = Self::divmod_name(
+                    match op {
+                        AssignOp::Div => BinOp::Div,
+                        _ => BinOp::Mod,
+                    },
+                    ty,
+                );
                 self.e("push ebx");
                 self.e("push ecx");
                 self.e("push edx");
@@ -1463,7 +1531,7 @@ impl Backend for I386 {
     fn ret(&mut self, ret: &Type) {
         match ret {
             Type::Struct { .. } => {
-                let lanes = (type_size_for(crate::backend::Target::X86, ret) + 7) / 8;
+                let lanes = type_size_for(crate::backend::Target::X86, ret).div_ceil(8);
                 self.e("mov ecx, eax");
                 for k in (0..lanes).rev() {
                     self.e(format!("mov eax, [ecx+{}]", 8 * k));
@@ -1535,17 +1603,28 @@ impl Backend for I386 {
         match sz {
             1 => {
                 self.e("xchg byte ptr [eax], cl");
-                self.e(if signed { "movsx eax, cl" } else { "movzx eax, cl" });
+                self.e(if signed {
+                    "movsx eax, cl"
+                } else {
+                    "movzx eax, cl"
+                });
             }
             2 => {
                 self.e("xchg word ptr [eax], cx");
-                self.e(if signed { "movsx eax, cx" } else { "movzx eax, cx" });
+                self.e(if signed {
+                    "movsx eax, cx"
+                } else {
+                    "movzx eax, cx"
+                });
             }
             4 => {
                 self.e("xchg dword ptr [eax], ecx");
                 self.e("mov eax, ecx");
             }
-            _ => panic!("atomic exchange of {}-byte type is not supported on i386", sz),
+            _ => panic!(
+                "atomic exchange of {}-byte type is not supported on i386",
+                sz
+            ),
         }
         self.e(if signed { "cdq" } else { "xor edx, edx" });
     }
@@ -1557,7 +1636,10 @@ impl Backend for I386 {
             1 => ("byte ptr", "al", "cl"),
             2 => ("word ptr", "ax", "cx"),
             4 => ("dword ptr", "eax", "ecx"),
-            _ => panic!("atomic fetch-op of {}-byte type is not supported on i386", sz),
+            _ => panic!(
+                "atomic fetch-op of {}-byte type is not supported on i386",
+                sz
+            ),
         };
         if matches!(op, BinOp::Add | BinOp::Sub) {
             if op == BinOp::Sub {
@@ -1565,8 +1647,16 @@ impl Backend for I386 {
             }
             self.e(format!("lock xadd {} [eax], {}", ptr_kw, reg_c));
             match sz {
-                1 => self.e(if signed { "movsx eax, cl" } else { "movzx eax, cl" }),
-                2 => self.e(if signed { "movsx eax, cx" } else { "movzx eax, cx" }),
+                1 => self.e(if signed {
+                    "movsx eax, cl"
+                } else {
+                    "movzx eax, cl"
+                }),
+                2 => self.e(if signed {
+                    "movsx eax, cx"
+                } else {
+                    "movzx eax, cx"
+                }),
                 _ => self.e("mov eax, ecx"),
             }
             self.e(if signed { "cdq" } else { "xor edx, edx" });
@@ -1589,8 +1679,16 @@ impl Backend for I386 {
         self.e(format!("lock cmpxchg {} [esi], {}", ptr_kw, reg_c));
         self.e(format!("jne {}", lp));
         match sz {
-            1 => self.e(if signed { "movsx eax, al" } else { "movzx eax, al" }),
-            2 => self.e(if signed { "movsx eax, ax" } else { "movzx eax, ax" }),
+            1 => self.e(if signed {
+                "movsx eax, al"
+            } else {
+                "movzx eax, al"
+            }),
+            2 => self.e(if signed {
+                "movsx eax, ax"
+            } else {
+                "movzx eax, ax"
+            }),
             _ => {}
         }
         self.e(if signed { "cdq" } else { "xor edx, edx" });
@@ -1603,7 +1701,10 @@ impl Backend for I386 {
             1 => ("byte ptr", "al", "cl"),
             2 => ("word ptr", "ax", "cx"),
             4 => ("dword ptr", "eax", "ecx"),
-            _ => panic!("atomic compare-exchange of {}-byte type is not supported on i386", sz),
+            _ => panic!(
+                "atomic compare-exchange of {}-byte type is not supported on i386",
+                sz
+            ),
         };
         let fail = self.lbl();
         let done = self.lbl();

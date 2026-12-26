@@ -62,7 +62,12 @@ impl<'a> CodeGen<'a> {
     pub(super) fn fp_load_ident_xmm(&mut self, sym: SymId, dest: &str) {
         let (ty, slot, name, is_global) = {
             let s = &self.parser.syms[sym];
-            (self.parser.ty(s.ty).clone(), s.slot, s.link_name().to_string(), s.is_global)
+            (
+                self.parser.ty(s.ty).clone(),
+                s.slot,
+                s.link_name().to_string(),
+                s.is_global,
+            )
         };
         if matches!(ty, Type::F64 | Type::F32) {
             if matches!(ty, Type::F64) {
@@ -71,7 +76,11 @@ impl<'a> CodeGen<'a> {
                     return;
                 }
             }
-            let ins = if matches!(ty, Type::F32) { "cvtss2sd" } else { "movsd" };
+            let ins = if matches!(ty, Type::F32) {
+                "cvtss2sd"
+            } else {
+                "movsd"
+            };
             match slot {
                 Some(slot) => self.b.emit(format!("{} -{}(%rbp), {}", ins, slot, dest)),
                 None => self.b.emit(format!("{} {}(%rip), {}", ins, name, dest)),
@@ -137,7 +146,13 @@ impl<'a> CodeGen<'a> {
                 self.b.emit(format!("movsd {}(%rip), {}", label, dest));
             }
             Expr::BuiltinConstP(inner) => {
-                let v = if self.parser.const_eval_ice(inner).is_some() || self.parser.const_eval_f64(inner).is_some() { 1 } else { 0 };
+                let v = if self.parser.const_eval_ice(inner).is_some()
+                    || self.parser.const_eval_f64(inner).is_some()
+                {
+                    1
+                } else {
+                    0
+                };
                 let label = self.fp_const_label((v as f64).to_bits());
                 self.b.emit(format!("movsd {}(%rip), {}", label, dest));
             }
@@ -176,9 +191,7 @@ impl<'a> CodeGen<'a> {
             return false;
         }
         if let Expr::BinOp(op, l, r) = e {
-            if fp_arith_ins(*op).is_some()
-                && matches!(self.parser.expr_type(e), Type::F64)
-            {
+            if fp_arith_ins(*op).is_some() && matches!(self.parser.expr_type(e), Type::F64) {
                 let third = Self::fp_third_reg(dest, scratch);
                 return self.fp_can_eval(r, scratch, third, depth - 1) && self.fp_can_load(l);
             }
@@ -216,7 +229,9 @@ impl<'a> CodeGen<'a> {
 
     pub(super) fn fp_can_store(&self, sym: SymId) -> bool {
         let s = &self.parser.syms[sym];
-        if matches!(self.parser.ty(s.ty), Type::F64) && self.freg_of.get(sym).copied().flatten().is_some() {
+        if matches!(self.parser.ty(s.ty), Type::F64)
+            && self.freg_of.get(sym).copied().flatten().is_some()
+        {
             return true;
         }
         if s.slot.is_some() && s.align.is_none() {
@@ -280,7 +295,11 @@ impl<'a> CodeGen<'a> {
                 None if self.parser.syms[sym].tls => self.b.tls_addr(&name),
                 None => self.emit_global_addr(sym, &name),
             }
-            self.b.load_ind(if matches!(vty, Type::Decimal32) { &Type::U32 } else { &Type::U64 });
+            self.b.load_ind(if matches!(vty, Type::Decimal32) {
+                &Type::U32
+            } else {
+                &Type::U64
+            });
             return;
         }
         if self.is_f80(&vty) {
@@ -352,8 +371,11 @@ impl<'a> CodeGen<'a> {
                 self.b.local_addr_aligned(slot, a);
                 self.b.load_ind(&lty);
                 // Narrow integer objects: extend after load.
-                if matches!(lty, Type::Bool) { self.b.bool_normalize(); }
-                else if is_int_ty(&lty) { self.cast_conv(&lty, &lty); }
+                if matches!(lty, Type::Bool) {
+                    self.b.bool_normalize();
+                } else if is_int_ty(&lty) {
+                    self.cast_conv(&lty, &lty);
+                }
                 return;
             } else {
                 // Width-aware load for narrow objects: the slot may have been
@@ -361,8 +383,20 @@ impl<'a> CodeGen<'a> {
                 // which stores only the object's own bytes, leaving garbage
                 // in the slot's upper bytes.
                 let lty = self.parser.ty(self.parser.syms[sym].ty).clone();
-                let base = match &lty { Type::Atomic(inner) => (**inner).clone(), _ => lty.clone() };
-                if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool) {
+                let base = match &lty {
+                    Type::Atomic(inner) => (**inner).clone(),
+                    _ => lty.clone(),
+                };
+                if matches!(
+                    base,
+                    Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::Bool
+                ) {
                     self.b.local_addr(slot);
                     self.b.load_ind(&base);
                 } else {
@@ -381,10 +415,17 @@ impl<'a> CodeGen<'a> {
             self.b.load_ind(&lty);
         } else {
             let lty = self.parser.ty(self.parser.syms[sym].ty).clone();
-            let base = match &lty { Type::Atomic(inner) => (**inner).clone(), _ => lty.clone() };
-            if matches!(base, Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool)
-                || matches!(self.parser.syms[sym].visibility.as_deref(), Some("hidden" | "internal"))
-            {
+            let base = match &lty {
+                Type::Atomic(inner) => (**inner).clone(),
+                _ => lty.clone(),
+            };
+            if matches!(
+                base,
+                Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 | Type::Bool
+            ) || matches!(
+                self.parser.syms[sym].visibility.as_deref(),
+                Some("hidden" | "internal")
+            ) {
                 self.emit_global_addr(sym, &name);
                 self.b.load_ind(&base);
             } else {
@@ -428,7 +469,11 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
+                    if self.parser.syms[sym].tls {
+                        self.b.tls_addr(&name);
+                    } else {
+                        self.emit_global_addr(sym, &name);
+                    }
                 }
             }
             match self.target {
@@ -467,7 +512,11 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
+                    if self.parser.syms[sym].tls {
+                        self.b.tls_addr(&name);
+                    } else {
+                        self.emit_global_addr(sym, &name);
+                    }
                 }
             }
             self.pop_second();
@@ -489,11 +538,19 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
+                    if self.parser.syms[sym].tls {
+                        self.b.tls_addr(&name);
+                    } else {
+                        self.emit_global_addr(sym, &name);
+                    }
                 }
             }
             self.pop_second();
-            self.b.store_ind(if matches!(ty, Type::Decimal32) { &Type::U32 } else { &Type::U64 });
+            self.b.store_ind(if matches!(ty, Type::Decimal32) {
+                &Type::U32
+            } else {
+                &Type::U64
+            });
             return;
         }
         if matches!(ty, Type::Complex(_)) && matches!(from, Type::Complex(_)) {
@@ -509,7 +566,11 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
+                    if self.parser.syms[sym].tls {
+                        self.b.tls_addr(&name);
+                    } else {
+                        self.emit_global_addr(sym, &name);
+                    }
                 }
             }
             self.pop_second();
@@ -536,7 +597,11 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
+                    if self.parser.syms[sym].tls {
+                        self.b.tls_addr(&name);
+                    } else {
+                        self.emit_global_addr(sym, &name);
+                    }
                 }
             }
             self.pop_second();
@@ -558,7 +623,11 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
+                    if self.parser.syms[sym].tls {
+                        self.b.tls_addr(&name);
+                    } else {
+                        self.emit_global_addr(sym, &name);
+                    }
                 }
             }
             self.b.f80_store_ind();
@@ -578,7 +647,11 @@ impl<'a> CodeGen<'a> {
                     None => self.b.local_addr(slot),
                 },
                 None => {
-                    if self.parser.syms[sym].tls { self.b.tls_addr(&name); } else { self.emit_global_addr(sym, &name); }
+                    if self.parser.syms[sym].tls {
+                        self.b.tls_addr(&name);
+                    } else {
+                        self.emit_global_addr(sym, &name);
+                    }
                 }
             }
             self.pop_second();
@@ -637,14 +710,16 @@ impl<'a> CodeGen<'a> {
                 let root = self.b.asm_canonical_reg(reg_name);
                 self.b.emit(self.b.asm_move_reg_to_acc(&root));
             }
-            return;
         } else if self.parser.syms[sym].tls {
             self.push();
             self.b.tls_addr(&name);
             self.pop_second();
             self.b.assign_op(AssignOp::Set, &ty);
         } else if self.type_size(&ty) < 8
-            || matches!(self.parser.syms[sym].visibility.as_deref(), Some("hidden" | "internal"))
+            || matches!(
+                self.parser.syms[sym].visibility.as_deref(),
+                Some("hidden" | "internal")
+            )
         {
             self.push();
             self.emit_global_addr(sym, &name);
@@ -654,5 +729,4 @@ impl<'a> CodeGen<'a> {
             self.b.global_store(&name);
         }
     }
-
 }

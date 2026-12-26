@@ -67,17 +67,23 @@ pub(crate) struct Obj {
 }
 
 pub(crate) fn rd16(b: &[u8], o: usize) -> u16 {
-    b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).unwrap_or(0)
+    b.get(o..o + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .unwrap_or(0)
 }
 pub(crate) fn rd32(b: &[u8], o: usize) -> u32 {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).unwrap_or(0)
+    b.get(o..o + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .unwrap_or(0)
 }
 pub(crate) fn rd64(b: &[u8], o: usize) -> u64 {
-    b.get(o..o + 8).map(|s| {
-        let mut a = [0u8; 8];
-        a.copy_from_slice(s);
-        u64::from_le_bytes(a)
-    }).unwrap_or(0)
+    b.get(o..o + 8)
+        .map(|s| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(s);
+            u64::from_le_bytes(a)
+        })
+        .unwrap_or(0)
 }
 
 pub fn collect_undef_syms(data: &[u8]) -> Vec<String> {
@@ -105,7 +111,11 @@ pub(crate) fn parse_object(data: &[u8]) -> Result<Obj, String> {
     if data.len() < ehsize {
         return Err("truncated ELF header".into());
     }
-    let shoff = if is64 { rd64(data, 40) as usize } else { rd32(data, 32) as usize };
+    let shoff = if is64 {
+        rd64(data, 40) as usize
+    } else {
+        rd32(data, 32) as usize
+    };
     let (mut shnum, mut shstrndx) = if is64 {
         (rd16(data, 60) as usize, rd16(data, 62) as usize)
     } else {
@@ -115,10 +125,18 @@ pub(crate) fn parse_object(data: &[u8]) -> Result<Obj, String> {
         return Err("object has no section headers".into());
     }
     if shnum == 0 && shoff + shentsize <= data.len() {
-        shnum = if is64 { rd64(data, shoff + 32) as usize } else { rd32(data, shoff + 20) as usize };
+        shnum = if is64 {
+            rd64(data, shoff + 32) as usize
+        } else {
+            rd32(data, shoff + 20) as usize
+        };
     }
     if shstrndx == 0xffff && shoff + shentsize <= data.len() {
-        shstrndx = if is64 { rd32(data, shoff + 40) as usize } else { rd32(data, shoff + 24) as usize };
+        shstrndx = if is64 {
+            rd32(data, shoff + 40) as usize
+        } else {
+            rd32(data, shoff + 24) as usize
+        };
     }
     if shnum == 0 {
         return Err("object has no section headers".into());
@@ -230,7 +248,12 @@ pub(crate) fn parse_object(data: &[u8]) -> Result<Obj, String> {
                 if let Some(xt) = shndx_tab {
                     let xo = i * 4;
                     if xo + 4 <= xt.data.len() {
-                        let real = u32::from_le_bytes([xt.data[xo], xt.data[xo + 1], xt.data[xo + 2], xt.data[xo + 3]]);
+                        let real = u32::from_le_bytes([
+                            xt.data[xo],
+                            xt.data[xo + 1],
+                            xt.data[xo + 2],
+                            xt.data[xo + 3],
+                        ]);
                         if real <= u16::MAX as u32 {
                             sym.shndx = real as u16;
                         }
@@ -249,7 +272,11 @@ pub(crate) fn parse_object(data: &[u8]) -> Result<Obj, String> {
         }
         let rela = s.typ == SHT_RELA;
         let esz = if is64 {
-            if rela { 24 } else { 16 }
+            if rela {
+                24
+            } else {
+                16
+            }
         } else if rela {
             12
         } else {
@@ -276,7 +303,11 @@ pub(crate) fn parse_object(data: &[u8]) -> Result<Obj, String> {
                     rd32(data, o) as u64,
                     (info >> 8) as usize,
                     info & 0xff,
-                    if rela { rd32(data, o + 8) as i32 as i64 } else { 0 },
+                    if rela {
+                        rd32(data, o + 8) as i32 as i64
+                    } else {
+                        0
+                    },
                 )
             };
             relocs.push(RReloc {
@@ -370,7 +401,11 @@ pub fn defines_entry(objects: &[String]) -> bool {
         if let Ok(data) = fs::read(p) {
             if let Ok(obj) = parse_object(&data) {
                 for s in &obj.syms {
-                    if s.name == "_start" && s.bind == STB_GLOBAL && s.shndx != SHN_UNDEF && s.shndx != SHN_COMMON {
+                    if s.name == "_start"
+                        && s.bind == STB_GLOBAL
+                        && s.shndx != SHN_UNDEF
+                        && s.shndx != SHN_COMMON
+                    {
                         return true;
                     }
                 }
@@ -401,7 +436,11 @@ fn classify(sec: &OSec) -> Option<Cat> {
         return None;
     }
     if sec.flags & SHF_TLS != 0 {
-        return Some(if sec.typ == SHT_NOBITS { Cat::TlsBss } else { Cat::TlsData });
+        return Some(if sec.typ == SHT_NOBITS {
+            Cat::TlsBss
+        } else {
+            Cat::TlsData
+        });
     }
     if sec.typ == 16 || sec.name == ".preinit_array" || sec.name.starts_with(".preinit_array.") {
         return Some(Cat::PreinitArray);
@@ -419,7 +458,11 @@ fn classify(sec: &OSec) -> Option<Cat> {
         return Some(Cat::Text);
     }
     if sec.flags & SHF_WRITE != 0 {
-        return Some(if sec.typ == SHT_NOBITS { Cat::Bss } else { Cat::Data });
+        return Some(if sec.typ == SHT_NOBITS {
+            Cat::Bss
+        } else {
+            Cat::Data
+        });
     }
     Some(Cat::Rodata)
 }
@@ -636,7 +679,9 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
         }
         for s in &obj.syms {
             if s.bind != STB_LOCAL && s.shndx == SHN_UNDEF && !s.name.is_empty() {
-                undefined.entry(s.name.clone()).or_insert(s.bind == STB_WEAK);
+                undefined
+                    .entry(s.name.clone())
+                    .or_insert(s.bind == STB_WEAK);
             }
         }
         objs.push(obj);
@@ -757,7 +802,10 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
     let live_secs: Option<std::collections::HashSet<(usize, usize)>> = if gc_sections {
         let mut live = std::collections::HashSet::new();
         let mut queue = std::collections::VecDeque::new();
-        let mark = |oi: usize, si: usize, live: &mut std::collections::HashSet<(usize, usize)>, queue: &mut std::collections::VecDeque<(usize, usize)>| {
+        let mark = |oi: usize,
+                    si: usize,
+                    live: &mut std::collections::HashSet<(usize, usize)>,
+                    queue: &mut std::collections::VecDeque<(usize, usize)>| {
             if oi < objs.len() && si < objs[oi].secs.len() && live.insert((oi, si)) {
                 queue.push_back((oi, si));
             }
@@ -834,9 +882,17 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
                         let _ = dobj;
                         if ds.shndx < 0xff00 && ds.shndx != SHN_UNDEF && ds.shndx != SHN_COMMON {
                             if tls {
-                                GotKey::TlsDef(inner_obj(&defs, &s.name).unwrap_or(oi), ds.shndx as usize, ds.value)
+                                GotKey::TlsDef(
+                                    inner_obj(&defs, &s.name).unwrap_or(oi),
+                                    ds.shndx as usize,
+                                    ds.value,
+                                )
                             } else {
-                                GotKey::Def(inner_obj(&defs, &s.name).unwrap_or(oi), ds.shndx as usize, ds.value)
+                                GotKey::Def(
+                                    inner_obj(&defs, &s.name).unwrap_or(oi),
+                                    ds.shndx as usize,
+                                    ds.value,
+                                )
                             }
                         } else if tls {
                             GotKey::TlsName(s.name.clone())
@@ -844,8 +900,8 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
                             GotKey::Name(s.name.clone())
                         }
                     };
-                    if !seen.contains_key(&key) {
-                        seen.insert(key, ());
+                    if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key) {
+                        e.insert(());
                         needs.push((oi, r.sym, tls));
                     }
                 }
@@ -865,10 +921,21 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
     };
     let page: u64 = 0x1000;
     let phnum: u64 = 5; // 3 LOAD + PT_TLS + PT_GNU_STACK (phnum adjusted if no TLS)
-    let _hdr_size = if is64 { 64 + phnum * 56 } else { 52 + phnum * 32 };
+    let _hdr_size = if is64 {
+        64 + phnum * 56
+    } else {
+        52 + phnum * 32
+    };
 
     // output sections in category order
-    let cats = [Cat::Text, Cat::Rodata, Cat::TlsData, Cat::TlsBss, Cat::Data, Cat::Bss];
+    let cats = [
+        Cat::Text,
+        Cat::Rodata,
+        Cat::TlsData,
+        Cat::TlsBss,
+        Cat::Data,
+        Cat::Bss,
+    ];
     let mut out_secs: Vec<OutSec> = Vec::new();
     let mut sec_map: HashMap<(usize, usize), usize> = HashMap::new();
     let mut sec_off_in_out: HashMap<(usize, usize), u64> = HashMap::new();
@@ -995,7 +1062,11 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
         }
     }
 
-    let tls_total = if tls_base != 0 { tls_mem_end - tls_base } else { 0 };
+    let tls_total = if tls_base != 0 {
+        tls_mem_end - tls_base
+    } else {
+        0
+    };
     let _ = tls_file_end;
 
     // check undefined strong symbols
@@ -1040,7 +1111,7 @@ pub fn link_gc(objects: &[String], target: Target, gc_sections: bool) -> Result<
             for (slot, v) in contents {
                 let pos = (slot * slot_size) as usize;
                 let bytes = if slot_size == 8 {
-                    (v as u64).to_le_bytes().to_vec()
+                    { v }.to_le_bytes().to_vec()
                 } else {
                     (v as u32).to_le_bytes().to_vec()
                 };
@@ -1093,7 +1164,7 @@ fn got_reloc_needs_slot(t: Target, typ: u32) -> bool {
 fn got_reloc_is_tls(t: Target, typ: u32) -> bool {
     match t {
         Target::X86_64 => typ == 22,
-        Target::X86 => matches!(typ, 14 | 15 | 16 | 17),
+        Target::X86 => matches!(typ, 14..=17),
         Target::LoongArch64 => typ == 97,
         Target::Ppc64 => false,
         _ => false,
@@ -1102,7 +1173,11 @@ fn got_reloc_is_tls(t: Target, typ: u32) -> bool {
 
 fn classify_out(o: &OutSec) -> Option<Cat> {
     if o.flags & SHF_TLS != 0 {
-        return Some(if o.typ == SHT_NOBITS { Cat::TlsBss } else { Cat::TlsData });
+        return Some(if o.typ == SHT_NOBITS {
+            Cat::TlsBss
+        } else {
+            Cat::TlsData
+        });
     }
     if o.typ == 16 || o.name == ".preinit_array" || o.name.starts_with(".preinit_array.") {
         return Some(Cat::PreinitArray);
@@ -1120,7 +1195,11 @@ fn classify_out(o: &OutSec) -> Option<Cat> {
         return Some(Cat::Text);
     }
     if o.flags & SHF_WRITE != 0 {
-        return Some(if o.typ == SHT_NOBITS { Cat::Bss } else { Cat::Data });
+        return Some(if o.typ == SHT_NOBITS {
+            Cat::Bss
+        } else {
+            Cat::Data
+        });
     }
     Some(Cat::Rodata)
 }
@@ -1186,7 +1265,14 @@ pub(crate) fn w64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_le_bytes());
 }
 
-fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls_total: u64) -> Result<Vec<u8>, String> {
+fn emit_exec(
+    r: &Resolver,
+    entry: u64,
+    base: u64,
+    _page: u64,
+    tls_base: u64,
+    tls_total: u64,
+) -> Result<Vec<u8>, String> {
     let is64 = r.objs[0].is64;
     // segments: group output sections by flags into LOADs, preserving order
     struct Seg {
@@ -1285,7 +1371,14 @@ fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls
     write_at(&mut out, 0, &hdr);
     // phdrs
     let mut ph: Vec<u8> = Vec::new();
-    let push_ph = |typ: u32, flags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64, ph: &mut Vec<u8>| {
+    let push_ph = |typ: u32,
+                   flags: u32,
+                   offset: u64,
+                   vaddr: u64,
+                   filesz: u64,
+                   memsz: u64,
+                   align: u64,
+                   ph: &mut Vec<u8>| {
         if is64 {
             w32(ph, typ);
             w32(ph, flags);
@@ -1307,7 +1400,9 @@ fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls
         }
     };
     for s in &segs {
-        push_ph(1, s.flags, s.offset, s.vaddr, s.filesz, s.memsz, s.align, &mut ph);
+        push_ph(
+            1, s.flags, s.offset, s.vaddr, s.filesz, s.memsz, s.align, &mut ph,
+        );
     }
     if has_tls {
         // PT_TLS: filesz spans from tls_base to end of last TlsData section (includes alignment)
@@ -1319,21 +1414,37 @@ fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls
             .max()
             .unwrap_or(0);
         let tls_off = tls_base - base;
-        push_ph(7, 4, tls_off, tls_base, tdata_sz, tls_total, 0x1000, &mut ph);
+        push_ph(
+            7, 4, tls_off, tls_base, tdata_sz, tls_total, 0x1000, &mut ph,
+        );
     }
     push_ph(0x6474e551, 6, 0, 0, 0, 0, 0x10, &mut ph); // PT_GNU_STACK RW
     write_at(&mut out, phoff, &ph);
     // section contents
     for os in &r.out_secs {
         if os.typ != SHT_NOBITS && !os.data.is_empty() {
-            write_at(&mut out, os.file_off, &os.data[..(os.size as usize).min(os.data.len())]);
+            write_at(
+                &mut out,
+                os.file_off,
+                &os.data[..(os.size as usize).min(os.data.len())],
+            );
         }
     }
     // shstrtab + section headers
     let shstr_off = align_up(file_size, 1);
     write_at(&mut out, shstr_off, &shstr.0);
     let mut sh: Vec<u8> = Vec::new();
-    let push_sh = |name_off: u32, typ: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64, sh: &mut Vec<u8>| {
+    let push_sh = |name_off: u32,
+                   typ: u32,
+                   flags: u64,
+                   addr: u64,
+                   off: u64,
+                   size: u64,
+                   link: u32,
+                   info: u32,
+                   align: u64,
+                   entsize: u64,
+                   sh: &mut Vec<u8>| {
         if is64 {
             w32(sh, name_off);
             w32(sh, typ);
@@ -1360,9 +1471,33 @@ fn emit_exec(r: &Resolver, entry: u64, base: u64, _page: u64, tls_base: u64, tls
     };
     push_sh(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mut sh);
     for (i, os) in r.out_secs.iter().enumerate() {
-        push_sh(shstr.1[i], os.typ, os.flags, os.vaddr, os.file_off, os.size, 0, 0, os.align, 0, &mut sh);
+        push_sh(
+            shstr.1[i],
+            os.typ,
+            os.flags,
+            os.vaddr,
+            os.file_off,
+            os.size,
+            0,
+            0,
+            os.align,
+            0,
+            &mut sh,
+        );
     }
-    push_sh(shstr.1[r.out_secs.len()], 3, 0, 0, shstr_off, shstr.0.len() as u64, 0, 0, 1, 0, &mut sh);
+    push_sh(
+        shstr.1[r.out_secs.len()],
+        3,
+        0,
+        0,
+        shstr_off,
+        shstr.0.len() as u64,
+        0,
+        0,
+        1,
+        0,
+        &mut sh,
+    );
     write_at(&mut out, shoff, &sh);
     Ok(out)
 }
@@ -1406,7 +1541,12 @@ fn rel_field_addend(r: &Resolver, oi: usize, rel: &RReloc) -> i64 {
     if sec.typ == SHT_NOBITS || off + 4 > sec.data.len() {
         return 0;
     }
-    let w = u32::from_le_bytes([sec.data[off], sec.data[off + 1], sec.data[off + 2], sec.data[off + 3]]);
+    let w = u32::from_le_bytes([
+        sec.data[off],
+        sec.data[off + 1],
+        sec.data[off + 2],
+        sec.data[off + 3],
+    ]);
     match (r.target, rel.typ) {
         (Target::Arm, 43) => (((w >> 16) & 0xf) << 12 | (w & 0xfff)) as i64,
         (Target::Arm, 44) => ((((w >> 16) & 0xf) << 12 | (w & 0xfff)) as i64) << 16,
@@ -1440,7 +1580,9 @@ fn apply_reloc(r: &mut Resolver, oi: usize, rel: &RReloc) -> Result<(), String> 
     if r.target == Target::RiscV64 && rel.typ == 51 {
         return Ok(());
     }
-    let sym = r.objs[oi].syms.get(rel.sym)
+    let sym = r.objs[oi]
+        .syms
+        .get(rel.sym)
         .ok_or_else(|| format!("reloc symbol index {} out of range", rel.sym))?;
     let s_val = r.sym_value(oi, rel.sym)?;
     // REL relocations carry the addend in the field itself.
@@ -1472,32 +1614,42 @@ fn apply_ppc64(
     let rd = |r: &Resolver| -> u32 {
         let osec = &r.out_secs[r.sec_map[&(oi, rel.sec)]];
         let o = rel.offset as usize;
-        u32::from_le_bytes([osec.data[o], osec.data[o + 1], osec.data[o + 2], osec.data[o + 3]])
+        u32::from_le_bytes([
+            osec.data[o],
+            osec.data[o + 1],
+            osec.data[o + 2],
+            osec.data[o + 3],
+        ])
     };
     let val = s.wrapping_add(a);
     match rel.typ {
-        1 => wr32(r, oi, rel.sec, rel.offset, val), // ADDR32
+        1 => wr32(r, oi, rel.sec, rel.offset, val),  // ADDR32
         38 => wr64(r, oi, rel.sec, rel.offset, val), // ADDR64
         26 => wr32(r, oi, rel.sec, rel.offset, val.wrapping_sub(p)), // REL32
-        4 => { // ADDR16_LO
+        4 => {
+            // ADDR16_LO
             let w = (rd(r) & !0xffff) | ((val as u32) & 0xffff);
             wr32(r, oi, rel.sec, rel.offset, w as i64);
         }
-        5 => { // ADDR16_HI
+        5 => {
+            // ADDR16_HI
             let w = (rd(r) & !0xffff) | (((val >> 16) as u32) & 0xffff);
             wr32(r, oi, rel.sec, rel.offset, w as i64);
         }
-        6 => { // ADDR16_HA
+        6 => {
+            // ADDR16_HA
             let ha = (val.wrapping_add(0x8000) >> 16) as u32;
             let w = (rd(r) & !0xffff) | (ha & 0xffff);
             wr32(r, oi, rel.sec, rel.offset, w as i64);
         }
-        10 => { // REL24
+        10 => {
+            // REL24
             let d = val.wrapping_sub(p);
             let w = (rd(r) & !0x03ff_fffc) | ((d as u32) & 0x03ff_fffc);
             wr32(r, oi, rel.sec, rel.offset, w as i64);
         }
-        11 => { // REL14
+        11 => {
+            // REL14
             let d = val.wrapping_sub(p);
             let w = (rd(r) & !0x0000_fffc) | ((d as u32) & 0x0000_fffc);
             wr32(r, oi, rel.sec, rel.offset, w as i64);
@@ -1520,7 +1672,12 @@ fn apply_loongarch64(
     let rd = |r: &Resolver| -> u32 {
         let osec = &r.out_secs[r.sec_map[&(oi, rel.sec)]];
         let o = rel.offset as usize;
-        u32::from_le_bytes([osec.data[o], osec.data[o + 1], osec.data[o + 2], osec.data[o + 3]])
+        u32::from_le_bytes([
+            osec.data[o],
+            osec.data[o + 1],
+            osec.data[o + 2],
+            osec.data[o + 3],
+        ])
     };
     match rel.typ {
         1 => wr32(r, oi, rel.sec, rel.offset, s + a),
@@ -1698,7 +1855,7 @@ fn apply_aarch64(
             if pos + 8 > os.data.len() {
                 os.data.resize(pos + 8, 0);
             }
-            os.data[pos..pos + 8].copy_from_slice(&(s + a as i64).to_le_bytes());
+            os.data[pos..pos + 8].copy_from_slice(&(s + a).to_le_bytes());
         }
         258 => {
             put_word_at(r, oi, sec, off, (s + a) as u32);
@@ -1934,7 +2091,7 @@ fn apply_riscv(
                 }
             }
             let tv = target_val.ok_or("pcrel_lo without matching hi20")?;
-            let sext = ((partner_imm << 12) as i32) >> 12 as i64;
+            let sext = ((partner_imm << 12) as i32) >> 12_i64;
             let page_base = (partner & !0xfff) + ((sext as i64) << 12);
             let lo = (tv - page_base) as u32 & 0xfff;
             let cur = word_at(r, oi, sec, off);

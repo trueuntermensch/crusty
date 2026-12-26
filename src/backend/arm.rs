@@ -28,7 +28,9 @@ fn width_of(ty: &Type) -> usize {
 }
 
 fn arm_mod_imm(v: usize) -> bool {
-    let Ok(u) = u32::try_from(v) else { return false };
+    let Ok(u) = u32::try_from(v) else {
+        return false;
+    };
     (0..16).any(|r| u.rotate_left(2 * r) <= 0xff)
 }
 
@@ -40,7 +42,11 @@ fn align8(v: usize) -> usize {
 // floating-point arguments (passed in core register pairs).
 fn plan(args: &[Arg], varargs: bool) -> Plan {
     let n = args.len();
-    let mut p = Plan { loc: vec![Loc::Stack(0); n], width: vec![1; n], stack_bytes: 0 };
+    let mut p = Plan {
+        loc: vec![Loc::Stack(0); n],
+        width: vec![1; n],
+        stack_bytes: 0,
+    };
     let (mut core, mut vfp, mut st) = (0usize, 0usize, 0usize);
     for i in 0..n {
         let w = width_of(&args[i].ty);
@@ -326,7 +332,11 @@ impl Arm {
         self.e("mov r3, r5");
         self.e(format!(
             "bl {}",
-            if signed { ".Lcrc_sdivmod64" } else { ".Lcrc_udivmod64" }
+            if signed {
+                ".Lcrc_sdivmod64"
+            } else {
+                ".Lcrc_udivmod64"
+            }
         ));
         if modulo {
             self.e("mov r0, r2");
@@ -466,7 +476,9 @@ impl Arm {
             self.e("mov r12, #0");
             for j in 0..4 {
                 let idx = i + j;
-                if idx > 3 { continue; }
+                if idx > 3 {
+                    continue;
+                }
                 self.e(format!("umull r0, r1, r{}, r{}", 4 + i, 8 + j));
                 self.e(format!("ldr r2, [sp, #{}]", 4 * idx));
                 self.e("adds r0, r0, r2");
@@ -792,7 +804,10 @@ impl Arm {
         // hi_double = (double)hi_u into d2; A restored into d0 afterwards.
         self.e("mov r0, r8");
         self.e("mov r1, r9");
-        self.e(format!("bl {}", if signed { ".Lcrc_l2d" } else { ".Lcrc_ul2d" }));
+        self.e(format!(
+            "bl {}",
+            if signed { ".Lcrc_l2d" } else { ".Lcrc_ul2d" }
+        ));
         self.e("vmov d0, r0, r1");
         self.e("vmov r6, r7, d0");
         self.e("vmov d0, r10, r11");
@@ -967,6 +982,12 @@ impl Arm {
     }
 }
 
+impl Default for Arm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backend for Arm {
     fn emit(&mut self, s: String) {
         self.asm.push(s);
@@ -980,19 +1001,37 @@ impl Backend for Arm {
     fn frame_align(&self) -> usize {
         16
     }
-    fn elf_type_prefix(&self) -> char { '%' }
-    fn ptr_directive(&self) -> &'static str { ".long" }
-    fn ptr_align(&self) -> usize { 4 }
+    fn elf_type_prefix(&self) -> char {
+        '%'
+    }
+    fn ptr_directive(&self) -> &'static str {
+        ".long"
+    }
+    fn ptr_align(&self) -> usize {
+        4
+    }
     fn asm_gp_name(&self, root: &str, _ty_size: usize, _modc: Option<char>) -> String {
         format!("%{}", root.trim_start_matches('%'))
     }
-    fn asm_mem_text(&self, scratch: &str) -> String { format!("[{}]", scratch) }
-    fn asm_imm_text(&self, v: i128) -> String { format!("#{}", v) }
-    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mov r0, {}", reg) }
-    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
-        if reg == "r0" { None } else { Some(format!("mov {}, r0", reg)) }
+    fn asm_mem_text(&self, scratch: &str) -> String {
+        format!("[{}]", scratch)
     }
-    fn vec16_load_from_acc(&mut self) { self.emit("vld1.8 {q0}, [r0]".into()); }
+    fn asm_imm_text(&self, v: i128) -> String {
+        format!("#{}", v)
+    }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String {
+        format!("mov r0, {}", reg)
+    }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "r0" {
+            None
+        } else {
+            Some(format!("mov {}, r0", reg))
+        }
+    }
+    fn vec16_load_from_acc(&mut self) {
+        self.emit("vld1.8 {q0}, [r0]".into());
+    }
 
     fn set_va_save(&mut self, bytes: usize) {
         self.va_save = bytes;
@@ -1074,10 +1113,17 @@ impl Backend for Arm {
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
-        if !is_static { self.e(format!(".globl {}", name)); }
+        if !is_static {
+            self.e(format!(".globl {}", name));
+        }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
+        self.frameless = self.no_frame
+            && frame == 0
+            && self.va_save == 0
+            && self.nregs == 0
+            && self.nfregs == 0
+            && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
@@ -1164,16 +1210,20 @@ impl Backend for Arm {
     }
 
     fn params(&mut self, params: &[(usize, Arg)], varargs: bool) {
-        let p = plan(params.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>().as_slice(), varargs);
+        let p = plan(
+            params
+                .iter()
+                .map(|(_, a)| a.clone())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            varargs,
+        );
         let mut core_used = 0usize;
         for loc in &p.loc {
-            match loc {
-                Loc::Core(k) => {
-                    let w = if p.width[0] == 2 { 2 } else { 1 };
-                    let _ = w;
-                    core_used = core_used.max(*k + 1);
-                }
-                _ => {}
+            if let Loc::Core(k) = loc {
+                let w = if p.width[0] == 2 { 2 } else { 1 };
+                let _ = w;
+                core_used = core_used.max(*k + 1);
             }
         }
         let mut max_core = 0usize;
@@ -1182,7 +1232,11 @@ impl Backend for Arm {
                 max_core = max_core.max(*k + p.width[i]);
             }
         }
-        self.va_off = if max_core < 4 { max_core * 4 } else { 16 + p.stack_bytes };
+        self.va_off = if max_core < 4 {
+            max_core * 4
+        } else {
+            16 + p.stack_bytes
+        };
         let stack_base = if self.va_save > 0 { 16 } else { 0 };
         // Reverse order: the widening of 32-bit parameters uses r0/r1 as
         // scratch, and an earlier parameter may still live there.
@@ -1234,7 +1288,9 @@ impl Backend for Arm {
         }
     }
 
-    fn trap(&mut self) { self.e("udf #0"); }
+    fn trap(&mut self) {
+        self.e("udf #0");
+    }
 
     fn imm(&mut self, v: i64) {
         self.load_imm64(v as u64);
@@ -1453,7 +1509,14 @@ impl Backend for Arm {
 
     fn i128_from_double(&mut self, signed: bool) {
         self.e("vmov d0, r0, r1");
-        self.e(format!("bl {}", if signed { ".Lcrc_fixtfdi" } else { ".Lcrc_fixunstfdi" }));
+        self.e(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_fixtfdi"
+            } else {
+                ".Lcrc_fixunstfdi"
+            }
+        ));
         self.e("strd r2, r3, [sp, #-8]!");
         self.e("strd r0, r1, [sp, #-8]!");
         self.e("mov r0, sp");
@@ -1463,7 +1526,14 @@ impl Backend for Arm {
         self.e("mov r12, r0");
         self.e("ldrd r0, r1, [r12]");
         self.e("ldrd r2, r3, [r12, #8]");
-        self.e(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.e(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_floattidf"
+            } else {
+                ".Lcrc_floatuntidf"
+            }
+        ));
         self.e("vmov r0, r1, d0");
     }
 
@@ -1493,7 +1563,10 @@ impl Backend for Arm {
             4 => ("ldrex r3, [r0]", "strex r12, r2, [r0]"),
             2 => ("ldrexh r3, [r0]", "strexh r12, r2, [r0]"),
             1 => ("ldrexb r3, [r0]", "strexb r12, r2, [r0]"),
-            n => panic!("atomic exchange of {}-byte type is not supported on ARM32", n),
+            n => panic!(
+                "atomic exchange of {}-byte type is not supported on ARM32",
+                n
+            ),
         };
         self.e("dmb ish");
         self.e("1:");
@@ -1507,25 +1580,46 @@ impl Backend for Arm {
 
     fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
         let (ld, st, alu) = match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
-            4 => ("ldrex r3, [r0]", "strex r12, r1, [r0]", match op {
-                BinOp::Add => "add r1, r3, r2", BinOp::Sub => "sub r1, r3, r2",
-                BinOp::BitAnd => "and r1, r3, r2", BinOp::BitOr => "orr r1, r3, r2",
-                BinOp::BitXor => "eor r1, r3, r2",
-                _ => panic!("atomic fetch-op {:?} is not supported", op),
-            }),
-            2 => ("ldrexh r3, [r0]", "strexh r12, r1, [r0]", match op {
-                BinOp::Add => "add r1, r3, r2", BinOp::Sub => "sub r1, r3, r2",
-                BinOp::BitAnd => "and r1, r3, r2", BinOp::BitOr => "orr r1, r3, r2",
-                BinOp::BitXor => "eor r1, r3, r2",
-                _ => panic!("atomic fetch-op {:?} is not supported", op),
-            }),
-            1 => ("ldrexb r3, [r0]", "strexb r12, r1, [r0]", match op {
-                BinOp::Add => "add r1, r3, r2", BinOp::Sub => "sub r1, r3, r2",
-                BinOp::BitAnd => "and r1, r3, r2", BinOp::BitOr => "orr r1, r3, r2",
-                BinOp::BitXor => "eor r1, r3, r2",
-                _ => panic!("atomic fetch-op {:?} is not supported", op),
-            }),
-            n => panic!("atomic fetch-op of {}-byte type is not supported on ARM32", n),
+            4 => (
+                "ldrex r3, [r0]",
+                "strex r12, r1, [r0]",
+                match op {
+                    BinOp::Add => "add r1, r3, r2",
+                    BinOp::Sub => "sub r1, r3, r2",
+                    BinOp::BitAnd => "and r1, r3, r2",
+                    BinOp::BitOr => "orr r1, r3, r2",
+                    BinOp::BitXor => "eor r1, r3, r2",
+                    _ => panic!("atomic fetch-op {:?} is not supported", op),
+                },
+            ),
+            2 => (
+                "ldrexh r3, [r0]",
+                "strexh r12, r1, [r0]",
+                match op {
+                    BinOp::Add => "add r1, r3, r2",
+                    BinOp::Sub => "sub r1, r3, r2",
+                    BinOp::BitAnd => "and r1, r3, r2",
+                    BinOp::BitOr => "orr r1, r3, r2",
+                    BinOp::BitXor => "eor r1, r3, r2",
+                    _ => panic!("atomic fetch-op {:?} is not supported", op),
+                },
+            ),
+            1 => (
+                "ldrexb r3, [r0]",
+                "strexb r12, r1, [r0]",
+                match op {
+                    BinOp::Add => "add r1, r3, r2",
+                    BinOp::Sub => "sub r1, r3, r2",
+                    BinOp::BitAnd => "and r1, r3, r2",
+                    BinOp::BitOr => "orr r1, r3, r2",
+                    BinOp::BitXor => "eor r1, r3, r2",
+                    _ => panic!("atomic fetch-op {:?} is not supported", op),
+                },
+            ),
+            n => panic!(
+                "atomic fetch-op of {}-byte type is not supported on ARM32",
+                n
+            ),
         };
         self.e("dmb ish");
         self.e("1:");
@@ -1539,12 +1633,31 @@ impl Backend for Arm {
     }
 
     fn atomic_cas(&mut self, ty: &Type) {
-        let (ld_exp, ld_cur, st_cur, st_exp) = match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
-            4 => ("ldr r1, [r3]", "ldrex r12, [r0]", "strex r12, r2, [r0]", "str r12, [r3]"),
-            2 => ("ldrh r1, [r3]", "ldrexh r12, [r0]", "strexh r12, r2, [r0]", "strh r12, [r3]"),
-            1 => ("ldrb r1, [r3]", "ldrexb r12, [r0]", "strexb r12, r2, [r0]", "strb r12, [r3]"),
-            n => panic!("atomic compare-exchange of {}-byte type is not supported on ARM32", n),
-        };
+        let (ld_exp, ld_cur, st_cur, st_exp) =
+            match crate::ast::type_size_for(crate::backend::Target::Arm, ty) {
+                4 => (
+                    "ldr r1, [r3]",
+                    "ldrex r12, [r0]",
+                    "strex r12, r2, [r0]",
+                    "str r12, [r3]",
+                ),
+                2 => (
+                    "ldrh r1, [r3]",
+                    "ldrexh r12, [r0]",
+                    "strexh r12, r2, [r0]",
+                    "strh r12, [r3]",
+                ),
+                1 => (
+                    "ldrb r1, [r3]",
+                    "ldrexb r12, [r0]",
+                    "strexb r12, r2, [r0]",
+                    "strb r12, [r3]",
+                ),
+                n => panic!(
+                    "atomic compare-exchange of {}-byte type is not supported on ARM32",
+                    n
+                ),
+            };
         // r0 = ptr, r2 = desired, [sp] = expected address (-> r3).
         self.e("ldr r3, [sp]");
         self.e(ld_exp);
@@ -1732,10 +1845,16 @@ impl Backend for Arm {
             ));
             self.e("vmov r4, r5, d0");
         } else if inc {
-            self.e(format!("adds r4, r2, #{}", pointed_size_for(crate::backend::Target::Arm, ty)));
+            self.e(format!(
+                "adds r4, r2, #{}",
+                pointed_size_for(crate::backend::Target::Arm, ty)
+            ));
             self.e("adc r5, r3, #0");
         } else {
-            self.e(format!("subs r4, r2, #{}", pointed_size_for(crate::backend::Target::Arm, ty)));
+            self.e(format!(
+                "subs r4, r2, #{}",
+                pointed_size_for(crate::backend::Target::Arm, ty)
+            ));
             self.e("sbc r5, r3, #0");
         }
         self.e("strd r4, r5, [r12]");
@@ -1970,16 +2089,14 @@ impl Backend for Arm {
             // the double bits (lo in r0, hi in r1); preserve both halves.
             Type::F80 => {}
             Type::I64 | Type::U64 => {}
-            Type::Ptr(_) | Type::U32 | Type::U16 | Type::U8 | Type::Bool => {
-                self.e("mov r1, #0")
-            }
+            Type::Ptr(_) | Type::U32 | Type::U16 | Type::U8 | Type::Bool => self.e("mov r1, #0"),
             _ => self.e("asr r1, r0, #31"),
         }
     }
 
     fn ret(&mut self, ret: &Type) {
         if matches!(ret, Type::Struct { .. }) {
-            let lanes = (crate::ast::type_size_for(crate::backend::Target::Arm, ret) + 7) / 8;
+            let lanes = crate::ast::type_size_for(crate::backend::Target::Arm, ret).div_ceil(8);
             for k in (0..lanes).rev() {
                 self.e(format!("ldrd r{}, r{}, [r0, #{}]", 2 * k, 2 * k + 1, 8 * k));
             }

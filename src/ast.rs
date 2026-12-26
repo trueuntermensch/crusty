@@ -1,6 +1,6 @@
 // src/ast.rs - AST + type helpers
-use std::rc::Rc;
 use crate::backend::Target;
+use std::rc::Rc;
 
 pub type TRef = Rc<Type>;
 
@@ -31,14 +31,22 @@ pub struct QNode {
 
 impl QNode {
     pub fn from_quals(quals: Quals) -> Self {
-        QNode { quals, inner: None, params: Vec::new() }
+        QNode {
+            quals,
+            inner: None,
+            params: Vec::new(),
+        }
     }
     pub fn wrap(quals: Quals, inner: QNode) -> Self {
-        QNode { quals, inner: Some(Box::new(inner)), params: Vec::new() }
+        QNode {
+            quals,
+            inner: Some(Box::new(inner)),
+            params: Vec::new(),
+        }
     }
     pub fn has_any(&self) -> bool {
         self.quals.any()
-            || self.inner.as_ref().map_or(false, |n| n.has_any())
+            || self.inner.as_ref().is_some_and(|n| n.has_any())
             || self.params.iter().any(|p| p.has_any())
     }
     pub fn child(&self) -> QNode {
@@ -59,13 +67,24 @@ impl QNode {
 pub enum Type {
     Void,
     Bool,
-    I8, I16, I32, I64,
-    U8, U16, U32, U64,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
     /// 128-bit integers (`__int128` / `_BitInt(65..=128)` storage).
-    I128, U128,
-    F32, F64, F80,
+    I128,
+    U128,
+    F32,
+    F64,
+    F80,
     /// IEEE 754 decimal floating types (BID encoding, libgcc arithmetic).
-    Decimal32, Decimal64, Decimal128,
+    Decimal32,
+    Decimal64,
+    Decimal128,
     /// GCC vector type (`__attribute__((vector_size(N)))`): element
     /// type and element count.
     Vector(TRef, usize),
@@ -77,7 +96,11 @@ pub enum Type {
     Array(TRef, Option<usize>),
     /// Variable-length array with runtime element count in `SymId`.
     Vla(TRef, SymId),
-    Func { ret: TRef, params: Vec<TRef>, varargs: bool },
+    Func {
+        ret: TRef,
+        params: Vec<TRef>,
+        varargs: bool,
+    },
     Struct {
         name: Option<String>,
         fields: Option<Rc<Vec<StructField>>>,
@@ -140,8 +163,16 @@ impl PartialEq for Type {
             (Type::Array(a, n1), Type::Array(b, n2)) => n1 == n2 && tref_eq(a, b),
             (Type::Vla(a, s1), Type::Vla(b, s2)) => s1 == s2 && tref_eq(a, b),
             (
-                Type::Func { ret: r1, params: p1, varargs: v1 },
-                Type::Func { ret: r2, params: p2, varargs: v2 },
+                Type::Func {
+                    ret: r1,
+                    params: p1,
+                    varargs: v1,
+                },
+                Type::Func {
+                    ret: r2,
+                    params: p2,
+                    varargs: v2,
+                },
             ) => {
                 v1 == v2
                     && p1.len() == p2.len()
@@ -149,8 +180,20 @@ impl PartialEq for Type {
                     && p1.iter().zip(p2.iter()).all(|(x, y)| tref_eq(x, y))
             }
             (
-                Type::Struct { name: n1, fields: f1, is_union: u1, align: a1, packed: p1 },
-                Type::Struct { name: n2, fields: f2, is_union: u2, align: a2, packed: p2 },
+                Type::Struct {
+                    name: n1,
+                    fields: f1,
+                    is_union: u1,
+                    align: a1,
+                    packed: p1,
+                },
+                Type::Struct {
+                    name: n2,
+                    fields: f2,
+                    is_union: u2,
+                    align: a2,
+                    packed: p2,
+                },
             ) => {
                 u1 == u2
                     && p1 == p2
@@ -172,17 +215,50 @@ pub type SymId = usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
-    Add, Sub, Mul, Div, Mod,
-    BitAnd, BitOr, BitXor, Shl, Shr,
-    Eq, Ne, Lt, Le, Gt, Ge,
-    LogAnd, LogOr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogAnd,
+    LogOr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum UnOp { Neg, Plus, Not, BitNot, Deref, Addr }
+pub enum UnOp {
+    Neg,
+    Plus,
+    Not,
+    BitNot,
+    Deref,
+    Addr,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AssignOp { Set, Add, Sub, Mul, Div, Mod, BitAnd, BitOr, BitXor, Shl, Shr }
+pub enum AssignOp {
+    Set,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DesignatorStep {
@@ -203,17 +279,28 @@ pub enum Expr {
     Char(i64),
     Str(Vec<u8>),
     Ident(SymId),
-    Call { callee: Box<Expr>, args: Vec<Expr>, ret_buf: Option<SymId> },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+        ret_buf: Option<SymId>,
+    },
     BinOp(BinOp, Box<Expr>, Box<Expr>),
     UnaryOp(UnOp, Box<Expr>),
-    IncDec { inc: bool, pre: bool, e: Box<Expr> },
+    IncDec {
+        inc: bool,
+        pre: bool,
+        e: Box<Expr>,
+    },
     Assign(AssignOp, Box<Expr>, Box<Expr>),
     Cast(TypeId, Box<Expr>),
     /// Preserves type qualifiers (`const`/`volatile`/`restrict`) on an expression
     /// (notably pointer casts like `*(const int *)p` or `*(volatile int *)p`).
     Qual(QNode, Box<Expr>),
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
-    Sizeof { ty: Option<TypeId>, e: Option<Box<Expr>> },
+    Sizeof {
+        ty: Option<TypeId>,
+        e: Option<Box<Expr>>,
+    },
     BuiltinConstP(Box<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Field(Box<Expr>, String),
@@ -222,33 +309,61 @@ pub enum Expr {
     /// Brace-enclosed initializer list (also used for compound literals).
     InitList(Vec<InitEntry>),
     /// Compound literal `(T){...}`; `sym` is parser-allocated storage.
-    CompoundLit { sym: SymId, entries: Vec<InitEntry> },
+    CompoundLit {
+        sym: SymId,
+        entries: Vec<InitEntry>,
+    },
     /// `va_start(ap, last)`: `state` is hidden 24-byte storage for the
     /// `va_list`; the register save area lives in `FuncDef::va_area`.
-    VaStart { ap: Box<Expr>, state: SymId },
+    VaStart {
+        ap: Box<Expr>,
+        state: SymId,
+    },
     /// `va_arg(ap, T)`.
     VaArg(Box<Expr>, TypeId),
     /// `va_end(ap)` (no-op on our targets).
     VaEnd(Box<Expr>),
     /// `va_copy(dst, src)`.
-    VaCopy { dst: Box<Expr>, src: Box<Expr>, state: SymId },
+    VaCopy {
+        dst: Box<Expr>,
+        src: Box<Expr>,
+        state: SymId,
+    },
     /// GNU statement expression `({ stmts; expr; })`.
-    StmtExpr { stmts: Vec<Stmt>, value: Box<Expr> },
+    StmtExpr {
+        stmts: Vec<Stmt>,
+        value: Box<Expr>,
+    },
     /// Complex literal `(re, im)` with result type `ty` (a `Complex` type);
     /// parser desugaring also builds these for complex arithmetic.
-    ComplexLit { ty: TypeId, re: Box<Expr>, im: Box<Expr> },
+    ComplexLit {
+        ty: TypeId,
+        re: Box<Expr>,
+        im: Box<Expr>,
+    },
     /// `__real__ e` (imag=false) / `__imag__ e` (imag=true).
-    ComplexPart { imag: bool, e: Box<Expr> },
+    ComplexPart {
+        imag: bool,
+        e: Box<Expr>,
+    },
     /// `__atomic_*` builtin operation. `expected` is only for Cas
     /// (pointer to the expected value, updated on failure).
-    AtomicOp { kind: AtomicKind, ptr: Box<Expr>, val: Option<Box<Expr>>, expected: Option<Box<Expr>> },
+    AtomicOp {
+        kind: AtomicKind,
+        ptr: Box<Expr>,
+        val: Option<Box<Expr>>,
+        expected: Option<Box<Expr>>,
+    },
     /// An 80-bit long double literal, as little-endian tbyte bytes
     /// (mantissa 8 bytes, then sign/exponent word; upper bytes zero).
     F80Lit([u8; 16]),
     /// Wide string literal (`L"..."`, `u"..."`, `U"..."`); kind 1/2/3.
     WStr(String, u8),
     /// Decimal float literal: BID bits (low `width` bits), width 32/64/128.
-    DecimalLit { bits: u128, width: u8 },
+    DecimalLit {
+        bits: u128,
+        width: u8,
+    },
 }
 
 /// Element type of a wide literal kind: 1=`L` (wchar_t, 4 bytes on Linux
@@ -279,9 +394,13 @@ pub(crate) struct Big(pub Vec<u64>);
 
 impl Big {
     pub(crate) fn trim(&mut self) {
-        while self.0.last() == Some(&0) { self.0.pop(); }
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
     }
-    pub(crate) fn is_zero(&self) -> bool { self.0.iter().all(|&x| x == 0) }
+    pub(crate) fn is_zero(&self) -> bool {
+        self.0.iter().all(|&x| x == 0)
+    }
     pub(crate) fn mul_small(&mut self, m: u32) {
         let mut carry: u64 = 0;
         for l in self.0.iter_mut() {
@@ -289,13 +408,17 @@ impl Big {
             *l = cur as u64;
             carry = (cur >> 64) as u64;
         }
-        if carry > 0 { self.0.push(carry); }
+        if carry > 0 {
+            self.0.push(carry);
+        }
     }
     pub(crate) fn add_small(&mut self, a: u32) {
         let mut carry = a as u64;
         let mut i = 0;
         while carry > 0 {
-            if i == self.0.len() { self.0.push(0); }
+            if i == self.0.len() {
+                self.0.push(0);
+            }
             let (v, c) = self.0[i].overflowing_add(carry);
             self.0[i] = v;
             carry = c as u64;
@@ -304,7 +427,9 @@ impl Big {
     }
     pub(crate) fn bitlen(&self) -> u32 {
         for (i, &l) in self.0.iter().enumerate().rev() {
-            if l != 0 { return (i as u32) * 64 + (64 - l.leading_zeros()); }
+            if l != 0 {
+                return (i as u32) * 64 + (64 - l.leading_zeros());
+            }
         }
         0
     }
@@ -314,17 +439,27 @@ impl Big {
     }
     pub(crate) fn set_bit(&mut self, i: u32) {
         let limb = (i / 64) as usize;
-        while self.0.len() <= limb { self.0.push(0); }
+        while self.0.len() <= limb {
+            self.0.push(0);
+        }
         self.0[limb] |= 1u64 << (i % 64);
     }
     pub(crate) fn any_below(&self, n: u32) -> bool {
         let full = (n / 64) as usize;
-        for &l in self.0.iter().take(full) { if l != 0 { return true; } }
+        for &l in self.0.iter().take(full) {
+            if l != 0 {
+                return true;
+            }
+        }
         let rem = n % 64;
-        if rem > 0 && full < self.0.len() && self.0[full] & ((1u64 << rem) - 1) != 0 { return true; }
+        if rem > 0 && full < self.0.len() && self.0[full] & ((1u64 << rem) - 1) != 0 {
+            return true;
+        }
         false
     }
-    pub(crate) fn low64(&self) -> u64 { self.0.first().copied().unwrap_or(0) }
+    pub(crate) fn low64(&self) -> u64 {
+        self.0.first().copied().unwrap_or(0)
+    }
     pub(crate) fn top64(&self) -> u64 {
         let l = self.bitlen();
         let hi = (l - 64) as usize;
@@ -337,7 +472,9 @@ impl Big {
         v
     }
     pub(crate) fn shl(&self, bits: u32) -> Big {
-        if self.is_zero() { return Big(vec![]); }
+        if self.is_zero() {
+            return Big(vec![]);
+        }
         let limbs = (bits / 64) as usize;
         let s = bits % 64;
         let mut out = vec![0u64; limbs];
@@ -346,7 +483,9 @@ impl Big {
             out.push((l << s) | carry);
             carry = if s > 0 { l >> (64 - s) } else { 0 };
         }
-        if carry > 0 { out.push(carry); }
+        if carry > 0 {
+            out.push(carry);
+        }
         let mut b = Big(out);
         b.trim();
         b
@@ -354,10 +493,17 @@ impl Big {
     pub(crate) fn cmp_big(&self, o: &Big) -> std::cmp::Ordering {
         use std::cmp::Ordering::*;
         let (la, lb) = (self.bitlen(), o.bitlen());
-        if la != lb { return la.cmp(&lb); }
+        if la != lb {
+            return la.cmp(&lb);
+        }
         for i in (0..self.0.len().max(o.0.len())).rev() {
-            let (x, y) = (self.0.get(i).copied().unwrap_or(0), o.0.get(i).copied().unwrap_or(0));
-            if x != y { return x.cmp(&y); }
+            let (x, y) = (
+                self.0.get(i).copied().unwrap_or(0),
+                o.0.get(i).copied().unwrap_or(0),
+            );
+            if x != y {
+                return x.cmp(&y);
+            }
         }
         Equal
     }
@@ -375,14 +521,24 @@ impl Big {
     pub(crate) fn pow10(e: u32) -> Big {
         let mut b = Big(vec![1]);
         let mut e = e;
-        while e >= 9 { b.mul_small(1_000_000_000); e -= 9; }
-        if e > 0 { b.mul_small(10u32.pow(e)); }
+        while e >= 9 {
+            b.mul_small(1_000_000_000);
+            e -= 9;
+        }
+        if e > 0 {
+            b.mul_small(10u32.pow(e));
+        }
         b
     }
     pub(crate) fn mul_pow10(&mut self, e: u32) {
         let mut e = e;
-        while e >= 9 { self.mul_small(1_000_000_000); e -= 9; }
-        if e > 0 { self.mul_small(10u32.pow(e)); }
+        while e >= 9 {
+            self.mul_small(1_000_000_000);
+            e -= 9;
+        }
+        if e > 0 {
+            self.mul_small(10u32.pow(e));
+        }
     }
 }
 
@@ -422,7 +578,7 @@ pub(crate) fn big_to_decimal_digits(n: &Big) -> Vec<u8> {
     let mut work = n.clone();
     let mut chunks: Vec<u32> = vec![];
     while !work.is_zero() {
-        chunks.push(work.divmod_small(1_000_000_000) as u32);
+        chunks.push(work.divmod_small(1_000_000_000));
     }
     let mut out: Vec<u8> = vec![];
     for (i, &ch) in chunks.iter().enumerate().rev() {
@@ -448,9 +604,33 @@ struct BidParams {
 
 fn bid_params(width: u8) -> BidParams {
     match width {
-        32 => BidParams { prec: 7, emin: -95, emax: 96, bias: 101, trail_bits: 20, comb_bits: 11, thresh_pow: 23 },
-        128 => BidParams { prec: 34, emin: -6143, emax: 6144, bias: 6176, trail_bits: 110, comb_bits: 17, thresh_pow: 113 },
-        _ => BidParams { prec: 16, emin: -383, emax: 384, bias: 398, trail_bits: 50, comb_bits: 13, thresh_pow: 53 },
+        32 => BidParams {
+            prec: 7,
+            emin: -95,
+            emax: 96,
+            bias: 101,
+            trail_bits: 20,
+            comb_bits: 11,
+            thresh_pow: 23,
+        },
+        128 => BidParams {
+            prec: 34,
+            emin: -6143,
+            emax: 6144,
+            bias: 6176,
+            trail_bits: 110,
+            comb_bits: 17,
+            thresh_pow: 113,
+        },
+        _ => BidParams {
+            prec: 16,
+            emin: -383,
+            emax: 384,
+            bias: 398,
+            trail_bits: 50,
+            comb_bits: 13,
+            thresh_pow: 53,
+        },
     }
 }
 
@@ -569,12 +749,19 @@ pub fn encode_bid_digits(sign: bool, digits_in: &[u8], exp10_in: i32, width: u8)
     }
     let coeff = digits_to_u128(&digits);
     let biased = (exp10 + p.bias) as u128;
-    let trail_mask: u128 = if p.trail_bits >= 128 { u128::MAX } else { (1u128 << p.trail_bits) - 1 };
+    let trail_mask: u128 = if p.trail_bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << p.trail_bits) - 1
+    };
     let (comb, trail) = if coeff < thresh {
         ((biased << 3) | (coeff >> p.trail_bits), coeff & trail_mask)
     } else {
         let top: u128 = 3 << (p.comb_bits - 2);
-        (top | (biased << 1) | ((coeff >> p.trail_bits) & 1), coeff - thresh)
+        (
+            top | (biased << 1) | ((coeff >> p.trail_bits) & 1),
+            coeff - thresh,
+        )
     };
     ((sign as u128) << (total_bits - 1)) | (comb << p.trail_bits) | trail
 }
@@ -614,7 +801,9 @@ pub fn encode_bid_from_f64(v: f64, width: u8) -> u128 {
         // Canonical quiet NaN pattern (matches libgcc BID NaN class).
         let p = bid_params(width);
         let comb: u128 = 0xF << (p.comb_bits - 4);
-        return ((v.is_sign_negative() as u128) << (width as u32 - 1)) | (comb << p.trail_bits) | (1u128 << (p.trail_bits - 1));
+        return ((v.is_sign_negative() as u128) << (width as u32 - 1))
+            | (comb << p.trail_bits)
+            | (1u128 << (p.trail_bits - 1));
     }
     if v.is_infinite() {
         let p = bid_params(width);
@@ -628,7 +817,13 @@ pub fn encode_bid_from_f64(v: f64, width: u8) -> u128 {
 /// Encode an x87 80-bit float from a normalized `(bin_exp, mantissa)`
 /// pair plus guard/sticky bits (round-to-nearest-even), handling
 /// subnormals and overflow to infinity.
-pub fn encode_f80(sign: bool, bin_exp_in: i32, mant_in: u64, guard_in: bool, sticky_in: bool) -> [u8; 16] {
+pub fn encode_f80(
+    sign: bool,
+    bin_exp_in: i32,
+    mant_in: u64,
+    guard_in: bool,
+    sticky_in: bool,
+) -> [u8; 16] {
     let mut out = [0u8; 16];
     let sign_bit: u16 = if sign { 0x8000 } else { 0 };
     if mant_in == 0 && !guard_in && !sticky_in {
@@ -643,7 +838,11 @@ pub fn encode_f80(sign: bool, bin_exp_in: i32, mant_in: u64, guard_in: bool, sti
         let wide: u128 = ((mant as u128) << 2) | ((guard as u128) << 1) | (sticky as u128);
         let new_sticky = s + 1 >= 128 || (wide & ((1u128 << (s + 1)) - 1)) != 0;
         let new_guard = s + 1 < 128 && ((wide >> (s + 1)) & 1) != 0;
-        mant = if s + 2 >= 128 { 0 } else { (wide >> (s + 2)) as u64 };
+        mant = if s + 2 >= 128 {
+            0
+        } else {
+            (wide >> (s + 2)) as u64
+        };
         guard = new_guard;
         sticky = new_sticky;
         bin_exp = -16382;
@@ -677,14 +876,22 @@ pub fn f80_to_f64(b: &[u8; 16]) -> f64 {
     let sign = se & 0x8000 != 0;
     let exp = (se & 0x7fff) as i32;
     let v = if exp == 0x7fff {
-        if mant == (1u64 << 63) { f64::INFINITY } else { f64::NAN }
+        if mant == (1u64 << 63) {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        }
     } else if exp == 0 {
         // Subnormal or zero: value = mant * 2^(-16382-63).
         mant as f64 * 2f64.powi(-16445)
     } else {
         mant as f64 * 2f64.powi(exp - 16383 - 63)
     };
-    if sign { -v } else { v }
+    if sign {
+        -v
+    } else {
+        v
+    }
 }
 
 /// Convert x87 80-bit extended bytes (as produced by `encode_f80`) to IEEE 754 binary128.
@@ -736,30 +943,63 @@ pub struct VarDef {
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Empty,
-    Loc { line: u32, col: u32 },
+    Loc {
+        line: u32,
+        col: u32,
+    },
     Block(Vec<Stmt>),
     Expr(Expr),
     Decl(Vec<VarDef>),
-    If { cond: Expr, then: Box<Stmt>, els: Option<Box<Stmt>> },
-    While { cond: Expr, body: Box<Stmt> },
-    DoWhile { body: Box<Stmt>, cond: Expr },
-    For { init: Option<Box<Stmt>>, cond: Option<Expr>, step: Option<Expr>, body: Box<Stmt> },
-    Switch { tag: Expr, cases: Vec<CaseDef> },
+    If {
+        cond: Expr,
+        then: Box<Stmt>,
+        els: Option<Box<Stmt>>,
+    },
+    While {
+        cond: Expr,
+        body: Box<Stmt>,
+    },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        step: Option<Expr>,
+        body: Box<Stmt>,
+    },
+    Switch {
+        tag: Expr,
+        cases: Vec<CaseDef>,
+    },
     Return(Option<Expr>),
     Break,
     Continue,
-    Goto { label: String },
-    Label { name: String, body: Box<Stmt> },
+    Goto {
+        label: String,
+    },
+    Label {
+        name: String,
+        body: Box<Stmt>,
+    },
     /// Nested `case`/`default` label inside a block in a case body (Duff
     /// device); `None` is `default`. Split into CaseDefs by
     /// parse_switch_body; leftover occurrences are no-ops in codegen.
     CaseLabel(Option<Expr>),
     /// Variable-length array: allocate `size * elem_size` bytes on the stack,
     /// store the base pointer in `sym`.
-    Vla { sym: SymId, size: Expr, elem_size: usize },
+    Vla {
+        sym: SymId,
+        size: Expr,
+        elem_size: usize,
+    },
     /// Lexically scoped VLA block: saves stack pointer into `sp_save` on entry
     /// and restores it on exit (including `break`/`continue`/`goto`).
-    VlaScope { sp_save: SymId, stmts: Vec<Stmt> },
+    VlaScope {
+        sp_save: SymId,
+        stmts: Vec<Stmt>,
+    },
     /// Flat sequence of statements without introducing a lexical VLA block.
     Seq(Vec<Stmt>),
     /// Basic inline asm (no operands): template text emitted verbatim.
@@ -913,9 +1153,18 @@ pub fn type_size_for(target: Target, ty: &Type) -> usize {
         Type::Array(e, Some(n)) => type_size_for(target, e) * n,
         // Incomplete/flexible array: contributes no bytes (its offset is
         // the tail padding point); sizeof(struct) uses this.
-        Type::Array(e, None) | Type::Vla(e, _) => { let _ = e; 0 },
+        Type::Array(e, None) | Type::Vla(e, _) => {
+            let _ = e;
+            0
+        }
         Type::Func { .. } => 0,
-        Type::Struct { fields: Some(f), is_union, align, packed, .. } => {
+        Type::Struct {
+            fields: Some(f),
+            is_union,
+            align,
+            packed,
+            ..
+        } => {
             let size = layout_struct_for(target, f, *is_union, *packed).0;
             match align {
                 Some(a) if *a > 0 => align_up(size, *a),
@@ -961,7 +1210,13 @@ pub fn type_align_for(target: Target, ty: &Type) -> usize {
         Type::Atomic(e) => type_align_for(target, e),
         Type::Array(e, _) | Type::Vla(e, _) => type_align_for(target, e),
         Type::Func { .. } => 1,
-        Type::Struct { fields: Some(f), is_union, align, packed, .. } => {
+        Type::Struct {
+            fields: Some(f),
+            is_union,
+            align,
+            packed,
+            ..
+        } => {
             let natural = layout_struct_for(target, f, *is_union, *packed).1;
             match align {
                 Some(a) => natural.max(*a),
@@ -977,9 +1232,15 @@ pub fn field_align(f: &StructField) -> usize {
 }
 
 pub fn field_align_for(target: Target, f: &StructField, struct_packed: bool) -> usize {
-    f.align.unwrap_or_else(|| {
-        if struct_packed || f.packed { 1 } else { type_align_for(target, &f.ty) }
-    }).max(1)
+    f.align
+        .unwrap_or_else(|| {
+            if struct_packed || f.packed {
+                1
+            } else {
+                type_align_for(target, &f.ty)
+            }
+        })
+        .max(1)
 }
 
 /// C struct/union layout: fields are naturally aligned, the total size is
@@ -1036,14 +1297,23 @@ pub fn compute_layout_for(
                 byte_off: total_bit / 8,
                 bit: Some((total_bit % 8, w)),
             });
-            if !is_union { bitpos += w; }
+            if !is_union {
+                bitpos += w;
+            }
             continue;
         }
         let byte = if is_union { 0 } else { bitpos.div_ceil(8) };
         let byte = if is_union { byte } else { align_up(byte, a) };
-        out.push(FieldLayout { name: f.name.clone(), ty: f.ty.clone(), byte_off: byte, bit: None });
+        out.push(FieldLayout {
+            name: f.name.clone(),
+            ty: f.ty.clone(),
+            byte_off: byte,
+            bit: None,
+        });
         let s = type_size_for(target, &f.ty);
-        if !is_union { bitpos = (byte + s) * 8; }
+        if !is_union {
+            bitpos = (byte + s) * 8;
+        }
     }
     out
 }
@@ -1071,17 +1341,29 @@ pub fn layout_struct_for(
     let mut end = 0usize;
     for l in &lay {
         match l.bit {
-            Some((_, w)) => end_bits = end_bits.max(l.byte_off * 8 + (w + l.bit.map_or(0, |b| b.0))),
+            Some((_, w)) => {
+                end_bits = end_bits.max(l.byte_off * 8 + (w + l.bit.map_or(0, |b| b.0)))
+            }
             None => end = end.max(l.byte_off + type_size_for(target, &l.ty)),
         }
     }
     let end_from_bits = end_bits.div_ceil(8);
-    let size = if is_union { max_size } else { end.max(end_from_bits) };
+    let size = if is_union {
+        max_size
+    } else {
+        end.max(end_from_bits)
+    };
     (align_up(size, max_align), max_align)
 }
 
 pub fn align_up(v: usize, a: usize) -> usize {
-    if a == 0 { v } else if v % a == 0 { v } else { v + a - v % a }
+    if a == 0 {
+        v
+    } else if v.is_multiple_of(a) {
+        v
+    } else {
+        v + a - v % a
+    }
 }
 
 pub fn pointed_size(ty: &Type) -> usize {
@@ -1105,9 +1387,11 @@ pub fn type_has_vla(ty: &Type) -> bool {
 
 pub fn has_const_member(ty: &Type) -> bool {
     match ty {
-        Type::Struct { fields: Some(fs), .. } => {
-            fs.iter().any(|f| f.quals.is_const || has_const_member(&f.ty))
-        }
+        Type::Struct {
+            fields: Some(fs), ..
+        } => fs
+            .iter()
+            .any(|f| f.quals.is_const || has_const_member(&f.ty)),
         Type::Array(e, _) | Type::Vla(e, _) => has_const_member(e),
         _ => false,
     }
@@ -1133,8 +1417,21 @@ pub fn bitint_storage(ty: &Type) -> Type {
 }
 
 pub fn is_int_ty(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::I128 | Type::U128 | Type::Bool | Type::BitInt(..))
-        || matches!(ty, Type::Atomic(e) if is_int_ty(e))
+    matches!(
+        ty,
+        Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::I128
+            | Type::U128
+            | Type::Bool
+            | Type::BitInt(..)
+    ) || matches!(ty, Type::Atomic(e) if is_int_ty(e))
 }
 
 /// Struct returns larger than one register use a hidden pointer (sret).
@@ -1156,7 +1453,12 @@ pub fn chunk_float_ty(ty: &Type, k: usize) -> Option<Type> {
 
 pub fn chunk_float_ty_for(target: Target, ty: &Type, k: usize) -> Option<Type> {
     let (fields, is_union, packed) = match ty {
-        Type::Struct { fields: Some(f), is_union, packed, .. } => (f, *is_union, *packed),
+        Type::Struct {
+            fields: Some(f),
+            is_union,
+            packed,
+            ..
+        } => (f, *is_union, *packed),
         _ => return None,
     };
     let (lo, hi) = (8 * k, 8 * k + 8);
@@ -1172,27 +1474,41 @@ pub fn chunk_float_ty_for(target: Target, ty: &Type, k: usize) -> Option<Type> {
         }
         match &l.ty {
             Type::Struct { .. } => {
-                for j in 0..(sz + 7) / 8 {
+                for j in 0..sz.div_ceil(8) {
                     let (sa, sb) = (a + 8 * j, a + 8 * j + 8);
                     if sa >= hi || sb <= lo {
                         continue;
                     }
                     match chunk_float_ty_for(target, &l.ty, j) {
                         Some(Type::F64) => found = Some(Type::F64),
-                        Some(_) => { if found.is_none() { found = Some(Type::F32); } }
+                        Some(_) => {
+                            if found.is_none() {
+                                found = Some(Type::F32);
+                            }
+                        }
                         None => return None,
                     }
                 }
             }
             Type::Array(e, Some(n)) => {
-                if *n == 0 { return None; }
+                if *n == 0 {
+                    return None;
+                }
                 match e.as_ref() {
-                    Type::F32 => { if found.is_none() { found = Some(Type::F32); } }
+                    Type::F32 => {
+                        if found.is_none() {
+                            found = Some(Type::F32);
+                        }
+                    }
                     Type::F64 => found = Some(Type::F64),
                     _ => return None,
                 }
             }
-            Type::F32 => { if found.is_none() { found = Some(Type::F32); } }
+            Type::F32 => {
+                if found.is_none() {
+                    found = Some(Type::F32);
+                }
+            }
             Type::F64 => found = Some(Type::F64),
             _ => return None,
         }
@@ -1204,7 +1520,12 @@ pub fn chunk_float_ty_for(target: Target, ty: &Type, k: usize) -> Option<Type> {
 /// scalars (register class INTEGER in SysV terms).
 fn chunk_is_int_for(target: Target, ty: &Type, k: usize) -> bool {
     let (fields, is_union, packed) = match ty {
-        Type::Struct { fields: Some(f), is_union, packed, .. } => (f, *is_union, *packed),
+        Type::Struct {
+            fields: Some(f),
+            is_union,
+            packed,
+            ..
+        } => (f, *is_union, *packed),
         _ => return false,
     };
     let (lo, hi) = (8 * k, 8 * k + 8);
@@ -1221,7 +1542,7 @@ fn chunk_is_int_for(target: Target, ty: &Type, k: usize) -> bool {
         touched = true;
         match &l.ty {
             Type::Struct { .. } => {
-                for j in 0..(sz + 7) / 8 {
+                for j in 0..sz.div_ceil(8) {
                     let (sa, sb) = (a + 8 * j, a + 8 * j + 8);
                     if sa >= hi || sb <= lo {
                         continue;
@@ -1267,7 +1588,7 @@ pub fn struct_return_mem_for(target: Target, ty: &Type) -> bool {
     if size > 16 {
         return true;
     }
-    for k in 0..(size + 7) / 8 {
+    for k in 0..size.div_ceil(8) {
         if chunk_float_ty_for(target, ty, k).is_none() && !chunk_is_int_for(target, ty, k) {
             return true;
         }
@@ -1295,158 +1616,311 @@ pub fn is_decimal_ty(ty: &Type) -> bool {
 /// Type codes: V=__m128, D=__m128d, I=__m128i, pf=pd=pi=const ptrs,
 /// vf/vd/vi=mutable ptrs, f32/f64, i32/i64/u32/u64, imm=int const.
 pub const IA32_TABLE: &[(&str, &str, &[&str])] = &[
-    ("load_ps", "V", &["pf"]), ("loadu_ps", "V", &["pf"]),
-    ("store_ps", "void", &["vf", "V"]), ("storeu_ps", "void", &["vf", "V"]),
-    ("load_pd", "D", &["pd"]), ("loadu_pd", "D", &["pd"]),
-    ("store_pd", "void", &["vd", "D"]), ("storeu_pd", "void", &["vd", "D"]),
-    ("load_si128", "I", &["pi"]), ("loadu_si128", "I", &["pi"]),
-    ("store_si128", "void", &["vi", "I"]), ("storeu_si128", "void", &["vi", "I"]),
-    ("loadl_epi64", "I", &["pi"]), ("loadh_epi64", "I", &["I", "pi"]),
-    ("storel_epi64", "void", &["vi", "I"]), ("storeh_epi64", "void", &["vi", "I"]),
-    ("loadl_ps", "V", &["pf"]), ("loadh_ps", "V", &["V", "pf"]),
-    ("loadl_pd", "D", &["pd"]), ("loadh_pd", "D", &["D", "pd"]),
-    ("storel_ps", "void", &["vf", "V"]), ("storeh_ps", "void", &["vf", "V"]),
-    ("storel_pd", "void", &["vd", "D"]), ("storeh_pd", "void", &["vd", "D"]),
+    ("load_ps", "V", &["pf"]),
+    ("loadu_ps", "V", &["pf"]),
+    ("store_ps", "void", &["vf", "V"]),
+    ("storeu_ps", "void", &["vf", "V"]),
+    ("load_pd", "D", &["pd"]),
+    ("loadu_pd", "D", &["pd"]),
+    ("store_pd", "void", &["vd", "D"]),
+    ("storeu_pd", "void", &["vd", "D"]),
+    ("load_si128", "I", &["pi"]),
+    ("loadu_si128", "I", &["pi"]),
+    ("store_si128", "void", &["vi", "I"]),
+    ("storeu_si128", "void", &["vi", "I"]),
+    ("loadl_epi64", "I", &["pi"]),
+    ("loadh_epi64", "I", &["I", "pi"]),
+    ("storel_epi64", "void", &["vi", "I"]),
+    ("storeh_epi64", "void", &["vi", "I"]),
+    ("loadl_ps", "V", &["pf"]),
+    ("loadh_ps", "V", &["V", "pf"]),
+    ("loadl_pd", "D", &["pd"]),
+    ("loadh_pd", "D", &["D", "pd"]),
+    ("storel_ps", "void", &["vf", "V"]),
+    ("storeh_ps", "void", &["vf", "V"]),
+    ("storel_pd", "void", &["vd", "D"]),
+    ("storeh_pd", "void", &["vd", "D"]),
     ("lddqu_si128", "I", &["pi"]),
-    ("setzero_ps", "V", &[]), ("setzero_si128", "I", &[]), ("setzero_pd", "D", &[]),
+    ("setzero_ps", "V", &[]),
+    ("setzero_si128", "I", &[]),
+    ("setzero_pd", "D", &[]),
     ("set_ps", "V", &["f32", "f32", "f32", "f32"]),
     ("set_pd", "D", &["f64", "f64"]),
     ("set_epi32", "I", &["i32", "i32", "i32", "i32"]),
     ("set_epi64x", "I", &["i64", "i64"]),
-    ("set_epi16", "I", &["i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"]),
-    ("set_epi8", "I", &["i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"]),
+    (
+        "set_epi16",
+        "I",
+        &["i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"],
+    ),
+    (
+        "set_epi8",
+        "I",
+        &[
+            "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32",
+            "i32", "i32", "i32", "i32",
+        ],
+    ),
     ("setr_ps", "V", &["f32", "f32", "f32", "f32"]),
     ("setr_pd", "D", &["f64", "f64"]),
     ("setr_epi32", "I", &["i32", "i32", "i32", "i32"]),
     ("setr_epi64x", "I", &["i64", "i64"]),
-    ("setr_epi16", "I", &["i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"]),
-    ("setr_epi8", "I", &["i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"]),
-    ("set_ss", "V", &["f32"]), ("set_sd", "D", &["f64"]),
-    ("set1_ps", "V", &["f32"]), ("set1_pd", "D", &["f64"]),
-    ("set1_epi32", "I", &["i32"]), ("set1_epi16", "I", &["i32"]),
-    ("set1_epi8", "I", &["i32"]), ("set1_epi64x", "I", &["i64"]),
-    ("castps_si128", "I", &["V"]), ("castsi128_ps", "V", &["I"]),
-    ("castpd_ps", "V", &["D"]), ("castps_pd", "D", &["V"]),
-    ("castsi128_pd", "D", &["I"]), ("castpd_si128", "I", &["D"]),
-    ("add_ps", "V", &["V", "V"]), ("sub_ps", "V", &["V", "V"]),
-    ("mul_ps", "V", &["V", "V"]), ("div_ps", "V", &["V", "V"]),
-    ("min_ps", "V", &["V", "V"]), ("max_ps", "V", &["V", "V"]),
-    ("sqrt_ps", "V", &["V"]), ("rsqrt_ps", "V", &["V"]), ("rcp_ps", "V", &["V"]),
-    ("add_pd", "D", &["D", "D"]), ("sub_pd", "D", &["D", "D"]),
-    ("mul_pd", "D", &["D", "D"]), ("div_pd", "D", &["D", "D"]),
-    ("min_pd", "D", &["D", "D"]), ("max_pd", "D", &["D", "D"]),
+    (
+        "setr_epi16",
+        "I",
+        &["i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"],
+    ),
+    (
+        "setr_epi8",
+        "I",
+        &[
+            "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32",
+            "i32", "i32", "i32", "i32",
+        ],
+    ),
+    ("set_ss", "V", &["f32"]),
+    ("set_sd", "D", &["f64"]),
+    ("set1_ps", "V", &["f32"]),
+    ("set1_pd", "D", &["f64"]),
+    ("set1_epi32", "I", &["i32"]),
+    ("set1_epi16", "I", &["i32"]),
+    ("set1_epi8", "I", &["i32"]),
+    ("set1_epi64x", "I", &["i64"]),
+    ("castps_si128", "I", &["V"]),
+    ("castsi128_ps", "V", &["I"]),
+    ("castpd_ps", "V", &["D"]),
+    ("castps_pd", "D", &["V"]),
+    ("castsi128_pd", "D", &["I"]),
+    ("castpd_si128", "I", &["D"]),
+    ("add_ps", "V", &["V", "V"]),
+    ("sub_ps", "V", &["V", "V"]),
+    ("mul_ps", "V", &["V", "V"]),
+    ("div_ps", "V", &["V", "V"]),
+    ("min_ps", "V", &["V", "V"]),
+    ("max_ps", "V", &["V", "V"]),
+    ("sqrt_ps", "V", &["V"]),
+    ("rsqrt_ps", "V", &["V"]),
+    ("rcp_ps", "V", &["V"]),
+    ("add_pd", "D", &["D", "D"]),
+    ("sub_pd", "D", &["D", "D"]),
+    ("mul_pd", "D", &["D", "D"]),
+    ("div_pd", "D", &["D", "D"]),
+    ("min_pd", "D", &["D", "D"]),
+    ("max_pd", "D", &["D", "D"]),
     ("sqrt_pd", "D", &["D"]),
-    ("add_ss", "V", &["V", "V"]), ("sub_ss", "V", &["V", "V"]),
-    ("mul_ss", "V", &["V", "V"]), ("div_ss", "V", &["V", "V"]),
-    ("min_ss", "V", &["V", "V"]), ("max_ss", "V", &["V", "V"]),
-    ("sqrt_ss", "V", &["V"]), ("rsqrt_ss", "V", &["V"]), ("rcp_ss", "V", &["V"]),
-    ("add_sd", "D", &["D", "D"]), ("sub_sd", "D", &["D", "D"]),
-    ("mul_sd", "D", &["D", "D"]), ("div_sd", "D", &["D", "D"]),
-    ("min_sd", "D", &["D", "D"]), ("max_sd", "D", &["D", "D"]),
+    ("add_ss", "V", &["V", "V"]),
+    ("sub_ss", "V", &["V", "V"]),
+    ("mul_ss", "V", &["V", "V"]),
+    ("div_ss", "V", &["V", "V"]),
+    ("min_ss", "V", &["V", "V"]),
+    ("max_ss", "V", &["V", "V"]),
+    ("sqrt_ss", "V", &["V"]),
+    ("rsqrt_ss", "V", &["V"]),
+    ("rcp_ss", "V", &["V"]),
+    ("add_sd", "D", &["D", "D"]),
+    ("sub_sd", "D", &["D", "D"]),
+    ("mul_sd", "D", &["D", "D"]),
+    ("div_sd", "D", &["D", "D"]),
+    ("min_sd", "D", &["D", "D"]),
+    ("max_sd", "D", &["D", "D"]),
     ("sqrt_sd", "D", &["D"]),
-    ("cmpeq_ps", "V", &["V", "V"]), ("cmpneq_ps", "V", &["V", "V"]),
-    ("cmplt_ps", "V", &["V", "V"]), ("cmple_ps", "V", &["V", "V"]),
-    ("cmpgt_ps", "V", &["V", "V"]), ("cmpge_ps", "V", &["V", "V"]),
-    ("cmpeq_pd", "D", &["D", "D"]), ("cmpneq_pd", "D", &["D", "D"]),
-    ("cmplt_pd", "D", &["D", "D"]), ("cmple_pd", "D", &["D", "D"]),
-    ("cmpgt_pd", "D", &["D", "D"]), ("cmpge_pd", "D", &["D", "D"]),
-    ("cmpeq_ss", "V", &["V", "V"]), ("cmpneq_ss", "V", &["V", "V"]),
-    ("cmplt_ss", "V", &["V", "V"]), ("cmple_ss", "V", &["V", "V"]),
-    ("cmpgt_ss", "V", &["V", "V"]), ("cmpge_ss", "V", &["V", "V"]),
-    ("cmpeq_sd", "D", &["D", "D"]), ("cmpneq_sd", "D", &["D", "D"]),
-    ("cmplt_sd", "D", &["D", "D"]), ("cmple_sd", "D", &["D", "D"]),
-    ("cmpgt_sd", "D", &["D", "D"]), ("cmpge_sd", "D", &["D", "D"]),
-    ("add_epi8", "I", &["I", "I"]), ("add_epi16", "I", &["I", "I"]),
-    ("add_epi32", "I", &["I", "I"]), ("add_epi64", "I", &["I", "I"]),
-    ("sub_epi8", "I", &["I", "I"]), ("sub_epi16", "I", &["I", "I"]),
-    ("sub_epi32", "I", &["I", "I"]), ("sub_epi64", "I", &["I", "I"]),
-    ("mul_epu32", "I", &["I", "I"]), ("mulhi_epu16", "I", &["I", "I"]),
-    ("mulhi_epi16", "I", &["I", "I"]), ("mullo_epi32", "I", &["I", "I"]),
-    ("mullo_epi16", "I", &["I", "I"]), ("mulhrs_epi16", "I", &["I", "I"]),
-    ("madd_epi16", "I", &["I", "I"]), ("maddubs_epi16", "I", &["I", "I"]),
-    ("avg_epu8", "I", &["I", "I"]), ("avg_epu16", "I", &["I", "I"]),
-    ("abs_epi8", "I", &["I"]), ("abs_epi16", "I", &["I"]), ("abs_epi32", "I", &["I"]),
-    ("min_epu8", "I", &["I", "I"]), ("max_epu8", "I", &["I", "I"]),
-    ("min_epi8", "I", &["I", "I"]), ("max_epi8", "I", &["I", "I"]),
-    ("min_epu16", "I", &["I", "I"]), ("max_epu16", "I", &["I", "I"]),
-    ("min_epi16", "I", &["I", "I"]), ("max_epi16", "I", &["I", "I"]),
-    ("min_epi32", "I", &["I", "I"]), ("max_epi32", "I", &["I", "I"]),
+    ("cmpeq_ps", "V", &["V", "V"]),
+    ("cmpneq_ps", "V", &["V", "V"]),
+    ("cmplt_ps", "V", &["V", "V"]),
+    ("cmple_ps", "V", &["V", "V"]),
+    ("cmpgt_ps", "V", &["V", "V"]),
+    ("cmpge_ps", "V", &["V", "V"]),
+    ("cmpeq_pd", "D", &["D", "D"]),
+    ("cmpneq_pd", "D", &["D", "D"]),
+    ("cmplt_pd", "D", &["D", "D"]),
+    ("cmple_pd", "D", &["D", "D"]),
+    ("cmpgt_pd", "D", &["D", "D"]),
+    ("cmpge_pd", "D", &["D", "D"]),
+    ("cmpeq_ss", "V", &["V", "V"]),
+    ("cmpneq_ss", "V", &["V", "V"]),
+    ("cmplt_ss", "V", &["V", "V"]),
+    ("cmple_ss", "V", &["V", "V"]),
+    ("cmpgt_ss", "V", &["V", "V"]),
+    ("cmpge_ss", "V", &["V", "V"]),
+    ("cmpeq_sd", "D", &["D", "D"]),
+    ("cmpneq_sd", "D", &["D", "D"]),
+    ("cmplt_sd", "D", &["D", "D"]),
+    ("cmple_sd", "D", &["D", "D"]),
+    ("cmpgt_sd", "D", &["D", "D"]),
+    ("cmpge_sd", "D", &["D", "D"]),
+    ("add_epi8", "I", &["I", "I"]),
+    ("add_epi16", "I", &["I", "I"]),
+    ("add_epi32", "I", &["I", "I"]),
+    ("add_epi64", "I", &["I", "I"]),
+    ("sub_epi8", "I", &["I", "I"]),
+    ("sub_epi16", "I", &["I", "I"]),
+    ("sub_epi32", "I", &["I", "I"]),
+    ("sub_epi64", "I", &["I", "I"]),
+    ("mul_epu32", "I", &["I", "I"]),
+    ("mulhi_epu16", "I", &["I", "I"]),
+    ("mulhi_epi16", "I", &["I", "I"]),
+    ("mullo_epi32", "I", &["I", "I"]),
+    ("mullo_epi16", "I", &["I", "I"]),
+    ("mulhrs_epi16", "I", &["I", "I"]),
+    ("madd_epi16", "I", &["I", "I"]),
+    ("maddubs_epi16", "I", &["I", "I"]),
+    ("avg_epu8", "I", &["I", "I"]),
+    ("avg_epu16", "I", &["I", "I"]),
+    ("abs_epi8", "I", &["I"]),
+    ("abs_epi16", "I", &["I"]),
+    ("abs_epi32", "I", &["I"]),
+    ("min_epu8", "I", &["I", "I"]),
+    ("max_epu8", "I", &["I", "I"]),
+    ("min_epi8", "I", &["I", "I"]),
+    ("max_epi8", "I", &["I", "I"]),
+    ("min_epu16", "I", &["I", "I"]),
+    ("max_epu16", "I", &["I", "I"]),
+    ("min_epi16", "I", &["I", "I"]),
+    ("max_epi16", "I", &["I", "I"]),
+    ("min_epi32", "I", &["I", "I"]),
+    ("max_epi32", "I", &["I", "I"]),
     ("sad_epu8", "I", &["I", "I"]),
-    ("and_si128", "I", &["I", "I"]), ("andnot_si128", "I", &["I", "I"]),
-    ("or_si128", "I", &["I", "I"]), ("xor_si128", "I", &["I", "I"]),
-    ("cmpeq_epi8", "I", &["I", "I"]), ("cmpeq_epi16", "I", &["I", "I"]),
-    ("cmpeq_epi32", "I", &["I", "I"]), ("cmpeq_epi64", "I", &["I", "I"]),
-    ("cmpgt_epi8", "I", &["I", "I"]), ("cmpgt_epi16", "I", &["I", "I"]),
-    ("cmpgt_epi32", "I", &["I", "I"]), ("cmpgt_epi64", "I", &["I", "I"]),
-    ("slli_epi8", "I", &["I", "imm"]), ("slli_epi16", "I", &["I", "imm"]),
-    ("slli_epi32", "I", &["I", "imm"]), ("slli_epi64", "I", &["I", "imm"]),
-    ("srli_epi8", "I", &["I", "imm"]), ("srli_epi16", "I", &["I", "imm"]),
-    ("srli_epi32", "I", &["I", "imm"]), ("srli_epi64", "I", &["I", "imm"]),
-    ("srai_epi16", "I", &["I", "imm"]), ("srai_epi32", "I", &["I", "imm"]),
-    ("sll_epi8", "I", &["I", "I"]), ("sll_epi16", "I", &["I", "I"]),
-    ("sll_epi32", "I", &["I", "I"]), ("sll_epi64", "I", &["I", "I"]),
-    ("srl_epi8", "I", &["I", "I"]), ("srl_epi16", "I", &["I", "I"]),
-    ("srl_epi32", "I", &["I", "I"]), ("srl_epi64", "I", &["I", "I"]),
-    ("sra_epi16", "I", &["I", "I"]), ("sra_epi32", "I", &["I", "I"]),
-    ("slli_si128", "I", &["I", "imm"]), ("srli_si128", "I", &["I", "imm"]),
-    ("shuffle_ps", "V", &["V", "V", "imm"]), ("shuffle_pd", "D", &["D", "D", "imm"]),
+    ("and_si128", "I", &["I", "I"]),
+    ("andnot_si128", "I", &["I", "I"]),
+    ("or_si128", "I", &["I", "I"]),
+    ("xor_si128", "I", &["I", "I"]),
+    ("cmpeq_epi8", "I", &["I", "I"]),
+    ("cmpeq_epi16", "I", &["I", "I"]),
+    ("cmpeq_epi32", "I", &["I", "I"]),
+    ("cmpeq_epi64", "I", &["I", "I"]),
+    ("cmpgt_epi8", "I", &["I", "I"]),
+    ("cmpgt_epi16", "I", &["I", "I"]),
+    ("cmpgt_epi32", "I", &["I", "I"]),
+    ("cmpgt_epi64", "I", &["I", "I"]),
+    ("slli_epi8", "I", &["I", "imm"]),
+    ("slli_epi16", "I", &["I", "imm"]),
+    ("slli_epi32", "I", &["I", "imm"]),
+    ("slli_epi64", "I", &["I", "imm"]),
+    ("srli_epi8", "I", &["I", "imm"]),
+    ("srli_epi16", "I", &["I", "imm"]),
+    ("srli_epi32", "I", &["I", "imm"]),
+    ("srli_epi64", "I", &["I", "imm"]),
+    ("srai_epi16", "I", &["I", "imm"]),
+    ("srai_epi32", "I", &["I", "imm"]),
+    ("sll_epi8", "I", &["I", "I"]),
+    ("sll_epi16", "I", &["I", "I"]),
+    ("sll_epi32", "I", &["I", "I"]),
+    ("sll_epi64", "I", &["I", "I"]),
+    ("srl_epi8", "I", &["I", "I"]),
+    ("srl_epi16", "I", &["I", "I"]),
+    ("srl_epi32", "I", &["I", "I"]),
+    ("srl_epi64", "I", &["I", "I"]),
+    ("sra_epi16", "I", &["I", "I"]),
+    ("sra_epi32", "I", &["I", "I"]),
+    ("slli_si128", "I", &["I", "imm"]),
+    ("srli_si128", "I", &["I", "imm"]),
+    ("shuffle_ps", "V", &["V", "V", "imm"]),
+    ("shuffle_pd", "D", &["D", "D", "imm"]),
     ("shuffle_epi32", "I", &["I", "imm"]),
-    ("shufflehi_epi16", "I", &["I", "imm"]), ("shufflelo_epi16", "I", &["I", "imm"]),
+    ("shufflehi_epi16", "I", &["I", "imm"]),
+    ("shufflelo_epi16", "I", &["I", "imm"]),
     ("alignr_epi8", "I", &["I", "I", "imm"]),
-    ("blend_ps", "V", &["V", "V", "imm"]), ("blend_pd", "D", &["D", "D", "imm"]),
-    ("round_ps", "V", &["V", "imm"]), ("round_pd", "D", &["D", "imm"]),
-    ("round_ss", "V", &["V", "V", "imm"]), ("round_sd", "D", &["D", "D", "imm"]),
-    ("unpacklo_ps", "V", &["V", "V"]), ("unpackhi_ps", "V", &["V", "V"]),
-    ("unpacklo_pd", "D", &["D", "D"]), ("unpackhi_pd", "D", &["D", "D"]),
-    ("unpacklo_epi8", "I", &["I", "I"]), ("unpackhi_epi8", "I", &["I", "I"]),
-    ("unpacklo_epi16", "I", &["I", "I"]), ("unpackhi_epi16", "I", &["I", "I"]),
-    ("unpacklo_epi32", "I", &["I", "I"]), ("unpackhi_epi32", "I", &["I", "I"]),
-    ("unpacklo_epi64", "I", &["I", "I"]), ("unpackhi_epi64", "I", &["I", "I"]),
-    ("mov_ps", "V", &["V"]), ("mov_pd", "D", &["D"]),
-    ("move_ss", "V", &["V", "V"]), ("move_sd", "D", &["D", "D"]),
-    ("movhl_ps", "V", &["V", "V"]), ("movlh_ps", "V", &["V", "V"]),
+    ("blend_ps", "V", &["V", "V", "imm"]),
+    ("blend_pd", "D", &["D", "D", "imm"]),
+    ("round_ps", "V", &["V", "imm"]),
+    ("round_pd", "D", &["D", "imm"]),
+    ("round_ss", "V", &["V", "V", "imm"]),
+    ("round_sd", "D", &["D", "D", "imm"]),
+    ("unpacklo_ps", "V", &["V", "V"]),
+    ("unpackhi_ps", "V", &["V", "V"]),
+    ("unpacklo_pd", "D", &["D", "D"]),
+    ("unpackhi_pd", "D", &["D", "D"]),
+    ("unpacklo_epi8", "I", &["I", "I"]),
+    ("unpackhi_epi8", "I", &["I", "I"]),
+    ("unpacklo_epi16", "I", &["I", "I"]),
+    ("unpackhi_epi16", "I", &["I", "I"]),
+    ("unpacklo_epi32", "I", &["I", "I"]),
+    ("unpackhi_epi32", "I", &["I", "I"]),
+    ("unpacklo_epi64", "I", &["I", "I"]),
+    ("unpackhi_epi64", "I", &["I", "I"]),
+    ("mov_ps", "V", &["V"]),
+    ("mov_pd", "D", &["D"]),
+    ("move_ss", "V", &["V", "V"]),
+    ("move_sd", "D", &["D", "D"]),
+    ("movhl_ps", "V", &["V", "V"]),
+    ("movlh_ps", "V", &["V", "V"]),
     ("movelh_ps", "V", &["V", "V"]),
-    ("movemask_ps", "i32", &["V"]), ("movemask_pd", "i32", &["D"]),
+    ("movemask_ps", "i32", &["V"]),
+    ("movemask_pd", "i32", &["D"]),
     ("movemask_epi8", "i32", &["I"]),
     ("extract_ps", "i32", &["V", "imm"]),
     ("insert_epi32", "I", &["I", "i32", "imm"]),
     ("insert_epi16", "I", &["I", "i32", "imm"]),
     ("extract_epi32", "i32", &["I", "imm"]),
-    ("cvtps_pd", "D", &["V"]), ("cvtpd_ps", "V", &["D"]),
-    ("cvtps_epi32", "I", &["V"]), ("cvttps_epi32", "I", &["V"]),
-    ("cvtpd_epi32", "I", &["D"]), ("cvttpd_epi32", "I", &["D"]),
-    ("cvtepi32_ps", "V", &["I"]), ("cvtepi32_pd", "D", &["I"]),
-    ("cvtlo_pd", "D", &["V", "D"]), ("cvthigh_pd", "D", &["V", "D"]),
-    ("cvtlo_ps", "V", &["D", "V"]), ("cvthigh_ps", "V", &["D", "V"]),
-    ("cvtss_si32", "i32", &["V"]), ("cvttss_si32", "i32", &["V"]),
-    ("cvtsd_si32", "i32", &["D"]), ("cvttsd_si32", "i32", &["D"]),
-    ("cvtsi32_ss", "V", &["V", "i32"]), ("cvtsi32_sd", "D", &["D", "i32"]),
-    ("cvtss_f32", "f32", &["V"]), ("cvtsd_f64", "f64", &["D"]),
-    ("cvtsd_ss", "V", &["V", "D"]), ("cvtss_sd", "D", &["D", "V"]),
-    ("cvtsi64_si128", "I", &["i64"]), ("cvtsi128_si64", "i64", &["I"]),
-    ("cvtsi32_si128", "I", &["i32"]), ("cvtsi128_si32", "i32", &["I"]),
-    ("cvtepi8_epi16", "I", &["I"]), ("cvtepi8_epi32", "I", &["I"]),
-    ("cvtepi16_epi32", "I", &["I"]), ("cvtepi32_epi64", "I", &["I"]),
-    ("cvtepu8_epi16", "I", &["I"]), ("cvtepu8_epi32", "I", &["I"]),
-    ("cvtepu16_epi32", "I", &["I"]), ("cvtepu32_epi64", "I", &["I"]),
-    ("packus_epi16", "I", &["I", "I"]), ("packss_epi16", "I", &["I", "I"]),
-    ("packus_epi32", "I", &["I", "I"]), ("packs_epi32", "I", &["I", "I"]), ("packssdw", "I", &["I", "I"]),
-    ("sign_epi8", "I", &["I", "I"]), ("sign_epi16", "I", &["I", "I"]),
+    ("cvtps_pd", "D", &["V"]),
+    ("cvtpd_ps", "V", &["D"]),
+    ("cvtps_epi32", "I", &["V"]),
+    ("cvttps_epi32", "I", &["V"]),
+    ("cvtpd_epi32", "I", &["D"]),
+    ("cvttpd_epi32", "I", &["D"]),
+    ("cvtepi32_ps", "V", &["I"]),
+    ("cvtepi32_pd", "D", &["I"]),
+    ("cvtlo_pd", "D", &["V", "D"]),
+    ("cvthigh_pd", "D", &["V", "D"]),
+    ("cvtlo_ps", "V", &["D", "V"]),
+    ("cvthigh_ps", "V", &["D", "V"]),
+    ("cvtss_si32", "i32", &["V"]),
+    ("cvttss_si32", "i32", &["V"]),
+    ("cvtsd_si32", "i32", &["D"]),
+    ("cvttsd_si32", "i32", &["D"]),
+    ("cvtsi32_ss", "V", &["V", "i32"]),
+    ("cvtsi32_sd", "D", &["D", "i32"]),
+    ("cvtss_f32", "f32", &["V"]),
+    ("cvtsd_f64", "f64", &["D"]),
+    ("cvtsd_ss", "V", &["V", "D"]),
+    ("cvtss_sd", "D", &["D", "V"]),
+    ("cvtsi64_si128", "I", &["i64"]),
+    ("cvtsi128_si64", "i64", &["I"]),
+    ("cvtsi32_si128", "I", &["i32"]),
+    ("cvtsi128_si32", "i32", &["I"]),
+    ("cvtepi8_epi16", "I", &["I"]),
+    ("cvtepi8_epi32", "I", &["I"]),
+    ("cvtepi16_epi32", "I", &["I"]),
+    ("cvtepi32_epi64", "I", &["I"]),
+    ("cvtepu8_epi16", "I", &["I"]),
+    ("cvtepu8_epi32", "I", &["I"]),
+    ("cvtepu16_epi32", "I", &["I"]),
+    ("cvtepu32_epi64", "I", &["I"]),
+    ("packus_epi16", "I", &["I", "I"]),
+    ("packss_epi16", "I", &["I", "I"]),
+    ("packus_epi32", "I", &["I", "I"]),
+    ("packs_epi32", "I", &["I", "I"]),
+    ("packssdw", "I", &["I", "I"]),
+    ("sign_epi8", "I", &["I", "I"]),
+    ("sign_epi16", "I", &["I", "I"]),
     ("sign_epi32", "I", &["I", "I"]),
     ("shuffle_epi8", "I", &["I", "I"]),
-    ("hadd_ps", "V", &["V", "V"]), ("hadd_pd", "D", &["D", "D"]),
-    ("hsub_ps", "V", &["V", "V"]), ("hsub_pd", "D", &["D", "D"]),
-    ("addsub_ps", "V", &["V", "V"]), ("addsub_pd", "D", &["D", "D"]),
-    ("stream_ps", "void", &["vf", "V"]), ("stream_pd", "void", &["vd", "D"]),
+    ("hadd_ps", "V", &["V", "V"]),
+    ("hadd_pd", "D", &["D", "D"]),
+    ("hsub_ps", "V", &["V", "V"]),
+    ("hsub_pd", "D", &["D", "D"]),
+    ("addsub_ps", "V", &["V", "V"]),
+    ("addsub_pd", "D", &["D", "D"]),
+    ("stream_ps", "void", &["vf", "V"]),
+    ("stream_pd", "void", &["vd", "D"]),
     ("stream_si128", "void", &["vi", "I"]),
-    ("sfence", "void", &[]), ("mfence", "void", &[]), ("lfence", "void", &[]),
-    ("pause", "void", &[]), ("empty", "void", &[]),
+    ("sfence", "void", &[]),
+    ("mfence", "void", &[]),
+    ("lfence", "void", &[]),
+    ("pause", "void", &[]),
+    ("empty", "void", &[]),
     ("prefetch", "void", &["cptr", "imm"]),
-    ("malloc", "ptr", &["u64", "u64"]), ("free", "void", &["ptr"]),
+    ("malloc", "ptr", &["u64", "u64"]),
+    ("free", "void", &["ptr"]),
     ("bswap_si128", "I", &["I"]),
-    ("popcnt_u32", "u32", &["u32"]), ("popcnt_u64", "u64", &["u64"]),
-    ("lzcnt_u16", "u32", &["u32"]), ("lzcnt_u32", "u32", &["u32"]), ("lzcnt_u64", "u64", &["u64"]),
-    ("tzcnt_u16", "u32", &["u32"]), ("tzcnt_u32", "u32", &["u32"]), ("tzcnt_u64", "u64", &["u64"]),
+    ("popcnt_u32", "u32", &["u32"]),
+    ("popcnt_u64", "u64", &["u64"]),
+    ("lzcnt_u16", "u32", &["u32"]),
+    ("lzcnt_u32", "u32", &["u32"]),
+    ("lzcnt_u64", "u64", &["u64"]),
+    ("tzcnt_u16", "u32", &["u32"]),
+    ("tzcnt_u32", "u32", &["u32"]),
+    ("tzcnt_u64", "u64", &["u64"]),
 ];
 
 /// Map a type code from `IA32_TABLE` to a `Type`.
@@ -1457,10 +1931,16 @@ pub fn ia32_code_ty(code: &str) -> Type {
         "I" => Type::Vector(std::rc::Rc::new(Type::I64), 2),
         "pf" => Type::Ptr(std::rc::Rc::new(Type::F32)),
         "pd" => Type::Ptr(std::rc::Rc::new(Type::F64)),
-        "pi" => Type::Ptr(std::rc::Rc::new(Type::Vector(std::rc::Rc::new(Type::I64), 2))),
+        "pi" => Type::Ptr(std::rc::Rc::new(Type::Vector(
+            std::rc::Rc::new(Type::I64),
+            2,
+        ))),
         "vf" => Type::Ptr(std::rc::Rc::new(Type::F32)),
         "vd" => Type::Ptr(std::rc::Rc::new(Type::F64)),
-        "vi" => Type::Ptr(std::rc::Rc::new(Type::Vector(std::rc::Rc::new(Type::I64), 2))),
+        "vi" => Type::Ptr(std::rc::Rc::new(Type::Vector(
+            std::rc::Rc::new(Type::I64),
+            2,
+        ))),
         "f32" => Type::F32,
         "f64" => Type::F64,
         "i32" | "imm" => Type::I32,
@@ -1502,8 +1982,18 @@ pub fn is_double_ty(ty: &Type) -> bool {
 }
 
 pub fn is_signed_ty(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 | Type::F32 | Type::F64 | Type::Void | Type::BitInt(_, true))
-        || matches!(ty, Type::Atomic(e) if is_signed_ty(e))
+    matches!(
+        ty,
+        Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::I128
+            | Type::F32
+            | Type::F64
+            | Type::Void
+            | Type::BitInt(_, true)
+    ) || matches!(ty, Type::Atomic(e) if is_signed_ty(e))
 }
 
 #[cfg(test)]
@@ -1541,7 +2031,13 @@ mod tests {
             field("x", Type::I32),
             field("d", Type::I8),
         ];
-        let ty = Type::Struct { name: None, fields: Some(Rc::new(fields.clone())), is_union: false, align: None, packed: false };
+        let ty = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(fields.clone())),
+            is_union: false,
+            align: None,
+            packed: false,
+        };
         assert_eq!(type_align(&ty), 4);
         assert_eq!(type_size(&ty), 12);
         let lay = compute_layout(&fields, false);
@@ -1557,7 +2053,13 @@ mod tests {
             field("n", Type::I32),
             field("buf", Type::Array(Rc::new(Type::I32), None)),
         ];
-        let ty = Type::Struct { name: None, fields: Some(Rc::new(fields.clone())), is_union: false, align: None, packed: false };
+        let ty = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(fields.clone())),
+            is_union: false,
+            align: None,
+            packed: false,
+        };
         assert_eq!(type_size(&ty), 4);
         let lay = compute_layout(&fields, false);
         assert_eq!(lay[1].byte_off, 4);
@@ -1565,8 +2067,17 @@ mod tests {
 
     #[test]
     fn union_size_is_largest_member() {
-        let fields = vec![field("c", Type::Array(Rc::new(Type::I8), Some(5))), field("x", Type::I32)];
-        let ty = Type::Struct { name: None, fields: Some(Rc::new(fields)), is_union: true, align: None, packed: false };
+        let fields = vec![
+            field("c", Type::Array(Rc::new(Type::I8), Some(5))),
+            field("x", Type::I32),
+        ];
+        let ty = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(fields)),
+            is_union: true,
+            align: None,
+            packed: false,
+        };
         // largest member is 5 bytes, rounded up to alignment 4 -> 8
         assert_eq!(type_size(&ty), 8);
     }
@@ -1586,7 +2097,13 @@ mod tests {
         assert_eq!(type_align_for(Target::Arm, &Type::F80), 8);
 
         let pf = vec![field("a", Type::I8), field("b", Type::I32)];
-        let packed = Type::Struct { name: None, fields: Some(Rc::new(pf)), is_union: false, align: None, packed: true };
+        let packed = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(pf)),
+            is_union: false,
+            align: None,
+            packed: true,
+        };
         assert_eq!(type_align(&packed), 1);
         assert_eq!(type_size(&packed), 5);
     }
@@ -1632,11 +2149,21 @@ impl TypeInterner {
             by_key: std::collections::HashMap::new(),
         };
         for t in [
-            Type::Void, Type::Bool,
-            Type::I8, Type::U8, Type::I16, Type::U16,
-            Type::I32, Type::U32, Type::I64, Type::U64,
-            Type::I128, Type::U128,
-            Type::F32, Type::F64, Type::F80,
+            Type::Void,
+            Type::Bool,
+            Type::I8,
+            Type::U8,
+            Type::I16,
+            Type::U16,
+            Type::I32,
+            Type::U32,
+            Type::I64,
+            Type::U64,
+            Type::I128,
+            Type::U128,
+            Type::F32,
+            Type::F64,
+            Type::F80,
         ] {
             ti.intern(t);
         }
@@ -1685,6 +2212,10 @@ impl TypeInterner {
 
     pub fn len(&self) -> usize {
         self.types.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
     }
 }
 

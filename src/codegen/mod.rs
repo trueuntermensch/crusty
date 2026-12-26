@@ -12,11 +12,24 @@ mod inline_asm;
 mod simd;
 mod stmt;
 
-
 pub(super) fn is_scalar_int_or_float_ty(ty: &Type) -> bool {
-    matches!(ty, Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32
-        | Type::I64 | Type::U64 | Type::I128 | Type::U128 | Type::Bool
-        | Type::F32 | Type::F64 | Type::F80)
+    matches!(
+        ty,
+        Type::I8
+            | Type::U8
+            | Type::I16
+            | Type::U16
+            | Type::I32
+            | Type::U32
+            | Type::I64
+            | Type::U64
+            | Type::I128
+            | Type::U128
+            | Type::Bool
+            | Type::F32
+            | Type::F64
+            | Type::F80
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -160,18 +173,15 @@ pub fn catch_panics<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     SUPPRESS_PANIC_MSG.with(|c| c.set(was));
     match r {
         Ok(v) => Ok(v),
-        Err(p) => Err(
-            if let Some(s) = p.downcast_ref::<String>() {
-                s.clone()
-            } else if let Some(s) = p.downcast_ref::<&'static str>() {
-                (*s).to_string()
-            } else {
-                "internal compiler error".to_string()
-            },
-        ),
+        Err(p) => Err(if let Some(s) = p.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = p.downcast_ref::<&'static str>() {
+            (*s).to_string()
+        } else {
+            "internal compiler error".to_string()
+        }),
     }
 }
-
 
 pub(super) static ASM_UID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
@@ -200,7 +210,13 @@ pub(super) fn dwarf_type_desc(target: Target, ty: &Type) -> String {
         Type::U64 => "u64".into(),
         Type::F32 => "f32".into(),
         Type::F64 => "f64".into(),
-        Type::F80 => if matches!(target, Target::X86_64 | Target::X86) { "f80".into() } else { "f64".into() },
+        Type::F80 => {
+            if matches!(target, Target::X86_64 | Target::X86) {
+                "f80".into()
+            } else {
+                "f64".into()
+            }
+        }
         Type::Ptr(e) => format!("ptr:{}", dwarf_type_desc(target, e)),
         Type::Array(e, Some(n)) => format!("arr:{}:{}", n, dwarf_type_desc(target, e)),
         Type::Array(e, None) | Type::Vla(e, _) => format!("ptr:{}", dwarf_type_desc(target, e)),
@@ -231,7 +247,11 @@ impl<'a> CodeGen<'a> {
             #[cfg(feature = "ppc64le")]
             Target::Ppc64 => Box::new(crate::backend::ppc64::Ppc64::with_pic(pic)),
             #[allow(unreachable_patterns)]
-            _ => panic!("target '{}' is not enabled in this build (rebuild with --features {})", target.name(), target.name()),
+            _ => panic!(
+                "target '{}' is not enabled in this build (rebuild with --features {})",
+                target.name(),
+                target.name()
+            ),
         };
         CodeGen {
             b,
@@ -359,7 +379,10 @@ impl<'a> CodeGen<'a> {
         }
         for (label, bytes) in &self.f80_consts {
             let parts: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
-            out.push_str(&format!(".balign 16\n{label}:\n.byte {}\n", parts.join(", ")));
+            out.push_str(&format!(
+                ".balign 16\n{label}:\n.byte {}\n",
+                parts.join(", ")
+            ));
         }
         for line in &self.wide_consts {
             out.push_str(line);
@@ -375,7 +398,11 @@ impl<'a> CodeGen<'a> {
         }
         if let Some(ref prof_path) = self.pgo_gen {
             if self.target == Target::X86_64 {
-                out.push_str(&crate::lto_pgo::emit_pgo_runtime_x86_64(&self.pgo_funcs, prof_path, self.tu_id));
+                out.push_str(&crate::lto_pgo::emit_pgo_runtime_x86_64(
+                    &self.pgo_funcs,
+                    prof_path,
+                    self.tu_id,
+                ));
             }
         }
         if !self.lto_ir_bytes.is_empty() {
@@ -396,11 +423,22 @@ impl<'a> CodeGen<'a> {
         Self::gen_program_opt(parser, target, pic, 2)
     }
 
-    pub fn gen_program_opt(parser: &Parser, target: Target, pic: bool, opt_level: u8) -> CodeGen<'_> {
+    pub fn gen_program_opt(
+        parser: &Parser,
+        target: Target,
+        pic: bool,
+        opt_level: u8,
+    ) -> CodeGen<'_> {
         Self::gen_program_opt_debug(parser, target, pic, opt_level, false)
     }
 
-    pub fn gen_program_opt_debug(parser: &Parser, target: Target, pic: bool, opt_level: u8, debug_info: bool) -> CodeGen<'_> {
+    pub fn gen_program_opt_debug(
+        parser: &Parser,
+        target: Target,
+        pic: bool,
+        opt_level: u8,
+        debug_info: bool,
+    ) -> CodeGen<'_> {
         Self::gen_program_with_opts(
             parser,
             target,
@@ -413,7 +451,11 @@ impl<'a> CodeGen<'a> {
         )
     }
 
-    pub fn gen_program_with_opts(parser: &Parser, target: Target, opts: CodeGenOpts) -> CodeGen<'_> {
+    pub fn gen_program_with_opts(
+        parser: &Parser,
+        target: Target,
+        opts: CodeGenOpts,
+    ) -> CodeGen<'_> {
         // Unsupported constructs are reported via `error`, not a panic:
         // generation code predates error propagation (`-> ()`), so a
         // panic here is caught and converted.
@@ -433,7 +475,11 @@ impl<'a> CodeGen<'a> {
         }
     }
 
-    pub(super) fn gen_program_opt_inner(parser: &Parser, target: Target, opts: CodeGenOpts) -> CodeGen<'_> {
+    pub(super) fn gen_program_opt_inner(
+        parser: &Parser,
+        target: Target,
+        opts: CodeGenOpts,
+    ) -> CodeGen<'_> {
         let mut cg = CodeGen::with_pic(parser, target, opts.pic);
         cg.opt_level = opts.opt_level;
         cg.debug_info = opts.debug_info;
@@ -456,7 +502,8 @@ impl<'a> CodeGen<'a> {
         for line in &parser.top_asm {
             cg.b.emit(line.clone());
         }
-        let mut sym_to_func: std::collections::HashMap<SymId, usize> = std::collections::HashMap::with_capacity(parser.funcs.len());
+        let mut sym_to_func: std::collections::HashMap<SymId, usize> =
+            std::collections::HashMap::with_capacity(parser.funcs.len());
         for (idx, f) in parser.funcs.iter().enumerate() {
             if parser.syms[f.sym].defined {
                 sym_to_func.insert(f.sym, idx);
@@ -553,7 +600,11 @@ impl<'a> CodeGen<'a> {
             && !debug_info
             && matches!(target, Target::X86_64 | Target::Aarch64 | Target::RiscV64)
         {
-            let (max_blks, max_insts) = if opts.opt_level == 4 { (2, 12) } else { (8, 40) };
+            let (max_blks, max_insts) = if opts.opt_level == 4 {
+                (2, 12)
+            } else {
+                (8, 40)
+            };
             for (idx, func) in parser.funcs.iter().enumerate() {
                 if !parser.syms[func.sym].defined
                     || sym_to_func.get(&func.sym) != Some(&idx)
@@ -565,7 +616,8 @@ impl<'a> CodeGen<'a> {
                 {
                     continue;
                 }
-                if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, parser) {
+                if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, parser)
+                {
                     crate::ir::optimize_ir(&mut irf);
                     let n_insts: usize = irf.blocks.iter().map(|b| b.insts.len()).sum();
                     if irf.blocks.len() <= max_blks && n_insts <= max_insts {
@@ -619,7 +671,9 @@ impl<'a> CodeGen<'a> {
             };
             #[cfg(feature = "x86_64")]
             if target == Target::X86_64 {
-                if let Some(chunk) = crate::ir_x86_emit::emit_x86_64_direct(irf, no_sse, &mut gen_str) {
+                if let Some(chunk) =
+                    crate::ir_x86_emit::emit_x86_64_direct(irf, no_sse, &mut gen_str)
+                {
                     rodata.extend(str_labels);
                     a.emit_chunk(&chunk);
                     continue;
@@ -637,7 +691,9 @@ impl<'a> CodeGen<'a> {
                 #[cfg(feature = "riscv64")]
                 Target::RiscV64 => crate::ir_riscv64::emit_riscv64(irf, pic, &mut gen_str),
                 #[cfg(feature = "loongarch64")]
-                Target::LoongArch64 => crate::ir_loongarch64::emit_loongarch64(irf, pic, &mut gen_str),
+                Target::LoongArch64 => {
+                    crate::ir_loongarch64::emit_loongarch64(irf, pic, &mut gen_str)
+                }
                 #[cfg(feature = "ppc64le")]
                 Target::Ppc64 => crate::ir_ppc64le::emit_ppc64le(irf, pic, &mut gen_str),
                 #[cfg(feature = "arm")]
@@ -677,7 +733,12 @@ impl<'a> CodeGen<'a> {
         pointed_size_for(self.target, ty)
     }
 
-    pub(super) fn compute_layout(&self, fields: &[StructField], is_union: bool, packed: bool) -> Vec<FieldLayout> {
+    pub(super) fn compute_layout(
+        &self,
+        fields: &[StructField],
+        is_union: bool,
+        packed: bool,
+    ) -> Vec<FieldLayout> {
         compute_layout_for(self.target, fields, is_union, packed)
     }
 
@@ -691,7 +752,7 @@ impl<'a> CodeGen<'a> {
 
     pub(super) fn struct_lanes(&self, ty: &Type) -> usize {
         if self.is_big_struct(ty) {
-            (self.type_size(ty) + 7) / 8
+            self.type_size(ty).div_ceil(8)
         } else {
             1
         }
@@ -743,7 +804,6 @@ impl<'a> CodeGen<'a> {
         self.parser.syms[sym].slot.unwrap_or(8)
     }
 
-
     // ---------- functions ----------
     pub(super) fn gen_func(&mut self, func: &FuncDef) {
         #[cfg(feature = "loongarch64")]
@@ -759,15 +819,20 @@ impl<'a> CodeGen<'a> {
             && !self.parser.syms[func.sym].is_weak
             && self.parser.syms[func.sym].visibility.is_none()
         {
-            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, self.parser) {
                 Ok(mut irf) => {
                     crate::ir::optimize_ir(&mut irf);
                     if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
                         crate::ir::optimize_ir(&mut irf);
                     }
                     if !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
-                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
-                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
+                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+                            if !func.is_static {
+                                self.default_visibility.as_deref()
+                            } else {
+                                None
+                            }
+                        });
                         let mut str_labels = Vec::new();
                         if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
                             if let Some(chunk) = crate::ir_direct::emit_loongarch64_direct(&irf) {
@@ -775,12 +840,13 @@ impl<'a> CodeGen<'a> {
                                 return;
                             }
                         }
-                        let lines = crate::ir_loongarch64::emit_loongarch64(&irf, self.pic, &mut |bytes| {
-                            self.str_n += 1;
-                            let label = format!(".Lstr{}", self.str_n);
-                            str_labels.push((label.clone(), bytes.to_vec()));
-                            label
-                        });
+                        let lines =
+                            crate::ir_loongarch64::emit_loongarch64(&irf, self.pic, &mut |bytes| {
+                                self.str_n += 1;
+                                let label = format!(".Lstr{}", self.str_n);
+                                str_labels.push((label.clone(), bytes.to_vec()));
+                                label
+                            });
                         self.rodata.extend(str_labels);
                         for line in lines {
                             self.b.emit(line);
@@ -808,15 +874,20 @@ impl<'a> CodeGen<'a> {
             && !self.parser.syms[func.sym].is_weak
             && self.parser.syms[func.sym].visibility.is_none()
         {
-            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, self.parser) {
                 Ok(mut irf) => {
                     crate::ir::optimize_ir(&mut irf);
                     if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
                         crate::ir::optimize_ir(&mut irf);
                     }
                     if !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
-                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
-                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
+                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+                            if !func.is_static {
+                                self.default_visibility.as_deref()
+                            } else {
+                                None
+                            }
+                        });
                         let mut str_labels = Vec::new();
                         if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
                             if let Some(chunk) = crate::ir_direct::emit_ppc64le_direct(&irf) {
@@ -857,37 +928,41 @@ impl<'a> CodeGen<'a> {
             && !self.parser.syms[func.sym].is_weak
             && self.parser.syms[func.sym].visibility.is_none()
         {
-            if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+            if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, self.parser)
+            {
                 crate::ir::optimize_ir(&mut irf);
                 if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
                     crate::ir::optimize_ir(&mut irf);
                 }
                 let has_64 = irf.vreg_tys.iter().any(|t| t.is_64())
                     || irf.sym_tys.values().any(|t| t.is_64())
-                    || irf.ret_ty.map_or(false, |t| t.is_64());
-                if !has_64 {
-                    if !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
-                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
-                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
-                        let mut str_labels = Vec::new();
-                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
-                            if let Some(chunk) = crate::ir_direct::emit_arm_direct(&irf) {
-                                self.direct_chunks.push(chunk);
-                                return;
-                            }
+                    || irf.ret_ty.is_some_and(|t| t.is_64());
+                if !has_64 && !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
+                    let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+                        if !func.is_static {
+                            self.default_visibility.as_deref()
+                        } else {
+                            None
                         }
-                        let lines = crate::ir_arm::emit_arm(&irf, self.pic, &mut |bytes| {
-                            self.str_n += 1;
-                            let label = format!(".Lstr{}", self.str_n);
-                            str_labels.push((label.clone(), bytes.to_vec()));
-                            label
-                        });
-                        self.rodata.extend(str_labels);
-                        for line in lines {
-                            self.b.emit(line);
+                    });
+                    let mut str_labels = Vec::new();
+                    if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                        if let Some(chunk) = crate::ir_direct::emit_arm_direct(&irf) {
+                            self.direct_chunks.push(chunk);
+                            return;
                         }
-                        return;
                     }
+                    let lines = crate::ir_arm::emit_arm(&irf, self.pic, &mut |bytes| {
+                        self.str_n += 1;
+                        let label = format!(".Lstr{}", self.str_n);
+                        str_labels.push((label.clone(), bytes.to_vec()));
+                        label
+                    });
+                    self.rodata.extend(str_labels);
+                    for line in lines {
+                        self.b.emit(line);
+                    }
+                    return;
                 }
             }
         }
@@ -904,37 +979,41 @@ impl<'a> CodeGen<'a> {
             && !self.parser.syms[func.sym].is_weak
             && self.parser.syms[func.sym].visibility.is_none()
         {
-            if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+            if let Ok(mut irf) = crate::ir::IrBuilder::try_lower_func_with_reason(func, self.parser)
+            {
                 crate::ir::optimize_ir(&mut irf);
                 if crate::ir::inline_ir_calls(&mut irf, &self.ir_inline_pool) {
                     crate::ir::optimize_ir(&mut irf);
                 }
                 let has_64 = irf.vreg_tys.iter().any(|t| t.is_64())
                     || irf.sym_tys.values().any(|t| t.is_64())
-                    || irf.ret_ty.map_or(false, |t| t.is_64());
-                if !has_64 {
-                    if !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
-                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
-                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
-                        let mut str_labels = Vec::new();
-                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
-                            if let Some(chunk) = crate::ir_direct::emit_i386_direct(&irf) {
-                                self.direct_chunks.push(chunk);
-                                return;
-                            }
+                    || irf.ret_ty.is_some_and(|t| t.is_64());
+                if !has_64 && !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
+                    let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+                        if !func.is_static {
+                            self.default_visibility.as_deref()
+                        } else {
+                            None
                         }
-                        let lines = crate::ir_i386::emit_i386(&irf, self.pic, &mut |bytes| {
-                            self.str_n += 1;
-                            let label = format!(".Lstr{}", self.str_n);
-                            str_labels.push((label.clone(), bytes.to_vec()));
-                            label
-                        });
-                        self.rodata.extend(str_labels);
-                        for line in lines {
-                            self.b.emit(line);
+                    });
+                    let mut str_labels = Vec::new();
+                    if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                        if let Some(chunk) = crate::ir_direct::emit_i386_direct(&irf) {
+                            self.direct_chunks.push(chunk);
+                            return;
                         }
-                        return;
                     }
+                    let lines = crate::ir_i386::emit_i386(&irf, self.pic, &mut |bytes| {
+                        self.str_n += 1;
+                        let label = format!(".Lstr{}", self.str_n);
+                        str_labels.push((label.clone(), bytes.to_vec()));
+                        label
+                    });
+                    self.rodata.extend(str_labels);
+                    for line in lines {
+                        self.b.emit(line);
+                    }
+                    return;
                 }
             }
         }
@@ -951,7 +1030,7 @@ impl<'a> CodeGen<'a> {
             && !self.parser.syms[func.sym].is_weak
             && self.parser.syms[func.sym].visibility.is_none()
         {
-            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, self.parser) {
                 Ok(mut irf) => {
                     if std::env::var_os("CRUSTY_IR_STATS").is_some() {
                         eprintln!("ir-stats: OK {} (riscv64)", func.name);
@@ -961,8 +1040,13 @@ impl<'a> CodeGen<'a> {
                         crate::ir::optimize_ir(&mut irf);
                     }
                     if !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
-                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
-                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
+                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+                            if !func.is_static {
+                                self.default_visibility.as_deref()
+                            } else {
+                                None
+                            }
+                        });
                         let mut str_labels = Vec::new();
                         if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
                             if let Some(chunk) = crate::ir_direct::emit_riscv64_direct(&irf) {
@@ -1003,7 +1087,7 @@ impl<'a> CodeGen<'a> {
             && !self.parser.syms[func.sym].is_weak
             && self.parser.syms[func.sym].visibility.is_none()
         {
-            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, self.parser) {
                 Ok(mut irf) => {
                     if std::env::var_os("CRUSTY_IR_STATS").is_some() {
                         eprintln!("ir-stats: OK {} (aarch64)", func.name);
@@ -1013,8 +1097,13 @@ impl<'a> CodeGen<'a> {
                         crate::ir::optimize_ir(&mut irf);
                     }
                     if !crate::ir::has_alloca(&irf) && !crate::ir::has_float(&irf) {
-                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
-                            .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
+                        let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+                            if !func.is_static {
+                                self.default_visibility.as_deref()
+                            } else {
+                                None
+                            }
+                        });
                         let mut str_labels = Vec::new();
                         if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
                             if let Some(chunk) = crate::ir_direct::emit_aarch64_direct(&irf) {
@@ -1055,7 +1144,7 @@ impl<'a> CodeGen<'a> {
             && !self.parser.syms[func.sym].is_weak
             && self.parser.syms[func.sym].visibility.is_none()
         {
-            match crate::ir::IrBuilder::try_lower_func_with_reason(func, &self.parser) {
+            match crate::ir::IrBuilder::try_lower_func_with_reason(func, self.parser) {
                 Ok(mut irf) => {
                     if std::env::var_os("CRUSTY_IR_STATS").is_some() {
                         eprintln!("ir-stats: OK {}", func.name);
@@ -1066,9 +1155,17 @@ impl<'a> CodeGen<'a> {
                     } else if self.opt_level == 4 {
                         12
                     } else {
-                        self.pgo_use.as_ref().map_or(usize::MAX, |p| p.inline_budget(&func.name))
+                        self.pgo_use
+                            .as_ref()
+                            .map_or(usize::MAX, |p| p.inline_budget(&func.name))
                     };
-                    if budget > 0 && crate::ir::inline_ir_calls_with_budget(&mut irf, &self.ir_inline_pool, budget) {
+                    if budget > 0
+                        && crate::ir::inline_ir_calls_with_budget(
+                            &mut irf,
+                            &self.ir_inline_pool,
+                            budget,
+                        )
+                    {
                         crate::ir::optimize_ir(&mut irf);
                     }
                     if let Some(ref prof) = self.pgo_use {
@@ -1079,8 +1176,13 @@ impl<'a> CodeGen<'a> {
                     if self.lto {
                         self.lto_ir_funcs.push(irf.clone());
                     }
-                    let eff_vis = self.parser.syms[func.sym].visibility.as_deref()
-                        .or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
+                    let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+                        if !func.is_static {
+                            self.default_visibility.as_deref()
+                        } else {
+                            None
+                        }
+                    });
                     let mut str_labels = Vec::new();
                     if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
                         if let Some(chunk) = crate::ir_x86_emit::emit_x86_64_direct(
@@ -1098,12 +1200,13 @@ impl<'a> CodeGen<'a> {
                             return;
                         }
                     }
-                    let mut lines = crate::ir_codegen::emit_x86_64(&irf, self.pic, self.no_sse, &mut |bytes| {
-                        self.str_n += 1;
-                        let label = format!(".Lstr{}", self.str_n);
-                        str_labels.push((label.clone(), bytes.to_vec()));
-                        label
-                    });
+                    let mut lines =
+                        crate::ir_codegen::emit_x86_64(&irf, self.pic, self.no_sse, &mut |bytes| {
+                            self.str_n += 1;
+                            let label = format!(".Lstr{}", self.str_n);
+                            str_labels.push((label.clone(), bytes.to_vec()));
+                            label
+                        });
                     if self.pgo_gen.is_some() {
                         let nb = irf.blocks.len();
                         lines = crate::lto_pgo::instrument_x86_64_ir_lines(lines, &irf.name, nb);
@@ -1158,13 +1261,18 @@ impl<'a> CodeGen<'a> {
                 collect_decls(s, &mut cands);
             }
             let cap = self.b.nregs();
-            let cands: Vec<SymId> = cands.into_iter().filter(|&s| self.reg_candidate(s, &taken)).collect();
+            let cands: Vec<SymId> = cands
+                .into_iter()
+                .filter(|&s| self.reg_candidate(s, &taken))
+                .collect();
             let intervals = compute_liveness_intervals(&func.body, &func.params, &cands);
             let mut active: Vec<(usize, usize)> = Vec::new(); // (last_idx, reg)
             let mut used_regs = 0usize;
             for (sym, first, last) in intervals {
                 active.retain(|&(l, _)| l >= first);
-                let busy: Vec<bool> = (0..cap).map(|r| active.iter().any(|&(_, ar)| ar == r)).collect();
+                let busy: Vec<bool> = (0..cap)
+                    .map(|r| active.iter().any(|&(_, ar)| ar == r))
+                    .collect();
                 if let Some(r) = (0..cap).find(|&r| !busy[r]) {
                     self.reg_of[sym] = Some(r);
                     active.push((last, r));
@@ -1214,7 +1322,8 @@ impl<'a> CodeGen<'a> {
         self.b.set_nregs(nregs);
         self.b.set_nfregs(nfregs);
         self.b.set_nconst_regs(self.fp_const_regs.len());
-        self.b.set_va_save(if func.va_area.is_some() { 1 } else { 0 });
+        self.b
+            .set_va_save(if func.va_area.is_some() { 1 } else { 0 });
         // Frameless (x86-64): no %rbp setup when no stack slot is ever
         // addressed — all params live in callee registers, no locals,
         // no sret/va/VLA/inline-asm/alloca.
@@ -1242,10 +1351,18 @@ impl<'a> CodeGen<'a> {
         } else {
             0
         };
-        let frame = if frameless { 0 } else { align_up(func.frame_size, self.b.frame_align()) };
+        let frame = if frameless {
+            0
+        } else {
+            align_up(func.frame_size, self.b.frame_align())
+        };
         let custom_sec = self.parser.syms[func.sym].section.clone();
         if let Some(ref sec) = custom_sec {
-            self.b.emit(format!(".section {},\"ax\",{}progbits", sec, self.b.elf_type_prefix()));
+            self.b.emit(format!(
+                ".section {},\"ax\",{}progbits",
+                sec,
+                self.b.elf_type_prefix()
+            ));
         }
         self.b.func_begin(&func.name, frame, func.is_static);
         if let Some((n, _m)) = self.patchable_fn_entry {
@@ -1260,14 +1377,32 @@ impl<'a> CodeGen<'a> {
             }
             #[cfg(feature = "dwarf")]
             if self.emit_dwarf_meta {
-                let rdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(self.parser.ty(func.ret)));
-                self.b.emit(format!(".crusty_dbg_fn {} {} {} {}", func.name, func.line.max(1), rdesc, func.is_static as u8));
+                let rdesc = dwarf_type_desc(
+                    self.target,
+                    &self.parser.resolve_ty(self.parser.ty(func.ret)),
+                );
+                self.b.emit(format!(
+                    ".crusty_dbg_fn {} {} {} {}",
+                    func.name,
+                    func.line.max(1),
+                    rdesc,
+                    func.is_static as u8
+                ));
                 for &psym in &func.params {
                     let s = &self.parser.syms[psym];
                     if !s.name.is_empty() {
                         if let Some(slot) = s.slot {
-                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(self.parser.ty(s.ty)));
-                            self.b.emit(format!(".crusty_dbg_var 1 {} {} {} -{}", s.name, s.decl_line.max(1), tdesc, slot));
+                            let tdesc = dwarf_type_desc(
+                                self.target,
+                                &self.parser.resolve_ty(self.parser.ty(s.ty)),
+                            );
+                            self.b.emit(format!(
+                                ".crusty_dbg_var 1 {} {} {} -{}",
+                                s.name,
+                                s.decl_line.max(1),
+                                tdesc,
+                                slot
+                            ));
                         }
                     }
                 }
@@ -1279,8 +1414,17 @@ impl<'a> CodeGen<'a> {
                     let s = &self.parser.syms[lsym];
                     if !s.name.is_empty() {
                         if let Some(slot) = s.slot {
-                            let tdesc = dwarf_type_desc(self.target, &self.parser.resolve_ty(self.parser.ty(s.ty)));
-                            self.b.emit(format!(".crusty_dbg_var 0 {} {} {} -{}", s.name, s.decl_line.max(1), tdesc, slot));
+                            let tdesc = dwarf_type_desc(
+                                self.target,
+                                &self.parser.resolve_ty(self.parser.ty(s.ty)),
+                            );
+                            self.b.emit(format!(
+                                ".crusty_dbg_var 0 {} {} {} -{}",
+                                s.name,
+                                s.decl_line.max(1),
+                                tdesc,
+                                slot
+                            ));
                         }
                     }
                 }
@@ -1289,7 +1433,13 @@ impl<'a> CodeGen<'a> {
         if !func.is_static && self.parser.syms[func.sym].is_weak {
             self.b.emit(format!(".weak {}", func.name));
         }
-        let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or_else(|| if !func.is_static { self.default_visibility.as_deref() } else { None });
+        let eff_vis = self.parser.syms[func.sym].visibility.as_deref().or({
+            if !func.is_static {
+                self.default_visibility.as_deref()
+            } else {
+                None
+            }
+        });
         if let Some(vis) = eff_vis {
             match vis {
                 "hidden" => self.b.emit(format!(".hidden {}", func.name)),
@@ -1312,14 +1462,19 @@ impl<'a> CodeGen<'a> {
         for (slot, ty) in &params {
             let n = self.arg_lanes(ty);
             let mem = self.arg_is_mem(ty);
-            if n > 1 { gid += 1; }
+            if n > 1 {
+                gid += 1;
+            }
             for k in 0..n {
                 lane_params.push((
                     slot.saturating_sub(8 * k),
                     Arg {
                         ty: if self.is_f80(ty) {
                             Type::I64
-                        } else if n == 1 && matches!(ty, Type::Complex(el) if matches!(el.as_ref(), Type::F32)) && self.target == Target::X86_64 {
+                        } else if n == 1
+                            && matches!(ty, Type::Complex(el) if matches!(el.as_ref(), Type::F32))
+                            && self.target == Target::X86_64
+                        {
                             Type::F64
                         } else if n > 1 {
                             self.lane_class(ty, k)
@@ -1365,8 +1520,16 @@ impl<'a> CodeGen<'a> {
         self.va_info = None;
         if let Some(area_sym) = func.va_area {
             let area = self.sym_slot(area_sym);
-            let gp = lane_params.iter().filter(|(_, a)| !is_sse(&a.ty)).count().min(6) as u32;
-            let fp = lane_params.iter().filter(|(_, a)| is_sse(&a.ty)).count().min(8) as u32;
+            let gp = lane_params
+                .iter()
+                .filter(|(_, a)| !is_sse(&a.ty))
+                .count()
+                .min(6) as u32;
+            let fp = lane_params
+                .iter()
+                .filter(|(_, a)| is_sse(&a.ty))
+                .count()
+                .min(8) as u32;
             self.b.va_save_regs(area);
             self.va_info = Some((area, gp, fp));
         }
@@ -1417,7 +1580,8 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
-        let const_inits: Vec<(u64, u32)> = self.fp_const_regs.iter().map(|(b, r)| (*b, *r)).collect();
+        let const_inits: Vec<(u64, u32)> =
+            self.fp_const_regs.iter().map(|(b, r)| (*b, *r)).collect();
         for (bits, reg) in const_inits {
             let label = self.fp_const_label(bits);
             self.b.emit(format!("movsd {}(%rip), %xmm{}", label, reg));
@@ -1446,7 +1610,8 @@ impl<'a> CodeGen<'a> {
                 Some(p) => format!(".init_array.{:05}", p),
                 None => ".init_array".into(),
             };
-            self.data_lines.push(format!(".section {},\"aw\",@init_array", sec));
+            self.data_lines
+                .push(format!(".section {},\"aw\",@init_array", sec));
             self.data_lines.push(format!(".balign {}", ptr_align));
             self.data_lines.push(format!("{} {}", ptr_dir, func.name));
             self.data_lines.push(".section .data".into());
@@ -1456,7 +1621,8 @@ impl<'a> CodeGen<'a> {
                 Some(p) => format!(".fini_array.{:05}", p),
                 None => ".fini_array".into(),
             };
-            self.data_lines.push(format!(".section {},\"aw\",@fini_array", sec));
+            self.data_lines
+                .push(format!(".section {},\"aw\",@fini_array", sec));
             self.data_lines.push(format!(".balign {}", ptr_align));
             self.data_lines.push(format!("{} {}", ptr_dir, func.name));
             self.data_lines.push(".section .data".into());
@@ -1533,8 +1699,13 @@ impl<'a> CodeGen<'a> {
             // Each x87 long double part occupies two eightbytes on the
             // stack; SysV packs float complex into one %xmm; other
             // targets pass homogeneous pairs (two registers).
-            if self.is_f80(el) { 4 }
-            else if matches!(el.as_ref(), Type::F32) && self.target == Target::X86_64 { 1 } else { 2 }
+            if self.is_f80(el) {
+                4
+            } else if matches!(el.as_ref(), Type::F32) && self.target == Target::X86_64 {
+                1
+            } else {
+                2
+            }
         } else if is_wide_type(ty) {
             2
         } else {
@@ -1595,7 +1766,9 @@ impl<'a> CodeGen<'a> {
             self.pop_second();
             self.b.binop(BinOp::BitOr, false, &Type::I32);
             let leaked = self.sp_off - base;
-            if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
+            if leaked > 0 {
+                self.drop_slots(leaked / self.b.slot());
+            }
             self.sp_off = base;
         } else if is_double_ty(&ty) || crate::ast::is_decimal_ty(&ty) {
             // -0.0 has nonzero bits but is false; decimal zero is not the
@@ -1607,7 +1780,9 @@ impl<'a> CodeGen<'a> {
             self.eval(e);
             self.truncate_bitint(&ty);
             let leaked = self.sp_off - base;
-            if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
+            if leaked > 0 {
+                self.drop_slots(leaked / self.b.slot());
+            }
             self.sp_off = base;
         }
     }
@@ -1676,19 +1851,35 @@ impl<'a> CodeGen<'a> {
                 return;
             }
             let Some(name) = dec_conv_name(from, to) else {
-                panic!("internal error: no decimal conversion from {:?} to {:?}", from, to)
+                panic!(
+                    "internal error: no decimal conversion from {:?} to {:?}",
+                    from, to
+                )
             };
             let arg_ty = dec_abi_ty(from);
             let n = self.arg_lanes(&arg_ty);
             let mem = self.arg_is_mem(&arg_ty);
             let mut lanes: Vec<Arg> = vec![];
             for k in 0..n {
-                let lt = if n == 1 { arg_ty.clone() } else { self.lane_class(&arg_ty, k) };
-                lanes.push(Arg { ty: lt, mem, group: 0 });
+                let lt = if n == 1 {
+                    arg_ty.clone()
+                } else {
+                    self.lane_class(&arg_ty, k)
+                };
+                lanes.push(Arg {
+                    ty: lt,
+                    mem,
+                    group: 0,
+                });
             }
             let r = self.b.call_pre(&lanes, self.sp_off, false, false);
             self.sp_off += r;
-            let pushed_bytes: usize = if matches!(from, Type::Decimal128 | Type::I128 | Type::U128) { 16 } else { self.b.slot() };
+            let pushed_bytes: usize = if matches!(from, Type::Decimal128 | Type::I128 | Type::U128)
+            {
+                16
+            } else {
+                self.b.slot()
+            };
             if matches!(from, Type::Decimal128 | Type::I128 | Type::U128) {
                 let sp0 = self.sp_off;
                 let mark = self.cx_convert_from_acc(&Type::I64, &Type::I64);
@@ -1700,11 +1891,12 @@ impl<'a> CodeGen<'a> {
                     self.sp_off += 16;
                 } else {
                     // _Decimal128 x86_64: push hi first (movups lane).
-                    let offs: [usize; 2] = if matches!(from, Type::Decimal128) && self.target == Target::X86_64 {
-                        [8, 0]
-                    } else {
-                        [0, 8]
-                    };
+                    let offs: [usize; 2] =
+                        if matches!(from, Type::Decimal128) && self.target == Target::X86_64 {
+                            [8, 0]
+                        } else {
+                            [0, 8]
+                        };
                     for off in offs {
                         self.cx_load_part(mark, off, &Type::I64);
                         self.push();
@@ -1724,7 +1916,11 @@ impl<'a> CodeGen<'a> {
             self.sp_off -= r + pushed_bytes;
             self.b.after_call(to);
             if matches!(to, Type::Decimal128) {
-                self.sp_off += if self.target == Target::Aarch64 { 32 } else { 16 };
+                self.sp_off += if self.target == Target::Aarch64 {
+                    32
+                } else {
+                    16
+                };
             }
             return;
         }
@@ -1740,7 +1936,10 @@ impl<'a> CodeGen<'a> {
             }
             // Big vector -> scalar: copy the lane-0 address value.
             if is_big_vec(from) && !matches!(to, Type::Vector(..)) {
-                let el = match from { Type::Vector(e, _) => (**e).clone(), _ => unreachable!() };
+                let el = match from {
+                    Type::Vector(e, _) => (**e).clone(),
+                    _ => unreachable!(),
+                };
                 // acc is the address of the vector value.
                 self.b.load_ind(&el);
                 return self.cast_conv(&el, to);
@@ -1755,54 +1954,50 @@ impl<'a> CodeGen<'a> {
                 // Scalar -> vector broadcast.
                 let el = vec_elem(to);
                 match self.target {
-                    Target::X86_64 => {
-                        match &el {
-                            Type::F32 => {
-                                self.b.emit("movq %rax, %xmm0".into());
-                                self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
-                                self.b.emit("unpcklps %xmm0, %xmm0".into());
-                                self.b.emit("movlhps %xmm0, %xmm0".into());
-                            }
-                            Type::F64 => {
-                                self.b.emit("movq %rax, %xmm0".into());
-                                self.b.emit("unpcklpd %xmm0, %xmm0".into());
-                            }
-                            Type::I32 | Type::U32 => {
-                                self.b.emit("movd %eax, %xmm0".into());
-                                self.b.emit("pshufd $0, %xmm0, %xmm0".into());
-                            }
-                            Type::I64 | Type::U64 => {
-                                self.b.emit("movq %rax, %xmm0".into());
-                                self.b.emit("punpcklqdq %xmm0, %xmm0".into());
-                            }
-                            Type::I16 | Type::U16 => {
-                                self.b.emit("movd %eax, %xmm0".into());
-                                self.b.emit("pshuflw $0, %xmm0, %xmm0".into());
-                                self.b.emit("pshufhw $0, %xmm0, %xmm0".into());
-                            }
-                            Type::I8 | Type::U8 | Type::Bool => {
-                                self.b.emit("movd %eax, %xmm0".into());
-                                self.b.emit("pxor %xmm1, %xmm1".into());
-                                self.b.emit("pshufb %xmm1, %xmm0".into());
-                            }
-                            _ => panic!("vector broadcast from {:?} is not supported", from),
+                    Target::X86_64 => match &el {
+                        Type::F32 => {
+                            self.b.emit("movq %rax, %xmm0".into());
+                            self.b.emit("cvtsd2ss %xmm0, %xmm0".into());
+                            self.b.emit("unpcklps %xmm0, %xmm0".into());
+                            self.b.emit("movlhps %xmm0, %xmm0".into());
                         }
-                    }
-                    Target::Aarch64 => {
-                        match &el {
-                            Type::F32 => {
-                                self.b.emit("fmov d0, x0".into());
-                                self.b.emit("fcvt s0, d0".into());
-                                self.b.emit("dup v0.4s, s0".into());
-                            }
-                            Type::F64 => self.b.emit("dup v0.2d, x0".into()),
-                            Type::I32 | Type::U32 => self.b.emit("dup v0.4s, w0".into()),
-                            Type::I64 | Type::U64 => self.b.emit("dup v0.2d, x0".into()),
-                            Type::I16 | Type::U16 => self.b.emit("dup v0.8h, w0".into()),
-                            Type::I8 | Type::U8 | Type::Bool => self.b.emit("dup v0.16b, w0".into()),
-                            _ => panic!("vector broadcast from {:?} is not supported", from),
+                        Type::F64 => {
+                            self.b.emit("movq %rax, %xmm0".into());
+                            self.b.emit("unpcklpd %xmm0, %xmm0".into());
                         }
-                    }
+                        Type::I32 | Type::U32 => {
+                            self.b.emit("movd %eax, %xmm0".into());
+                            self.b.emit("pshufd $0, %xmm0, %xmm0".into());
+                        }
+                        Type::I64 | Type::U64 => {
+                            self.b.emit("movq %rax, %xmm0".into());
+                            self.b.emit("punpcklqdq %xmm0, %xmm0".into());
+                        }
+                        Type::I16 | Type::U16 => {
+                            self.b.emit("movd %eax, %xmm0".into());
+                            self.b.emit("pshuflw $0, %xmm0, %xmm0".into());
+                            self.b.emit("pshufhw $0, %xmm0, %xmm0".into());
+                        }
+                        Type::I8 | Type::U8 | Type::Bool => {
+                            self.b.emit("movd %eax, %xmm0".into());
+                            self.b.emit("pxor %xmm1, %xmm1".into());
+                            self.b.emit("pshufb %xmm1, %xmm0".into());
+                        }
+                        _ => panic!("vector broadcast from {:?} is not supported", from),
+                    },
+                    Target::Aarch64 => match &el {
+                        Type::F32 => {
+                            self.b.emit("fmov d0, x0".into());
+                            self.b.emit("fcvt s0, d0".into());
+                            self.b.emit("dup v0.4s, s0".into());
+                        }
+                        Type::F64 => self.b.emit("dup v0.2d, x0".into()),
+                        Type::I32 | Type::U32 => self.b.emit("dup v0.4s, w0".into()),
+                        Type::I64 | Type::U64 => self.b.emit("dup v0.2d, x0".into()),
+                        Type::I16 | Type::U16 => self.b.emit("dup v0.8h, w0".into()),
+                        Type::I8 | Type::U8 | Type::Bool => self.b.emit("dup v0.16b, w0".into()),
+                        _ => panic!("vector broadcast from {:?} is not supported", from),
+                    },
                     _ => panic!("vector broadcast is not supported on this target"),
                 }
                 return;
@@ -1810,50 +2005,46 @@ impl<'a> CodeGen<'a> {
             // Vector -> scalar: extract lane 0.
             let el = vec_elem(from);
             match self.target {
-                Target::X86_64 => {
-                    match &el {
-                        Type::F32 => {
-                            self.b.emit("movd %xmm0, %eax".into());
-                            self.b.emit("movq %rax, %xmm0".into());
-                            self.b.emit("cvtss2sd %xmm0, %xmm0".into());
-                            self.b.emit("movq %xmm0, %rax".into());
-                            return self.cast_conv(&Type::F64, to);
-                        }
-                        Type::F64 => {
-                            self.b.emit("movq %xmm0, %rax".into());
-                            return self.cast_conv(&Type::F64, to);
-                        }
-                        Type::I64 | Type::U64 => {
-                            self.b.emit("movq %xmm0, %rax".into());
-                            return self.cast_conv(&Type::I64, to);
-                        }
-                        _ => {
-                            self.b.emit("movd %xmm0, %eax".into());
-                            return self.cast_conv(&Type::I32, to);
-                        }
+                Target::X86_64 => match &el {
+                    Type::F32 => {
+                        self.b.emit("movd %xmm0, %eax".into());
+                        self.b.emit("movq %rax, %xmm0".into());
+                        self.b.emit("cvtss2sd %xmm0, %xmm0".into());
+                        self.b.emit("movq %xmm0, %rax".into());
+                        return self.cast_conv(&Type::F64, to);
                     }
-                }
-                Target::Aarch64 => {
-                    match &el {
-                        Type::F32 => {
-                            self.b.emit("fcvt d0, s0".into());
-                            self.b.emit("fmov x0, d0".into());
-                            return self.cast_conv(&Type::F64, to);
-                        }
-                        Type::F64 => {
-                            self.b.emit("fmov x0, d0".into());
-                            return self.cast_conv(&Type::F64, to);
-                        }
-                        Type::I64 | Type::U64 => {
-                            self.b.emit("fmov x0, v0.d[0]".into());
-                            return self.cast_conv(&Type::I64, to);
-                        }
-                        _ => {
-                            self.b.emit("fmov w0, s0".into());
-                            return self.cast_conv(&Type::I32, to);
-                        }
+                    Type::F64 => {
+                        self.b.emit("movq %xmm0, %rax".into());
+                        return self.cast_conv(&Type::F64, to);
                     }
-                }
+                    Type::I64 | Type::U64 => {
+                        self.b.emit("movq %xmm0, %rax".into());
+                        return self.cast_conv(&Type::I64, to);
+                    }
+                    _ => {
+                        self.b.emit("movd %xmm0, %eax".into());
+                        return self.cast_conv(&Type::I32, to);
+                    }
+                },
+                Target::Aarch64 => match &el {
+                    Type::F32 => {
+                        self.b.emit("fcvt d0, s0".into());
+                        self.b.emit("fmov x0, d0".into());
+                        return self.cast_conv(&Type::F64, to);
+                    }
+                    Type::F64 => {
+                        self.b.emit("fmov x0, d0".into());
+                        return self.cast_conv(&Type::F64, to);
+                    }
+                    Type::I64 | Type::U64 => {
+                        self.b.emit("fmov x0, v0.d[0]".into());
+                        return self.cast_conv(&Type::I64, to);
+                    }
+                    _ => {
+                        self.b.emit("fmov w0, s0".into());
+                        return self.cast_conv(&Type::I32, to);
+                    }
+                },
                 _ => panic!("vector extraction is not supported on this target"),
             }
         }
@@ -1922,7 +2113,15 @@ impl<'a> CodeGen<'a> {
                     self.push();
                     self.b.imm(63);
                     self.pop_second();
-                    self.b.binop(BinOp::Shr, false, if is_signed_ty(from) { &Type::I64 } else { &Type::U64 });
+                    self.b.binop(
+                        BinOp::Shr,
+                        false,
+                        if is_signed_ty(from) {
+                            &Type::I64
+                        } else {
+                            &Type::U64
+                        },
+                    );
                     self.cx_store_part(mark, 8, &Type::I64);
                 }
                 if matches!(to, Type::BitInt(..)) {
@@ -2006,7 +2205,8 @@ impl<'a> CodeGen<'a> {
         self.push();
         self.b.imm(1);
         self.pop_second();
-        self.b.binop(if inc { BinOp::Add } else { BinOp::Sub }, false, &Type::I64);
+        self.b
+            .binop(if inc { BinOp::Add } else { BinOp::Sub }, false, &Type::I64);
         self.truncate_bitint(ty);
         self.push(); // [new, old, addr]
         self.pop_second();
@@ -2018,7 +2218,8 @@ impl<'a> CodeGen<'a> {
             self.push();
             self.b.imm(1);
             self.pop_second();
-            self.b.binop(if inc { BinOp::Sub } else { BinOp::Add }, false, &Type::I64);
+            self.b
+                .binop(if inc { BinOp::Sub } else { BinOp::Add }, false, &Type::I64);
             self.truncate_bitint(ty);
         }
     }
@@ -2046,7 +2247,9 @@ impl<'a> CodeGen<'a> {
     /// SysV eightbyte class of a struct: all-float chunks travel in an XMM
     /// register, everything else in an integer register.
     pub(super) fn lane_class(&self, ty: &Type, k: usize) -> Type {
-        if let Type::Complex(el) = ty { return el.as_ref().clone(); }
+        if let Type::Complex(el) = ty {
+            return el.as_ref().clone();
+        }
         match ty {
             Type::Decimal32 => Type::F32,
             Type::Decimal64 | Type::Decimal128 => Type::F64,
@@ -2071,10 +2274,22 @@ impl<'a> CodeGen<'a> {
     pub(super) fn chunk_float_ty(&self, ty: &Type, k: usize) -> Option<Type> {
         let fields = self.parser.resolve_struct(ty)?;
         let (name, is_union, align, packed) = match ty {
-            Type::Struct { name, is_union, align, packed, .. } => (name.clone(), *is_union, *align, *packed),
+            Type::Struct {
+                name,
+                is_union,
+                align,
+                packed,
+                ..
+            } => (name.clone(), *is_union, *align, *packed),
             _ => (None, false, None, false),
         };
-        let resolved = Type::Struct { name, fields: Some(fields), is_union, align, packed };
+        let resolved = Type::Struct {
+            name,
+            fields: Some(fields),
+            is_union,
+            align,
+            packed,
+        };
         crate::ast::chunk_float_ty_for(self.target, &resolved, k)
     }
 
@@ -2100,9 +2315,19 @@ impl<'a> CodeGen<'a> {
         let label = format!(".Lwstr{}", self.wide_consts.len() + 1);
         let mut units = crate::ast::wstr_units(s, kind);
         units.push(0);
-        let (dir, align) = if kind == 2 { (".word", 2) } else { (".long", 4) };
+        let (dir, align) = if kind == 2 {
+            (".word", 2)
+        } else {
+            (".long", 4)
+        };
         let parts: Vec<String> = units.iter().map(|u| u.to_string()).collect();
-        self.wide_consts.push(format!(".balign {}\n{}:\n{} {}", align, label, dir, parts.join(", ")));
+        self.wide_consts.push(format!(
+            ".balign {}\n{}:\n{} {}",
+            align,
+            label,
+            dir,
+            parts.join(", ")
+        ));
         label
     }
 
@@ -2114,9 +2339,7 @@ impl<'a> CodeGen<'a> {
         self.f80_consts.push((label.clone(), bytes));
         label
     }
-
 }
-
 
 pub(super) fn stmts_have_loop(stmts: &[Stmt]) -> bool {
     stmts.iter().any(stmt_has_loop)
@@ -2125,13 +2348,17 @@ pub(super) fn stmts_have_loop(stmts: &[Stmt]) -> bool {
 pub(super) fn stmt_has_break_continue(s: &Stmt) -> bool {
     match s {
         Stmt::Break | Stmt::Continue | Stmt::Goto { .. } => true,
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_break_continue),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().any(stmt_has_break_continue)
+        }
         Stmt::If { then, els, .. } => {
-            stmt_has_break_continue(then) || els.as_ref().map_or(false, |e| stmt_has_break_continue(e))
+            stmt_has_break_continue(then)
+                || els.as_ref().is_some_and(|e| stmt_has_break_continue(e))
         }
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_break_continue(body),
         Stmt::For { init, body, .. } => {
-            init.as_ref().map_or(false, |i| stmt_has_break_continue(i)) || stmt_has_break_continue(body)
+            init.as_ref().is_some_and(|i| stmt_has_break_continue(i))
+                || stmt_has_break_continue(body)
         }
         Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_break_continue(&c.body)),
         Stmt::Label { body, .. } => stmt_has_break_continue(body),
@@ -2141,31 +2368,38 @@ pub(super) fn stmt_has_break_continue(s: &Stmt) -> bool {
 
 pub(super) fn stmt_assigns_sym(s: &Stmt, iv: SymId) -> bool {
     match s {
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(|x| stmt_assigns_sym(x, iv)),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().any(|x| stmt_assigns_sym(x, iv))
+        }
         Stmt::Decl(vars) => vars
             .iter()
-            .any(|v| v.init.as_ref().map_or(false, |e| expr_assigns_sym(e, iv))),
+            .any(|v| v.init.as_ref().is_some_and(|e| expr_assigns_sym(e, iv))),
         Stmt::Expr(e) => expr_assigns_sym(e, iv),
         Stmt::If { cond, then, els } => {
             expr_assigns_sym(cond, iv)
                 || stmt_assigns_sym(then, iv)
-                || els.as_ref().map_or(false, |e| stmt_assigns_sym(e, iv))
+                || els.as_ref().is_some_and(|e| stmt_assigns_sym(e, iv))
         }
         Stmt::While { cond, body } => expr_assigns_sym(cond, iv) || stmt_assigns_sym(body, iv),
         Stmt::DoWhile { body, cond } => stmt_assigns_sym(body, iv) || expr_assigns_sym(cond, iv),
-        Stmt::For { init, cond, step, body } => {
-            init.as_ref().map_or(false, |i| stmt_assigns_sym(i, iv))
-                || cond.as_ref().map_or(false, |c| expr_assigns_sym(c, iv))
-                || step.as_ref().map_or(false, |s| expr_assigns_sym(s, iv))
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            init.as_ref().is_some_and(|i| stmt_assigns_sym(i, iv))
+                || cond.as_ref().is_some_and(|c| expr_assigns_sym(c, iv))
+                || step.as_ref().is_some_and(|s| expr_assigns_sym(s, iv))
                 || stmt_assigns_sym(body, iv)
         }
         Stmt::Switch { tag, cases } => {
             expr_assigns_sym(tag, iv)
-                || cases
-                    .iter()
-                    .any(|c| c.exprs.iter().any(|e| expr_assigns_sym(e, iv)) || stmt_assigns_sym(&c.body, iv))
+                || cases.iter().any(|c| {
+                    c.exprs.iter().any(|e| expr_assigns_sym(e, iv)) || stmt_assigns_sym(&c.body, iv)
+                })
         }
-        Stmt::Return(e) => e.as_ref().map_or(false, |x| expr_assigns_sym(x, iv)),
+        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_assigns_sym(x, iv)),
         Stmt::Label { body, .. } => stmt_assigns_sym(body, iv),
         Stmt::Vla { size, .. } => expr_assigns_sym(size, iv),
         _ => false,
@@ -2175,7 +2409,9 @@ pub(super) fn stmt_assigns_sym(s: &Stmt, iv: SymId) -> bool {
 pub(super) fn expr_assigns_sym(e: &Expr, iv: SymId) -> bool {
     match e {
         Expr::Assign(_, lhs, rhs) => {
-            matches!(&**lhs, Expr::Ident(s) if *s == iv) || expr_assigns_sym(lhs, iv) || expr_assigns_sym(rhs, iv)
+            matches!(&**lhs, Expr::Ident(s) if *s == iv)
+                || expr_assigns_sym(lhs, iv)
+                || expr_assigns_sym(rhs, iv)
         }
         Expr::IncDec { e, .. } => {
             matches!(&**e, Expr::Ident(s) if *s == iv) || expr_assigns_sym(e, iv)
@@ -2186,7 +2422,9 @@ pub(super) fn expr_assigns_sym(e: &Expr, iv: SymId) -> bool {
         Expr::BinOp(_, a, b) => expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv),
         Expr::UnaryOp(_, a) => expr_assigns_sym(a, iv),
         Expr::Cast(_, a) | Expr::Qual(_, a) => expr_assigns_sym(a, iv),
-        Expr::Cond(a, b, c) => expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv) || expr_assigns_sym(c, iv),
+        Expr::Cond(a, b, c) => {
+            expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv) || expr_assigns_sym(c, iv)
+        }
         Expr::Call { callee, args, .. } => {
             expr_assigns_sym(callee, iv) || args.iter().any(|a| expr_assigns_sym(a, iv))
         }
@@ -2194,17 +2432,21 @@ pub(super) fn expr_assigns_sym(e: &Expr, iv: SymId) -> bool {
         Expr::Field(a, _) | Expr::PtrField(a, _) => expr_assigns_sym(a, iv),
         Expr::Comma(v) => v.iter().any(|x| expr_assigns_sym(x, iv)),
         Expr::InitList(es) => es.iter().any(|en| expr_assigns_sym(&en.value, iv)),
-        Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_assigns_sym(&en.value, iv)),
-        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| expr_assigns_sym(x, iv)),
+        Expr::CompoundLit { entries, .. } => {
+            entries.iter().any(|en| expr_assigns_sym(&en.value, iv))
+        }
+        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_assigns_sym(x, iv)),
         Expr::StmtExpr { stmts, value } => {
             stmts.iter().any(|s| stmt_assigns_sym(s, iv)) || expr_assigns_sym(value, iv)
         }
         Expr::ComplexLit { re, im, .. } => expr_assigns_sym(re, iv) || expr_assigns_sym(im, iv),
         Expr::ComplexPart { e, .. } => expr_assigns_sym(e, iv),
-        Expr::AtomicOp { ptr, val, expected, .. } => {
+        Expr::AtomicOp {
+            ptr, val, expected, ..
+        } => {
             expr_assigns_sym(ptr, iv)
-                || val.as_ref().map_or(false, |x| expr_assigns_sym(x, iv))
-                || expected.as_ref().map_or(false, |x| expr_assigns_sym(x, iv))
+                || val.as_ref().is_some_and(|x| expr_assigns_sym(x, iv))
+                || expected.as_ref().is_some_and(|x| expr_assigns_sym(x, iv))
         }
         Expr::VaArg(ap, _) => expr_assigns_sym(ap, iv),
         _ => false,
@@ -2217,23 +2459,40 @@ pub(super) fn stmt_has_frameless_blocker_stmts(stmts: &[Stmt], syms: &[crate::as
 
 pub(super) fn stmt_has_frameless_blocker(s: &Stmt, syms: &[crate::ast::Sym]) -> bool {
     match s {
-        Stmt::InlineAsm(_) | Stmt::InlineAsmExt { .. } | Stmt::Vla { .. } | Stmt::VlaScope { .. } => true,
+        Stmt::InlineAsm(_)
+        | Stmt::InlineAsmExt { .. }
+        | Stmt::Vla { .. }
+        | Stmt::VlaScope { .. } => true,
         Stmt::Block(v) | Stmt::Seq(v) => stmt_has_frameless_blocker_stmts(v, syms),
-        Stmt::Decl(vars) => vars
-            .iter()
-            .any(|v| v.init.as_ref().map_or(false, |e| expr_has_alloca_call(e, syms))),
+        Stmt::Decl(vars) => vars.iter().any(|v| {
+            v.init
+                .as_ref()
+                .is_some_and(|e| expr_has_alloca_call(e, syms))
+        }),
         Stmt::Expr(e) => expr_has_alloca_call(e, syms),
         Stmt::If { cond, then, els } => {
             expr_has_alloca_call(cond, syms)
                 || stmt_has_frameless_blocker(then, syms)
-                || els.as_ref().map_or(false, |e| stmt_has_frameless_blocker(e, syms))
+                || els
+                    .as_ref()
+                    .is_some_and(|e| stmt_has_frameless_blocker(e, syms))
         }
-        Stmt::While { cond, body } => expr_has_alloca_call(cond, syms) || stmt_has_frameless_blocker(body, syms),
-        Stmt::DoWhile { body, cond } => stmt_has_frameless_blocker(body, syms) || expr_has_alloca_call(cond, syms),
-        Stmt::For { init, cond, step, body } => {
-            init.as_ref().map_or(false, |i| stmt_has_frameless_blocker(i, syms))
-                || cond.as_ref().map_or(false, |c| expr_has_alloca_call(c, syms))
-                || step.as_ref().map_or(false, |s| expr_has_alloca_call(s, syms))
+        Stmt::While { cond, body } => {
+            expr_has_alloca_call(cond, syms) || stmt_has_frameless_blocker(body, syms)
+        }
+        Stmt::DoWhile { body, cond } => {
+            stmt_has_frameless_blocker(body, syms) || expr_has_alloca_call(cond, syms)
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            init.as_ref()
+                .is_some_and(|i| stmt_has_frameless_blocker(i, syms))
+                || cond.as_ref().is_some_and(|c| expr_has_alloca_call(c, syms))
+                || step.as_ref().is_some_and(|s| expr_has_alloca_call(s, syms))
                 || stmt_has_frameless_blocker(body, syms)
         }
         Stmt::Switch { tag, cases } => {
@@ -2243,7 +2502,7 @@ pub(super) fn stmt_has_frameless_blocker(s: &Stmt, syms: &[crate::ast::Sym]) -> 
                         || stmt_has_frameless_blocker(&c.body, syms)
                 })
         }
-        Stmt::Return(e) => e.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms)),
+        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_has_alloca_call(x, syms)),
         Stmt::Label { body, .. } => stmt_has_frameless_blocker(body, syms),
         _ => false,
     }
@@ -2260,7 +2519,9 @@ pub(super) fn expr_has_alloca_call(e: &Expr, syms: &[crate::ast::Sym]) -> bool {
         Expr::UnaryOp(_, a) => expr_has_alloca_call(a, syms),
         Expr::Cast(_, a) | Expr::Qual(_, a) => expr_has_alloca_call(a, syms),
         Expr::Cond(a, b, c) => {
-            expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms) || expr_has_alloca_call(c, syms)
+            expr_has_alloca_call(a, syms)
+                || expr_has_alloca_call(b, syms)
+                || expr_has_alloca_call(c, syms)
         }
         Expr::Assign(_, a, b) => expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms),
         Expr::IncDec { e, .. } => expr_has_alloca_call(e, syms),
@@ -2268,17 +2529,25 @@ pub(super) fn expr_has_alloca_call(e: &Expr, syms: &[crate::ast::Sym]) -> bool {
         Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has_alloca_call(a, syms),
         Expr::Comma(v) => v.iter().any(|x| expr_has_alloca_call(x, syms)),
         Expr::InitList(es) => es.iter().any(|en| expr_has_alloca_call(&en.value, syms)),
-        Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_has_alloca_call(&en.value, syms)),
-        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms)),
+        Expr::CompoundLit { entries, .. } => entries
+            .iter()
+            .any(|en| expr_has_alloca_call(&en.value, syms)),
+        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_has_alloca_call(x, syms)),
         Expr::StmtExpr { stmts, value } => {
             stmt_has_frameless_blocker_stmts(stmts, syms) || expr_has_alloca_call(value, syms)
         }
-        Expr::ComplexLit { re, im, .. } => expr_has_alloca_call(re, syms) || expr_has_alloca_call(im, syms),
+        Expr::ComplexLit { re, im, .. } => {
+            expr_has_alloca_call(re, syms) || expr_has_alloca_call(im, syms)
+        }
         Expr::ComplexPart { e, .. } => expr_has_alloca_call(e, syms),
-        Expr::AtomicOp { ptr, val, expected, .. } => {
+        Expr::AtomicOp {
+            ptr, val, expected, ..
+        } => {
             expr_has_alloca_call(ptr, syms)
-                || val.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms))
-                || expected.as_ref().map_or(false, |x| expr_has_alloca_call(x, syms))
+                || val.as_ref().is_some_and(|x| expr_has_alloca_call(x, syms))
+                || expected
+                    .as_ref()
+                    .is_some_and(|x| expr_has_alloca_call(x, syms))
         }
         Expr::VaArg(ap, _) => expr_has_alloca_call(ap, syms),
         _ => false,
@@ -2288,11 +2557,15 @@ pub(super) fn expr_has_alloca_call(e: &Expr, syms: &[crate::ast::Sym]) -> bool {
 pub(super) fn stmt_has_label(s: &Stmt) -> bool {
     match s {
         Stmt::Label { .. } => true,
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_label),
-        Stmt::If { then, els, .. } => stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().any(stmt_has_label)
+        }
+        Stmt::If { then, els, .. } => {
+            stmt_has_label(then) || els.as_ref().is_some_and(|e| stmt_has_label(e))
+        }
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_label(body),
         Stmt::For { init, body, .. } => {
-            init.as_ref().map_or(false, |i| stmt_has_label(i)) || stmt_has_label(body)
+            init.as_ref().is_some_and(|i| stmt_has_label(i)) || stmt_has_label(body)
         }
         Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(&c.body)),
         _ => false,
@@ -2301,7 +2574,9 @@ pub(super) fn stmt_has_label(s: &Stmt) -> bool {
 
 pub(super) fn collect_fp_consts_stmt(s: &Stmt, out: &mut Vec<u64>) {
     match s {
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().for_each(|x| collect_fp_consts_stmt(x, out)),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().for_each(|x| collect_fp_consts_stmt(x, out))
+        }
         Stmt::Decl(vars) => vars.iter().for_each(|v| {
             if let Some(i) = &v.init {
                 collect_fp_consts_expr(i, out);
@@ -2323,7 +2598,12 @@ pub(super) fn collect_fp_consts_stmt(s: &Stmt, out: &mut Vec<u64>) {
             collect_fp_consts_stmt(body, out);
             collect_fp_consts_expr(cond, out);
         }
-        Stmt::For { init, cond, step, body } => {
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
             if let Some(i) = init {
                 collect_fp_consts_stmt(i, out);
             }
@@ -2342,10 +2622,8 @@ pub(super) fn collect_fp_consts_stmt(s: &Stmt, out: &mut Vec<u64>) {
                 collect_fp_consts_stmt(&c.body, out);
             }
         }
-        Stmt::Return(e) => {
-            if let Some(x) = e {
-                collect_fp_consts_expr(x, out);
-            }
+        Stmt::Return(Some(x)) => {
+            collect_fp_consts_expr(x, out);
         }
         Stmt::Label { body, .. } => collect_fp_consts_stmt(body, out),
         Stmt::Vla { size, .. } => collect_fp_consts_expr(size, out),
@@ -2387,14 +2665,14 @@ pub(super) fn collect_fp_consts_expr(e: &Expr, out: &mut Vec<u64>) {
         }
         Expr::Field(a, _) | Expr::PtrField(a, _) => collect_fp_consts_expr(a, out),
         Expr::Comma(v) => v.iter().for_each(|x| collect_fp_consts_expr(x, out)),
-        Expr::InitList(es) => es.iter().for_each(|en| collect_fp_consts_expr(&en.value, out)),
-        Expr::CompoundLit { entries, .. } => {
-            entries.iter().for_each(|en| collect_fp_consts_expr(&en.value, out))
-        }
-        Expr::Sizeof { e, .. } => {
-            if let Some(x) = e {
-                collect_fp_consts_expr(x, out);
-            }
+        Expr::InitList(es) => es
+            .iter()
+            .for_each(|en| collect_fp_consts_expr(&en.value, out)),
+        Expr::CompoundLit { entries, .. } => entries
+            .iter()
+            .for_each(|en| collect_fp_consts_expr(&en.value, out)),
+        Expr::Sizeof { e: Some(x), .. } => {
+            collect_fp_consts_expr(x, out);
         }
         Expr::StmtExpr { stmts, value } => {
             stmts.iter().for_each(|s| collect_fp_consts_stmt(s, out));
@@ -2405,7 +2683,9 @@ pub(super) fn collect_fp_consts_expr(e: &Expr, out: &mut Vec<u64>) {
             collect_fp_consts_expr(im, out);
         }
         Expr::ComplexPart { e, .. } => collect_fp_consts_expr(e, out),
-        Expr::AtomicOp { ptr, val, expected, .. } => {
+        Expr::AtomicOp {
+            ptr, val, expected, ..
+        } => {
             collect_fp_consts_expr(ptr, out);
             if let Some(v) = val {
                 collect_fp_consts_expr(v, out);
@@ -2426,24 +2706,35 @@ pub(super) fn stmts_have_call(stmts: &[Stmt]) -> bool {
 pub(super) fn stmt_has_call(s: &Stmt) -> bool {
     match s {
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_call(v),
-        Stmt::Decl(vars) => vars.iter().any(|v| v.init.as_ref().map_or(false, expr_has_call)),
+        Stmt::Decl(vars) => vars
+            .iter()
+            .any(|v| v.init.as_ref().is_some_and(expr_has_call)),
         Stmt::Expr(e) => expr_has_call(e),
         Stmt::If { cond, then, els } => {
-            expr_has_call(cond) || stmt_has_call(then) || els.as_ref().map_or(false, |e| stmt_has_call(e))
+            expr_has_call(cond)
+                || stmt_has_call(then)
+                || els.as_ref().is_some_and(|e| stmt_has_call(e))
         }
         Stmt::While { cond, body } => expr_has_call(cond) || stmt_has_call(body),
         Stmt::DoWhile { body, cond } => stmt_has_call(body) || expr_has_call(cond),
-        Stmt::For { init, cond, step, body } => {
-            init.as_ref().map_or(false, |i| stmt_has_call(i))
-                || cond.as_ref().map_or(false, expr_has_call)
-                || step.as_ref().map_or(false, expr_has_call)
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            init.as_ref().is_some_and(|i| stmt_has_call(i))
+                || cond.as_ref().is_some_and(expr_has_call)
+                || step.as_ref().is_some_and(expr_has_call)
                 || stmt_has_call(body)
         }
         Stmt::Switch { tag, cases } => {
             expr_has_call(tag)
-                || cases.iter().any(|c| c.exprs.iter().any(expr_has_call) || stmt_has_call(&c.body))
+                || cases
+                    .iter()
+                    .any(|c| c.exprs.iter().any(expr_has_call) || stmt_has_call(&c.body))
         }
-        Stmt::Return(e) => e.as_ref().map_or(false, expr_has_call),
+        Stmt::Return(e) => e.as_ref().is_some_and(expr_has_call),
         Stmt::Label { body, .. } => stmt_has_call(body),
         Stmt::Vla { size, .. } => expr_has_call(size),
         _ => false,
@@ -2465,7 +2756,7 @@ pub(super) fn expr_has_call(e: &Expr) -> bool {
         Expr::InitList(es) => es.iter().any(|en| expr_has_call(&en.value)),
         Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_has_call(&en.value)),
         Expr::StmtExpr { stmts, value } => stmts_have_call(stmts) || expr_has_call(value),
-        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| expr_has_call(x)),
+        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_has_call(x)),
         Expr::ComplexLit { re, im, .. } => expr_has_call(re) || expr_has_call(im),
         Expr::ComplexPart { e, .. } => expr_has_call(e),
         _ => false,
@@ -2477,7 +2768,7 @@ pub(super) fn stmt_has_loop(s: &Stmt) -> bool {
         Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => true,
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_loop(v),
         Stmt::If { then, els, .. } => {
-            stmt_has_loop(then) || els.as_ref().map_or(false, |e| stmt_has_loop(e))
+            stmt_has_loop(then) || els.as_ref().is_some_and(|e| stmt_has_loop(e))
         }
         Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_loop(&c.body)),
         _ => false,
@@ -2517,16 +2808,24 @@ pub(super) fn collect_decls(s: &Stmt, out: &mut Vec<SymId>) {
 
 pub(super) fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
     match s {
-        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+        Stmt::InlineAsmExt {
+            outputs, inputs, ..
+        } => {
             for op in outputs.iter() {
                 addr_taken_expr(&op.expr, out);
-                if op.constraint.contains('m') || op.constraint.contains('o') || op.constraint.contains('V') {
+                if op.constraint.contains('m')
+                    || op.constraint.contains('o')
+                    || op.constraint.contains('V')
+                {
                     mark_mem_idents(&op.expr, out);
                 }
             }
             for op in inputs.iter() {
                 addr_taken_expr(&op.expr, out);
-                if op.constraint.contains('m') || op.constraint.contains('o') || op.constraint.contains('V') {
+                if op.constraint.contains('m')
+                    || op.constraint.contains('o')
+                    || op.constraint.contains('V')
+                {
                     mark_mem_idents(&op.expr, out);
                 }
             }
@@ -2555,7 +2854,12 @@ pub(super) fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
             addr_taken_stmt(body, out);
             addr_taken_expr(cond, out);
         }
-        Stmt::For { init, cond, step, body } => {
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
             if let Some(i) = init {
                 addr_taken_stmt(i, out);
             }
@@ -2593,20 +2897,30 @@ pub(super) fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
 
 pub(super) fn mark_mem_idents(e: &Expr, out: &mut HashSet<SymId>) {
     match e {
-        Expr::Ident(sym) => { out.insert(*sym); }
+        Expr::Ident(sym) => {
+            out.insert(*sym);
+        }
         Expr::Index(a, b) | Expr::BinOp(_, a, b) => {
             mark_mem_idents(a, out);
             mark_mem_idents(b, out);
         }
-        Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => {
+        Expr::UnaryOp(_, a)
+        | Expr::Cast(_, a)
+        | Expr::Qual(_, a)
+        | Expr::Field(a, _)
+        | Expr::PtrField(a, _) => {
             mark_mem_idents(a, out);
         }
         Expr::Comma(v) => {
-            for x in v { mark_mem_idents(x, out); }
+            for x in v {
+                mark_mem_idents(x, out);
+            }
         }
         Expr::Call { callee, args, .. } => {
             mark_mem_idents(callee, out);
-            for a in args { mark_mem_idents(a, out); }
+            for a in args {
+                mark_mem_idents(a, out);
+            }
         }
         Expr::Cond(a, b, c) => {
             mark_mem_idents(a, out);
@@ -2664,12 +2978,16 @@ pub(super) fn addr_taken_expr(e: &Expr, out: &mut HashSet<SymId>) {
             }
         }
         Expr::VaStart { ap, .. } | Expr::VaEnd(ap) => {
-            if let Expr::Ident(sym) = &**ap { out.insert(*sym); }
+            if let Expr::Ident(sym) = &**ap {
+                out.insert(*sym);
+            }
             addr_taken_expr(ap, out);
         }
         Expr::VaArg(ap, _) => addr_taken_expr(ap, out),
         Expr::VaCopy { dst, src, .. } => {
-            if let Expr::Ident(sym) = &**dst { out.insert(*sym); }
+            if let Expr::Ident(sym) = &**dst {
+                out.insert(*sym);
+            }
             addr_taken_expr(dst, out);
             addr_taken_expr(src, out);
         }
@@ -2694,10 +3012,16 @@ pub(super) fn addr_taken_expr(e: &Expr, out: &mut HashSet<SymId>) {
             addr_taken_expr(im, out);
         }
         Expr::ComplexPart { e, .. } => addr_taken_expr(e, out),
-        Expr::AtomicOp { ptr, val, expected, .. } => {
+        Expr::AtomicOp {
+            ptr, val, expected, ..
+        } => {
             addr_taken_expr(ptr, out);
-            if let Some(v) = val { addr_taken_expr(v, out); }
-            if let Some(v) = expected { addr_taken_expr(v, out); }
+            if let Some(v) = val {
+                addr_taken_expr(v, out);
+            }
+            if let Some(v) = expected {
+                addr_taken_expr(v, out);
+            }
         }
         _ => {}
     }
@@ -2782,8 +3106,16 @@ pub(super) fn dec_abi_ty(ty: &Type) -> Type {
         Type::U8 | Type::U16 | Type::U32 | Type::U64 => Type::U64,
         Type::BitInt(bits, signed) => {
             if *bits > 64 {
-                if *signed { Type::I128 } else { Type::U128 }
-            } else if *signed { Type::I64 } else { Type::U64 }
+                if *signed {
+                    Type::I128
+                } else {
+                    Type::U128
+                }
+            } else if *signed {
+                Type::I64
+            } else {
+                Type::U64
+            }
         }
         t => t.clone(),
     }
@@ -2805,11 +3137,19 @@ pub(super) fn dec_conv_name(from: &Type, to: &Type) -> Option<String> {
         let name = match from {
             Type::I128 => format!("__crusty_bid_floatti{}", tc),
             Type::U128 => format!("__crusty_bid_floatunsti{}", tc),
-            Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__crusty_bid_floatunsdi{}", tc),
-            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__crusty_bid_floatdi{}", tc),
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+                format!("__crusty_bid_floatunsdi{}", tc)
+            }
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => {
+                format!("__crusty_bid_floatdi{}", tc)
+            }
             Type::BitInt(bits, signed) => {
                 if *bits > 64 {
-                    if *signed { format!("__crusty_bid_floatti{}", tc) } else { format!("__crusty_bid_floatunsti{}", tc) }
+                    if *signed {
+                        format!("__crusty_bid_floatti{}", tc)
+                    } else {
+                        format!("__crusty_bid_floatunsti{}", tc)
+                    }
                 } else if *signed {
                     format!("__crusty_bid_floatdi{}", tc)
                 } else {
@@ -2844,11 +3184,21 @@ pub(super) fn dec_conv_name(from: &Type, to: &Type) -> Option<String> {
             Type::I128 => format!("__crusty_bid_fix{}ti", fc),
             Type::U128 => format!("__crusty_bid_fixuns{}ti", fc),
             Type::U8 | Type::U16 | Type::U32 | Type::U64 => format!("__crusty_bid_fixuns{}di", fc),
-            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => format!("__crusty_bid_fix{}di", fc),
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Bool => {
+                format!("__crusty_bid_fix{}di", fc)
+            }
             Type::BitInt(bits, signed) => {
                 if *bits > 64 {
-                    if *signed { format!("__crusty_bid_fix{}ti", fc) } else { format!("__crusty_bid_fixuns{}ti", fc) }
-                } else if *signed { format!("__crusty_bid_fix{}di", fc) } else { format!("__crusty_bid_fixuns{}di", fc) }
+                    if *signed {
+                        format!("__crusty_bid_fix{}ti", fc)
+                    } else {
+                        format!("__crusty_bid_fixuns{}ti", fc)
+                    }
+                } else if *signed {
+                    format!("__crusty_bid_fix{}di", fc)
+                } else {
+                    format!("__crusty_bid_fixuns{}di", fc)
+                }
             }
             Type::F32 => format!("__crusty_bid_trunc{}sf", fc),
             Type::F64 => {
@@ -2876,15 +3226,25 @@ pub fn is_wide_type(ty: &Type) -> bool {
 
 pub(super) fn collect_expr_syms(e: &Expr, out: &mut HashSet<SymId>) {
     match e {
-        Expr::Ident(s) => { out.insert(*s); }
+        Expr::Ident(s) => {
+            out.insert(*s);
+        }
         Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
             collect_expr_syms(a, out);
             collect_expr_syms(b, out);
         }
-        Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => {
+        Expr::UnaryOp(_, a)
+        | Expr::Cast(_, a)
+        | Expr::Qual(_, a)
+        | Expr::Field(a, _)
+        | Expr::PtrField(a, _) => {
             collect_expr_syms(a, out);
         }
-        Expr::IncDec { e, .. } | Expr::VaStart { ap: e, .. } | Expr::VaArg(e, _) | Expr::VaEnd(e) | Expr::ComplexPart { e, .. } => {
+        Expr::IncDec { e, .. }
+        | Expr::VaStart { ap: e, .. }
+        | Expr::VaArg(e, _)
+        | Expr::VaEnd(e)
+        | Expr::ComplexPart { e, .. } => {
             collect_expr_syms(e, out);
         }
         Expr::Cond(c, a, b) => {
@@ -2894,16 +3254,24 @@ pub(super) fn collect_expr_syms(e: &Expr, out: &mut HashSet<SymId>) {
         }
         Expr::Call { callee, args, .. } => {
             collect_expr_syms(callee, out);
-            for a in args { collect_expr_syms(a, out); }
+            for a in args {
+                collect_expr_syms(a, out);
+            }
         }
         Expr::Comma(v) => {
-            for x in v { collect_expr_syms(x, out); }
+            for x in v {
+                collect_expr_syms(x, out);
+            }
         }
         Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
-            for en in es { collect_expr_syms(&en.value, out); }
+            for en in es {
+                collect_expr_syms(&en.value, out);
+            }
         }
         Expr::StmtExpr { stmts, value } => {
-            for st in stmts { collect_stmt_syms(st, out); }
+            for st in stmts {
+                collect_stmt_syms(st, out);
+            }
             collect_expr_syms(value, out);
         }
         Expr::ComplexLit { re, im, .. } => {
@@ -2918,7 +3286,9 @@ pub(super) fn collect_stmt_syms(s: &Stmt, out: &mut HashSet<SymId>) {
     match s {
         Stmt::Decl(vs) => {
             for v in vs {
-                if let Some(ref e) = v.init { collect_expr_syms(e, out); }
+                if let Some(ref e) = v.init {
+                    collect_expr_syms(e, out);
+                }
             }
         }
         Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) => collect_expr_syms(e, out),
@@ -2926,29 +3296,52 @@ pub(super) fn collect_stmt_syms(s: &Stmt, out: &mut HashSet<SymId>) {
         Stmt::If { cond, then, els } => {
             collect_expr_syms(cond, out);
             collect_stmt_syms(then, out);
-            if let Some(e) = els { collect_stmt_syms(e, out); }
+            if let Some(e) = els {
+                collect_stmt_syms(e, out);
+            }
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             collect_expr_syms(cond, out);
             collect_stmt_syms(body, out);
         }
-        Stmt::For { init, cond, step, body } => {
-            if let Some(i) = init { collect_stmt_syms(i, out); }
-            if let Some(c) = cond { collect_expr_syms(c, out); }
-            if let Some(st) = step { collect_expr_syms(st, out); }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            if let Some(i) = init {
+                collect_stmt_syms(i, out);
+            }
+            if let Some(c) = cond {
+                collect_expr_syms(c, out);
+            }
+            if let Some(st) = step {
+                collect_expr_syms(st, out);
+            }
             collect_stmt_syms(body, out);
         }
         Stmt::Switch { tag, cases } => {
             collect_expr_syms(tag, out);
-            for c in cases { collect_stmt_syms(&c.body, out); }
+            for c in cases {
+                collect_stmt_syms(&c.body, out);
+            }
         }
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            for st in v { collect_stmt_syms(st, out); }
+            for st in v {
+                collect_stmt_syms(st, out);
+            }
         }
         Stmt::Label { body, .. } => collect_stmt_syms(body, out),
-        Stmt::InlineAsmExt { outputs, inputs, .. } => {
-            for o in outputs { collect_expr_syms(&o.expr, out); }
-            for i in inputs { collect_expr_syms(&i.expr, out); }
+        Stmt::InlineAsmExt {
+            outputs, inputs, ..
+        } => {
+            for o in outputs {
+                collect_expr_syms(&o.expr, out);
+            }
+            for i in inputs {
+                collect_expr_syms(&i.expr, out);
+            }
         }
         Stmt::Vla { size, .. } => collect_expr_syms(size, out),
         _ => {}
@@ -2959,34 +3352,69 @@ pub(super) fn stmt_mentions_sym(s: &Stmt, sym: SymId) -> bool {
     pub(super) fn expr_has(e: &Expr, sym: SymId) -> bool {
         match e {
             Expr::Ident(s) => *s == sym,
-            Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => expr_has(a, sym) || expr_has(b, sym),
-            Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has(a, sym),
-            Expr::IncDec { e, .. } | Expr::VaStart { ap: e, .. } | Expr::VaArg(e, _) | Expr::VaEnd(e) | Expr::ComplexPart { e, .. } => expr_has(e, sym),
+            Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
+                expr_has(a, sym) || expr_has(b, sym)
+            }
+            Expr::UnaryOp(_, a)
+            | Expr::Cast(_, a)
+            | Expr::Qual(_, a)
+            | Expr::Field(a, _)
+            | Expr::PtrField(a, _) => expr_has(a, sym),
+            Expr::IncDec { e, .. }
+            | Expr::VaStart { ap: e, .. }
+            | Expr::VaArg(e, _)
+            | Expr::VaEnd(e)
+            | Expr::ComplexPart { e, .. } => expr_has(e, sym),
             Expr::Cond(c, a, b) => expr_has(c, sym) || expr_has(a, sym) || expr_has(b, sym),
-            Expr::Call { callee, args, .. } => expr_has(callee, sym) || args.iter().any(|a| expr_has(a, sym)),
+            Expr::Call { callee, args, .. } => {
+                expr_has(callee, sym) || args.iter().any(|a| expr_has(a, sym))
+            }
             Expr::Comma(v) => v.iter().any(|x| expr_has(x, sym)),
-            Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => es.iter().any(|en| expr_has(&en.value, sym)),
-            Expr::StmtExpr { stmts, value } => stmts.iter().any(|st| stmt_mentions_sym(st, sym)) || expr_has(value, sym),
+            Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
+                es.iter().any(|en| expr_has(&en.value, sym))
+            }
+            Expr::StmtExpr { stmts, value } => {
+                stmts.iter().any(|st| stmt_mentions_sym(st, sym)) || expr_has(value, sym)
+            }
             Expr::ComplexLit { re, im, .. } => expr_has(re, sym) || expr_has(im, sym),
             _ => false,
         }
     }
     match s {
-        Stmt::Decl(vs) => vs.iter().any(|v| v.sym == sym || v.init.as_ref().map_or(false, |e| expr_has(e, sym))),
+        Stmt::Decl(vs) => vs
+            .iter()
+            .any(|v| v.sym == sym || v.init.as_ref().is_some_and(|e| expr_has(e, sym))),
         Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) => expr_has(e, sym),
-        Stmt::Return(e) => e.as_ref().map_or(false, |x| expr_has(x, sym)),
-        Stmt::If { cond, then, els } => expr_has(cond, sym) || stmt_mentions_sym(then, sym) || els.as_ref().map_or(false, |e| stmt_mentions_sym(e, sym)),
-        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => expr_has(cond, sym) || stmt_mentions_sym(body, sym),
-        Stmt::For { init, cond, step, body } => {
-            init.as_ref().map_or(false, |i| stmt_mentions_sym(i, sym))
-                || cond.as_ref().map_or(false, |c| expr_has(c, sym))
-                || step.as_ref().map_or(false, |st| expr_has(st, sym))
+        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_has(x, sym)),
+        Stmt::If { cond, then, els } => {
+            expr_has(cond, sym)
+                || stmt_mentions_sym(then, sym)
+                || els.as_ref().is_some_and(|e| stmt_mentions_sym(e, sym))
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_has(cond, sym) || stmt_mentions_sym(body, sym)
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            init.as_ref().is_some_and(|i| stmt_mentions_sym(i, sym))
+                || cond.as_ref().is_some_and(|c| expr_has(c, sym))
+                || step.as_ref().is_some_and(|st| expr_has(st, sym))
                 || stmt_mentions_sym(body, sym)
         }
-        Stmt::Switch { tag, cases } => expr_has(tag, sym) || cases.iter().any(|c| stmt_mentions_sym(&c.body, sym)),
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(|st| stmt_mentions_sym(st, sym)),
+        Stmt::Switch { tag, cases } => {
+            expr_has(tag, sym) || cases.iter().any(|c| stmt_mentions_sym(&c.body, sym))
+        }
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().any(|st| stmt_mentions_sym(st, sym))
+        }
         Stmt::Label { body, .. } => stmt_mentions_sym(body, sym),
-        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+        Stmt::InlineAsmExt {
+            outputs, inputs, ..
+        } => {
             outputs.iter().any(|o| expr_has(&o.expr, sym))
                 || inputs.iter().any(|i| expr_has(&i.expr, sym))
         }
@@ -3000,8 +3428,10 @@ pub(super) fn stmts_have_goto(stmts: &[Stmt]) -> bool {
         match s {
             Stmt::Goto { .. } => true,
             Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(has),
-            Stmt::If { then, els, .. } => has(then) || els.as_ref().map_or(false, |e| has(e)),
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => has(body),
+            Stmt::If { then, els, .. } => has(then) || els.as_ref().is_some_and(|e| has(e)),
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+                has(body)
+            }
             Stmt::Label { body, .. } => has(body),
             _ => false,
         }
@@ -3009,7 +3439,11 @@ pub(super) fn stmts_have_goto(stmts: &[Stmt]) -> bool {
     stmts.iter().any(has)
 }
 
-pub(super) fn compute_liveness_intervals(body: &[Stmt], params: &[SymId], cands: &[SymId]) -> Vec<(SymId, usize, usize)> {
+pub(super) fn compute_liveness_intervals(
+    body: &[Stmt],
+    params: &[SymId],
+    cands: &[SymId],
+) -> Vec<(SymId, usize, usize)> {
     let has_goto = stmts_have_goto(body);
     let end_all = body.len();
     let mut out = Vec::with_capacity(cands.len());
@@ -3018,12 +3452,16 @@ pub(super) fn compute_liveness_intervals(body: &[Stmt], params: &[SymId], cands:
         let mut last = if params.contains(&sym) { 0 } else { 0 };
         for (idx, st) in body.iter().enumerate() {
             if stmt_mentions_sym(st, sym) {
-                if first.is_none() { first = Some(idx); }
+                if first.is_none() {
+                    first = Some(idx);
+                }
                 last = idx;
             }
         }
         if let Some(f) = first {
-            if has_goto { last = end_all; }
+            if has_goto {
+                last = end_all;
+            }
             out.push((sym, f, last));
         }
     }

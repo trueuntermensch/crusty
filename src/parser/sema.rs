@@ -1,22 +1,33 @@
-use super::*;
 use super::types::*;
+use super::*;
 
 fn collect_mutated_syms_expr(e: &Expr, out: &mut HashSet<SymId>) {
     match e {
         Expr::Assign(_, l, r) => {
-            if let Expr::Ident(s) = l.as_ref() { out.insert(*s); }
+            if let Expr::Ident(s) = l.as_ref() {
+                out.insert(*s);
+            }
             collect_mutated_syms_expr(l, out);
             collect_mutated_syms_expr(r, out);
         }
         Expr::IncDec { e, .. } => {
-            if let Expr::Ident(s) = e.as_ref() { out.insert(*s); }
+            if let Expr::Ident(s) = e.as_ref() {
+                out.insert(*s);
+            }
             collect_mutated_syms_expr(e, out);
         }
         Expr::UnaryOp(UnOp::Addr, inner) => {
-            if let Expr::Ident(s) = inner.as_ref() { out.insert(*s); }
+            if let Expr::Ident(s) = inner.as_ref() {
+                out.insert(*s);
+            }
             collect_mutated_syms_expr(inner, out);
         }
-        Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) | Expr::ComplexPart { e: a, .. } => {
+        Expr::UnaryOp(_, a)
+        | Expr::Cast(_, a)
+        | Expr::Qual(_, a)
+        | Expr::Field(a, _)
+        | Expr::PtrField(a, _)
+        | Expr::ComplexPart { e: a, .. } => {
             collect_mutated_syms_expr(a, out);
         }
         Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
@@ -30,14 +41,24 @@ fn collect_mutated_syms_expr(e: &Expr, out: &mut HashSet<SymId>) {
         }
         Expr::Call { callee, args, .. } => {
             collect_mutated_syms_expr(callee, out);
-            for a in args { collect_mutated_syms_expr(a, out); }
+            for a in args {
+                collect_mutated_syms_expr(a, out);
+            }
         }
-        Expr::Comma(v) => { for x in v { collect_mutated_syms_expr(x, out); } }
+        Expr::Comma(v) => {
+            for x in v {
+                collect_mutated_syms_expr(x, out);
+            }
+        }
         Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
-            for en in es { collect_mutated_syms_expr(&en.value, out); }
+            for en in es {
+                collect_mutated_syms_expr(&en.value, out);
+            }
         }
         Expr::StmtExpr { stmts, value } => {
-            for s in stmts { collect_mutated_syms_stmt(s, out); }
+            for s in stmts {
+                collect_mutated_syms_stmt(s, out);
+            }
             collect_mutated_syms_expr(value, out);
         }
         _ => {}
@@ -48,39 +69,66 @@ fn collect_mutated_syms_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
     match s {
         Stmt::Decl(vars) => {
             for vd in vars {
-                if let Some(i) = &vd.init { collect_mutated_syms_expr(i, out); }
+                if let Some(i) = &vd.init {
+                    collect_mutated_syms_expr(i, out);
+                }
             }
         }
-        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => collect_mutated_syms_expr(e, out),
+        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => {
+            collect_mutated_syms_expr(e, out)
+        }
         Stmt::If { cond, then, els } => {
             collect_mutated_syms_expr(cond, out);
             collect_mutated_syms_stmt(then, out);
-            if let Some(e) = els { collect_mutated_syms_stmt(e, out); }
+            if let Some(e) = els {
+                collect_mutated_syms_stmt(e, out);
+            }
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             collect_mutated_syms_expr(cond, out);
             collect_mutated_syms_stmt(body, out);
         }
-        Stmt::For { init, cond, step, body } => {
-            if let Some(i) = init { collect_mutated_syms_stmt(i, out); }
-            if let Some(c) = cond { collect_mutated_syms_expr(c, out); }
-            if let Some(st) = step { collect_mutated_syms_expr(st, out); }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            if let Some(i) = init {
+                collect_mutated_syms_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_mutated_syms_expr(c, out);
+            }
+            if let Some(st) = step {
+                collect_mutated_syms_expr(st, out);
+            }
             collect_mutated_syms_stmt(body, out);
         }
         Stmt::Switch { tag, cases } => {
             collect_mutated_syms_expr(tag, out);
-            for c in cases { collect_mutated_syms_stmt(&c.body, out); }
+            for c in cases {
+                collect_mutated_syms_stmt(&c.body, out);
+            }
         }
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            for st in v { collect_mutated_syms_stmt(st, out); }
+            for st in v {
+                collect_mutated_syms_stmt(st, out);
+            }
         }
         Stmt::Label { body, .. } => collect_mutated_syms_stmt(body, out),
-        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+        Stmt::InlineAsmExt {
+            outputs, inputs, ..
+        } => {
             for o in outputs {
-                if let Expr::Ident(sym) = o.expr.as_ref() { out.insert(*sym); }
+                if let Expr::Ident(sym) = o.expr.as_ref() {
+                    out.insert(*sym);
+                }
                 collect_mutated_syms_expr(&o.expr, out);
             }
-            for i in inputs { collect_mutated_syms_expr(&i.expr, out); }
+            for i in inputs {
+                collect_mutated_syms_expr(&i.expr, out);
+            }
         }
         _ => {}
     }
@@ -88,7 +136,9 @@ fn collect_mutated_syms_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
 
 fn collect_used_syms_expr(e: &Expr, out: &mut HashSet<SymId>) {
     match e {
-        Expr::Ident(s) => { out.insert(*s); }
+        Expr::Ident(s) => {
+            out.insert(*s);
+        }
         Expr::Assign(op, l, r) => {
             if *op != AssignOp::Set {
                 collect_used_syms_expr(l, out);
@@ -115,16 +165,24 @@ fn collect_used_syms_expr(e: &Expr, out: &mut HashSet<SymId>) {
         }
         Expr::Call { callee, args, .. } => {
             collect_used_syms_expr(callee, out);
-            for a in args { collect_used_syms_expr(a, out); }
+            for a in args {
+                collect_used_syms_expr(a, out);
+            }
         }
         Expr::Comma(v) => {
-            for x in v { collect_used_syms_expr(x, out); }
+            for x in v {
+                collect_used_syms_expr(x, out);
+            }
         }
         Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
-            for en in es { collect_used_syms_expr(&en.value, out); }
+            for en in es {
+                collect_used_syms_expr(&en.value, out);
+            }
         }
         Expr::StmtExpr { stmts, value } => {
-            for s in stmts { collect_used_syms_stmt(s, out); }
+            for s in stmts {
+                collect_used_syms_stmt(s, out);
+            }
             collect_used_syms_expr(value, out);
         }
         _ => {}
@@ -135,36 +193,63 @@ fn collect_used_syms_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
     match s {
         Stmt::Decl(vars) => {
             for vd in vars {
-                if let Some(i) = &vd.init { collect_used_syms_expr(i, out); }
+                if let Some(i) = &vd.init {
+                    collect_used_syms_expr(i, out);
+                }
             }
         }
-        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => collect_used_syms_expr(e, out),
+        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => {
+            collect_used_syms_expr(e, out)
+        }
         Stmt::If { cond, then, els } => {
             collect_used_syms_expr(cond, out);
             collect_used_syms_stmt(then, out);
-            if let Some(e) = els { collect_used_syms_stmt(e, out); }
+            if let Some(e) = els {
+                collect_used_syms_stmt(e, out);
+            }
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             collect_used_syms_expr(cond, out);
             collect_used_syms_stmt(body, out);
         }
-        Stmt::For { init, cond, step, body } => {
-            if let Some(i) = init { collect_used_syms_stmt(i, out); }
-            if let Some(c) = cond { collect_used_syms_expr(c, out); }
-            if let Some(st) = step { collect_used_syms_expr(st, out); }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            if let Some(i) = init {
+                collect_used_syms_stmt(i, out);
+            }
+            if let Some(c) = cond {
+                collect_used_syms_expr(c, out);
+            }
+            if let Some(st) = step {
+                collect_used_syms_expr(st, out);
+            }
             collect_used_syms_stmt(body, out);
         }
         Stmt::Switch { tag, cases } => {
             collect_used_syms_expr(tag, out);
-            for c in cases { collect_used_syms_stmt(&c.body, out); }
+            for c in cases {
+                collect_used_syms_stmt(&c.body, out);
+            }
         }
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            for st in v { collect_used_syms_stmt(st, out); }
+            for st in v {
+                collect_used_syms_stmt(st, out);
+            }
         }
         Stmt::Label { body, .. } => collect_used_syms_stmt(body, out),
-        Stmt::InlineAsmExt { outputs, inputs, .. } => {
-            for o in outputs { collect_used_syms_expr(&o.expr, out); }
-            for i in inputs { collect_used_syms_expr(&i.expr, out); }
+        Stmt::InlineAsmExt {
+            outputs, inputs, ..
+        } => {
+            for o in outputs {
+                collect_used_syms_expr(&o.expr, out);
+            }
+            for i in inputs {
+                collect_used_syms_expr(&i.expr, out);
+            }
         }
         _ => {}
     }
@@ -176,22 +261,34 @@ fn collect_local_decls_stmt(s: &Stmt, out: &mut Vec<(SymId, u32)>) {
         match s {
             Stmt::Loc { line: l, .. } => *line = *l,
             Stmt::Decl(vars) => {
-                for vd in vars { out.push((vd.sym, *line)); }
+                for vd in vars {
+                    out.push((vd.sym, *line));
+                }
             }
             Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                for st in v { rec(st, line, out); }
+                for st in v {
+                    rec(st, line, out);
+                }
             }
             Stmt::If { then, els, .. } => {
                 rec(then, line, out);
-                if let Some(e) = els { rec(e, line, out); }
+                if let Some(e) = els {
+                    rec(e, line, out);
+                }
             }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Label { body, .. } => rec(body, line, out),
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Label { body, .. } => {
+                rec(body, line, out)
+            }
             Stmt::For { init, body, .. } => {
-                if let Some(i) = init { rec(i, line, out); }
+                if let Some(i) = init {
+                    rec(i, line, out);
+                }
                 rec(body, line, out);
             }
             Stmt::Switch { cases, .. } => {
-                for c in cases { rec(&c.body, line, out); }
+                for c in cases {
+                    rec(&c.body, line, out);
+                }
             }
             _ => {}
         }
@@ -214,15 +311,26 @@ fn subst_sym_const_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
 
 fn subst_sym_const_in_calls_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
     match e {
-        Expr::Call { callee, args, ret_buf } => Expr::Call {
+        Expr::Call {
+            callee,
+            args,
+            ret_buf,
+        } => Expr::Call {
             callee: Box::new(subst_sym_const_in_calls_expr(*callee, map)),
-            args: args.into_iter().map(|a| {
-                let a = subst_sym_const_in_calls_expr(a, map);
-                subst_sym_const_expr(a, map)
-            }).collect(),
+            args: args
+                .into_iter()
+                .map(|a| {
+                    let a = subst_sym_const_in_calls_expr(a, map);
+                    subst_sym_const_expr(a, map)
+                })
+                .collect(),
             ret_buf,
         },
-        Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(subst_sym_const_in_calls_expr(*l, map)), Box::new(subst_sym_const_in_calls_expr(*r, map))),
+        Expr::BinOp(op, l, r) => Expr::BinOp(
+            op,
+            Box::new(subst_sym_const_in_calls_expr(*l, map)),
+            Box::new(subst_sym_const_in_calls_expr(*r, map)),
+        ),
         Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(subst_sym_const_in_calls_expr(*a, map))),
         Expr::Cast(to, a) => Expr::Cast(to, Box::new(subst_sym_const_in_calls_expr(*a, map))),
         Expr::Qual(q, a) => Expr::Qual(q, Box::new(subst_sym_const_in_calls_expr(*a, map))),
@@ -231,28 +339,85 @@ fn subst_sym_const_in_calls_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
             Box::new(subst_sym_const_in_calls_expr(*a, map)),
             Box::new(subst_sym_const_in_calls_expr(*b, map)),
         ),
-        Expr::Assign(op, l, r) => Expr::Assign(op, Box::new(subst_sym_const_in_calls_expr(*l, map)), Box::new(subst_sym_const_in_calls_expr(*r, map))),
-        Expr::Index(a, b) => Expr::Index(Box::new(subst_sym_const_in_calls_expr(*a, map)), Box::new(subst_sym_const_in_calls_expr(*b, map))),
+        Expr::Assign(op, l, r) => Expr::Assign(
+            op,
+            Box::new(subst_sym_const_in_calls_expr(*l, map)),
+            Box::new(subst_sym_const_in_calls_expr(*r, map)),
+        ),
+        Expr::Index(a, b) => Expr::Index(
+            Box::new(subst_sym_const_in_calls_expr(*a, map)),
+            Box::new(subst_sym_const_in_calls_expr(*b, map)),
+        ),
         Expr::Field(a, n) => Expr::Field(Box::new(subst_sym_const_in_calls_expr(*a, map)), n),
         Expr::PtrField(a, n) => Expr::PtrField(Box::new(subst_sym_const_in_calls_expr(*a, map)), n),
-        Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| subst_sym_const_in_calls_expr(x, map)).collect()),
-        Expr::InitList(es) => Expr::InitList(es.into_iter().map(|en| InitEntry { designator: en.designator, value: subst_sym_const_in_calls_expr(en.value, map) }).collect()),
-        Expr::CompoundLit { sym, entries } => Expr::CompoundLit { sym, entries: entries.into_iter().map(|en| InitEntry { designator: en.designator, value: subst_sym_const_in_calls_expr(en.value, map) }).collect() },
-        Expr::StmtExpr { stmts, value } => Expr::StmtExpr { stmts: stmts.into_iter().map(|s| subst_sym_const_in_calls_stmt(s, map)).collect(), value: Box::new(subst_sym_const_in_calls_expr(*value, map)) },
-        Expr::BuiltinConstP(a) => Expr::BuiltinConstP(Box::new(subst_sym_const_in_calls_expr(*a, map))),
+        Expr::Comma(v) => Expr::Comma(
+            v.into_iter()
+                .map(|x| subst_sym_const_in_calls_expr(x, map))
+                .collect(),
+        ),
+        Expr::InitList(es) => Expr::InitList(
+            es.into_iter()
+                .map(|en| InitEntry {
+                    designator: en.designator,
+                    value: subst_sym_const_in_calls_expr(en.value, map),
+                })
+                .collect(),
+        ),
+        Expr::CompoundLit { sym, entries } => Expr::CompoundLit {
+            sym,
+            entries: entries
+                .into_iter()
+                .map(|en| InitEntry {
+                    designator: en.designator,
+                    value: subst_sym_const_in_calls_expr(en.value, map),
+                })
+                .collect(),
+        },
+        Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
+            stmts: stmts
+                .into_iter()
+                .map(|s| subst_sym_const_in_calls_stmt(s, map))
+                .collect(),
+            value: Box::new(subst_sym_const_in_calls_expr(*value, map)),
+        },
+        Expr::BuiltinConstP(a) => {
+            Expr::BuiltinConstP(Box::new(subst_sym_const_in_calls_expr(*a, map)))
+        }
         other => other,
     }
 }
 
 fn subst_sym_const_in_calls_stmt(s: Stmt, map: &HashMap<SymId, Expr>) -> Stmt {
     match s {
-        Stmt::Decl(vars) => Stmt::Decl(vars.into_iter().map(|mut vd| { vd.init = vd.init.map(|i| subst_sym_const_in_calls_expr(i, map)); vd }).collect()),
+        Stmt::Decl(vars) => Stmt::Decl(
+            vars.into_iter()
+                .map(|mut vd| {
+                    vd.init = vd.init.map(|i| subst_sym_const_in_calls_expr(i, map));
+                    vd
+                })
+                .collect(),
+        ),
         Stmt::Expr(e) => Stmt::Expr(subst_sym_const_in_calls_expr(e, map)),
         Stmt::Return(e) => Stmt::Return(e.map(|x| subst_sym_const_in_calls_expr(x, map))),
-        Stmt::If { cond, then, els } => Stmt::If { cond: subst_sym_const_in_calls_expr(cond, map), then: Box::new(subst_sym_const_in_calls_stmt(*then, map)), els: els.map(|x| Box::new(subst_sym_const_in_calls_stmt(*x, map))) },
-        Stmt::While { cond, body } => Stmt::While { cond: subst_sym_const_in_calls_expr(cond, map), body: Box::new(subst_sym_const_in_calls_stmt(*body, map)) },
-        Stmt::DoWhile { body, cond } => Stmt::DoWhile { body: Box::new(subst_sym_const_in_calls_stmt(*body, map)), cond: subst_sym_const_in_calls_expr(cond, map) },
-        Stmt::For { init, cond, step, body } => Stmt::For {
+        Stmt::If { cond, then, els } => Stmt::If {
+            cond: subst_sym_const_in_calls_expr(cond, map),
+            then: Box::new(subst_sym_const_in_calls_stmt(*then, map)),
+            els: els.map(|x| Box::new(subst_sym_const_in_calls_stmt(*x, map))),
+        },
+        Stmt::While { cond, body } => Stmt::While {
+            cond: subst_sym_const_in_calls_expr(cond, map),
+            body: Box::new(subst_sym_const_in_calls_stmt(*body, map)),
+        },
+        Stmt::DoWhile { body, cond } => Stmt::DoWhile {
+            body: Box::new(subst_sym_const_in_calls_stmt(*body, map)),
+            cond: subst_sym_const_in_calls_expr(cond, map),
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => Stmt::For {
             init: init.map(|i| Box::new(subst_sym_const_in_calls_stmt(*i, map))),
             cond: cond.map(|c| subst_sym_const_in_calls_expr(c, map)),
             step: step.map(|st| subst_sym_const_in_calls_expr(st, map)),
@@ -260,12 +425,36 @@ fn subst_sym_const_in_calls_stmt(s: Stmt, map: &HashMap<SymId, Expr>) -> Stmt {
         },
         Stmt::Switch { tag, cases } => Stmt::Switch {
             tag: subst_sym_const_in_calls_expr(tag, map),
-            cases: cases.into_iter().map(|c| CaseDef { exprs: c.exprs, is_default: c.is_default, body: subst_sym_const_in_calls_stmt(c.body, map) }).collect(),
+            cases: cases
+                .into_iter()
+                .map(|c| CaseDef {
+                    exprs: c.exprs,
+                    is_default: c.is_default,
+                    body: subst_sym_const_in_calls_stmt(c.body, map),
+                })
+                .collect(),
         },
-        Stmt::Block(v) => Stmt::Block(v.into_iter().map(|st| subst_sym_const_in_calls_stmt(st, map)).collect()),
-        Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|st| subst_sym_const_in_calls_stmt(st, map)).collect()),
-        Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope { sp_save, stmts: stmts.into_iter().map(|st| subst_sym_const_in_calls_stmt(st, map)).collect() },
-        Stmt::Label { name, body } => Stmt::Label { name, body: Box::new(subst_sym_const_in_calls_stmt(*body, map)) },
+        Stmt::Block(v) => Stmt::Block(
+            v.into_iter()
+                .map(|st| subst_sym_const_in_calls_stmt(st, map))
+                .collect(),
+        ),
+        Stmt::Seq(v) => Stmt::Seq(
+            v.into_iter()
+                .map(|st| subst_sym_const_in_calls_stmt(st, map))
+                .collect(),
+        ),
+        Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
+            sp_save,
+            stmts: stmts
+                .into_iter()
+                .map(|st| subst_sym_const_in_calls_stmt(st, map))
+                .collect(),
+        },
+        Stmt::Label { name, body } => Stmt::Label {
+            name,
+            body: Box::new(subst_sym_const_in_calls_stmt(*body, map)),
+        },
         other => other,
     }
 }
@@ -273,12 +462,23 @@ fn subst_sym_const_in_calls_stmt(s: Stmt, map: &HashMap<SymId, Expr>) -> Stmt {
 fn subst_rvalue_consts_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
     match e {
         Expr::Ident(s) => map.get(&s).cloned().unwrap_or(Expr::Ident(s)),
-        Expr::Call { callee, args, ret_buf } => Expr::Call {
+        Expr::Call {
+            callee,
+            args,
+            ret_buf,
+        } => Expr::Call {
             callee: Box::new(subst_rvalue_consts_expr(*callee, map)),
-            args: args.into_iter().map(|a| subst_rvalue_consts_expr(a, map)).collect(),
+            args: args
+                .into_iter()
+                .map(|a| subst_rvalue_consts_expr(a, map))
+                .collect(),
             ret_buf,
         },
-        Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(subst_rvalue_consts_expr(*l, map)), Box::new(subst_rvalue_consts_expr(*r, map))),
+        Expr::BinOp(op, l, r) => Expr::BinOp(
+            op,
+            Box::new(subst_rvalue_consts_expr(*l, map)),
+            Box::new(subst_rvalue_consts_expr(*r, map)),
+        ),
         Expr::UnaryOp(UnOp::Addr, a) => match *a {
             Expr::Ident(s) => Expr::UnaryOp(UnOp::Addr, Box::new(Expr::Ident(s))),
             other => Expr::UnaryOp(UnOp::Addr, Box::new(subst_rvalue_consts_expr(other, map))),
@@ -296,15 +496,48 @@ fn subst_rvalue_consts_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
                 Expr::Ident(s) => Expr::Ident(s),
                 other => subst_rvalue_consts_expr(other, map),
             };
-            Expr::Assign(op, Box::new(nl), Box::new(subst_rvalue_consts_expr(*r, map)))
+            Expr::Assign(
+                op,
+                Box::new(nl),
+                Box::new(subst_rvalue_consts_expr(*r, map)),
+            )
         }
-        Expr::Index(a, b) => Expr::Index(Box::new(subst_rvalue_consts_expr(*a, map)), Box::new(subst_rvalue_consts_expr(*b, map))),
+        Expr::Index(a, b) => Expr::Index(
+            Box::new(subst_rvalue_consts_expr(*a, map)),
+            Box::new(subst_rvalue_consts_expr(*b, map)),
+        ),
         Expr::Field(a, n) => Expr::Field(Box::new(subst_rvalue_consts_expr(*a, map)), n),
         Expr::PtrField(a, n) => Expr::PtrField(Box::new(subst_rvalue_consts_expr(*a, map)), n),
-        Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| subst_rvalue_consts_expr(x, map)).collect()),
-        Expr::InitList(es) => Expr::InitList(es.into_iter().map(|en| InitEntry { designator: en.designator, value: subst_rvalue_consts_expr(en.value, map) }).collect()),
-        Expr::CompoundLit { sym, entries } => Expr::CompoundLit { sym, entries: entries.into_iter().map(|en| InitEntry { designator: en.designator, value: subst_rvalue_consts_expr(en.value, map) }).collect() },
-        Expr::StmtExpr { stmts, value } => Expr::StmtExpr { stmts: stmts.into_iter().map(|s| subst_rvalue_consts_stmt(s, map)).collect(), value: Box::new(subst_rvalue_consts_expr(*value, map)) },
+        Expr::Comma(v) => Expr::Comma(
+            v.into_iter()
+                .map(|x| subst_rvalue_consts_expr(x, map))
+                .collect(),
+        ),
+        Expr::InitList(es) => Expr::InitList(
+            es.into_iter()
+                .map(|en| InitEntry {
+                    designator: en.designator,
+                    value: subst_rvalue_consts_expr(en.value, map),
+                })
+                .collect(),
+        ),
+        Expr::CompoundLit { sym, entries } => Expr::CompoundLit {
+            sym,
+            entries: entries
+                .into_iter()
+                .map(|en| InitEntry {
+                    designator: en.designator,
+                    value: subst_rvalue_consts_expr(en.value, map),
+                })
+                .collect(),
+        },
+        Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
+            stmts: stmts
+                .into_iter()
+                .map(|s| subst_rvalue_consts_stmt(s, map))
+                .collect(),
+            value: Box::new(subst_rvalue_consts_expr(*value, map)),
+        },
         Expr::BuiltinConstP(a) => Expr::BuiltinConstP(Box::new(subst_rvalue_consts_expr(*a, map))),
         other => other,
     }
@@ -312,13 +545,35 @@ fn subst_rvalue_consts_expr(e: Expr, map: &HashMap<SymId, Expr>) -> Expr {
 
 fn subst_rvalue_consts_stmt(s: Stmt, map: &HashMap<SymId, Expr>) -> Stmt {
     match s {
-        Stmt::Decl(vars) => Stmt::Decl(vars.into_iter().map(|mut vd| { vd.init = vd.init.map(|i| subst_rvalue_consts_expr(i, map)); vd }).collect()),
+        Stmt::Decl(vars) => Stmt::Decl(
+            vars.into_iter()
+                .map(|mut vd| {
+                    vd.init = vd.init.map(|i| subst_rvalue_consts_expr(i, map));
+                    vd
+                })
+                .collect(),
+        ),
         Stmt::Expr(e) => Stmt::Expr(subst_rvalue_consts_expr(e, map)),
         Stmt::Return(e) => Stmt::Return(e.map(|x| subst_rvalue_consts_expr(x, map))),
-        Stmt::If { cond, then, els } => Stmt::If { cond: subst_rvalue_consts_expr(cond, map), then: Box::new(subst_rvalue_consts_stmt(*then, map)), els: els.map(|x| Box::new(subst_rvalue_consts_stmt(*x, map))) },
-        Stmt::While { cond, body } => Stmt::While { cond: subst_rvalue_consts_expr(cond, map), body: Box::new(subst_rvalue_consts_stmt(*body, map)) },
-        Stmt::DoWhile { body, cond } => Stmt::DoWhile { body: Box::new(subst_rvalue_consts_stmt(*body, map)), cond: subst_rvalue_consts_expr(cond, map) },
-        Stmt::For { init, cond, step, body } => Stmt::For {
+        Stmt::If { cond, then, els } => Stmt::If {
+            cond: subst_rvalue_consts_expr(cond, map),
+            then: Box::new(subst_rvalue_consts_stmt(*then, map)),
+            els: els.map(|x| Box::new(subst_rvalue_consts_stmt(*x, map))),
+        },
+        Stmt::While { cond, body } => Stmt::While {
+            cond: subst_rvalue_consts_expr(cond, map),
+            body: Box::new(subst_rvalue_consts_stmt(*body, map)),
+        },
+        Stmt::DoWhile { body, cond } => Stmt::DoWhile {
+            body: Box::new(subst_rvalue_consts_stmt(*body, map)),
+            cond: subst_rvalue_consts_expr(cond, map),
+        },
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => Stmt::For {
             init: init.map(|i| Box::new(subst_rvalue_consts_stmt(*i, map))),
             cond: cond.map(|c| subst_rvalue_consts_expr(c, map)),
             step: step.map(|st| subst_rvalue_consts_expr(st, map)),
@@ -326,12 +581,36 @@ fn subst_rvalue_consts_stmt(s: Stmt, map: &HashMap<SymId, Expr>) -> Stmt {
         },
         Stmt::Switch { tag, cases } => Stmt::Switch {
             tag: subst_rvalue_consts_expr(tag, map),
-            cases: cases.into_iter().map(|c| CaseDef { exprs: c.exprs, is_default: c.is_default, body: subst_rvalue_consts_stmt(c.body, map) }).collect(),
+            cases: cases
+                .into_iter()
+                .map(|c| CaseDef {
+                    exprs: c.exprs,
+                    is_default: c.is_default,
+                    body: subst_rvalue_consts_stmt(c.body, map),
+                })
+                .collect(),
         },
-        Stmt::Block(v) => Stmt::Block(v.into_iter().map(|st| subst_rvalue_consts_stmt(st, map)).collect()),
-        Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|st| subst_rvalue_consts_stmt(st, map)).collect()),
-        Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope { sp_save, stmts: stmts.into_iter().map(|st| subst_rvalue_consts_stmt(st, map)).collect() },
-        Stmt::Label { name, body } => Stmt::Label { name, body: Box::new(subst_rvalue_consts_stmt(*body, map)) },
+        Stmt::Block(v) => Stmt::Block(
+            v.into_iter()
+                .map(|st| subst_rvalue_consts_stmt(st, map))
+                .collect(),
+        ),
+        Stmt::Seq(v) => Stmt::Seq(
+            v.into_iter()
+                .map(|st| subst_rvalue_consts_stmt(st, map))
+                .collect(),
+        ),
+        Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
+            sp_save,
+            stmts: stmts
+                .into_iter()
+                .map(|st| subst_rvalue_consts_stmt(st, map))
+                .collect(),
+        },
+        Stmt::Label { name, body } => Stmt::Label {
+            name,
+            body: Box::new(subst_rvalue_consts_stmt(*body, map)),
+        },
         other => other,
     }
 }
@@ -339,9 +618,11 @@ fn subst_rvalue_consts_stmt(s: Stmt, map: &HashMap<SymId, Expr>) -> Stmt {
 fn stmt_ends_with_break_or_ret(s: &Stmt) -> bool {
     match s {
         Stmt::Break | Stmt::Return(_) | Stmt::Continue => true,
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            v.iter().rev().find(|x| !matches!(x, Stmt::Empty | Stmt::Loc { .. })).map_or(false, stmt_ends_with_break_or_ret)
-        }
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v
+            .iter()
+            .rev()
+            .find(|x| !matches!(x, Stmt::Empty | Stmt::Loc { .. }))
+            .is_some_and(stmt_ends_with_break_or_ret),
         _ => false,
     }
 }
@@ -349,9 +630,15 @@ fn stmt_ends_with_break_or_ret(s: &Stmt) -> bool {
 fn stmt_has_label(s: &Stmt) -> bool {
     match s {
         Stmt::Label { .. } | Stmt::CaseLabel(_) => true,
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_label),
-        Stmt::If { then, els, .. } => stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)),
-        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => stmt_has_label(body),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().any(stmt_has_label)
+        }
+        Stmt::If { then, els, .. } => {
+            stmt_has_label(then) || els.as_ref().is_some_and(|e| stmt_has_label(e))
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+            stmt_has_label(body)
+        }
         Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(&c.body)),
         _ => false,
     }
@@ -360,9 +647,12 @@ fn stmt_has_label(s: &Stmt) -> bool {
 fn stmt_has_break_or_continue(s: &Stmt) -> bool {
     match s {
         Stmt::Break | Stmt::Continue => true,
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_break_or_continue),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().any(stmt_has_break_or_continue)
+        }
         Stmt::If { then, els, .. } => {
-            stmt_has_break_or_continue(then) || els.as_ref().map_or(false, |e| stmt_has_break_or_continue(e))
+            stmt_has_break_or_continue(then)
+                || els.as_ref().is_some_and(|e| stmt_has_break_or_continue(e))
         }
         Stmt::Label { body, .. } => stmt_has_break_or_continue(body),
         _ => false,
@@ -376,7 +666,6 @@ fn stmt_is_noop(s: &Stmt) -> bool {
         _ => false,
     }
 }
-
 
 fn alloc_inline_slot(
     frame_next: &mut usize,
@@ -415,7 +704,11 @@ fn extract_inline_ret_chain(stmts: &[Stmt]) -> Option<Expr> {
     }
     match unwrap_single_stmt(clean[0]) {
         Stmt::Return(Some(e)) if clean.len() == 1 => Some(e.clone()),
-        Stmt::If { cond, then, els: Some(el) } if clean.len() == 1 => {
+        Stmt::If {
+            cond,
+            then,
+            els: Some(el),
+        } if clean.len() == 1 => {
             if let (Stmt::Return(Some(te)), Stmt::Return(Some(ee))) =
                 (unwrap_single_stmt(then), unwrap_single_stmt(el))
             {
@@ -428,7 +721,11 @@ fn extract_inline_ret_chain(stmts: &[Stmt]) -> Option<Expr> {
                 None
             }
         }
-        Stmt::If { cond, then, els: None } if clean.len() >= 2 => {
+        Stmt::If {
+            cond,
+            then,
+            els: None,
+        } if clean.len() >= 2 => {
             if let Stmt::Return(Some(te)) = unwrap_single_stmt(then) {
                 let tail: Vec<Stmt> = clean[1..].iter().map(|s| (*s).clone()).collect();
                 let rest = extract_inline_ret_chain(&tail)?;
@@ -452,13 +749,19 @@ fn extract_inline_body(body: &[Stmt]) -> Option<(&[Stmt], Expr)> {
 
 fn extract_inline_body_for(body: &[Stmt], is_void: bool) -> Option<(&[Stmt], Expr)> {
     let mut split = 0usize;
-    while split < body.len() && matches!(body[split], Stmt::Decl(_) | Stmt::Empty | Stmt::Loc { .. }) {
+    while split < body.len()
+        && matches!(body[split], Stmt::Decl(_) | Stmt::Empty | Stmt::Loc { .. })
+    {
         split += 1;
     }
     if let Some(ret) = extract_inline_ret_chain(&body[split..]) {
         return Some((&body[..split], ret));
     }
-    if is_void && body[split..].iter().all(|s| matches!(s, Stmt::Empty | Stmt::Loc { .. } | Stmt::Return(None))) {
+    if is_void
+        && body[split..]
+            .iter()
+            .all(|s| matches!(s, Stmt::Empty | Stmt::Loc { .. } | Stmt::Return(None)))
+    {
         return Some((&body[..split], Expr::Cast(TID_VOID, Box::new(Expr::Int(0)))));
     }
     None
@@ -467,13 +770,26 @@ fn extract_inline_body_for(body: &[Stmt], is_void: bool) -> Option<(&[Stmt], Exp
 fn expr_uses_sym(e: &Expr, target: SymId) -> bool {
     match e {
         Expr::Ident(s) => *s == target,
-        Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::IncDec { e: a, .. }
-        | Expr::Field(a, _) | Expr::PtrField(a, _) | Expr::ComplexPart { e: a, .. }
-        | Expr::VaStart { ap: a, .. } | Expr::VaArg(a, _) | Expr::VaEnd(a) => expr_uses_sym(a, target),
-        Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b)
-        | Expr::VaCopy { dst: a, src: b, .. } => expr_uses_sym(a, target) || expr_uses_sym(b, target),
+        Expr::UnaryOp(_, a)
+        | Expr::Cast(_, a)
+        | Expr::Qual(_, a)
+        | Expr::IncDec { e: a, .. }
+        | Expr::Field(a, _)
+        | Expr::PtrField(a, _)
+        | Expr::ComplexPart { e: a, .. }
+        | Expr::VaStart { ap: a, .. }
+        | Expr::VaArg(a, _)
+        | Expr::VaEnd(a) => expr_uses_sym(a, target),
+        Expr::BinOp(_, a, b)
+        | Expr::Assign(_, a, b)
+        | Expr::Index(a, b)
+        | Expr::VaCopy { dst: a, src: b, .. } => {
+            expr_uses_sym(a, target) || expr_uses_sym(b, target)
+        }
         Expr::Comma(v) => v.iter().any(|x| expr_uses_sym(x, target)),
-        Expr::Cond(c, a, b) => expr_uses_sym(c, target) || expr_uses_sym(a, target) || expr_uses_sym(b, target),
+        Expr::Cond(c, a, b) => {
+            expr_uses_sym(c, target) || expr_uses_sym(a, target) || expr_uses_sym(b, target)
+        }
         Expr::Call { callee, args, .. } => {
             expr_uses_sym(callee, target) || args.iter().any(|a| expr_uses_sym(a, target))
         }
@@ -490,26 +806,41 @@ fn expr_uses_sym(e: &Expr, target: SymId) -> bool {
 
 fn stmt_uses_sym(s: &Stmt, target: SymId) -> bool {
     match s {
-        Stmt::Decl(vars) => vars.iter().any(|v| v.init.as_ref().map_or(false, |e| expr_uses_sym(e, target))),
-        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => expr_uses_sym(e, target),
+        Stmt::Decl(vars) => vars
+            .iter()
+            .any(|v| v.init.as_ref().is_some_and(|e| expr_uses_sym(e, target))),
+        Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => {
+            expr_uses_sym(e, target)
+        }
         Stmt::If { cond, then, els } => {
-            expr_uses_sym(cond, target) || stmt_uses_sym(then, target) || els.as_ref().map_or(false, |e| stmt_uses_sym(e, target))
+            expr_uses_sym(cond, target)
+                || stmt_uses_sym(then, target)
+                || els.as_ref().is_some_and(|e| stmt_uses_sym(e, target))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             expr_uses_sym(cond, target) || stmt_uses_sym(body, target)
         }
-        Stmt::For { init, cond, step, body } => {
-            init.as_ref().map_or(false, |x| stmt_uses_sym(x, target))
-                || cond.as_ref().map_or(false, |x| expr_uses_sym(x, target))
-                || step.as_ref().map_or(false, |x| expr_uses_sym(x, target))
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            init.as_ref().is_some_and(|x| stmt_uses_sym(x, target))
+                || cond.as_ref().is_some_and(|x| expr_uses_sym(x, target))
+                || step.as_ref().is_some_and(|x| expr_uses_sym(x, target))
                 || stmt_uses_sym(body, target)
         }
         Stmt::Switch { tag, cases } => {
             expr_uses_sym(tag, target) || cases.iter().any(|c| stmt_uses_sym(&c.body, target))
         }
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(|x| stmt_uses_sym(x, target)),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+            v.iter().any(|x| stmt_uses_sym(x, target))
+        }
         Stmt::Label { body, .. } => stmt_uses_sym(body, target),
-        Stmt::InlineAsmExt { outputs, inputs, .. } => {
+        Stmt::InlineAsmExt {
+            outputs, inputs, ..
+        } => {
             outputs.iter().any(|o| expr_uses_sym(&o.expr, target))
                 || inputs.iter().any(|i| expr_uses_sym(&i.expr, target))
         }
@@ -523,37 +854,69 @@ fn scan_stmt_inline(s: &Stmt, self_sym: SymId, count: &mut usize, allow_stmt_exp
         return true;
     }
     match s {
-        Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|x| scan_stmt_inline(x, self_sym, count, allow_stmt_expr)),
-        Stmt::VlaScope { .. } | Stmt::Vla { .. } => true,
-        Stmt::Decl(vars) => vars
+        Stmt::Block(v) | Stmt::Seq(v) => v
             .iter()
-            .any(|v| v.init.as_ref().map_or(false, |e| scan_expr_inline(e, self_sym, count, allow_stmt_expr))),
+            .any(|x| scan_stmt_inline(x, self_sym, count, allow_stmt_expr)),
+        Stmt::VlaScope { .. } | Stmt::Vla { .. } => true,
+        Stmt::Decl(vars) => vars.iter().any(|v| {
+            v.init
+                .as_ref()
+                .is_some_and(|e| scan_expr_inline(e, self_sym, count, allow_stmt_expr))
+        }),
         Stmt::Expr(e) => scan_expr_inline(e, self_sym, count, allow_stmt_expr),
         Stmt::If { cond, then, els } => {
             scan_expr_inline(cond, self_sym, count, allow_stmt_expr)
                 || scan_stmt_inline(then, self_sym, count, allow_stmt_expr)
-                || els.as_ref().map_or(false, |e| scan_stmt_inline(e, self_sym, count, allow_stmt_expr))
+                || els
+                    .as_ref()
+                    .is_some_and(|e| scan_stmt_inline(e, self_sym, count, allow_stmt_expr))
         }
-        Stmt::While { cond, body } => scan_expr_inline(cond, self_sym, count, allow_stmt_expr) || scan_stmt_inline(body, self_sym, count, allow_stmt_expr),
-        Stmt::DoWhile { body, cond } => scan_stmt_inline(body, self_sym, count, allow_stmt_expr) || scan_expr_inline(cond, self_sym, count, allow_stmt_expr),
-        Stmt::For { init, cond, step, body } => {
-            init.as_ref().map_or(false, |i| scan_stmt_inline(i, self_sym, count, allow_stmt_expr))
-                || cond.as_ref().map_or(false, |c| scan_expr_inline(c, self_sym, count, allow_stmt_expr))
-                || step.as_ref().map_or(false, |s| scan_expr_inline(s, self_sym, count, allow_stmt_expr))
+        Stmt::While { cond, body } => {
+            scan_expr_inline(cond, self_sym, count, allow_stmt_expr)
+                || scan_stmt_inline(body, self_sym, count, allow_stmt_expr)
+        }
+        Stmt::DoWhile { body, cond } => {
+            scan_stmt_inline(body, self_sym, count, allow_stmt_expr)
+                || scan_expr_inline(cond, self_sym, count, allow_stmt_expr)
+        }
+        Stmt::For {
+            init,
+            cond,
+            step,
+            body,
+        } => {
+            init.as_ref()
+                .is_some_and(|i| scan_stmt_inline(i, self_sym, count, allow_stmt_expr))
+                || cond
+                    .as_ref()
+                    .is_some_and(|c| scan_expr_inline(c, self_sym, count, allow_stmt_expr))
+                || step
+                    .as_ref()
+                    .is_some_and(|s| scan_expr_inline(s, self_sym, count, allow_stmt_expr))
                 || scan_stmt_inline(body, self_sym, count, allow_stmt_expr)
         }
         Stmt::Switch { tag, cases } => {
             scan_expr_inline(tag, self_sym, count, allow_stmt_expr)
                 || cases.iter().any(|c| {
-                    c.exprs.iter().any(|e| scan_expr_inline(e, self_sym, count, allow_stmt_expr))
+                    c.exprs
+                        .iter()
+                        .any(|e| scan_expr_inline(e, self_sym, count, allow_stmt_expr))
                         || scan_stmt_inline(&c.body, self_sym, count, allow_stmt_expr)
                 })
         }
-        Stmt::Return(e) => e.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count, allow_stmt_expr)),
+        Stmt::Return(e) => e
+            .as_ref()
+            .is_some_and(|x| scan_expr_inline(x, self_sym, count, allow_stmt_expr)),
         Stmt::Label { body, .. } => scan_stmt_inline(body, self_sym, count, allow_stmt_expr),
-        Stmt::InlineAsmExt { outputs, inputs, .. } => {
-            outputs.iter().any(|o| scan_expr_inline(&o.expr, self_sym, count, allow_stmt_expr))
-                || inputs.iter().any(|i| scan_expr_inline(&i.expr, self_sym, count, allow_stmt_expr))
+        Stmt::InlineAsmExt {
+            outputs, inputs, ..
+        } => {
+            outputs
+                .iter()
+                .any(|o| scan_expr_inline(&o.expr, self_sym, count, allow_stmt_expr))
+                || inputs
+                    .iter()
+                    .any(|i| scan_expr_inline(&i.expr, self_sym, count, allow_stmt_expr))
         }
         _ => false,
     }
@@ -567,14 +930,22 @@ fn scan_expr_inline(e: &Expr, self_sym: SymId, count: &mut usize, allow_stmt_exp
     match e {
         Expr::CompoundLit { entries, .. } => {
             !allow_stmt_expr
-                || entries.iter().any(|en| scan_expr_inline(&en.value, self_sym, count, allow_stmt_expr))
+                || entries
+                    .iter()
+                    .any(|en| scan_expr_inline(&en.value, self_sym, count, allow_stmt_expr))
         }
         Expr::StmtExpr { stmts, value } => {
             !allow_stmt_expr
-                || stmts.iter().any(|s| scan_stmt_inline(s, self_sym, count, allow_stmt_expr))
+                || stmts
+                    .iter()
+                    .any(|s| scan_stmt_inline(s, self_sym, count, allow_stmt_expr))
                 || scan_expr_inline(value, self_sym, count, allow_stmt_expr)
         }
-        Expr::Call { callee, args, ret_buf } => {
+        Expr::Call {
+            callee,
+            args,
+            ret_buf,
+        } => {
             if ret_buf.is_some() {
                 return true;
             }
@@ -582,30 +953,60 @@ fn scan_expr_inline(e: &Expr, self_sym: SymId, count: &mut usize, allow_stmt_exp
                 return true;
             }
             scan_expr_inline(callee, self_sym, count, allow_stmt_expr)
-                || args.iter().any(|a| scan_expr_inline(a, self_sym, count, allow_stmt_expr))
+                || args
+                    .iter()
+                    .any(|a| scan_expr_inline(a, self_sym, count, allow_stmt_expr))
         }
-        Expr::BinOp(_, a, b) => scan_expr_inline(a, self_sym, count, allow_stmt_expr) || scan_expr_inline(b, self_sym, count, allow_stmt_expr),
+        Expr::BinOp(_, a, b) => {
+            scan_expr_inline(a, self_sym, count, allow_stmt_expr)
+                || scan_expr_inline(b, self_sym, count, allow_stmt_expr)
+        }
         Expr::UnaryOp(_, a) => scan_expr_inline(a, self_sym, count, allow_stmt_expr),
-        Expr::Cast(_, a) | Expr::Qual(_, a) => scan_expr_inline(a, self_sym, count, allow_stmt_expr),
+        Expr::Cast(_, a) | Expr::Qual(_, a) => {
+            scan_expr_inline(a, self_sym, count, allow_stmt_expr)
+        }
         Expr::Cond(a, b, c) => {
             scan_expr_inline(a, self_sym, count, allow_stmt_expr)
                 || scan_expr_inline(b, self_sym, count, allow_stmt_expr)
                 || scan_expr_inline(c, self_sym, count, allow_stmt_expr)
         }
-        Expr::Assign(_, a, b) => scan_expr_inline(a, self_sym, count, allow_stmt_expr) || scan_expr_inline(b, self_sym, count, allow_stmt_expr),
+        Expr::Assign(_, a, b) => {
+            scan_expr_inline(a, self_sym, count, allow_stmt_expr)
+                || scan_expr_inline(b, self_sym, count, allow_stmt_expr)
+        }
         Expr::IncDec { e, .. } => scan_expr_inline(e, self_sym, count, allow_stmt_expr),
-        Expr::Index(a, b) => scan_expr_inline(a, self_sym, count, allow_stmt_expr) || scan_expr_inline(b, self_sym, count, allow_stmt_expr),
-        Expr::Field(a, _) | Expr::PtrField(a, _) => scan_expr_inline(a, self_sym, count, allow_stmt_expr),
-        Expr::Comma(v) => v.iter().any(|x| scan_expr_inline(x, self_sym, count, allow_stmt_expr)),
-        Expr::InitList(es) => es.iter().any(|en| scan_expr_inline(&en.value, self_sym, count, allow_stmt_expr)),
-        Expr::Sizeof { e, .. } => e.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count, allow_stmt_expr)),
+        Expr::Index(a, b) => {
+            scan_expr_inline(a, self_sym, count, allow_stmt_expr)
+                || scan_expr_inline(b, self_sym, count, allow_stmt_expr)
+        }
+        Expr::Field(a, _) | Expr::PtrField(a, _) => {
+            scan_expr_inline(a, self_sym, count, allow_stmt_expr)
+        }
+        Expr::Comma(v) => v
+            .iter()
+            .any(|x| scan_expr_inline(x, self_sym, count, allow_stmt_expr)),
+        Expr::InitList(es) => es
+            .iter()
+            .any(|en| scan_expr_inline(&en.value, self_sym, count, allow_stmt_expr)),
+        Expr::Sizeof { e, .. } => e
+            .as_ref()
+            .is_some_and(|x| scan_expr_inline(x, self_sym, count, allow_stmt_expr)),
         Expr::BuiltinConstP(a) => scan_expr_inline(a, self_sym, count, allow_stmt_expr),
-        Expr::ComplexLit { re, im, .. } => scan_expr_inline(re, self_sym, count, allow_stmt_expr) || scan_expr_inline(im, self_sym, count, allow_stmt_expr),
+        Expr::ComplexLit { re, im, .. } => {
+            scan_expr_inline(re, self_sym, count, allow_stmt_expr)
+                || scan_expr_inline(im, self_sym, count, allow_stmt_expr)
+        }
         Expr::ComplexPart { e, .. } => scan_expr_inline(e, self_sym, count, allow_stmt_expr),
-        Expr::AtomicOp { ptr, val, expected, .. } => {
+        Expr::AtomicOp {
+            ptr, val, expected, ..
+        } => {
             scan_expr_inline(ptr, self_sym, count, allow_stmt_expr)
-                || val.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count, allow_stmt_expr))
-                || expected.as_ref().map_or(false, |x| scan_expr_inline(x, self_sym, count, allow_stmt_expr))
+                || val
+                    .as_ref()
+                    .is_some_and(|x| scan_expr_inline(x, self_sym, count, allow_stmt_expr))
+                || expected
+                    .as_ref()
+                    .is_some_and(|x| scan_expr_inline(x, self_sym, count, allow_stmt_expr))
         }
         Expr::VaArg(ap, _) => scan_expr_inline(ap, self_sym, count, allow_stmt_expr),
         _ => false,
@@ -640,8 +1041,14 @@ impl Parser {
         }
         for f in &self.funcs {
             let fs = &self.syms[f.sym];
-            if !fs.defined || f.body.is_empty() { continue; }
-            if opts.return_type && !matches!(self.ty(f.ret), Type::Void) && !fs.is_noreturn && f.name != "main" {
+            if !fs.defined || f.body.is_empty() {
+                continue;
+            }
+            if opts.return_type
+                && !matches!(self.ty(f.ret), Type::Void)
+                && !fs.is_noreturn
+                && f.name != "main"
+            {
                 let ends_ret = matches!(f.body.last(), Some(Stmt::Return(_)));
                 if !ends_ret {
                     out.push(format!(
@@ -873,7 +1280,12 @@ impl Parser {
                 self.check_expr_warnings_expr(cond, opts, *loc, out);
                 self.check_expr_warnings_stmt(body, fn_ret, opts, loc, out);
             }
-            Stmt::For { init, cond, step, body } => {
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 if let Some(i) = init {
                     self.check_expr_warnings_stmt(i, fn_ret, opts, loc, out);
                 }
@@ -985,7 +1397,13 @@ impl Parser {
         }
     }
 
-    pub(super) fn check_narrowing(&self, dst: &Type, rhs: &Expr, loc: (u32, u32), out: &mut Vec<String>) {
+    pub(super) fn check_narrowing(
+        &self,
+        dst: &Type,
+        rhs: &Expr,
+        loc: (u32, u32),
+        out: &mut Vec<String>,
+    ) {
         if matches!(rhs, Expr::Cast(..)) {
             return;
         }
@@ -1084,7 +1502,9 @@ impl Parser {
                     }
                 }
             }
-            while i < fmt_bytes.len() && matches!(fmt_bytes[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L') {
+            while i < fmt_bytes.len()
+                && matches!(fmt_bytes[i], b'h' | b'l' | b'j' | b'z' | b't' | b'L')
+            {
                 i += 1;
             }
             if i < fmt_bytes.len() {
@@ -1095,12 +1515,22 @@ impl Parser {
         if vargs.len() < specs.len() {
             out.push(format!(
                 "{}:{}:{}: too few arguments for format '{}' (expected {}, got {}) [-Wformat]",
-                self.file_name, loc.0, loc.1, fname, specs.len(), vargs.len()
+                self.file_name,
+                loc.0,
+                loc.1,
+                fname,
+                specs.len(),
+                vargs.len()
             ));
         } else if vargs.len() > specs.len() {
             out.push(format!(
                 "{}:{}:{}: too many arguments for format '{}' (expected {}, got {}) [-Wformat]",
-                self.file_name, loc.0, loc.1, fname, specs.len(), vargs.len()
+                self.file_name,
+                loc.0,
+                loc.1,
+                fname,
+                specs.len(),
+                vargs.len()
             ));
         }
         let is_scanf = matches!(fname, "scanf" | "fscanf" | "sscanf");
@@ -1120,7 +1550,10 @@ impl Parser {
                     if !matches!(aty, Type::Ptr(_) | Type::Array(..)) {
                         out.push(format!(
                             "{}:{}:{}: format '%s' expects 'char *', got '{}' [-Wformat]",
-                            self.file_name, loc.0, loc.1, Self::ty_spelling(&aty)
+                            self.file_name,
+                            loc.0,
+                            loc.1,
+                            Self::ty_spelling(&aty)
                         ));
                     }
                 }
@@ -1128,17 +1561,21 @@ impl Parser {
                     if !is_int_ty(&aty) {
                         out.push(format!(
                             "{}:{}:{}: format '%{}' expects integer argument, got '{}' [-Wformat]",
-                            self.file_name, loc.0, loc.1, *sp as char, Self::ty_spelling(&aty)
+                            self.file_name,
+                            loc.0,
+                            loc.1,
+                            *sp as char,
+                            Self::ty_spelling(&aty)
                         ));
                     }
                 }
-                b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
-                    if !matches!(aty, Type::F32 | Type::F64 | Type::F80) {
-                        out.push(format!(
+                b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A'
+                    if !matches!(aty, Type::F32 | Type::F64 | Type::F80) =>
+                {
+                    out.push(format!(
                             "{}:{}:{}: format '%{}' expects floating-point argument, got '{}' [-Wformat]",
                             self.file_name, loc.0, loc.1, *sp as char, Self::ty_spelling(&aty)
                         ));
-                    }
                 }
                 _ => {}
             }
@@ -1184,7 +1621,12 @@ impl Parser {
     pub(super) fn collect_invariant_local_consts(&self, body: &[Stmt]) -> HashMap<SymId, Expr> {
         let mut init_vals: HashMap<SymId, i64> = HashMap::new();
         let mut bad: HashSet<SymId> = HashSet::new();
-        fn scan_decl_stmt(p: &Parser, s: &Stmt, init_vals: &mut HashMap<SymId, i64>, bad: &mut HashSet<SymId>) {
+        fn scan_decl_stmt(
+            p: &Parser,
+            s: &Stmt,
+            init_vals: &mut HashMap<SymId, i64>,
+            bad: &mut HashSet<SymId>,
+        ) {
             match s {
                 Stmt::Decl(vars) => {
                     for vd in vars {
@@ -1210,30 +1652,47 @@ impl Parser {
                     }
                 }
                 Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                    for x in v { scan_decl_stmt(p, x, init_vals, bad); }
+                    for x in v {
+                        scan_decl_stmt(p, x, init_vals, bad);
+                    }
                 }
                 Stmt::If { then, els, .. } => {
                     scan_decl_stmt(p, then, init_vals, bad);
-                    if let Some(e) = els { scan_decl_stmt(p, e, init_vals, bad); }
+                    if let Some(e) = els {
+                        scan_decl_stmt(p, e, init_vals, bad);
+                    }
                 }
-                Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Label { body, .. } => {
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::Label { body, .. } => {
                     scan_decl_stmt(p, body, init_vals, bad);
                 }
                 Stmt::For { init, body, .. } => {
-                    if let Some(i) = init { scan_decl_stmt(p, i, init_vals, bad); }
+                    if let Some(i) = init {
+                        scan_decl_stmt(p, i, init_vals, bad);
+                    }
                     scan_decl_stmt(p, body, init_vals, bad);
                 }
                 Stmt::Switch { cases, .. } => {
-                    for c in cases { scan_decl_stmt(p, &c.body, init_vals, bad); }
+                    for c in cases {
+                        scan_decl_stmt(p, &c.body, init_vals, bad);
+                    }
                 }
                 _ => {}
             }
         }
-        fn check_expr(p: &Parser, e: &Expr, init_vals: &HashMap<SymId, i64>, bad: &mut HashSet<SymId>) {
+        fn check_expr(
+            p: &Parser,
+            e: &Expr,
+            init_vals: &HashMap<SymId, i64>,
+            bad: &mut HashSet<SymId>,
+        ) {
             match e {
                 Expr::Assign(op, l, r) => {
                     if let Expr::Ident(sym) = l.as_ref() {
-                        if *op != AssignOp::Set || init_vals.get(sym).copied() != p.const_eval_ice(r) {
+                        if *op != AssignOp::Set
+                            || init_vals.get(sym).copied() != p.const_eval_ice(r)
+                        {
                             bad.insert(*sym);
                         }
                     } else {
@@ -1242,14 +1701,23 @@ impl Parser {
                     check_expr(p, r, init_vals, bad);
                 }
                 Expr::IncDec { e, .. } => {
-                    if let Expr::Ident(sym) = e.as_ref() { bad.insert(*sym); }
+                    if let Expr::Ident(sym) = e.as_ref() {
+                        bad.insert(*sym);
+                    }
                     check_expr(p, e, init_vals, bad);
                 }
                 Expr::UnaryOp(UnOp::Addr, inner) => {
-                    if let Expr::Ident(sym) = inner.as_ref() { bad.insert(*sym); }
+                    if let Expr::Ident(sym) = inner.as_ref() {
+                        bad.insert(*sym);
+                    }
                     check_expr(p, inner, init_vals, bad);
                 }
-                Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) | Expr::ComplexPart { e: a, .. } => {
+                Expr::UnaryOp(_, a)
+                | Expr::Cast(_, a)
+                | Expr::Qual(_, a)
+                | Expr::Field(a, _)
+                | Expr::PtrField(a, _)
+                | Expr::ComplexPart { e: a, .. } => {
                     check_expr(p, a, init_vals, bad);
                 }
                 Expr::BinOp(_, a, b) | Expr::Index(a, b) => {
@@ -1263,73 +1731,123 @@ impl Parser {
                 }
                 Expr::Call { callee, args, .. } => {
                     check_expr(p, callee, init_vals, bad);
-                    for a in args { check_expr(p, a, init_vals, bad); }
+                    for a in args {
+                        check_expr(p, a, init_vals, bad);
+                    }
                 }
-                Expr::Comma(v) => { for x in v { check_expr(p, x, init_vals, bad); } }
+                Expr::Comma(v) => {
+                    for x in v {
+                        check_expr(p, x, init_vals, bad);
+                    }
+                }
                 Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
-                    for en in es { check_expr(p, &en.value, init_vals, bad); }
+                    for en in es {
+                        check_expr(p, &en.value, init_vals, bad);
+                    }
                 }
                 Expr::StmtExpr { stmts, value } => {
-                    for s in stmts { check_stmt(p, s, init_vals, bad); }
+                    for s in stmts {
+                        check_stmt(p, s, init_vals, bad);
+                    }
                     check_expr(p, value, init_vals, bad);
                 }
                 _ => {}
             }
         }
-        fn check_stmt(p: &Parser, s: &Stmt, init_vals: &HashMap<SymId, i64>, bad: &mut HashSet<SymId>) {
+        fn check_stmt(
+            p: &Parser,
+            s: &Stmt,
+            init_vals: &HashMap<SymId, i64>,
+            bad: &mut HashSet<SymId>,
+        ) {
             match s {
                 Stmt::Decl(vars) => {
                     for vd in vars {
-                        if let Some(ref i) = vd.init { check_expr(p, i, init_vals, bad); }
+                        if let Some(ref i) = vd.init {
+                            check_expr(p, i, init_vals, bad);
+                        }
                     }
                 }
-                Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => check_expr(p, e, init_vals, bad),
+                Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::CaseLabel(Some(e)) => {
+                    check_expr(p, e, init_vals, bad)
+                }
                 Stmt::If { cond, then, els } => {
                     check_expr(p, cond, init_vals, bad);
                     check_stmt(p, then, init_vals, bad);
-                    if let Some(e) = els { check_stmt(p, e, init_vals, bad); }
+                    if let Some(e) = els {
+                        check_stmt(p, e, init_vals, bad);
+                    }
                 }
                 Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
                     check_expr(p, cond, init_vals, bad);
                     check_stmt(p, body, init_vals, bad);
                 }
-                Stmt::For { init, cond, step, body } => {
-                    if let Some(i) = init { check_stmt(p, i, init_vals, bad); }
-                    if let Some(c) = cond { check_expr(p, c, init_vals, bad); }
-                    if let Some(st) = step { check_expr(p, st, init_vals, bad); }
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => {
+                    if let Some(i) = init {
+                        check_stmt(p, i, init_vals, bad);
+                    }
+                    if let Some(c) = cond {
+                        check_expr(p, c, init_vals, bad);
+                    }
+                    if let Some(st) = step {
+                        check_expr(p, st, init_vals, bad);
+                    }
                     check_stmt(p, body, init_vals, bad);
                 }
                 Stmt::Switch { tag, cases } => {
                     check_expr(p, tag, init_vals, bad);
-                    for c in cases { check_stmt(p, &c.body, init_vals, bad); }
+                    for c in cases {
+                        check_stmt(p, &c.body, init_vals, bad);
+                    }
                 }
                 Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                    for x in v { check_stmt(p, x, init_vals, bad); }
+                    for x in v {
+                        check_stmt(p, x, init_vals, bad);
+                    }
                 }
                 Stmt::Label { body, .. } => check_stmt(p, body, init_vals, bad),
-                Stmt::InlineAsmExt { outputs, inputs, .. } => {
+                Stmt::InlineAsmExt {
+                    outputs, inputs, ..
+                } => {
                     for o in outputs {
-                        if let Expr::Ident(sym) = o.expr.as_ref() { bad.insert(*sym); }
+                        if let Expr::Ident(sym) = o.expr.as_ref() {
+                            bad.insert(*sym);
+                        }
                         check_expr(p, &o.expr, init_vals, bad);
                     }
-                    for i in inputs { check_expr(p, &i.expr, init_vals, bad); }
+                    for i in inputs {
+                        check_expr(p, &i.expr, init_vals, bad);
+                    }
                 }
                 _ => {}
             }
         }
-        for s in body { scan_decl_stmt(self, s, &mut init_vals, &mut bad); }
-        for s in body { check_stmt(self, s, &init_vals, &mut bad); }
+        for s in body {
+            scan_decl_stmt(self, s, &mut init_vals, &mut bad);
+        }
+        for s in body {
+            check_stmt(self, s, &init_vals, &mut bad);
+        }
         let mut out = HashMap::new();
         for (sym, v) in init_vals {
             if !bad.contains(&sym) {
-                let ty = self.syms[sym].ty.clone();
+                let ty = self.syms[sym].ty;
                 out.insert(sym, Expr::Cast(ty, Box::new(Expr::Int(v))));
             }
         }
         out
     }
 
-    pub(super) fn expr_u64_bounds_with(&self, e: &Expr, bounds: &HashMap<SymId, (u64, u64)>) -> Option<(u64, u64)> {
+    pub(super) fn expr_u64_bounds_with(
+        &self,
+        e: &Expr,
+        bounds: &HashMap<SymId, (u64, u64)>,
+    ) -> Option<(u64, u64)> {
         if let Some(v) = self.const_eval_ice(e) {
             let ty = self.resolve_ty(&self.expr_type(e));
             if is_int_ty(&ty) && (!is_signed_ty(&ty) || v >= 0) {
@@ -1344,10 +1862,37 @@ impl Parser {
                 let rto = self.resolve_ty(self.ty(*to));
                 let (lo, hi) = self.expr_u64_bounds_with(inner, bounds)?;
                 match rto {
-                    Type::Bool => Some((if hi == 0 { 0 } else if lo > 0 { 1 } else { 0 }, if hi == 0 { 0 } else { 1 })),
-                    Type::U8 => if hi <= u8::MAX as u64 { Some((lo, hi)) } else { Some((0, u8::MAX as u64)) },
-                    Type::U16 => if hi <= u16::MAX as u64 { Some((lo, hi)) } else { Some((0, u16::MAX as u64)) },
-                    Type::U32 => if hi <= u32::MAX as u64 { Some((lo, hi)) } else { Some((0, u32::MAX as u64)) },
+                    Type::Bool => Some((
+                        if hi == 0 {
+                            0
+                        } else if lo > 0 {
+                            1
+                        } else {
+                            0
+                        },
+                        if hi == 0 { 0 } else { 1 },
+                    )),
+                    Type::U8 => {
+                        if hi <= u8::MAX as u64 {
+                            Some((lo, hi))
+                        } else {
+                            Some((0, u8::MAX as u64))
+                        }
+                    }
+                    Type::U16 => {
+                        if hi <= u16::MAX as u64 {
+                            Some((lo, hi))
+                        } else {
+                            Some((0, u16::MAX as u64))
+                        }
+                    }
+                    Type::U32 => {
+                        if hi <= u32::MAX as u64 {
+                            Some((lo, hi))
+                        } else {
+                            Some((0, u32::MAX as u64))
+                        }
+                    }
                     Type::U64 => Some((lo, hi)),
                     Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
                         let max_pos = match rto {
@@ -1356,7 +1901,11 @@ impl Parser {
                             Type::I32 => i32::MAX as u64,
                             _ => i64::MAX as u64,
                         };
-                        if hi <= max_pos { Some((lo, hi)) } else { None }
+                        if hi <= max_pos {
+                            Some((lo, hi))
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 }
@@ -1369,7 +1918,13 @@ impl Parser {
             Expr::BinOp(BinOp::BitOr, a, b) => {
                 let (la, ha) = self.expr_u64_bounds_with(a, bounds)?;
                 let (lb, hb) = self.expr_u64_bounds_with(b, bounds)?;
-                let mask = |v: u64| if v == 0 { 0 } else { u64::MAX >> v.leading_zeros() };
+                let mask = |v: u64| {
+                    if v == 0 {
+                        0
+                    } else {
+                        u64::MAX >> v.leading_zeros()
+                    }
+                };
                 Some((la | lb, mask(ha) | mask(hb)))
             }
             Expr::BinOp(BinOp::BitAnd, a, b) => {
@@ -1403,10 +1958,21 @@ impl Parser {
                 Box::new(self.fold_bounds_expr(*b, bounds)),
                 Box::new(self.fold_bounds_expr(*c, bounds)),
             ),
-            Expr::Assign(op, l, r) => Expr::Assign(op, Box::new(*l), Box::new(self.fold_bounds_expr(*r, bounds))),
-            Expr::Call { callee, args, ret_buf } => Expr::Call {
+            Expr::Assign(op, l, r) => Expr::Assign(
+                op,
+                Box::new(*l),
+                Box::new(self.fold_bounds_expr(*r, bounds)),
+            ),
+            Expr::Call {
                 callee,
-                args: args.into_iter().map(|a| self.fold_bounds_expr(a, bounds)).collect(),
+                args,
+                ret_buf,
+            } => Expr::Call {
+                callee,
+                args: args
+                    .into_iter()
+                    .map(|a| self.fold_bounds_expr(a, bounds))
+                    .collect(),
                 ret_buf,
             },
             Expr::StmtExpr { stmts, value } => {
@@ -1424,9 +1990,12 @@ impl Parser {
                         }
                         if let Stmt::Decl(vars) = &s {
                             for vd in vars {
-                                if !self.syms[vd.sym].is_global && !self.syms[vd.sym].is_volatile() {
+                                if !self.syms[vd.sym].is_global && !self.syms[vd.sym].is_volatile()
+                                {
                                     if let Some(init) = &vd.init {
-                                        if let Some(b) = self.expr_u64_bounds_with(init, &local_bounds) {
+                                        if let Some(b) =
+                                            self.expr_u64_bounds_with(init, &local_bounds)
+                                        {
                                             local_bounds.insert(vd.sym, b);
                                         }
                                     }
@@ -1444,20 +2013,76 @@ impl Parser {
             other => other,
         };
         if let Expr::BinOp(op, ref l, ref r) = e {
-            if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne) {
+            if matches!(
+                op,
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+            ) {
                 let lty = self.resolve_ty(&self.expr_type(l));
                 let rty = self.resolve_ty(&self.expr_type(r));
-                if is_int_ty(&lty) && is_int_ty(&rty) && self.is_pure_expr(l) && self.is_pure_expr(r) {
-                    if let (Some((la, ha)), Some((lb, hb))) =
-                        (self.expr_u64_bounds_with(l, bounds), self.expr_u64_bounds_with(r, bounds))
-                    {
+                if is_int_ty(&lty)
+                    && is_int_ty(&rty)
+                    && self.is_pure_expr(l)
+                    && self.is_pure_expr(r)
+                {
+                    if let (Some((la, ha)), Some((lb, hb))) = (
+                        self.expr_u64_bounds_with(l, bounds),
+                        self.expr_u64_bounds_with(r, bounds),
+                    ) {
                         let res = match op {
-                            BinOp::Lt => if ha < lb { Some(1) } else if la >= hb { Some(0) } else { None },
-                            BinOp::Le => if ha <= lb { Some(1) } else if la > hb { Some(0) } else { None },
-                            BinOp::Gt => if la > hb { Some(1) } else if ha <= lb { Some(0) } else { None },
-                            BinOp::Ge => if la >= hb { Some(1) } else if ha < lb { Some(0) } else { None },
-                            BinOp::Eq => if ha < lb || hb < la { Some(0) } else if la == ha && lb == hb && la == lb { Some(1) } else { None },
-                            BinOp::Ne => if ha < lb || hb < la { Some(1) } else if la == ha && lb == hb && la == lb { Some(0) } else { None },
+                            BinOp::Lt => {
+                                if ha < lb {
+                                    Some(1)
+                                } else if la >= hb {
+                                    Some(0)
+                                } else {
+                                    None
+                                }
+                            }
+                            BinOp::Le => {
+                                if ha <= lb {
+                                    Some(1)
+                                } else if la > hb {
+                                    Some(0)
+                                } else {
+                                    None
+                                }
+                            }
+                            BinOp::Gt => {
+                                if la > hb {
+                                    Some(1)
+                                } else if ha <= lb {
+                                    Some(0)
+                                } else {
+                                    None
+                                }
+                            }
+                            BinOp::Ge => {
+                                if la >= hb {
+                                    Some(1)
+                                } else if ha < lb {
+                                    Some(0)
+                                } else {
+                                    None
+                                }
+                            }
+                            BinOp::Eq => {
+                                if ha < lb || hb < la {
+                                    Some(0)
+                                } else if la == ha && lb == hb && la == lb {
+                                    Some(1)
+                                } else {
+                                    None
+                                }
+                            }
+                            BinOp::Ne => {
+                                if ha < lb || hb < la {
+                                    Some(1)
+                                } else if la == ha && lb == hb && la == lb {
+                                    Some(0)
+                                } else {
+                                    None
+                                }
+                            }
                             _ => None,
                         };
                         if let Some(v) = res {
@@ -1479,8 +2104,16 @@ impl Parser {
                 then: Box::new(self.fold_bounds_stmt(*then, bounds)),
                 els: els.map(|e| Box::new(self.fold_bounds_stmt(*e, bounds))),
             },
-            Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| self.fold_bounds_stmt(x, bounds)).collect()),
-            Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| self.fold_bounds_stmt(x, bounds)).collect()),
+            Stmt::Block(v) => Stmt::Block(
+                v.into_iter()
+                    .map(|x| self.fold_bounds_stmt(x, bounds))
+                    .collect(),
+            ),
+            Stmt::Seq(v) => Stmt::Seq(
+                v.into_iter()
+                    .map(|x| self.fold_bounds_stmt(x, bounds))
+                    .collect(),
+            ),
             Stmt::Decl(vars) => Stmt::Decl(
                 vars.into_iter()
                     .map(|mut vd| {
@@ -1500,9 +2133,13 @@ impl Parser {
     pub(super) fn cond_implies_nonneg(&self, c: &Expr) -> Option<SymId> {
         let unwrap_sym = |e: &Expr| -> Option<SymId> {
             match e {
-                Expr::Ident(s) if !self.syms[*s].is_global && !self.syms[*s].is_volatile() => Some(*s),
+                Expr::Ident(s) if !self.syms[*s].is_global && !self.syms[*s].is_volatile() => {
+                    Some(*s)
+                }
                 Expr::Cast(_, inner) | Expr::Qual(_, inner) => match inner.as_ref() {
-                    Expr::Ident(s) if !self.syms[*s].is_global && !self.syms[*s].is_volatile() => Some(*s),
+                    Expr::Ident(s) if !self.syms[*s].is_global && !self.syms[*s].is_volatile() => {
+                        Some(*s)
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -1532,7 +2169,8 @@ impl Parser {
                 let lhs_is_sym = match l.as_ref() {
                     Expr::Ident(s) => *s == sym,
                     Expr::Cast(to, inner) => {
-                        is_signed_ty(&self.resolve_ty(self.ty(*to))) && matches!(inner.as_ref(), Expr::Ident(s) if *s == sym)
+                        is_signed_ty(&self.resolve_ty(self.ty(*to)))
+                            && matches!(inner.as_ref(), Expr::Ident(s) if *s == sym)
                     }
                     _ => false,
                 };
@@ -1559,10 +2197,21 @@ impl Parser {
                 Box::new(self.apply_nonneg_to_expr(*b, sym)),
                 Box::new(self.apply_nonneg_to_expr(*c, sym)),
             ),
-            Expr::Assign(op, l, r) => Expr::Assign(op, Box::new(*l), Box::new(self.apply_nonneg_to_expr(*r, sym))),
-            Expr::Call { callee, args, ret_buf } => Expr::Call {
+            Expr::Assign(op, l, r) => Expr::Assign(
+                op,
+                Box::new(*l),
+                Box::new(self.apply_nonneg_to_expr(*r, sym)),
+            ),
+            Expr::Call {
                 callee,
-                args: args.into_iter().map(|a| self.apply_nonneg_to_expr(a, sym)).collect(),
+                args,
+                ret_buf,
+            } => Expr::Call {
+                callee,
+                args: args
+                    .into_iter()
+                    .map(|a| self.apply_nonneg_to_expr(a, sym))
+                    .collect(),
                 ret_buf,
             },
             Expr::StmtExpr { stmts, value } => {
@@ -1643,14 +2292,24 @@ impl Parser {
         self.fold_stmt_list_with(v, &empty)
     }
 
-    pub(super) fn fold_stmt_list_with(&self, v: Vec<Stmt>, outer_gotos: &HashSet<String>) -> Vec<Stmt> {
+    pub(super) fn fold_stmt_list_with(
+        &self,
+        v: Vec<Stmt>,
+        outer_gotos: &HashSet<String>,
+    ) -> Vec<Stmt> {
         fn ends_uncond(s: &Stmt) -> bool {
             match s {
                 Stmt::Return(..) | Stmt::Goto { .. } | Stmt::Break | Stmt::Continue => true,
-                Stmt::Block(b) | Stmt::Seq(b) => {
-                    b.iter().rev().find(|x| !matches!(x, Stmt::Empty | Stmt::Loc { .. })).map_or(false, ends_uncond)
-                }
-                Stmt::If { then, els: Some(els), .. } => ends_uncond(then) && ends_uncond(els),
+                Stmt::Block(b) | Stmt::Seq(b) => b
+                    .iter()
+                    .rev()
+                    .find(|x| !matches!(x, Stmt::Empty | Stmt::Loc { .. }))
+                    .is_some_and(ends_uncond),
+                Stmt::If {
+                    then,
+                    els: Some(els),
+                    ..
+                } => ends_uncond(then) && ends_uncond(els),
                 _ => false,
             }
         }
@@ -1658,75 +2317,132 @@ impl Parser {
         fn collect_gotos_expr(e: &Expr, out: &mut HashSet<String>) {
             match e {
                 Expr::StmtExpr { stmts, value } => {
-                    for s in stmts { collect_gotos_stmt(s, out); }
+                    for s in stmts {
+                        collect_gotos_stmt(s, out);
+                    }
                     collect_gotos_expr(value, out);
                 }
                 Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Assign(_, a, b) => {
-                    collect_gotos_expr(a, out); collect_gotos_expr(b, out);
+                    collect_gotos_expr(a, out);
+                    collect_gotos_expr(b, out);
                 }
-                Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => {
+                Expr::UnaryOp(_, a)
+                | Expr::Cast(_, a)
+                | Expr::Qual(_, a)
+                | Expr::Field(a, _)
+                | Expr::PtrField(a, _) => {
                     collect_gotos_expr(a, out);
                 }
                 Expr::Cond(a, b, c) => {
-                    collect_gotos_expr(a, out); collect_gotos_expr(b, out); collect_gotos_expr(c, out);
+                    collect_gotos_expr(a, out);
+                    collect_gotos_expr(b, out);
+                    collect_gotos_expr(c, out);
                 }
                 Expr::Call { callee, args, .. } => {
                     collect_gotos_expr(callee, out);
-                    for a in args { collect_gotos_expr(a, out); }
+                    for a in args {
+                        collect_gotos_expr(a, out);
+                    }
                 }
                 _ => {}
             }
         }
         fn collect_gotos_stmt(s: &Stmt, out: &mut HashSet<String>) {
             match s {
-                Stmt::Goto { label } => { out.insert(label.clone()); }
+                Stmt::Goto { label } => {
+                    out.insert(label.clone());
+                }
                 Stmt::Expr(e) | Stmt::Return(Some(e)) => collect_gotos_expr(e, out),
                 Stmt::Decl(vars) => {
                     for vd in vars {
-                        if let Some(init) = &vd.init { collect_gotos_expr(init, out); }
+                        if let Some(init) = &vd.init {
+                            collect_gotos_expr(init, out);
+                        }
                     }
                 }
-                Stmt::Block(v) | Stmt::Seq(v) => { for x in v { collect_gotos_stmt(x, out); } }
+                Stmt::Block(v) | Stmt::Seq(v) => {
+                    for x in v {
+                        collect_gotos_stmt(x, out);
+                    }
+                }
                 Stmt::If { cond, then, els } => {
                     collect_gotos_expr(cond, out);
                     collect_gotos_stmt(then, out);
-                    if let Some(e) = els { collect_gotos_stmt(e, out); }
+                    if let Some(e) = els {
+                        collect_gotos_stmt(e, out);
+                    }
                 }
-                Stmt::While { cond, body } => { collect_gotos_expr(cond, out); collect_gotos_stmt(body, out); }
-                Stmt::DoWhile { body, cond } => { collect_gotos_stmt(body, out); collect_gotos_expr(cond, out); }
-                Stmt::For { init, cond, step, body } => {
-                    if let Some(i) = init { collect_gotos_stmt(i, out); }
-                    if let Some(c) = cond { collect_gotos_expr(c, out); }
-                    if let Some(st) = step { collect_gotos_expr(st, out); }
+                Stmt::While { cond, body } => {
+                    collect_gotos_expr(cond, out);
+                    collect_gotos_stmt(body, out);
+                }
+                Stmt::DoWhile { body, cond } => {
+                    collect_gotos_stmt(body, out);
+                    collect_gotos_expr(cond, out);
+                }
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => {
+                    if let Some(i) = init {
+                        collect_gotos_stmt(i, out);
+                    }
+                    if let Some(c) = cond {
+                        collect_gotos_expr(c, out);
+                    }
+                    if let Some(st) = step {
+                        collect_gotos_expr(st, out);
+                    }
                     collect_gotos_stmt(body, out);
                 }
                 Stmt::Switch { tag, cases } => {
                     collect_gotos_expr(tag, out);
-                    for c in cases { collect_gotos_stmt(&c.body, out); }
+                    for c in cases {
+                        collect_gotos_stmt(&c.body, out);
+                    }
                 }
                 Stmt::Label { body, .. } => collect_gotos_stmt(body, out),
                 Stmt::InlineAsmExt { labels, .. } => {
-                    for l in labels { out.insert(l.clone()); }
+                    for l in labels {
+                        out.insert(l.clone());
+                    }
                 }
                 _ => {}
             }
         }
-        fn stmt_has_target_label(s: &Stmt, targets: &HashSet<String>, outer: &HashSet<String>) -> bool {
+        fn stmt_has_target_label(
+            s: &Stmt,
+            targets: &HashSet<String>,
+            outer: &HashSet<String>,
+        ) -> bool {
             match s {
                 Stmt::Label { name, body } => {
-                    targets.contains(name) || outer.contains(name) || stmt_has_target_label(body, targets, outer)
-                }
-                Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|x| stmt_has_target_label(x, targets, outer)),
-                Stmt::If { then, els, .. } => {
-                    stmt_has_target_label(then, targets, outer)
-                        || els.as_ref().map_or(false, |e| stmt_has_target_label(e, targets, outer))
-                }
-                Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_target_label(body, targets, outer),
-                Stmt::For { init, body, .. } => {
-                    init.as_ref().map_or(false, |i| stmt_has_target_label(i, targets, outer))
+                    targets.contains(name)
+                        || outer.contains(name)
                         || stmt_has_target_label(body, targets, outer)
                 }
-                Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_target_label(&c.body, targets, outer)),
+                Stmt::Block(v) | Stmt::Seq(v) => {
+                    v.iter().any(|x| stmt_has_target_label(x, targets, outer))
+                }
+                Stmt::If { then, els, .. } => {
+                    stmt_has_target_label(then, targets, outer)
+                        || els
+                            .as_ref()
+                            .is_some_and(|e| stmt_has_target_label(e, targets, outer))
+                }
+                Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                    stmt_has_target_label(body, targets, outer)
+                }
+                Stmt::For { init, body, .. } => {
+                    init.as_ref()
+                        .is_some_and(|i| stmt_has_target_label(i, targets, outer))
+                        || stmt_has_target_label(body, targets, outer)
+                }
+                Stmt::Switch { cases, .. } => cases
+                    .iter()
+                    .any(|c| stmt_has_target_label(&c.body, targets, outer)),
                 _ => false,
             }
         }
@@ -1819,7 +2535,13 @@ impl Parser {
                                 active_bounds.get(sym).copied(),
                                 self.expr_u64_bounds_with(rhs, &active_bounds),
                             ) {
-                                let mask = |v: u64| if v == 0 { 0 } else { u64::MAX >> v.leading_zeros() };
+                                let mask = |v: u64| {
+                                    if v == 0 {
+                                        0
+                                    } else {
+                                        u64::MAX >> v.leading_zeros()
+                                    }
+                                };
                                 active_bounds.insert(*sym, (lo1 | lo2, mask(hi1) | mask(hi2)));
                             }
                         }
@@ -1846,12 +2568,17 @@ impl Parser {
             Stmt::Seq(v) => Stmt::Seq(self.fold_stmt_list_with(v, outer_gotos)),
             Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
                 sp_save,
-                stmts: stmts.into_iter().map(|x| self.fold_stmt_with(x, outer_gotos)).collect(),
+                stmts: stmts
+                    .into_iter()
+                    .map(|x| self.fold_stmt_with(x, outer_gotos))
+                    .collect(),
             },
             Stmt::Decl(vars) => {
                 let mut kept: Vec<VarDef> = vars
                     .into_iter()
-                    .filter(|vd| !(vd.init.is_none() && matches!(self.sym_ty(vd.sym), Type::Func { .. })))
+                    .filter(|vd| {
+                        !(vd.init.is_none() && matches!(self.sym_ty(vd.sym), Type::Func { .. }))
+                    })
                     .map(|mut vd| {
                         if let Some(i) = vd.init.take() {
                             vd.init = Some(self.fold_expr(i));
@@ -1877,23 +2604,43 @@ impl Parser {
                 let c = self.fold_expr(cond);
                 let t = self.fold_stmt_with(*then, outer_gotos);
                 let e = els.map(|x| Box::new(self.fold_stmt_with(*x, outer_gotos)));
-                if !stmt_has_label(&t) && !e.as_ref().map_or(false, |x| stmt_has_label(x))
-                    && !matches!(self.expr_type(&c), Type::I128 | Type::U128 | Type::BitInt(..))
+                if !stmt_has_label(&t)
+                    && !e.as_ref().is_some_and(|x| stmt_has_label(x))
+                    && !matches!(
+                        self.expr_type(&c),
+                        Type::I128 | Type::U128 | Type::BitInt(..)
+                    )
                 {
                     if let Some(v) = self.const_eval_ice(&c) {
-                        return if v != 0 { t } else { e.map(|x| *x).unwrap_or(Stmt::Empty) };
+                        return if v != 0 {
+                            t
+                        } else {
+                            e.map(|x| *x).unwrap_or(Stmt::Empty)
+                        };
                     }
                     if self.expr_always_zero(&c) {
                         let branch = e.map(|x| *x).unwrap_or(Stmt::Empty);
-                        return if self.is_pure_expr(&c) { branch } else { Stmt::Block(vec![Stmt::Expr(c), branch]) };
+                        return if self.is_pure_expr(&c) {
+                            branch
+                        } else {
+                            Stmt::Block(vec![Stmt::Expr(c), branch])
+                        };
                     }
                     if self.expr_always_nonzero(&c) {
-                        return if self.is_pure_expr(&c) { t } else { Stmt::Block(vec![Stmt::Expr(c), t]) };
+                        return if self.is_pure_expr(&c) {
+                            t
+                        } else {
+                            Stmt::Block(vec![Stmt::Expr(c), t])
+                        };
                     }
                     if let Expr::StmtExpr { stmts, value } = &c {
                         if !stmts.iter().any(stmt_has_label) {
                             if let Some(v) = self.const_eval_ice(value) {
-                                let branch = if v != 0 { t } else { e.map(|x| *x).unwrap_or(Stmt::Empty) };
+                                let branch = if v != 0 {
+                                    t
+                                } else {
+                                    e.map(|x| *x).unwrap_or(Stmt::Empty)
+                                };
                                 let mut combined = stmts.clone();
                                 combined.push(branch);
                                 return Stmt::Block(combined);
@@ -1901,7 +2648,11 @@ impl Parser {
                         }
                     }
                 }
-                Stmt::If { cond: c, then: Box::new(t), els: e }
+                Stmt::If {
+                    cond: c,
+                    then: Box::new(t),
+                    els: e,
+                }
             }
             Stmt::While { cond, body } => {
                 let c = self.fold_expr(cond);
@@ -1910,18 +2661,29 @@ impl Parser {
                     b_in = self.apply_nonneg_to_stmt(b_in, nn_sym);
                 }
                 let b = self.fold_stmt(b_in);
-                if !stmt_has_label(&b) && !matches!(self.expr_type(&c), Type::I128 | Type::U128 | Type::BitInt(..)) {
+                if !stmt_has_label(&b)
+                    && !matches!(
+                        self.expr_type(&c),
+                        Type::I128 | Type::U128 | Type::BitInt(..)
+                    )
+                {
                     if let Some(0) = self.const_eval_ice(&c) {
                         return Stmt::Empty;
                     }
                 }
-                Stmt::While { cond: c, body: Box::new(b) }
+                Stmt::While {
+                    cond: c,
+                    body: Box::new(b),
+                }
             }
             Stmt::DoWhile { body, cond } => {
                 let b = self.fold_stmt(*body);
                 let c = self.fold_expr(cond);
                 if !stmt_has_break_or_continue(&b)
-                    && !matches!(self.expr_type(&c), Type::I128 | Type::U128 | Type::BitInt(..))
+                    && !matches!(
+                        self.expr_type(&c),
+                        Type::I128 | Type::U128 | Type::BitInt(..)
+                    )
                 {
                     if let Some(0) = self.const_eval_ice(&c) {
                         return b;
@@ -1932,7 +2694,12 @@ impl Parser {
                     cond: c,
                 }
             }
-            Stmt::For { init, cond, step, body } => {
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
                 let init = init.map(|i| Box::new(self.fold_stmt_with(*i, outer_gotos)));
                 let cond = cond.map(|c| self.fold_expr(c));
                 let mut step = step.map(|s| self.fold_expr(s));
@@ -1941,26 +2708,41 @@ impl Parser {
                     fn collect_expr_gotos(e: &Expr, out: &mut HashSet<String>) {
                         match e {
                             Expr::StmtExpr { stmts, value } => {
-                                for s in stmts { collect_stmt_gotos(s, out); }
+                                for s in stmts {
+                                    collect_stmt_gotos(s, out);
+                                }
                                 collect_expr_gotos(value, out);
                             }
                             Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Assign(_, a, b) => {
-                                collect_expr_gotos(a, out); collect_expr_gotos(b, out);
+                                collect_expr_gotos(a, out);
+                                collect_expr_gotos(b, out);
                             }
-                            Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) => collect_expr_gotos(a, out),
+                            Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) => {
+                                collect_expr_gotos(a, out)
+                            }
                             Expr::Cond(a, b, c) => {
-                                collect_expr_gotos(a, out); collect_expr_gotos(b, out); collect_expr_gotos(c, out);
+                                collect_expr_gotos(a, out);
+                                collect_expr_gotos(b, out);
+                                collect_expr_gotos(c, out);
                             }
                             _ => {}
                         }
                     }
                     fn collect_stmt_gotos(s: &Stmt, out: &mut HashSet<String>) {
                         match s {
-                            Stmt::Goto { label } => { out.insert(label.clone()); }
-                            Stmt::Block(v) | Stmt::Seq(v) => { for x in v { collect_stmt_gotos(x, out); } }
+                            Stmt::Goto { label } => {
+                                out.insert(label.clone());
+                            }
+                            Stmt::Block(v) | Stmt::Seq(v) => {
+                                for x in v {
+                                    collect_stmt_gotos(x, out);
+                                }
+                            }
                             Stmt::If { then, els, .. } => {
                                 collect_stmt_gotos(then, out);
-                                if let Some(e) = els { collect_stmt_gotos(e, out); }
+                                if let Some(e) = els {
+                                    collect_stmt_gotos(e, out);
+                                }
                             }
                             Stmt::Expr(e) => collect_expr_gotos(e, out),
                             _ => {}
@@ -1972,16 +2754,26 @@ impl Parser {
                 // If `cond` is `s.field != C` and `body` doesn't mutate `s` or take `&s`,
                 // then `s.field != C` holds on entry to `step`; prune `case C:` from switches on `s.field` in `step`.
                 if let (Some(Expr::BinOp(BinOp::Ne, l, r)), Some(st)) = (&cond, step.as_mut()) {
-                    if let (Expr::Field(base, fname), Some(cval)) = (l.as_ref(), self.const_eval_ice(r)) {
+                    if let (Expr::Field(base, fname), Some(cval)) =
+                        (l.as_ref(), self.const_eval_ice(r))
+                    {
                         if let Expr::Ident(s_sym) = base.as_ref() {
-                            if !self.syms[*s_sym].is_global && !self.syms[*s_sym].is_volatile() && !stmt_uses_sym(&body, *s_sym) {
+                            if !self.syms[*s_sym].is_global
+                                && !self.syms[*s_sym].is_volatile()
+                                && !stmt_uses_sym(&body, *s_sym)
+                            {
                                 let taken = std::mem::replace(st, Expr::Int(0));
                                 *st = self.prune_switch_case_in_expr(taken, *s_sym, fname, cval);
                             }
                         }
                     }
                 }
-                Stmt::For { init, cond, step, body }
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                }
             }
             Stmt::Switch { tag, cases } => {
                 let tag = self.fold_expr(tag);
@@ -1995,7 +2787,9 @@ impl Parser {
                     .collect();
                 if let Some(tv) = self.const_eval_ice(&tag) {
                     if !cases.iter().any(|c| stmt_has_label(&c.body))
-                        && cases.iter().all(|c| c.exprs.iter().all(|e| self.const_eval_ice(e).is_some()))
+                        && cases
+                            .iter()
+                            .all(|c| c.exprs.iter().all(|e| self.const_eval_ice(e).is_some()))
                     {
                         let mut matched: Option<usize> = None;
                         let mut default_idx: Option<usize> = None;
@@ -2022,21 +2816,43 @@ impl Parser {
                     }
                 }
                 Stmt::Switch { tag, cases }
-            },
+            }
             Stmt::Return(e) => Stmt::Return(e.map(|x| self.fold_expr(x))),
             Stmt::Label { name, body } => Stmt::Label {
                 name,
                 body: Box::new(self.fold_stmt(*body)),
             },
-            Stmt::Vla { sym, size, elem_size } => Stmt::Vla {
+            Stmt::Vla {
+                sym,
+                size,
+                elem_size,
+            } => Stmt::Vla {
                 sym,
                 size: self.fold_expr(size),
                 elem_size,
             },
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => Stmt::InlineAsmExt {
+            Stmt::InlineAsmExt {
                 template,
-                outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.fold_expr(*o.expr)); o }).collect(),
-                inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.fold_expr(*o.expr)); o }).collect(),
+                outputs,
+                inputs,
+                clobbers,
+                labels,
+            } => Stmt::InlineAsmExt {
+                template,
+                outputs: outputs
+                    .into_iter()
+                    .map(|mut o| {
+                        o.expr = Box::new(self.fold_expr(*o.expr));
+                        o
+                    })
+                    .collect(),
+                inputs: inputs
+                    .into_iter()
+                    .map(|mut o| {
+                        o.expr = Box::new(self.fold_expr(*o.expr));
+                        o
+                    })
+                    .collect(),
                 clobbers,
                 labels,
             },
@@ -2049,30 +2865,42 @@ impl Parser {
             Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Float(_) | Expr::Str(_) => true,
             Expr::Ident(sym) => !self.syms[*sym].is_volatile(),
             Expr::BinOp(_, a, b) => self.expr_no_side_effect(a) && self.expr_no_side_effect(b),
-            Expr::UnaryOp(_, a) => !self.expr_qnode(e).quals.is_volatile && self.expr_no_side_effect(a),
+            Expr::UnaryOp(_, a) => {
+                !self.expr_qnode(e).quals.is_volatile && self.expr_no_side_effect(a)
+            }
             Expr::Cast(_, a) => self.expr_no_side_effect(a),
             Expr::Qual(q, a) => !q.quals.is_volatile && self.expr_no_side_effect(a),
-            Expr::Cond(a, b, c) => self.expr_no_side_effect(a) && self.expr_no_side_effect(b) && self.expr_no_side_effect(c),
-            Expr::Sizeof { e, .. } => e.as_ref().map_or(true, |x| self.expr_no_side_effect(x)),
+            Expr::Cond(a, b, c) => {
+                self.expr_no_side_effect(a)
+                    && self.expr_no_side_effect(b)
+                    && self.expr_no_side_effect(c)
+            }
+            Expr::Sizeof { e, .. } => e.as_ref().is_none_or(|x| self.expr_no_side_effect(x)),
             Expr::BuiltinConstP(_) => true,
             Expr::Field(a, _) | Expr::PtrField(a, _) => {
                 !self.expr_qnode(e).quals.is_volatile && self.expr_no_side_effect(a)
             }
             Expr::Index(a, b) => {
-                !self.expr_qnode(e).quals.is_volatile && self.expr_no_side_effect(a) && self.expr_no_side_effect(b)
+                !self.expr_qnode(e).quals.is_volatile
+                    && self.expr_no_side_effect(a)
+                    && self.expr_no_side_effect(b)
             }
             Expr::Comma(v) => v.iter().all(|x| self.expr_no_side_effect(x)),
             Expr::StmtExpr { stmts, value } => {
                 let mut locals: HashSet<SymId> = HashSet::new();
                 fn stmt_ok(p: &Parser, s: &Stmt, locals: &mut HashSet<SymId>) -> bool {
                     match s {
-                        Stmt::Empty | Stmt::Loc { .. } | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } => true,
+                        Stmt::Empty
+                        | Stmt::Loc { .. }
+                        | Stmt::Break
+                        | Stmt::Continue
+                        | Stmt::Goto { .. } => true,
                         Stmt::Decl(vars) => vars.iter().all(|vd| {
                             if p.syms[vd.sym].is_global || p.syms[vd.sym].is_volatile() {
                                 return false;
                             }
                             locals.insert(vd.sym);
-                            vd.init.as_ref().map_or(true, |i| p.expr_no_side_effect(i))
+                            vd.init.as_ref().is_none_or(|i| p.expr_no_side_effect(i))
                         }),
                         Stmt::Expr(Expr::Assign(_, lhs, rhs)) => {
                             matches!(lhs.as_ref(), Expr::Ident(s) if locals.contains(s))
@@ -2083,13 +2911,14 @@ impl Parser {
                         Stmt::If { cond, then, els } => {
                             p.expr_no_side_effect(cond)
                                 && stmt_ok(p, then, locals)
-                                && els.as_ref().map_or(true, |e| stmt_ok(p, e, locals))
+                                && els.as_ref().is_none_or(|e| stmt_ok(p, e, locals))
                         }
                         Stmt::Label { body, .. } => stmt_ok(p, body, locals),
                         _ => false,
                     }
                 }
-                stmts.iter().all(|s| stmt_ok(self, s, &mut locals)) && self.expr_no_side_effect(value)
+                stmts.iter().all(|s| stmt_ok(self, s, &mut locals))
+                    && self.expr_no_side_effect(value)
             }
             _ => false,
         }
@@ -2103,23 +2932,27 @@ impl Parser {
             Expr::UnaryOp(UnOp::Deref, _) => false,
             Expr::UnaryOp(UnOp::Addr, a) => match a.as_ref() {
                 Expr::Ident(_) => true,
-                Expr::Field(base, _) | Expr::PtrField(base, _) | Expr::UnaryOp(UnOp::Deref, base) => {
-                    self.is_pure_expr(base)
-                }
+                Expr::Field(base, _)
+                | Expr::PtrField(base, _)
+                | Expr::UnaryOp(UnOp::Deref, base) => self.is_pure_expr(base),
                 Expr::Index(base, idx) => self.is_pure_expr(base) && self.is_pure_expr(idx),
                 _ => self.is_pure_expr(a),
             },
             Expr::UnaryOp(_, a) => self.is_pure_expr(a),
             Expr::Cast(_, a) => self.is_pure_expr(a),
             Expr::Qual(q, a) => !q.quals.is_volatile && self.is_pure_expr(a),
-            Expr::Cond(a, b, c) => self.is_pure_expr(a) && self.is_pure_expr(b) && self.is_pure_expr(c),
-            Expr::Sizeof { e, .. } => e.as_ref().map_or(true, |x| self.is_pure_expr(x)),
+            Expr::Cond(a, b, c) => {
+                self.is_pure_expr(a) && self.is_pure_expr(b) && self.is_pure_expr(c)
+            }
+            Expr::Sizeof { e, .. } => e.as_ref().is_none_or(|x| self.is_pure_expr(x)),
             Expr::BuiltinConstP(_) => true,
             Expr::Index(_, _) | Expr::PtrField(_, _) => false,
             Expr::Field(a, _) => !self.expr_qnode(e).quals.is_volatile && self.is_pure_expr(a),
             Expr::Comma(v) => v.iter().all(|x| self.is_pure_expr(x)),
             Expr::InitList(es) => es.iter().all(|en| self.is_pure_expr(&en.value)),
-            Expr::CompoundLit { entries, .. } => entries.iter().all(|en| self.is_pure_expr(&en.value)),
+            Expr::CompoundLit { entries, .. } => {
+                entries.iter().all(|en| self.is_pure_expr(&en.value))
+            }
             _ => false,
         }
     }
@@ -2130,7 +2963,10 @@ impl Parser {
             return Some(repl);
         }
         if let Some(tid) = TypeInterner::prim_id(ty) {
-            if !matches!(ty, Type::Void | Type::I128 | Type::U128 | Type::F32 | Type::F64 | Type::F80) {
+            if !matches!(
+                ty,
+                Type::Void | Type::I128 | Type::U128 | Type::F32 | Type::F64 | Type::F80
+            ) {
                 return Some(Expr::Cast(tid, Box::new(repl)));
             }
         }
@@ -2145,25 +2981,35 @@ impl Parser {
             Expr::UnaryOp(UnOp::Not, inner) => self.expr_always_nonzero(inner),
             Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.expr_always_zero(inner),
             Expr::StmtExpr { value, .. } => self.expr_always_zero(value),
-            Expr::BinOp(BinOp::LogAnd, l, r) => self.expr_always_zero(l) || self.expr_always_zero(r),
+            Expr::BinOp(BinOp::LogAnd, l, r) => {
+                self.expr_always_zero(l) || self.expr_always_zero(r)
+            }
             _ => false,
         }
     }
 
     pub(super) fn expr_always_nonzero(&self, e: &Expr) -> bool {
-        if self.const_eval_ice(e).map_or(false, |v| v != 0) {
+        if self.const_eval_ice(e).is_some_and(|v| v != 0) {
             return true;
         }
         match e {
             Expr::UnaryOp(UnOp::Not, inner) => self.expr_always_zero(inner),
             Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.expr_always_nonzero(inner),
             Expr::StmtExpr { value, .. } => self.expr_always_nonzero(value),
-            Expr::BinOp(BinOp::LogOr, l, r) => self.expr_always_nonzero(l) || self.expr_always_nonzero(r),
+            Expr::BinOp(BinOp::LogOr, l, r) => {
+                self.expr_always_nonzero(l) || self.expr_always_nonzero(r)
+            }
             _ => false,
         }
     }
 
-    pub(super) fn prune_switch_case_in_expr(&self, e: Expr, sym: SymId, fname: &str, cval: i64) -> Expr {
+    pub(super) fn prune_switch_case_in_expr(
+        &self,
+        e: Expr,
+        sym: SymId,
+        fname: &str,
+        cval: i64,
+    ) -> Expr {
         fn unwrap_addr_sym(e: &Expr) -> Option<SymId> {
             match e {
                 Expr::UnaryOp(UnOp::Addr, inner) => match inner.as_ref() {
@@ -2180,7 +3026,9 @@ impl Parser {
                 other => other,
             };
             match t {
-                Expr::Field(b, f) if f == fname => matches!(b.as_ref(), Expr::Ident(s) if *s == sym),
+                Expr::Field(b, f) if f == fname => {
+                    matches!(b.as_ref(), Expr::Ident(s) if *s == sym)
+                }
                 Expr::PtrField(b, f) if f == fname => match b.as_ref() {
                     Expr::Ident(p) => ptr_syms.contains(p),
                     other => unwrap_addr_sym(other) == Some(sym),
@@ -2188,7 +3036,14 @@ impl Parser {
                 _ => false,
             }
         }
-        fn prune_stmt(p: &Parser, s: Stmt, sym: SymId, ptr_syms: &mut HashSet<SymId>, fname: &str, cval: i64) -> Stmt {
+        fn prune_stmt(
+            p: &Parser,
+            s: Stmt,
+            sym: SymId,
+            ptr_syms: &mut HashSet<SymId>,
+            fname: &str,
+            cval: i64,
+        ) -> Stmt {
             match s {
                 Stmt::Decl(ref vars) => {
                     for vd in vars {
@@ -2200,8 +3055,16 @@ impl Parser {
                     }
                     s
                 }
-                Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| prune_stmt(p, x, sym, ptr_syms, fname, cval)).collect()),
-                Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| prune_stmt(p, x, sym, ptr_syms, fname, cval)).collect()),
+                Stmt::Block(v) => Stmt::Block(
+                    v.into_iter()
+                        .map(|x| prune_stmt(p, x, sym, ptr_syms, fname, cval))
+                        .collect(),
+                ),
+                Stmt::Seq(v) => Stmt::Seq(
+                    v.into_iter()
+                        .map(|x| prune_stmt(p, x, sym, ptr_syms, fname, cval))
+                        .collect(),
+                ),
                 Stmt::Switch { tag, cases } if is_sym_field(&tag, sym, ptr_syms, fname) => {
                     let cases: Vec<CaseDef> = cases
                         .into_iter()
@@ -2210,7 +3073,11 @@ impl Parser {
                                 return Some(c);
                             }
                             c.exprs.retain(|ce| p.const_eval_ice(ce) != Some(cval));
-                            if c.exprs.is_empty() { None } else { Some(c) }
+                            if c.exprs.is_empty() {
+                                None
+                            } else {
+                                Some(c)
+                            }
                         })
                         .collect();
                     Stmt::Switch { tag, cases }
@@ -2221,7 +3088,10 @@ impl Parser {
         match e {
             Expr::StmtExpr { stmts, value } => {
                 let mut ptr_syms = HashSet::new();
-                let stmts = stmts.into_iter().map(|s| prune_stmt(self, s, sym, &mut ptr_syms, fname, cval)).collect();
+                let stmts = stmts
+                    .into_iter()
+                    .map(|s| prune_stmt(self, s, sym, &mut ptr_syms, fname, cval))
+                    .collect();
                 Expr::StmtExpr {
                     stmts,
                     value: Box::new(self.prune_switch_case_in_expr(*value, sym, fname, cval)),
@@ -2312,7 +3182,11 @@ impl Parser {
                     if let Expr::Int(k) = **r {
                         if k > 0 && (k as u64).is_power_of_two() {
                             let shift = k.trailing_zeros() as i64;
-                            return Some(Expr::BinOp(BinOp::Shl, Box::new((**l).clone()), Box::new(Expr::Int(shift))));
+                            return Some(Expr::BinOp(
+                                BinOp::Shl,
+                                Box::new((**l).clone()),
+                                Box::new(Expr::Int(shift)),
+                            ));
                         }
                     }
                 }
@@ -2325,7 +3199,11 @@ impl Parser {
                     if let Expr::Int(k) = **r {
                         if k > 0 && (k as u64).is_power_of_two() {
                             let shift = k.trailing_zeros() as i64;
-                            return Some(Expr::BinOp(BinOp::Shr, Box::new((**l).clone()), Box::new(Expr::Int(shift))));
+                            return Some(Expr::BinOp(
+                                BinOp::Shr,
+                                Box::new((**l).clone()),
+                                Box::new(Expr::Int(shift)),
+                            ));
                         }
                     }
                 }
@@ -2334,7 +3212,11 @@ impl Parser {
                 if !is_signed_ty(&ty) && is_int_ty(&ty) {
                     if let Expr::Int(k) = **r {
                         if k > 0 && (k as u64).is_power_of_two() {
-                            return Some(Expr::BinOp(BinOp::BitAnd, Box::new((**l).clone()), Box::new(Expr::Int(k - 1))));
+                            return Some(Expr::BinOp(
+                                BinOp::BitAnd,
+                                Box::new((**l).clone()),
+                                Box::new(Expr::Int(k - 1)),
+                            ));
                         }
                     }
                 }
@@ -2346,29 +3228,37 @@ impl Parser {
                 if is_int_ty(&ty) && zero_int_l {
                     return Some((**r).clone());
                 }
-                if matches!(op, BinOp::BitXor) && is_int_ty(&ty) && same_ident && self.is_pure_expr(l) {
+                if matches!(op, BinOp::BitXor)
+                    && is_int_ty(&ty)
+                    && same_ident
+                    && self.is_pure_expr(l)
+                {
                     return int0();
                 }
             }
             BinOp::BitAnd => {
-                if is_int_ty(&ty) && (zero_int || self.const_eval_ice(r) == Some(0)) && self.expr_no_side_effect(l) {
+                if is_int_ty(&ty)
+                    && (zero_int || self.const_eval_ice(r) == Some(0))
+                    && self.expr_no_side_effect(l)
+                {
                     let repl = Expr::Int(0);
                     return Some(if self.expr_type(&repl) == ty {
                         repl
-                    } else if let Some(tid) = TypeInterner::prim_id(&ty) {
-                        Expr::Cast(tid, Box::new(repl))
                     } else {
-                        return None;
+                        let tid = TypeInterner::prim_id(&ty)?;
+                        Expr::Cast(tid, Box::new(repl))
                     });
                 }
-                if is_int_ty(&ty) && (zero_int_l || self.const_eval_ice(l) == Some(0)) && self.expr_no_side_effect(r) {
+                if is_int_ty(&ty)
+                    && (zero_int_l || self.const_eval_ice(l) == Some(0))
+                    && self.expr_no_side_effect(r)
+                {
                     let repl = Expr::Int(0);
                     return Some(if self.expr_type(&repl) == ty {
                         repl
-                    } else if let Some(tid) = TypeInterner::prim_id(&ty) {
-                        Expr::Cast(tid, Box::new(repl))
                     } else {
-                        return None;
+                        let tid = TypeInterner::prim_id(&ty)?;
+                        Expr::Cast(tid, Box::new(repl))
                     });
                 }
                 if is_int_ty(&ty) && neg1_int {
@@ -2379,7 +3269,10 @@ impl Parser {
                 }
             }
             BinOp::LogAnd => {
-                if is_int_ty(&ty) && (zero_int || self.const_eval_ice(r) == Some(0)) && self.expr_no_side_effect(l) {
+                if is_int_ty(&ty)
+                    && (zero_int || self.const_eval_ice(r) == Some(0))
+                    && self.expr_no_side_effect(l)
+                {
                     return int0();
                 }
                 if is_int_ty(&ty) && (zero_int_l || self.const_eval_ice(l) == Some(0)) {
@@ -2403,14 +3296,14 @@ impl Parser {
             }
             BinOp::LogOr => {
                 if is_int_ty(&ty)
-                    && self.const_eval_ice(r).map_or(false, |v| v != 0)
+                    && self.const_eval_ice(r).is_some_and(|v| v != 0)
                     && self.expr_no_side_effect(l)
                 {
                     if let Some(c) = self.make_int_const(1, &ty) {
                         return Some(c);
                     }
                 }
-                if is_int_ty(&ty) && self.const_eval_ice(l).map_or(false, |v| v != 0) {
+                if is_int_ty(&ty) && self.const_eval_ice(l).is_some_and(|v| v != 0) {
                     if let Some(c) = self.make_int_const(1, &ty) {
                         return Some(c);
                     }
@@ -2433,10 +3326,8 @@ impl Parser {
                     });
                 }
             }
-            BinOp::Shl | BinOp::Shr => {
-                if is_int_ty(&ty) && zero_int {
-                    return Some((**l).clone());
-                }
+            BinOp::Shl | BinOp::Shr if is_int_ty(&ty) && zero_int => {
+                return Some((**l).clone());
             }
             _ => {}
         }
@@ -2487,7 +3378,8 @@ impl Parser {
                     return if t { a } else { b };
                 }
                 if let (Some(va), Some(vb)) = (self.const_eval_ice(&a), self.const_eval_ice(&b)) {
-                    if va == vb && self.is_pure_expr(&c) && self.expr_type(&a) == self.expr_type(&b) {
+                    if va == vb && self.is_pure_expr(&c) && self.expr_type(&a) == self.expr_type(&b)
+                    {
                         let ty = self.expr_type(&a);
                         let repl = Expr::Int(va);
                         if self.expr_type(&repl) == ty {
@@ -2500,7 +3392,11 @@ impl Parser {
                 }
                 Expr::Cond(Box::new(c), Box::new(a), Box::new(b))
             }
-            Expr::Call { callee, args, ret_buf } => {
+            Expr::Call {
+                callee,
+                args,
+                ret_buf,
+            } => {
                 let args: Vec<Expr> = args.into_iter().map(|x| self.fold_expr(x)).collect();
                 if ret_buf.is_none() {
                     if let Some(ans) = self.eval_const_bit_builtin(&callee, &args) {
@@ -2516,7 +3412,10 @@ impl Parser {
             Expr::Assign(op, l, r) => {
                 let l = self.fold_expr(*l);
                 let r = self.fold_expr(*r);
-                if op == AssignOp::BitAnd && self.const_eval_ice(&r) == Some(0) && self.is_pure_expr(&l) {
+                if op == AssignOp::BitAnd
+                    && self.const_eval_ice(&r) == Some(0)
+                    && self.is_pure_expr(&l)
+                {
                     let ty = self.resolve_ty(&self.expr_type(&l));
                     if let Some(z) = self.make_int_const(0, &ty) {
                         return Expr::Assign(AssignOp::Set, Box::new(l), Box::new(z));
@@ -2524,21 +3423,33 @@ impl Parser {
                 }
                 Expr::Assign(op, Box::new(l), Box::new(r))
             }
-            Expr::IncDec { inc, pre, e } => Expr::IncDec { inc, pre, e: Box::new(self.fold_expr(*e)) },
-            Expr::Index(a, b) => Expr::Index(Box::new(self.fold_expr(*a)), Box::new(self.fold_expr(*b))),
+            Expr::IncDec { inc, pre, e } => Expr::IncDec {
+                inc,
+                pre,
+                e: Box::new(self.fold_expr(*e)),
+            },
+            Expr::Index(a, b) => {
+                Expr::Index(Box::new(self.fold_expr(*a)), Box::new(self.fold_expr(*b)))
+            }
             Expr::Field(a, n) => Expr::Field(Box::new(self.fold_expr(*a)), n),
             Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.fold_expr(*a)), n),
             Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| self.fold_expr(x)).collect()),
             Expr::InitList(es) => Expr::InitList(
                 es.into_iter()
-                    .map(|en| InitEntry { designator: en.designator, value: self.fold_expr(en.value) })
+                    .map(|en| InitEntry {
+                        designator: en.designator,
+                        value: self.fold_expr(en.value),
+                    })
                     .collect(),
             ),
             Expr::CompoundLit { sym, entries } => Expr::CompoundLit {
                 sym,
                 entries: entries
                     .into_iter()
-                    .map(|en| InitEntry { designator: en.designator, value: self.fold_expr(en.value) })
+                    .map(|en| InitEntry {
+                        designator: en.designator,
+                        value: self.fold_expr(en.value),
+                    })
                     .collect(),
             },
             Expr::Sizeof { ty, e } => Expr::Sizeof {
@@ -2548,7 +3459,12 @@ impl Parser {
             Expr::BuiltinConstP(a) => {
                 let a = self.fold_expr(*a);
                 if self.eval_builtin_const_p {
-                    let v = if self.const_eval_ice(&a).is_some() || self.const_eval_f64(&a).is_some() { 1 } else { 0 };
+                    let v =
+                        if self.const_eval_ice(&a).is_some() || self.const_eval_f64(&a).is_some() {
+                            1
+                        } else {
+                            0
+                        };
                     Expr::Int(v)
                 } else {
                     Expr::BuiltinConstP(Box::new(a))
@@ -2560,7 +3476,10 @@ impl Parser {
                 let map = self.collect_invariant_local_consts(&stmts);
                 if !map.is_empty() {
                     stmts = self.fold_stmt_list(
-                        stmts.into_iter().map(|s| subst_rvalue_consts_stmt(s, &map)).collect(),
+                        stmts
+                            .into_iter()
+                            .map(|s| subst_rvalue_consts_stmt(s, &map))
+                            .collect(),
                     );
                     value = self.fold_expr(subst_rvalue_consts_expr(value, &map));
                 }
@@ -2573,7 +3492,7 @@ impl Parser {
                     if let Stmt::Decl(vars) = &stmts[i] {
                         for vd in vars {
                             if self.syms[vd.sym].is_volatile()
-                                || vd.init.as_ref().map_or(false, |e| !self.is_pure_expr(e))
+                                || vd.init.as_ref().is_some_and(|e| !self.is_pure_expr(e))
                             {
                                 keep.push(true);
                                 continue;
@@ -2584,7 +3503,10 @@ impl Parser {
                                 continue;
                             }
                             let used_elsewhere = expr_uses_sym(&value, sym)
-                                || stmts.iter().enumerate().any(|(j, s)| j != i && stmt_uses_sym(s, sym));
+                                || stmts
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(j, s)| j != i && stmt_uses_sym(s, sym));
                             keep.push(used_elsewhere);
                         }
                     }
@@ -2608,7 +3530,9 @@ impl Parser {
                         match s {
                             Stmt::Empty | Stmt::Loc { .. } => {}
                             Stmt::Block(v) | Stmt::Seq(v) => {
-                                for x in v { flatten_noops(x, out); }
+                                for x in v {
+                                    flatten_noops(x, out);
+                                }
                             }
                             other => out.push(other),
                         }
@@ -2623,7 +3547,9 @@ impl Parser {
                         Some(Stmt::Label { name, body }) if stmt_is_noop(body) => {
                             let without_lbl = &flat[..flat.len() - 1];
                             match without_lbl.last() {
-                                Some(Stmt::Goto { label }) if label == name => &without_lbl[..without_lbl.len() - 1],
+                                Some(Stmt::Goto { label }) if label == name => {
+                                    &without_lbl[..without_lbl.len() - 1]
+                                }
                                 _ => without_lbl,
                             }
                         }
@@ -2636,7 +3562,10 @@ impl Parser {
                                 Stmt::Decl(vars) => vars.iter().all(|vd| {
                                     (vd.sym == *rs && vd.init.is_none())
                                         || (!expr_uses_sym(rhs, vd.sym)
-                                            && vd.init.as_ref().map_or(true, |e| self.is_pure_expr(e)))
+                                            && vd
+                                                .init
+                                                .as_ref()
+                                                .is_none_or(|e| self.is_pure_expr(e)))
                                 }),
                                 _ => false,
                             })
@@ -2655,8 +3584,16 @@ impl Parser {
                 re: Box::new(self.fold_expr(*re)),
                 im: Box::new(self.fold_expr(*im)),
             },
-            Expr::ComplexPart { imag, e } => Expr::ComplexPart { imag, e: Box::new(self.fold_expr(*e)) },
-            Expr::AtomicOp { kind, ptr, val, expected } => Expr::AtomicOp {
+            Expr::ComplexPart { imag, e } => Expr::ComplexPart {
+                imag,
+                e: Box::new(self.fold_expr(*e)),
+            },
+            Expr::AtomicOp {
+                kind,
+                ptr,
+                val,
+                expected,
+            } => Expr::AtomicOp {
                 kind,
                 ptr: Box::new(self.fold_expr(*ptr)),
                 val: val.map(|x| Box::new(self.fold_expr(*x))),
@@ -2679,7 +3616,8 @@ impl Parser {
         for _ in 0..passes {
             let mut def_idx: HashMap<SymId, usize> = HashMap::new();
             for (idx, f) in self.funcs.iter().enumerate() {
-                if self.syms[f.sym].defined && (!f.body.is_empty() || !def_idx.contains_key(&f.sym)) {
+                if self.syms[f.sym].defined && (!f.body.is_empty() || !def_idx.contains_key(&f.sym))
+                {
                     def_idx.insert(f.sym, idx);
                 }
             }
@@ -2688,7 +3626,10 @@ impl Parser {
                 if def_idx.get(&f.sym) != Some(&idx) {
                     continue;
                 }
-                if self.func_inlinable(f) || self.func_asm_goto_inlinable(f) || self.func_general_inlinable(f) {
+                if self.func_inlinable(f)
+                    || self.func_asm_goto_inlinable(f)
+                    || self.func_general_inlinable(f)
+                {
                     targets.insert(f.sym, idx);
                 }
             }
@@ -2734,7 +3675,10 @@ impl Parser {
             }
             if !map.is_empty() {
                 let body = std::mem::take(&mut self.funcs[ci].body);
-                self.funcs[ci].body = body.into_iter().map(|s| subst_sym_const_in_calls_stmt(s, &map)).collect();
+                self.funcs[ci].body = body
+                    .into_iter()
+                    .map(|s| subst_sym_const_in_calls_stmt(s, &map))
+                    .collect();
             }
         }
     }
@@ -2771,9 +3715,17 @@ impl Parser {
         };
         if f.params.iter().any(|p| {
             let ty = self.sym_ty(*p);
-            let bad_ty = matches!(ty, Type::Struct { .. } | Type::Array(..) | Type::Func { .. } | Type::F80 | Type::Complex(_))
-                || crate::codegen::is_wide_type(ty);
-            bad_ty && (decl_slice.iter().any(|st| stmt_uses_sym(st, *p)) || expr_uses_sym(&ret_expr, *p))
+            let bad_ty = matches!(
+                ty,
+                Type::Struct { .. }
+                    | Type::Array(..)
+                    | Type::Func { .. }
+                    | Type::F80
+                    | Type::Complex(_)
+            ) || crate::codegen::is_wide_type(ty);
+            bad_ty
+                && (decl_slice.iter().any(|st| stmt_uses_sym(st, *p))
+                    || expr_uses_sym(&ret_expr, *p))
         }) {
             return false;
         }
@@ -2827,7 +3779,11 @@ impl Parser {
         if f.params.is_empty() || f.params.len() > 4 || f.sret.is_some() || f.va_area.is_some() {
             return false;
         }
-        let Some(asm_idx) = f.body.iter().position(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty)) else {
+        let Some(asm_idx) = f
+            .body
+            .iter()
+            .position(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty))
+        else {
             return false;
         };
         let has_labels = match &f.body[asm_idx] {
@@ -2840,9 +3796,11 @@ impl Parser {
                     || matches!(s, Stmt::Label { body, .. } if unwrap_label_ret(body).is_some())
             })
         } else {
-            let non_loc: Vec<&Stmt> = f.body[asm_idx..].iter().filter(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty)).collect();
-            non_loc.len() == 1
-                || (non_loc.len() == 2 && unwrap_label_ret(non_loc[1]).is_some())
+            let non_loc: Vec<&Stmt> = f.body[asm_idx..]
+                .iter()
+                .filter(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty))
+                .collect();
+            non_loc.len() == 1 || (non_loc.len() == 2 && unwrap_label_ret(non_loc[1]).is_some())
         }
     }
 
@@ -2852,7 +3810,8 @@ impl Parser {
             Expr::UnaryOp(UnOp::Addr, inner) => self.is_sym_lvalue(inner),
             Expr::Ident(sym) => {
                 let s = &self.syms[*sym];
-                (s.is_global || s.is_func) && matches!(self.ty(s.ty), Type::Array(..) | Type::Func { .. })
+                (s.is_global || s.is_func)
+                    && matches!(self.ty(s.ty), Type::Array(..) | Type::Func { .. })
             }
             Expr::Field(base, _) => {
                 matches!(self.expr_type(e), Type::Array(..)) && self.is_sym_lvalue(base)
@@ -2875,7 +3834,9 @@ impl Parser {
             Expr::Index(arr, idx) => self.is_sym_lvalue(arr) && self.const_eval_ice(idx).is_some(),
             Expr::UnaryOp(UnOp::Deref, inner) => self.is_sym_const_expr(inner),
             Expr::Qual(_, inner) => self.is_sym_lvalue(inner),
-            Expr::Cast(to, inner) if matches!(self.ty(*to), Type::Ptr(_)) => self.is_sym_lvalue(inner),
+            Expr::Cast(to, inner) if matches!(self.ty(*to), Type::Ptr(_)) => {
+                self.is_sym_lvalue(inner)
+            }
             _ => false,
         }
     }
@@ -2885,20 +3846,47 @@ impl Parser {
         self.fold_expr(e)
     }
 
-    pub(super) fn try_inline_asm_goto(&mut self, tidx: usize, args: &[Expr], frame_next: &mut usize) -> Option<Expr> {
+    pub(super) fn try_inline_asm_goto(
+        &mut self,
+        tidx: usize,
+        args: &[Expr],
+        frame_next: &mut usize,
+    ) -> Option<Expr> {
         let (params, ret_ty, template, outputs, inputs, clobbers, labels, tail) = {
             let f = &self.funcs[tidx];
             if !self.func_asm_goto_inlinable(f) || args.len() != f.params.len() {
                 return None;
             }
-            let asm_idx = f.body.iter().position(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty))?;
+            let asm_idx = f
+                .body
+                .iter()
+                .position(|s| !matches!(s, Stmt::Loc { .. } | Stmt::Empty))?;
             let (template, outputs, inputs, clobbers, labels) = match &f.body[asm_idx] {
-                Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => {
-                    (template.clone(), outputs.clone(), inputs.clone(), clobbers.clone(), labels.clone())
-                }
+                Stmt::InlineAsmExt {
+                    template,
+                    outputs,
+                    inputs,
+                    clobbers,
+                    labels,
+                } => (
+                    template.clone(),
+                    outputs.clone(),
+                    inputs.clone(),
+                    clobbers.clone(),
+                    labels.clone(),
+                ),
                 _ => return None,
             };
-            (f.params.clone(), f.ret.clone(), template, outputs, inputs, clobbers, labels, f.body[asm_idx + 1..].to_vec())
+            (
+                f.params.clone(),
+                f.ret,
+                template,
+                outputs,
+                inputs,
+                clobbers,
+                labels,
+                f.body[asm_idx + 1..].to_vec(),
+            )
         };
         let mut any_const = false;
         let mut cmap: HashMap<SymId, Expr> = HashMap::new();
@@ -2920,7 +3908,10 @@ impl Parser {
             } else {
                 let pty = self.sym_ty(psym).clone();
                 let tmp = self.alloc_sym_in_frame(pty, frame_next);
-                pre_stmts.push(Stmt::Decl(vec![VarDef { sym: tmp, init: Some(arg.clone()) }]));
+                pre_stmts.push(Stmt::Decl(vec![VarDef {
+                    sym: tmp,
+                    init: Some(arg.clone()),
+                }]));
                 cmap.insert(psym, Expr::Ident(tmp));
             }
         }
@@ -2939,12 +3930,18 @@ impl Parser {
             .map(|mut o| {
                 if let Expr::Ident(psym) = o.expr.as_ref() {
                     if params.contains(psym) {
-                        let out_sym = out_map.entry(*psym).or_insert_with(|| {
-                            let pty = self.sym_ty(*psym).clone();
-                            let tmp = self.alloc_sym_in_frame(pty, frame_next);
-                            pre_stmts.push(Stmt::Decl(vec![VarDef { sym: tmp, init: None }]));
-                            Expr::Ident(tmp)
-                        }).clone();
+                        let out_sym = out_map
+                            .entry(*psym)
+                            .or_insert_with(|| {
+                                let pty = self.sym_ty(*psym).clone();
+                                let tmp = self.alloc_sym_in_frame(pty, frame_next);
+                                pre_stmts.push(Stmt::Decl(vec![VarDef {
+                                    sym: tmp,
+                                    init: None,
+                                }]));
+                                Expr::Ident(tmp)
+                            })
+                            .clone();
                         o.expr = Box::new(out_sym);
                         return o;
                     }
@@ -2955,7 +3952,10 @@ impl Parser {
             .collect();
         let new_inputs: Vec<AsmOperand> = inputs
             .into_iter()
-            .map(|mut o| { o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap)); o })
+            .map(|mut o| {
+                o.expr = Box::new(self.subst_const_expr(*o.expr, &cmap));
+                o
+            })
             .collect();
         if labels.is_empty() {
             let mut stmts = pre_stmts;
@@ -2976,12 +3976,17 @@ impl Parser {
                 }
                 _ => Expr::Int(0),
             };
-            return Some(Expr::StmtExpr { stmts, value: Box::new(value) });
+            return Some(Expr::StmtExpr {
+                stmts,
+                value: Box::new(value),
+            });
         }
         let rest: Vec<(String, Expr)> = tail
             .iter()
             .filter_map(|s| match s {
-                Stmt::Label { name, body } => unwrap_label_ret(body).map(|e| (name.clone(), e.clone())),
+                Stmt::Label { name, body } => {
+                    unwrap_label_ret(body).map(|e| (name.clone(), e.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -3003,7 +4008,10 @@ impl Parser {
         let res_sym = self.alloc_sym_in_frame(self.ty(ret_ty).clone(), frame_next);
         let end_label = format!("__inl_{}_end", tag);
         let mut stmts: Vec<Stmt> = pre_stmts;
-        stmts.push(Stmt::Decl(vec![VarDef { sym: res_sym, init: None }]));
+        stmts.push(Stmt::Decl(vec![VarDef {
+            sym: res_sym,
+            init: None,
+        }]));
         stmts.push(Stmt::InlineAsmExt {
             template: new_template,
             outputs: new_outputs,
@@ -3012,18 +4020,33 @@ impl Parser {
             labels: new_labels,
         });
         for (lname, rexpr) in rest {
-            let nl = lmap.get(&lname).cloned().unwrap_or_else(|| format!("__inl_{}_{}", tag, lname));
+            let nl = lmap
+                .get(&lname)
+                .cloned()
+                .unwrap_or_else(|| format!("__inl_{}_{}", tag, lname));
             let val = self.subst_const_expr(rexpr, &cmap);
             stmts.push(Stmt::Label {
                 name: nl,
                 body: Box::new(Stmt::Seq(vec![
-                    Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(res_sym)), Box::new(val))),
-                    Stmt::Goto { label: end_label.clone() },
+                    Stmt::Expr(Expr::Assign(
+                        AssignOp::Set,
+                        Box::new(Expr::Ident(res_sym)),
+                        Box::new(val),
+                    )),
+                    Stmt::Goto {
+                        label: end_label.clone(),
+                    },
                 ])),
             });
         }
-        stmts.push(Stmt::Label { name: end_label, body: Box::new(Stmt::Empty) });
-        Some(Expr::StmtExpr { stmts, value: Box::new(Expr::Ident(res_sym)) })
+        stmts.push(Stmt::Label {
+            name: end_label,
+            body: Box::new(Stmt::Empty),
+        });
+        Some(Expr::StmtExpr {
+            stmts,
+            value: Box::new(Expr::Ident(res_sym)),
+        })
     }
 
     pub(super) fn alloc_sym_in_frame(&mut self, ty: Type, frame_next: &mut usize) -> SymId {
@@ -3081,14 +4104,22 @@ impl Parser {
         }
         if f.params.iter().any(|p| {
             let ty = self.sym_ty(*p);
-            matches!(ty, Type::Array(..) | Type::Func { .. } | Type::F80 | Type::Complex(_))
-                || crate::codegen::is_wide_type(ty)
+            matches!(
+                ty,
+                Type::Array(..) | Type::Func { .. } | Type::F80 | Type::Complex(_)
+            ) || crate::codegen::is_wide_type(ty)
         }) {
             return false;
         }
         let max_nodes = if f.always_inline { 16384 } else { 256 };
         let mut count = 0usize;
-        fn scan_general(p: &Parser, s: &Stmt, self_sym: SymId, count: &mut usize, max_nodes: usize) -> bool {
+        fn scan_general(
+            p: &Parser,
+            s: &Stmt,
+            self_sym: SymId,
+            count: &mut usize,
+            max_nodes: usize,
+        ) -> bool {
             *count += 1;
             if *count > max_nodes {
                 return true;
@@ -3100,20 +4131,30 @@ impl Parser {
                         && (!p.syms[v.sym].defined || matches!(p.sym_ty(v.sym), Type::Func { .. }));
                     (p.syms[v.sym].is_global && !is_local_extern_fn)
                         || p.syms[v.sym].is_vla
-                        || v.init.as_ref().map_or(false, |e| scan_expr_inline(e, self_sym, count, true))
+                        || v.init
+                            .as_ref()
+                            .is_some_and(|e| scan_expr_inline(e, self_sym, count, true))
                 }),
                 Stmt::Expr(e) => scan_expr_inline(e, self_sym, count, true),
-                Stmt::Return(opt) => opt.as_ref().map_or(false, |e| scan_expr_inline(e, self_sym, count, true)),
+                Stmt::Return(opt) => opt
+                    .as_ref()
+                    .is_some_and(|e| scan_expr_inline(e, self_sym, count, true)),
                 Stmt::If { cond, then, els } => {
                     scan_expr_inline(cond, self_sym, count, true)
                         || scan_general(p, then, self_sym, count, max_nodes)
-                        || els.as_ref().map_or(false, |e| scan_general(p, e, self_sym, count, max_nodes))
+                        || els
+                            .as_ref()
+                            .is_some_and(|e| scan_general(p, e, self_sym, count, max_nodes))
                 }
-                Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|x| scan_general(p, x, self_sym, count, max_nodes)),
+                Stmt::Block(v) | Stmt::Seq(v) => v
+                    .iter()
+                    .any(|x| scan_general(p, x, self_sym, count, max_nodes)),
                 Stmt::Switch { tag, cases } => {
                     scan_expr_inline(tag, self_sym, count, true)
                         || cases.iter().any(|c| {
-                            c.exprs.iter().any(|e| scan_expr_inline(e, self_sym, count, true))
+                            c.exprs
+                                .iter()
+                                .any(|e| scan_expr_inline(e, self_sym, count, true))
                                 || scan_general(p, &c.body, self_sym, count, max_nodes)
                         })
                 }
@@ -3125,31 +4166,55 @@ impl Parser {
                     scan_general(p, body, self_sym, count, max_nodes)
                         || scan_expr_inline(cond, self_sym, count, true)
                 }
-                Stmt::For { init, cond, step, body } => {
-                    init.as_ref().map_or(false, |i| scan_general(p, i, self_sym, count, max_nodes))
-                        || cond.as_ref().map_or(false, |c| scan_expr_inline(c, self_sym, count, true))
-                        || step.as_ref().map_or(false, |s| scan_expr_inline(s, self_sym, count, true))
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => {
+                    init.as_ref()
+                        .is_some_and(|i| scan_general(p, i, self_sym, count, max_nodes))
+                        || cond
+                            .as_ref()
+                            .is_some_and(|c| scan_expr_inline(c, self_sym, count, true))
+                        || step
+                            .as_ref()
+                            .is_some_and(|s| scan_expr_inline(s, self_sym, count, true))
                         || scan_general(p, body, self_sym, count, max_nodes)
                 }
                 Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::InlineAsm(_) => false,
-                Stmt::InlineAsmExt { outputs, inputs, .. } => {
-                    outputs.iter().any(|o| scan_expr_inline(&o.expr, self_sym, count, true))
-                        || inputs.iter().any(|i| scan_expr_inline(&i.expr, self_sym, count, true))
+                Stmt::InlineAsmExt {
+                    outputs, inputs, ..
+                } => {
+                    outputs
+                        .iter()
+                        .any(|o| scan_expr_inline(&o.expr, self_sym, count, true))
+                        || inputs
+                            .iter()
+                            .any(|i| scan_expr_inline(&i.expr, self_sym, count, true))
                 }
                 Stmt::Label { body, .. } => scan_general(p, body, self_sym, count, max_nodes),
                 _ => true,
             }
         }
-        !f.body.iter().any(|st| scan_general(self, st, f.sym, &mut count, max_nodes)) && count <= max_nodes
+        !f.body
+            .iter()
+            .any(|st| scan_general(self, st, f.sym, &mut count, max_nodes))
+            && count <= max_nodes
     }
 
-    pub(super) fn try_inline_general(&mut self, tidx: usize, args: Vec<Expr>, frame_next: &mut usize) -> Option<Expr> {
+    pub(super) fn try_inline_general(
+        &mut self,
+        tidx: usize,
+        args: Vec<Expr>,
+        frame_next: &mut usize,
+    ) -> Option<Expr> {
         if !self.func_general_inlinable(&self.funcs[tidx]) {
             return None;
         }
         let (params, body, ret_ty) = {
             let f = &self.funcs[tidx];
-            (f.params.clone(), f.body.clone(), f.ret.clone())
+            (f.params.clone(), f.body.clone(), f.ret)
         };
         if args.len() != params.len() {
             return None;
@@ -3169,7 +4234,9 @@ impl Parser {
                 }
                 continue;
             }
-            if !mutated.contains(psym) && (self.is_sym_const_expr(&arg) || self.const_eval_ice(&arg).is_some()) {
+            if !mutated.contains(psym)
+                && (self.is_sym_const_expr(&arg) || self.const_eval_ice(&arg).is_some())
+            {
                 let pty_id = self.syms[*psym].ty;
                 let cexpr = if self.expr_type(&arg) == *self.ty(pty_id) {
                     arg
@@ -3181,19 +4248,28 @@ impl Parser {
             }
             let temp = self.clone_sym_in_frame(*psym, frame_next);
             map.insert(*psym, temp);
-            stmts.push(Stmt::Decl(vec![VarDef { sym: temp, init: Some(arg) }]));
+            stmts.push(Stmt::Decl(vec![VarDef {
+                sym: temp,
+                init: Some(arg),
+            }]));
         }
         fn collect_decl_syms_expr(e: &Expr, out: &mut Vec<SymId>) {
             match e {
                 Expr::StmtExpr { stmts, value } => {
-                    for s in stmts { collect_decl_syms_rec(s, out); }
+                    for s in stmts {
+                        collect_decl_syms_rec(s, out);
+                    }
                     collect_decl_syms_expr(value, out);
                 }
                 Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Assign(_, a, b) => {
                     collect_decl_syms_expr(a, out);
                     collect_decl_syms_expr(b, out);
                 }
-                Expr::UnaryOp(_, a) | Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::Field(a, _) | Expr::PtrField(a, _) => {
+                Expr::UnaryOp(_, a)
+                | Expr::Cast(_, a)
+                | Expr::Qual(_, a)
+                | Expr::Field(a, _)
+                | Expr::PtrField(a, _) => {
                     collect_decl_syms_expr(a, out);
                 }
                 Expr::Cond(a, b, c) => {
@@ -3203,10 +4279,14 @@ impl Parser {
                 }
                 Expr::Call { callee, args, .. } => {
                     collect_decl_syms_expr(callee, out);
-                    for a in args { collect_decl_syms_expr(a, out); }
+                    for a in args {
+                        collect_decl_syms_expr(a, out);
+                    }
                 }
                 Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
-                    for en in es { collect_decl_syms_expr(&en.value, out); }
+                    for en in es {
+                        collect_decl_syms_expr(&en.value, out);
+                    }
                 }
                 _ => {}
             }
@@ -3224,16 +4304,22 @@ impl Parser {
                 Stmt::Expr(e) => collect_decl_syms_expr(e, out),
                 Stmt::Return(Some(e)) => collect_decl_syms_expr(e, out),
                 Stmt::Block(v) | Stmt::Seq(v) => {
-                    for x in v { collect_decl_syms_rec(x, out); }
+                    for x in v {
+                        collect_decl_syms_rec(x, out);
+                    }
                 }
                 Stmt::If { cond, then, els } => {
                     collect_decl_syms_expr(cond, out);
                     collect_decl_syms_rec(then, out);
-                    if let Some(e) = els { collect_decl_syms_rec(e, out); }
+                    if let Some(e) = els {
+                        collect_decl_syms_rec(e, out);
+                    }
                 }
                 Stmt::Switch { tag, cases } => {
                     collect_decl_syms_expr(tag, out);
-                    for c in cases { collect_decl_syms_rec(&c.body, out); }
+                    for c in cases {
+                        collect_decl_syms_rec(&c.body, out);
+                    }
                 }
                 Stmt::While { cond, body } => {
                     collect_decl_syms_expr(cond, out);
@@ -3243,16 +4329,33 @@ impl Parser {
                     collect_decl_syms_rec(body, out);
                     collect_decl_syms_expr(cond, out);
                 }
-                Stmt::For { init, cond, step, body } => {
-                    if let Some(i) = init { collect_decl_syms_rec(i, out); }
-                    if let Some(c) = cond { collect_decl_syms_expr(c, out); }
-                    if let Some(s) = step { collect_decl_syms_expr(s, out); }
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => {
+                    if let Some(i) = init {
+                        collect_decl_syms_rec(i, out);
+                    }
+                    if let Some(c) = cond {
+                        collect_decl_syms_expr(c, out);
+                    }
+                    if let Some(s) = step {
+                        collect_decl_syms_expr(s, out);
+                    }
                     collect_decl_syms_rec(body, out);
                 }
                 Stmt::Label { body, .. } => collect_decl_syms_rec(body, out),
-                Stmt::InlineAsmExt { outputs, inputs, .. } => {
-                    for o in outputs { collect_decl_syms_expr(&o.expr, out); }
-                    for i in inputs { collect_decl_syms_expr(&i.expr, out); }
+                Stmt::InlineAsmExt {
+                    outputs, inputs, ..
+                } => {
+                    for o in outputs {
+                        collect_decl_syms_expr(&o.expr, out);
+                    }
+                    for i in inputs {
+                        collect_decl_syms_expr(&i.expr, out);
+                    }
                 }
                 _ => {}
             }
@@ -3272,10 +4375,17 @@ impl Parser {
         fn remap_labels_expr(e: Expr, tag: usize) -> Expr {
             match e {
                 Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
-                    stmts: stmts.into_iter().map(|s| remap_labels_stmt(s, tag)).collect(),
+                    stmts: stmts
+                        .into_iter()
+                        .map(|s| remap_labels_stmt(s, tag))
+                        .collect(),
                     value: Box::new(remap_labels_expr(*value, tag)),
                 },
-                Expr::BinOp(op, a, b) => Expr::BinOp(op, Box::new(remap_labels_expr(*a, tag)), Box::new(remap_labels_expr(*b, tag))),
+                Expr::BinOp(op, a, b) => Expr::BinOp(
+                    op,
+                    Box::new(remap_labels_expr(*a, tag)),
+                    Box::new(remap_labels_expr(*b, tag)),
+                ),
                 Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(remap_labels_expr(*a, tag))),
                 Expr::Cast(to, a) => Expr::Cast(to, Box::new(remap_labels_expr(*a, tag))),
                 Expr::Qual(q, a) => Expr::Qual(q, Box::new(remap_labels_expr(*a, tag))),
@@ -3284,15 +4394,35 @@ impl Parser {
                     Box::new(remap_labels_expr(*b, tag)),
                     Box::new(remap_labels_expr(*c, tag)),
                 ),
-                Expr::Assign(op, a, b) => Expr::Assign(op, Box::new(remap_labels_expr(*a, tag)), Box::new(remap_labels_expr(*b, tag))),
-                Expr::IncDec { inc, pre, e } => Expr::IncDec { inc, pre, e: Box::new(remap_labels_expr(*e, tag)) },
-                Expr::Index(a, b) => Expr::Index(Box::new(remap_labels_expr(*a, tag)), Box::new(remap_labels_expr(*b, tag))),
+                Expr::Assign(op, a, b) => Expr::Assign(
+                    op,
+                    Box::new(remap_labels_expr(*a, tag)),
+                    Box::new(remap_labels_expr(*b, tag)),
+                ),
+                Expr::IncDec { inc, pre, e } => Expr::IncDec {
+                    inc,
+                    pre,
+                    e: Box::new(remap_labels_expr(*e, tag)),
+                },
+                Expr::Index(a, b) => Expr::Index(
+                    Box::new(remap_labels_expr(*a, tag)),
+                    Box::new(remap_labels_expr(*b, tag)),
+                ),
                 Expr::Field(a, n) => Expr::Field(Box::new(remap_labels_expr(*a, tag)), n),
                 Expr::PtrField(a, n) => Expr::PtrField(Box::new(remap_labels_expr(*a, tag)), n),
-                Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| remap_labels_expr(x, tag)).collect()),
-                Expr::Call { callee, args, ret_buf } => Expr::Call {
+                Expr::Comma(v) => {
+                    Expr::Comma(v.into_iter().map(|x| remap_labels_expr(x, tag)).collect())
+                }
+                Expr::Call {
+                    callee,
+                    args,
+                    ret_buf,
+                } => Expr::Call {
                     callee: Box::new(remap_labels_expr(*callee, tag)),
-                    args: args.into_iter().map(|x| remap_labels_expr(x, tag)).collect(),
+                    args: args
+                        .into_iter()
+                        .map(|x| remap_labels_expr(x, tag))
+                        .collect(),
                     ret_buf,
                 },
                 other => other,
@@ -3317,8 +4447,12 @@ impl Parser {
                         })
                         .collect(),
                 ),
-                Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| remap_labels_stmt(x, tag)).collect()),
-                Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| remap_labels_stmt(x, tag)).collect()),
+                Stmt::Block(v) => {
+                    Stmt::Block(v.into_iter().map(|x| remap_labels_stmt(x, tag)).collect())
+                }
+                Stmt::Seq(v) => {
+                    Stmt::Seq(v.into_iter().map(|x| remap_labels_stmt(x, tag)).collect())
+                }
                 Stmt::If { cond, then, els } => Stmt::If {
                     cond: remap_labels_expr(cond, tag),
                     then: Box::new(remap_labels_stmt(*then, tag)),
@@ -3332,7 +4466,12 @@ impl Parser {
                     body: Box::new(remap_labels_stmt(*body, tag)),
                     cond: remap_labels_expr(cond, tag),
                 },
-                Stmt::For { init, cond, step, body } => Stmt::For {
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => Stmt::For {
                     init: init.map(|i| Box::new(remap_labels_stmt(*i, tag))),
                     cond: cond.map(|c| remap_labels_expr(c, tag)),
                     step: step.map(|st| remap_labels_expr(st, tag)),
@@ -3349,12 +4488,19 @@ impl Parser {
                         })
                         .collect(),
                 },
-                Stmt::InlineAsmExt { mut template, outputs, inputs, clobbers, labels } => {
+                Stmt::InlineAsmExt {
+                    mut template,
+                    outputs,
+                    inputs,
+                    clobbers,
+                    labels,
+                } => {
                     let new_labels = labels
                         .into_iter()
                         .map(|l| {
                             let nl = format!("__inl_g_{}_{}", tag, l);
-                            template = template.replace(&format!("%l[{}]", l), &format!("%l[{}]", nl));
+                            template =
+                                template.replace(&format!("%l[{}]", l), &format!("%l[{}]", nl));
                             nl
                         })
                         .collect();
@@ -3371,7 +4517,11 @@ impl Parser {
         }
         let mut folded_body = Vec::with_capacity(body.len());
         for st in body {
-            let st = if const_map.is_empty() { st } else { subst_rvalue_consts_stmt(st, &const_map) };
+            let st = if const_map.is_empty() {
+                st
+            } else {
+                subst_rvalue_consts_stmt(st, &const_map)
+            };
             let st = self.remap_stmt(st, &map);
             let st = remap_labels_stmt(st, inl_tag);
             folded_body.push(self.fold_stmt(st));
@@ -3379,19 +4529,26 @@ impl Parser {
         fn stmt_has_return(s: &Stmt) -> bool {
             match s {
                 Stmt::Return(_) => true,
-                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_return),
-                Stmt::If { then, els, .. } => stmt_has_return(then) || els.as_ref().map_or(false, |e| stmt_has_return(e)),
-                Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_return(&c.body)),
-                Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } | Stmt::Label { body, .. } => {
-                    stmt_has_return(body)
+                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                    v.iter().any(stmt_has_return)
                 }
+                Stmt::If { then, els, .. } => {
+                    stmt_has_return(then) || els.as_ref().is_some_and(|e| stmt_has_return(e))
+                }
+                Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_return(&c.body)),
+                Stmt::While { body, .. }
+                | Stmt::DoWhile { body, .. }
+                | Stmt::For { body, .. }
+                | Stmt::Label { body, .. } => stmt_has_return(body),
                 _ => false,
             }
         }
         let is_void = matches!(self.ty(ret_ty), Type::Void);
         let last_non_noop = folded_body.iter().rposition(|s| !stmt_is_noop(s));
         if let Some(last_i) = last_non_noop {
-            if matches!(folded_body[last_i], Stmt::Return(_)) && !folded_body[..last_i].iter().any(stmt_has_return) {
+            if matches!(folded_body[last_i], Stmt::Return(_))
+                && !folded_body[..last_i].iter().any(stmt_has_return)
+            {
                 let mut rest = folded_body.drain(..last_i).collect::<Vec<_>>();
                 let ret_stmt = folded_body.remove(0);
                 stmts.append(&mut rest);
@@ -3410,7 +4567,10 @@ impl Parser {
                 if stmts.iter().all(stmt_is_noop) {
                     return Some(value);
                 }
-                return Some(Expr::StmtExpr { stmts, value: Box::new(value) });
+                return Some(Expr::StmtExpr {
+                    stmts,
+                    value: Box::new(value),
+                });
             }
         }
         if is_void && !folded_body.iter().any(stmt_has_return) {
@@ -3424,7 +4584,11 @@ impl Parser {
                 value: Box::new(value),
             });
         }
-        let res_sym = if is_void { None } else { Some(self.alloc_sym_in_frame(self.ty(ret_ty).clone(), frame_next)) };
+        let res_sym = if is_void {
+            None
+        } else {
+            Some(self.alloc_sym_in_frame(self.ty(ret_ty).clone(), frame_next))
+        };
         let end_label = format!("__inl_g_{}_end", inl_tag);
         fn rewrite_returns(s: Stmt, res_sym: Option<SymId>, end_label: &str) -> Stmt {
             match s {
@@ -3432,16 +4596,30 @@ impl Parser {
                     let mut seq = Vec::new();
                     if let Some(e) = opt_e {
                         if let Some(rs) = res_sym {
-                            seq.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(rs)), Box::new(e))));
+                            seq.push(Stmt::Expr(Expr::Assign(
+                                AssignOp::Set,
+                                Box::new(Expr::Ident(rs)),
+                                Box::new(e),
+                            )));
                         } else {
                             seq.push(Stmt::Expr(e));
                         }
                     }
-                    seq.push(Stmt::Goto { label: end_label.to_string() });
+                    seq.push(Stmt::Goto {
+                        label: end_label.to_string(),
+                    });
                     Stmt::Seq(seq)
                 }
-                Stmt::Block(v) => Stmt::Block(v.into_iter().map(|x| rewrite_returns(x, res_sym, end_label)).collect()),
-                Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| rewrite_returns(x, res_sym, end_label)).collect()),
+                Stmt::Block(v) => Stmt::Block(
+                    v.into_iter()
+                        .map(|x| rewrite_returns(x, res_sym, end_label))
+                        .collect(),
+                ),
+                Stmt::Seq(v) => Stmt::Seq(
+                    v.into_iter()
+                        .map(|x| rewrite_returns(x, res_sym, end_label))
+                        .collect(),
+                ),
                 Stmt::If { cond, then, els } => Stmt::If {
                     cond,
                     then: Box::new(rewrite_returns(*then, res_sym, end_label)),
@@ -3455,7 +4633,12 @@ impl Parser {
                     body: Box::new(rewrite_returns(*body, res_sym, end_label)),
                     cond,
                 },
-                Stmt::For { init, cond, step, body } => Stmt::For {
+                Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                } => Stmt::For {
                     init: init.map(|i| Box::new(rewrite_returns(*i, res_sym, end_label))),
                     cond,
                     step,
@@ -3482,22 +4665,30 @@ impl Parser {
         for st in folded_body {
             stmts.push(rewrite_returns(st, res_sym, &end_label));
         }
-        stmts.push(Stmt::Label { name: end_label, body: Box::new(Stmt::Empty) });
+        stmts.push(Stmt::Label {
+            name: end_label,
+            body: Box::new(Stmt::Empty),
+        });
         let value = match res_sym {
             Some(rs) => Expr::Ident(rs),
             None => Expr::Cast(TID_VOID, Box::new(Expr::Int(0))),
         };
-        Some(Expr::StmtExpr { stmts, value: Box::new(value) })
+        Some(Expr::StmtExpr {
+            stmts,
+            value: Box::new(value),
+        })
     }
 
-    pub(super) fn try_inline_call(&mut self, tidx: usize, args: Vec<Expr>, frame_next: &mut usize) -> Option<Expr> {
+    pub(super) fn try_inline_call(
+        &mut self,
+        tidx: usize,
+        args: Vec<Expr>,
+        frame_next: &mut usize,
+    ) -> Option<Expr> {
         let (params, decl_groups, ret_expr) = {
             let f = &self.funcs[tidx];
             let is_void = matches!(self.ty(f.ret), Type::Void);
-            let (decl_slice, ret) = match extract_inline_body_for(&f.body, is_void) {
-                Some(x) => x,
-                None => return None,
-            };
+            let (decl_slice, ret) = extract_inline_body_for(&f.body, is_void)?;
             let mut decls: Vec<Vec<VarDef>> = Vec::new();
             for stmt in decl_slice {
                 match stmt {
@@ -3515,8 +4706,10 @@ impl Parser {
         let mut cmap: HashMap<SymId, Expr> = HashMap::new();
         let mut stmts: Vec<Stmt> = Vec::new();
         for (psym, arg) in params.iter().zip(args) {
-            let used = decl_groups.iter().any(|g| g.iter().any(|vd| vd.init.as_ref().map_or(false, |e| expr_uses_sym(e, *psym))))
-                || expr_uses_sym(&ret_expr, *psym);
+            let used = decl_groups.iter().any(|g| {
+                g.iter()
+                    .any(|vd| vd.init.as_ref().is_some_and(|e| expr_uses_sym(e, *psym)))
+            }) || expr_uses_sym(&ret_expr, *psym);
             if !used {
                 if !self.is_pure_expr(&arg) {
                     stmts.push(Stmt::Expr(arg));
@@ -3535,7 +4728,10 @@ impl Parser {
             }
             let temp = self.clone_sym_in_frame(*psym, frame_next);
             map.insert(*psym, temp);
-            stmts.push(Stmt::Decl(vec![VarDef { sym: temp, init: Some(arg) }]));
+            stmts.push(Stmt::Decl(vec![VarDef {
+                sym: temp,
+                init: Some(arg),
+            }]));
         }
         for vd_list in decl_groups {
             let mut new_vars = Vec::new();
@@ -3544,7 +4740,11 @@ impl Parser {
                 map.insert(vd.sym, ns);
                 let init = vd.init.map(|e| {
                     let e = self.remap_expr(e, &map);
-                    if cmap.is_empty() { e } else { self.subst_const_expr(e, &cmap) }
+                    if cmap.is_empty() {
+                        e
+                    } else {
+                        self.subst_const_expr(e, &cmap)
+                    }
                 });
                 new_vars.push(VarDef { sym: ns, init });
             }
@@ -3552,19 +4752,30 @@ impl Parser {
         }
         let value = {
             let v = self.remap_expr(ret_expr, &map);
-            if cmap.is_empty() { v } else { self.subst_const_expr(v, &cmap) }
+            if cmap.is_empty() {
+                v
+            } else {
+                self.subst_const_expr(v, &cmap)
+            }
         };
         if stmts.iter().all(stmt_is_noop) {
             Some(value)
         } else {
-            Some(Expr::StmtExpr { stmts, value: Box::new(value) })
+            Some(Expr::StmtExpr {
+                stmts,
+                value: Box::new(value),
+            })
         }
     }
 
     pub(super) fn remap_expr(&self, e: Expr, map: &HashMap<SymId, SymId>) -> Expr {
         match e {
             Expr::Ident(s) => Expr::Ident(map.get(&s).copied().unwrap_or(s)),
-            Expr::BinOp(op, l, r) => Expr::BinOp(op, Box::new(self.remap_expr(*l, map)), Box::new(self.remap_expr(*r, map))),
+            Expr::BinOp(op, l, r) => Expr::BinOp(
+                op,
+                Box::new(self.remap_expr(*l, map)),
+                Box::new(self.remap_expr(*r, map)),
+            ),
             Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.remap_expr(*a, map))),
             Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.remap_expr(*a, map))),
             Expr::Qual(q, a) => Expr::Qual(q, Box::new(self.remap_expr(*a, map))),
@@ -3573,36 +4784,57 @@ impl Parser {
                 Box::new(self.remap_expr(*b, map)),
                 Box::new(self.remap_expr(*c, map)),
             ),
-            Expr::Call { callee, args, ret_buf } => Expr::Call {
+            Expr::Call {
+                callee,
+                args,
+                ret_buf,
+            } => Expr::Call {
                 callee: Box::new(self.remap_expr(*callee, map)),
                 args: args.into_iter().map(|a| self.remap_expr(a, map)).collect(),
                 ret_buf,
             },
-            Expr::Assign(op, l, r) => Expr::Assign(op, Box::new(self.remap_expr(*l, map)), Box::new(self.remap_expr(*r, map))),
-            Expr::IncDec { inc, pre, e } => Expr::IncDec { inc, pre, e: Box::new(self.remap_expr(*e, map)) },
-            Expr::Index(a, b) => Expr::Index(Box::new(self.remap_expr(*a, map)), Box::new(self.remap_expr(*b, map))),
+            Expr::Assign(op, l, r) => Expr::Assign(
+                op,
+                Box::new(self.remap_expr(*l, map)),
+                Box::new(self.remap_expr(*r, map)),
+            ),
+            Expr::IncDec { inc, pre, e } => Expr::IncDec {
+                inc,
+                pre,
+                e: Box::new(self.remap_expr(*e, map)),
+            },
+            Expr::Index(a, b) => Expr::Index(
+                Box::new(self.remap_expr(*a, map)),
+                Box::new(self.remap_expr(*b, map)),
+            ),
             Expr::Field(a, n) => Expr::Field(Box::new(self.remap_expr(*a, map)), n),
             Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.remap_expr(*a, map)), n),
             Expr::Comma(v) => Expr::Comma(v.into_iter().map(|x| self.remap_expr(x, map)).collect()),
             Expr::InitList(es) => Expr::InitList(
                 es.into_iter()
-                    .map(|en| InitEntry { designator: en.designator, value: self.remap_expr(en.value, map) })
+                    .map(|en| InitEntry {
+                        designator: en.designator,
+                        value: self.remap_expr(en.value, map),
+                    })
                     .collect(),
             ),
             Expr::CompoundLit { sym, entries } => Expr::CompoundLit {
                 sym,
                 entries: entries
                     .into_iter()
-                    .map(|en| InitEntry { designator: en.designator, value: self.remap_expr(en.value, map) })
+                    .map(|en| InitEntry {
+                        designator: en.designator,
+                        value: self.remap_expr(en.value, map),
+                    })
                     .collect(),
             },
-            Expr::Sizeof { ty, e } => Expr::Sizeof { ty, e: e.map(|x| Box::new(self.remap_expr(*x, map))) },
+            Expr::Sizeof { ty, e } => Expr::Sizeof {
+                ty,
+                e: e.map(|x| Box::new(self.remap_expr(*x, map))),
+            },
             Expr::BuiltinConstP(a) => Expr::BuiltinConstP(Box::new(self.remap_expr(*a, map))),
             Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
-                stmts: stmts
-                    .into_iter()
-                    .map(|s| self.remap_stmt(s, map))
-                    .collect(),
+                stmts: stmts.into_iter().map(|s| self.remap_stmt(s, map)).collect(),
                 value: Box::new(self.remap_expr(*value, map)),
             },
             Expr::ComplexLit { ty, re, im } => Expr::ComplexLit {
@@ -3610,8 +4842,16 @@ impl Parser {
                 re: Box::new(self.remap_expr(*re, map)),
                 im: Box::new(self.remap_expr(*im, map)),
             },
-            Expr::ComplexPart { imag, e } => Expr::ComplexPart { imag, e: Box::new(self.remap_expr(*e, map)) },
-            Expr::AtomicOp { kind, ptr, val, expected } => Expr::AtomicOp {
+            Expr::ComplexPart { imag, e } => Expr::ComplexPart {
+                imag,
+                e: Box::new(self.remap_expr(*e, map)),
+            },
+            Expr::AtomicOp {
+                kind,
+                ptr,
+                val,
+                expected,
+            } => Expr::AtomicOp {
                 kind,
                 ptr: Box::new(self.remap_expr(*ptr, map)),
                 val: val.map(|x| Box::new(self.remap_expr(*x, map))),
@@ -3647,7 +4887,12 @@ impl Parser {
                 body: Box::new(self.remap_stmt(*body, map)),
                 cond: self.remap_expr(cond, map),
             },
-            Stmt::For { init, cond, step, body } => Stmt::For {
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => Stmt::For {
                 init: init.map(|i| Box::new(self.remap_stmt(*i, map))),
                 cond: cond.map(|c| self.remap_expr(c, map)),
                 step: step.map(|s| self.remap_expr(s, map)),
@@ -3658,8 +4903,13 @@ impl Parser {
                 cases: cases
                     .into_iter()
                     .map(|c| CaseDef {
-                        exprs: c.exprs.into_iter().map(|e| self.remap_expr(e, map)).collect(),
-                        is_default: c.is_default, body: self.remap_stmt(c.body, map),
+                        exprs: c
+                            .exprs
+                            .into_iter()
+                            .map(|e| self.remap_expr(e, map))
+                            .collect(),
+                        is_default: c.is_default,
+                        body: self.remap_stmt(c.body, map),
                     })
                     .collect(),
             },
@@ -3668,7 +4918,11 @@ impl Parser {
                 name,
                 body: Box::new(self.remap_stmt(*body, map)),
             },
-            Stmt::Vla { sym, size, elem_size } => Stmt::Vla {
+            Stmt::Vla {
+                sym,
+                size,
+                elem_size,
+            } => Stmt::Vla {
                 sym: map.get(&sym).copied().unwrap_or(sym),
                 size: self.remap_expr(size, map),
                 elem_size,
@@ -3678,10 +4932,28 @@ impl Parser {
                 stmts: stmts.into_iter().map(|x| self.remap_stmt(x, map)).collect(),
             },
             Stmt::Seq(v) => Stmt::Seq(v.into_iter().map(|x| self.remap_stmt(x, map)).collect()),
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => Stmt::InlineAsmExt {
+            Stmt::InlineAsmExt {
                 template,
-                outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.remap_expr(*o.expr, map)); o }).collect(),
-                inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.remap_expr(*o.expr, map)); o }).collect(),
+                outputs,
+                inputs,
+                clobbers,
+                labels,
+            } => Stmt::InlineAsmExt {
+                template,
+                outputs: outputs
+                    .into_iter()
+                    .map(|mut o| {
+                        o.expr = Box::new(self.remap_expr(*o.expr, map));
+                        o
+                    })
+                    .collect(),
+                inputs: inputs
+                    .into_iter()
+                    .map(|mut o| {
+                        o.expr = Box::new(self.remap_expr(*o.expr, map));
+                        o
+                    })
+                    .collect(),
                 clobbers,
                 labels,
             },
@@ -3709,7 +4981,8 @@ impl Parser {
             ),
             Stmt::VlaScope { sp_save, stmts } => Stmt::VlaScope {
                 sp_save,
-                stmts: stmts.into_iter()
+                stmts: stmts
+                    .into_iter()
                     .map(|x| self.inline_stmt(x, caller, targets, frame_next))
                     .collect(),
             },
@@ -3737,7 +5010,12 @@ impl Parser {
                 body: Box::new(self.inline_stmt(*body, caller, targets, frame_next)),
                 cond: self.inline_expr(cond, caller, targets, frame_next),
             },
-            Stmt::For { init, cond, step, body } => Stmt::For {
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => Stmt::For {
                 init: init.map(|i| Box::new(self.inline_stmt(*i, caller, targets, frame_next))),
                 cond: cond.map(|c| self.inline_expr(c, caller, targets, frame_next)),
                 step: step.map(|s| self.inline_expr(s, caller, targets, frame_next)),
@@ -3753,24 +5031,49 @@ impl Parser {
                             .into_iter()
                             .map(|e| self.inline_expr(e, caller, targets, frame_next))
                             .collect(),
-                        is_default: c.is_default, body: self.inline_stmt(c.body, caller, targets, frame_next),
+                        is_default: c.is_default,
+                        body: self.inline_stmt(c.body, caller, targets, frame_next),
                     })
                     .collect(),
             },
-            Stmt::Return(e) => Stmt::Return(e.map(|x| self.inline_expr(x, caller, targets, frame_next))),
+            Stmt::Return(e) => {
+                Stmt::Return(e.map(|x| self.inline_expr(x, caller, targets, frame_next)))
+            }
             Stmt::Label { name, body } => Stmt::Label {
                 name,
                 body: Box::new(self.inline_stmt(*body, caller, targets, frame_next)),
             },
-            Stmt::Vla { sym, size, elem_size } => Stmt::Vla {
+            Stmt::Vla {
+                sym,
+                size,
+                elem_size,
+            } => Stmt::Vla {
                 sym,
                 size: self.inline_expr(size, caller, targets, frame_next),
                 elem_size,
             },
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => Stmt::InlineAsmExt {
+            Stmt::InlineAsmExt {
                 template,
-                outputs: outputs.into_iter().map(|mut o| { o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next)); o }).collect(),
-                inputs: inputs.into_iter().map(|mut o| { o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next)); o }).collect(),
+                outputs,
+                inputs,
+                clobbers,
+                labels,
+            } => Stmt::InlineAsmExt {
+                template,
+                outputs: outputs
+                    .into_iter()
+                    .map(|mut o| {
+                        o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next));
+                        o
+                    })
+                    .collect(),
+                inputs: inputs
+                    .into_iter()
+                    .map(|mut o| {
+                        o.expr = Box::new(self.inline_expr(*o.expr, caller, targets, frame_next));
+                        o
+                    })
+                    .collect(),
                 clobbers,
                 labels,
             },
@@ -3786,7 +5089,11 @@ impl Parser {
         frame_next: &mut usize,
     ) -> Expr {
         match e {
-            Expr::Call { callee, args, ret_buf } => {
+            Expr::Call {
+                callee,
+                args,
+                ret_buf,
+            } => {
                 let args: Vec<Expr> = args
                     .into_iter()
                     .map(|a| self.inline_expr(a, caller, targets, frame_next))
@@ -3797,13 +5104,19 @@ impl Parser {
                         if fsym != caller {
                             if let Some(&tidx) = targets.get(&fsym) {
                                 if self.funcs[tidx].params.len() == args.len() {
-                                    if let Some(done) = self.try_inline_call(tidx, args.clone(), frame_next) {
+                                    if let Some(done) =
+                                        self.try_inline_call(tidx, args.clone(), frame_next)
+                                    {
                                         return done;
                                     }
-                                    if let Some(done) = self.try_inline_asm_goto(tidx, &args, frame_next) {
+                                    if let Some(done) =
+                                        self.try_inline_asm_goto(tidx, &args, frame_next)
+                                    {
                                         return done;
                                     }
-                                    if let Some(done) = self.try_inline_general(tidx, args.clone(), frame_next) {
+                                    if let Some(done) =
+                                        self.try_inline_general(tidx, args.clone(), frame_next)
+                                    {
                                         return done;
                                     }
                                 }
@@ -3811,16 +5124,29 @@ impl Parser {
                         }
                     }
                 }
-                Expr::Call { callee, args, ret_buf }
+                Expr::Call {
+                    callee,
+                    args,
+                    ret_buf,
+                }
             }
             Expr::BinOp(op, l, r) => Expr::BinOp(
                 op,
                 Box::new(self.inline_expr(*l, caller, targets, frame_next)),
                 Box::new(self.inline_expr(*r, caller, targets, frame_next)),
             ),
-            Expr::UnaryOp(op, a) => Expr::UnaryOp(op, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
-            Expr::Cast(to, a) => Expr::Cast(to, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
-            Expr::Qual(q, a) => Expr::Qual(q, Box::new(self.inline_expr(*a, caller, targets, frame_next))),
+            Expr::UnaryOp(op, a) => Expr::UnaryOp(
+                op,
+                Box::new(self.inline_expr(*a, caller, targets, frame_next)),
+            ),
+            Expr::Cast(to, a) => Expr::Cast(
+                to,
+                Box::new(self.inline_expr(*a, caller, targets, frame_next)),
+            ),
+            Expr::Qual(q, a) => Expr::Qual(
+                q,
+                Box::new(self.inline_expr(*a, caller, targets, frame_next)),
+            ),
             Expr::Cond(a, b, c) => Expr::Cond(
                 Box::new(self.inline_expr(*a, caller, targets, frame_next)),
                 Box::new(self.inline_expr(*b, caller, targets, frame_next)),
@@ -3840,8 +5166,14 @@ impl Parser {
                 Box::new(self.inline_expr(*a, caller, targets, frame_next)),
                 Box::new(self.inline_expr(*b, caller, targets, frame_next)),
             ),
-            Expr::Field(a, n) => Expr::Field(Box::new(self.inline_expr(*a, caller, targets, frame_next)), n),
-            Expr::PtrField(a, n) => Expr::PtrField(Box::new(self.inline_expr(*a, caller, targets, frame_next)), n),
+            Expr::Field(a, n) => Expr::Field(
+                Box::new(self.inline_expr(*a, caller, targets, frame_next)),
+                n,
+            ),
+            Expr::PtrField(a, n) => Expr::PtrField(
+                Box::new(self.inline_expr(*a, caller, targets, frame_next)),
+                n,
+            ),
             Expr::Comma(v) => Expr::Comma(
                 v.into_iter()
                     .map(|x| self.inline_expr(x, caller, targets, frame_next))
@@ -3869,7 +5201,9 @@ impl Parser {
                 ty,
                 e: e.map(|x| Box::new(self.inline_expr(*x, caller, targets, frame_next))),
             },
-            Expr::BuiltinConstP(a) => Expr::BuiltinConstP(Box::new(self.inline_expr(*a, caller, targets, frame_next))),
+            Expr::BuiltinConstP(a) => {
+                Expr::BuiltinConstP(Box::new(self.inline_expr(*a, caller, targets, frame_next)))
+            }
             Expr::StmtExpr { stmts, value } => Expr::StmtExpr {
                 stmts: stmts
                     .into_iter()
@@ -3886,35 +5220,59 @@ impl Parser {
                 imag,
                 e: Box::new(self.inline_expr(*e, caller, targets, frame_next)),
             },
-            Expr::AtomicOp { kind, ptr, val, expected } => Expr::AtomicOp {
+            Expr::AtomicOp {
+                kind,
+                ptr,
+                val,
+                expected,
+            } => Expr::AtomicOp {
                 kind,
                 ptr: Box::new(self.inline_expr(*ptr, caller, targets, frame_next)),
                 val: val.map(|x| Box::new(self.inline_expr(*x, caller, targets, frame_next))),
-                expected: expected.map(|x| Box::new(self.inline_expr(*x, caller, targets, frame_next))),
+                expected: expected
+                    .map(|x| Box::new(self.inline_expr(*x, caller, targets, frame_next))),
             },
-            Expr::VaArg(ap, ty) => Expr::VaArg(Box::new(self.inline_expr(*ap, caller, targets, frame_next)), ty),
+            Expr::VaArg(ap, ty) => Expr::VaArg(
+                Box::new(self.inline_expr(*ap, caller, targets, frame_next)),
+                ty,
+            ),
             other => other,
         }
     }
 
     /// Reject member accesses on a fully-known struct/union that name a
     /// nonexistent field. Without this the compiler silently used offset 0.
-    pub(super) fn record_file_decl(&mut self, name: &str, is_static: bool, is_extern: bool, ty: &Type) -> Result<(), String> {
+    pub(super) fn record_file_decl(
+        &mut self,
+        name: &str,
+        is_static: bool,
+        is_extern: bool,
+        ty: &Type,
+    ) -> Result<(), String> {
         if let Some((prev_static, _prev_extern, prev_ty)) = self.file_linkage.get(name).cloned() {
             if is_static && !prev_static {
-                return Err(format!("static declaration of '{}' follows non-static declaration", name));
+                return Err(format!(
+                    "static declaration of '{}' follows non-static declaration",
+                    name
+                ));
             }
-            if !is_static && !is_extern && prev_static
+            if !is_static
+                && !is_extern
+                && prev_static
                 && !(self.std_mode.is_gnu() && matches!(ty, Type::Func { .. }))
             {
-                return Err(format!("non-static declaration of '{}' follows static declaration", name));
+                return Err(format!(
+                    "non-static declaration of '{}' follows static declaration",
+                    name
+                ));
             }
             if !self.decls_compatible(self.ty(prev_ty), ty) {
                 return Err(format!("conflicting types for '{}'", name));
             }
         } else {
             let tid = self.intern_ty(ty.clone());
-            self.file_linkage.insert(name.to_string(), (is_static, is_extern, tid));
+            self.file_linkage
+                .insert(name.to_string(), (is_static, is_extern, tid));
         }
         Ok(())
     }
@@ -3923,21 +5281,47 @@ impl Parser {
         let a = self.resolve_ty(a);
         let b = self.resolve_ty(b);
         match (&a, &b) {
-            (Type::Func { ret: r1, params: p1, varargs: v1 }, Type::Func { ret: r2, params: p2, varargs: v2 }) => {
-                if !self.decls_compatible(r1, r2) { return false; }
+            (
+                Type::Func {
+                    ret: r1,
+                    params: p1,
+                    varargs: v1,
+                },
+                Type::Func {
+                    ret: r2,
+                    params: p2,
+                    varargs: v2,
+                },
+            ) => {
+                if !self.decls_compatible(r1, r2) {
+                    return false;
+                }
                 if (p1.is_empty() && !*v1) || (p2.is_empty() && !*v2) {
                     return true;
                 }
-                *v1 == *v2 && p1.len() == p2.len()
-                    && p1.iter().zip(p2.iter()).all(|(x, y)| self.decls_compatible(x, y))
+                *v1 == *v2
+                    && p1.len() == p2.len()
+                    && p1
+                        .iter()
+                        .zip(p2.iter())
+                        .all(|(x, y)| self.decls_compatible(x, y))
             }
             (Type::Array(e1, n1), Type::Array(e2, n2)) => {
                 self.decls_compatible(e1, e2) && (n1.is_none() || n2.is_none() || n1 == n2)
             }
             (Type::Ptr(x), Type::Ptr(y)) => self.decls_compatible(x, y),
-            (Type::Struct { name: n1, is_union: u1, .. }, Type::Struct { name: n2, is_union: u2, .. }) => {
-                u1 == u2 && (n1 == n2 || n1.is_none() || n2.is_none())
-            }
+            (
+                Type::Struct {
+                    name: n1,
+                    is_union: u1,
+                    ..
+                },
+                Type::Struct {
+                    name: n2,
+                    is_union: u2,
+                    ..
+                },
+            ) => u1 == u2 && (n1 == n2 || n1.is_none() || n2.is_none()),
             (Type::Atomic(x), Type::Atomic(y)) => self.decls_compatible(x, y),
             _ => a == b,
         }
@@ -3950,7 +5334,8 @@ impl Parser {
             }
             let ret_ty = self.resolve_ty(self.ty(f.ret));
             for s in &f.body {
-                self.check_stmt(s, &ret_ty).map_err(|e| format!("in '{}': {}", f.name, e))?;
+                self.check_stmt(s, &ret_ty)
+                    .map_err(|e| format!("in '{}': {}", f.name, e))?;
             }
             self.check_vla_gotos(&f.body)?;
         }
@@ -3995,14 +5380,18 @@ impl Parser {
                 }
                 Stmt::If { then, els, .. } => {
                     walk(then, path, next_vla, labels, gotos);
-                    if let Some(e) = els { walk(e, path, next_vla, labels, gotos); }
+                    if let Some(e) = els {
+                        walk(e, path, next_vla, labels, gotos);
+                    }
                 }
                 Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
                     walk(body, path, next_vla, labels, gotos);
                 }
                 Stmt::For { init, body, .. } => {
                     let saved = path.len();
-                    if let Some(i) = init { walk(i, path, next_vla, labels, gotos); }
+                    if let Some(i) = init {
+                        walk(i, path, next_vla, labels, gotos);
+                    }
                     walk(body, path, next_vla, labels, gotos);
                     path.truncate(saved);
                 }
@@ -4021,7 +5410,10 @@ impl Parser {
         for (target, gpath) in gotos {
             if let Some(lpath) = labels.get(&target) {
                 if lpath.iter().any(|id| !gpath.contains(id)) {
-                    return Err(format!("cannot jump into scope of variably modified type at label '{}'", target));
+                    return Err(format!(
+                        "cannot jump into scope of variably modified type at label '{}'",
+                        target
+                    ));
                 }
             }
         }
@@ -4030,8 +5422,15 @@ impl Parser {
 
     pub(super) fn check_stmt(&self, s: &Stmt, ret_ty: &Type) -> Result<(), String> {
         match s {
-            Stmt::Empty | Stmt::Loc { .. } | Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::InlineAsm(_) => Ok(()),
-            Stmt::InlineAsmExt { outputs, inputs, .. } => {
+            Stmt::Empty
+            | Stmt::Loc { .. }
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Goto { .. }
+            | Stmt::InlineAsm(_) => Ok(()),
+            Stmt::InlineAsmExt {
+                outputs, inputs, ..
+            } => {
                 for op in outputs.iter().chain(inputs.iter()) {
                     self.check_expr(&op.expr)?;
                 }
@@ -4040,7 +5439,10 @@ impl Parser {
             Stmt::CaseLabel(Some(e)) => self.check_expr(e),
             Stmt::CaseLabel(None) => Ok(()),
             Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                for s in v { self.check_stmt(s, ret_ty)?; } Ok(())
+                for s in v {
+                    self.check_stmt(s, ret_ty)?;
+                }
+                Ok(())
             }
             Stmt::Expr(e) => self.check_expr(e),
             Stmt::Return(Some(e)) => {
@@ -4072,22 +5474,44 @@ impl Parser {
             Stmt::If { cond, then, els } => {
                 self.check_expr(cond)?;
                 self.check_stmt(then, ret_ty)?;
-                if let Some(e) = els { self.check_stmt(e, ret_ty)?; }
+                if let Some(e) = els {
+                    self.check_stmt(e, ret_ty)?;
+                }
                 Ok(())
             }
-            Stmt::While { cond, body } => { self.check_expr(cond)?; self.check_stmt(body, ret_ty) }
-            Stmt::DoWhile { body, cond } => { self.check_stmt(body, ret_ty)?; self.check_expr(cond) }
-            Stmt::For { init, cond, step, body } => {
-                if let Some(i) = init { self.check_stmt(i, ret_ty)?; }
-                if let Some(c) = cond { self.check_expr(c)?; }
-                if let Some(st) = step { self.check_expr(st)?; }
+            Stmt::While { cond, body } => {
+                self.check_expr(cond)?;
+                self.check_stmt(body, ret_ty)
+            }
+            Stmt::DoWhile { body, cond } => {
+                self.check_stmt(body, ret_ty)?;
+                self.check_expr(cond)
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.check_stmt(i, ret_ty)?;
+                }
+                if let Some(c) = cond {
+                    self.check_expr(c)?;
+                }
+                if let Some(st) = step {
+                    self.check_expr(st)?;
+                }
                 self.check_stmt(body, ret_ty)
             }
             Stmt::Switch { tag, cases } => {
                 self.check_expr(tag)?;
                 let tt = self.resolve_ty(&self.expr_type(tag));
                 if !crate::ast::is_int_ty(&tt) {
-                    return Err(format!("statement requires expression of integer type ('{}' invalid)", ty_label(&tt)));
+                    return Err(format!(
+                        "statement requires expression of integer type ('{}' invalid)",
+                        ty_label(&tt)
+                    ));
                 }
                 let mut seen_default = false;
                 let mut seen_vals: HashSet<i128> = HashSet::new();
@@ -4147,56 +5571,104 @@ impl Parser {
         }
     }
 
-    pub(super) fn check_assign_types(&self, dst: &Type, src: &Type, _rhs: &Expr) -> Result<(), String> {
+    pub(super) fn check_assign_types(
+        &self,
+        dst: &Type,
+        src: &Type,
+        _rhs: &Expr,
+    ) -> Result<(), String> {
         let d = self.resolve_ty(dst);
         let s = self.resolve_ty(src);
         if matches!(d, Type::Void) || matches!(s, Type::Void) {
-            return Err(format!("incompatible types assigning '{}' to '{}'", ty_label(&s), ty_label(&d)));
+            return Err(format!(
+                "incompatible types assigning '{}' to '{}'",
+                ty_label(&s),
+                ty_label(&d)
+            ));
         }
-        if let Type::Struct { name: dn, is_union: du, fields: df, .. } = &d {
+        if let Type::Struct {
+            name: dn,
+            is_union: du,
+            fields: df,
+            ..
+        } = &d
+        {
             match &s {
-                Type::Struct { name: sn, is_union: su, .. } if du == su && (dn == sn || dn.is_none() || sn.is_none()) => return Ok(()),
+                Type::Struct {
+                    name: sn,
+                    is_union: su,
+                    ..
+                } if du == su && (dn == sn || dn.is_none() || sn.is_none()) => return Ok(()),
                 _ => {
                     if *du {
                         if let (Some(un), Some(fl)) = (dn, df) {
                             if self.transparent_unions.contains(un)
-                                && fl.iter().any(|f| self.check_assign_types(&f.ty, &s, _rhs).is_ok())
+                                && fl
+                                    .iter()
+                                    .any(|f| self.check_assign_types(&f.ty, &s, _rhs).is_ok())
                             {
                                 return Ok(());
                             }
                         }
                     }
-                    return Err(format!("assigning to '{}' from incompatible type '{}'", ty_label(&d), ty_label(&s)));
+                    return Err(format!(
+                        "assigning to '{}' from incompatible type '{}'",
+                        ty_label(&d),
+                        ty_label(&s)
+                    ));
                 }
             }
         }
         if matches!(s, Type::Struct { .. }) {
-            return Err(format!("assigning to '{}' from incompatible type '{}'", ty_label(&d), ty_label(&s)));
+            return Err(format!(
+                "assigning to '{}' from incompatible type '{}'",
+                ty_label(&d),
+                ty_label(&s)
+            ));
         }
         Ok(())
     }
 
     pub(super) fn check_expr(&self, e: &Expr) -> Result<(), String> {
         match e {
-            Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) | Expr::Char(_)
+            Expr::Int(_)
+            | Expr::UInt(_)
+            | Expr::Float(_)
+            | Expr::Char(_)
             | Expr::DecimalLit { .. }
-            | Expr::F80Lit(_) | Expr::Str(_) | Expr::WStr(..) | Expr::Ident(_) | Expr::VaEnd(_) => Ok(()),
+            | Expr::F80Lit(_)
+            | Expr::Str(_)
+            | Expr::WStr(..)
+            | Expr::Ident(_)
+            | Expr::VaEnd(_) => Ok(()),
             Expr::Call { callee, args, .. } => {
                 self.check_expr(callee)?;
-                for a in args { self.check_expr(a)?; }
+                for a in args {
+                    self.check_expr(a)?;
+                }
                 let ct = self.resolve_ty(&self.expr_type(callee));
                 let fty = match &ct {
                     Type::Func { .. } => Some(&ct),
-                    Type::Ptr(inner) if matches!(inner.as_ref(), Type::Func { .. }) => Some(inner.as_ref()),
+                    Type::Ptr(inner) if matches!(inner.as_ref(), Type::Func { .. }) => {
+                        Some(inner.as_ref())
+                    }
                     _ => None,
                 };
                 if let Some(Type::Func { params, .. }) = fty {
                     for (a, p) in args.iter().zip(params.iter()) {
                         let at = self.resolve_ty(&self.expr_type(a));
                         let rp = self.resolve_ty(p);
-                        if let Type::Struct { name: Some(un), is_union: true, fields: Some(fl), .. } = &rp {
+                        if let Type::Struct {
+                            name: Some(un),
+                            is_union: true,
+                            fields: Some(fl),
+                            ..
+                        } = &rp
+                        {
                             if self.transparent_unions.contains(un)
-                                && fl.iter().any(|f| self.check_assign_types(&f.ty, &at, a).is_ok())
+                                && fl
+                                    .iter()
+                                    .any(|f| self.check_assign_types(&f.ty, &at, a).is_ok())
                             {
                                 continue;
                             }
@@ -4213,25 +5685,48 @@ impl Parser {
                 let rt = self.resolve_ty(&self.expr_type(b));
                 let is_ptr = |t: &Type| matches!(t, Type::Ptr(_) | Type::Array(..) | Type::Vla(..));
                 match op {
-                    BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                    BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Mod
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Shl
+                    | BinOp::Shr => {
                         if is_ptr(&lt) || is_ptr(&rt) {
-                            return Err(format!("invalid operands to binary expression ('{}' and '{}')", ty_label(&lt), ty_label(&rt)));
+                            return Err(format!(
+                                "invalid operands to binary expression ('{}' and '{}')",
+                                ty_label(&lt),
+                                ty_label(&rt)
+                            ));
                         }
                     }
                     BinOp::Add => {
                         if is_ptr(&lt) && is_ptr(&rt) {
                             return Err("invalid operands to binary '+' (have two pointers)".into());
                         }
-                        if (is_ptr(&lt) && !crate::ast::is_int_ty(&rt)) || (is_ptr(&rt) && !crate::ast::is_int_ty(&lt)) {
-                            return Err(format!("invalid operands to binary '+' ('{}' and '{}')", ty_label(&lt), ty_label(&rt)));
+                        if (is_ptr(&lt) && !crate::ast::is_int_ty(&rt))
+                            || (is_ptr(&rt) && !crate::ast::is_int_ty(&lt))
+                        {
+                            return Err(format!(
+                                "invalid operands to binary '+' ('{}' and '{}')",
+                                ty_label(&lt),
+                                ty_label(&rt)
+                            ));
                         }
                     }
                     BinOp::Sub => {
                         if is_ptr(&rt) && !is_ptr(&lt) {
-                            return Err("invalid operands to binary '-' (integer minus pointer)".into());
+                            return Err(
+                                "invalid operands to binary '-' (integer minus pointer)".into()
+                            );
                         }
                         if is_ptr(&lt) && !is_ptr(&rt) && !crate::ast::is_int_ty(&rt) {
-                            return Err(format!("invalid operands to binary '-' ('{}' and '{}')", ty_label(&lt), ty_label(&rt)));
+                            return Err(format!(
+                                "invalid operands to binary '-' ('{}' and '{}')",
+                                ty_label(&lt),
+                                ty_label(&rt)
+                            ));
                         }
                     }
                     _ => {}
@@ -4243,12 +5738,20 @@ impl Parser {
                 let at = self.resolve_ty(&self.expr_type(a));
                 match op {
                     UnOp::Deref => {
-                        if !matches!(at, Type::Ptr(_) | Type::Array(..) | Type::Vla(..) | Type::Func { .. }) {
-                            return Err(format!("indirection requires pointer operand ('{}' invalid)", ty_label(&at)));
+                        if !matches!(
+                            at,
+                            Type::Ptr(_) | Type::Array(..) | Type::Vla(..) | Type::Func { .. }
+                        ) {
+                            return Err(format!(
+                                "indirection requires pointer operand ('{}' invalid)",
+                                ty_label(&at)
+                            ));
                         }
                     }
                     UnOp::Addr => {
-                        if !self.is_lvalue_expr(a) && !matches!(at, Type::Func { .. } | Type::Array(..)) {
+                        if !self.is_lvalue_expr(a)
+                            && !matches!(at, Type::Func { .. } | Type::Array(..))
+                        {
                             return Err("lvalue required as unary '&' operand".into());
                         }
                         if self.is_bitfield_expr(a) {
@@ -4266,7 +5769,10 @@ impl Parser {
                 }
                 let et = self.resolve_ty(&self.expr_type(e));
                 if matches!(et, Type::Array(..) | Type::Func { .. } | Type::Void) {
-                    return Err(format!("cannot increment/decrement value of type '{}'", ty_label(&et)));
+                    return Err(format!(
+                        "cannot increment/decrement value of type '{}'",
+                        ty_label(&et)
+                    ));
                 }
                 Ok(())
             }
@@ -4278,7 +5784,10 @@ impl Parser {
                 }
                 let lt = self.resolve_ty(&self.expr_type(l));
                 if matches!(lt, Type::Array(..) | Type::Func { .. }) {
-                    return Err(format!("array or function type '{}' is not assignable", ty_label(&lt)));
+                    return Err(format!(
+                        "array or function type '{}' is not assignable",
+                        ty_label(&lt)
+                    ));
                 }
                 let rt = self.resolve_ty(&self.expr_type(r));
                 self.check_assign_types(&lt, &rt, r)?;
@@ -4286,7 +5795,9 @@ impl Parser {
             }
             Expr::Cast(_, a) | Expr::Qual(_, a) => self.check_expr(a),
             Expr::Cond(a, b, c) => {
-                self.check_expr(a)?; self.check_expr(b)?; self.check_expr(c)
+                self.check_expr(a)?;
+                self.check_expr(b)?;
+                self.check_expr(c)
             }
             Expr::Sizeof { ty, e } => {
                 if let Some(e) = e {
@@ -4306,66 +5817,90 @@ impl Parser {
                     return Err("invalid application of 'sizeof' to a void type".into());
                 }
                 if let Type::Struct { .. } = &target_ty {
-                    if self.resolve_struct(&target_ty).map_or(true, |fs| fs.is_empty() && matches!(target_ty, Type::Struct { fields: None, .. })) {
-                        return Err(format!("invalid application of 'sizeof' to an incomplete type '{}'", ty_label(&target_ty)));
+                    if self.resolve_struct(&target_ty).is_none_or(|fs| {
+                        fs.is_empty() && matches!(target_ty, Type::Struct { fields: None, .. })
+                    }) {
+                        return Err(format!(
+                            "invalid application of 'sizeof' to an incomplete type '{}'",
+                            ty_label(&target_ty)
+                        ));
                     }
                 }
                 if matches!(target_ty, Type::Array(_, None)) {
-                    return Err(format!("invalid application of 'sizeof' to an incomplete type '{}'", ty_label(&target_ty)));
+                    return Err(format!(
+                        "invalid application of 'sizeof' to an incomplete type '{}'",
+                        ty_label(&target_ty)
+                    ));
                 }
                 Ok(())
             }
-            Expr::Index(a, b) => { self.check_expr(a)?; self.check_expr(b) }
+            Expr::Index(a, b) => {
+                self.check_expr(a)?;
+                self.check_expr(b)
+            }
             Expr::Field(base, name) | Expr::PtrField(base, name) => {
                 self.check_expr(base)?;
                 let bt = self.expr_type(base);
                 let st = match &bt {
                     Type::Struct { .. } => Some(bt.clone()),
-                    Type::Ptr(inner) if matches!(inner.as_ref(), Type::Struct { .. }) =>
-                        Some((**inner).clone()),
+                    Type::Ptr(inner) if matches!(inner.as_ref(), Type::Struct { .. }) => {
+                        Some((**inner).clone())
+                    }
                     _ => None,
                 };
                 if let Some(st) = st {
                     if self.resolve_struct(&st).is_some()
                         && self.find_field_meta(&st, name).is_none()
                     {
-                        return Err(format!(
-                            "no member named '{}' in '{}'",
-                            name, ty_label(&st)
-                        ));
+                        return Err(format!("no member named '{}' in '{}'", name, ty_label(&st)));
                     }
                 }
                 Ok(())
             }
             Expr::Comma(v) => {
-                for e in v { self.check_expr(e)?; }
+                for e in v {
+                    self.check_expr(e)?;
+                }
                 Ok(())
             }
             Expr::InitList(entries) | Expr::CompoundLit { entries, .. } => {
-                for ent in entries { self.check_expr(&ent.value)?; }
+                for ent in entries {
+                    self.check_expr(&ent.value)?;
+                }
                 Ok(())
             }
             Expr::VaStart { ap, .. } => self.check_expr(ap),
             Expr::VaArg(a, _) => self.check_expr(a),
             Expr::VaCopy { dst, src, .. } => {
-                self.check_expr(dst)?; self.check_expr(src)
+                self.check_expr(dst)?;
+                self.check_expr(src)
             }
             Expr::StmtExpr { stmts, value } => {
-                for s in stmts { self.check_stmt(s, &Type::Void)?; }
+                for s in stmts {
+                    self.check_stmt(s, &Type::Void)?;
+                }
                 self.check_expr(value)
             }
-            Expr::ComplexLit { re, im, .. } => { self.check_expr(re)?; self.check_expr(im) }
+            Expr::ComplexLit { re, im, .. } => {
+                self.check_expr(re)?;
+                self.check_expr(im)
+            }
             Expr::ComplexPart { e, .. } => self.check_expr(e),
-            Expr::AtomicOp { ptr, val, expected, .. } => {
+            Expr::AtomicOp {
+                ptr, val, expected, ..
+            } => {
                 self.check_expr(ptr)?;
-                if let Some(v) = val { self.check_expr(v)?; }
-                if let Some(x) = expected { self.check_expr(x)?; }
+                if let Some(v) = val {
+                    self.check_expr(v)?;
+                }
+                if let Some(x) = expected {
+                    self.check_expr(x)?;
+                }
                 Ok(())
             }
             Expr::BuiltinConstP(a) => self.check_expr(a),
         }
     }
-
 
     pub(super) fn canon_const(v: i64, ty: &Type) -> i64 {
         let (bits, signed): (u32, bool) = match ty {
@@ -4417,7 +5952,10 @@ impl Parser {
     }
 
     pub(super) fn const_is_signed_ty(ty: &Type) -> bool {
-        matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128) || matches!(ty, Type::BitInt(_, true))
+        matches!(
+            ty,
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128
+        ) || matches!(ty, Type::BitInt(_, true))
     }
 
     /// Integer types whose values do not fit the i64 of `const_eval`:
@@ -4506,10 +6044,23 @@ impl Parser {
         match e {
             Expr::Int(v) | Expr::Char(v) => Some(*v as i128),
             Expr::UInt(v) => Some(*v as i128),
-            Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value).map(|v| v as i128),
+            Expr::Ident(sym) => self
+                .syms
+                .get(*sym)
+                .and_then(|s| s.const_value)
+                .map(|v| v as i128),
             Expr::Cast(to, inner) => {
                 let to_ty = self.ty(*to);
-                if matches!(to_ty, Type::F32 | Type::F64 | Type::F80 | Type::Ptr(_) | Type::Struct { .. } | Type::Array(..) | Type::Func { .. }) {
+                if matches!(
+                    to_ty,
+                    Type::F32
+                        | Type::F64
+                        | Type::F80
+                        | Type::Ptr(_)
+                        | Type::Struct { .. }
+                        | Type::Array(..)
+                        | Type::Func { .. }
+                ) {
                     return None;
                 }
                 let v = match self.const_eval_i128(inner) {
@@ -4528,14 +6079,23 @@ impl Parser {
             Expr::Sizeof { ty, e } => {
                 if let Some(t) = ty {
                     let rt = self.resolve_ty(self.ty(*t));
-                    Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i128)
-                }
-                else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i128) }
-                else if let Some(inner) = e {
+                    Some(if matches!(rt, Type::Void) {
+                        1
+                    } else {
+                        self.type_size(&rt)
+                    } as i128)
+                } else if let Some(Expr::Str(s)) = e.as_deref() {
+                    Some((s.len() + 1) as i128)
+                } else if let Some(inner) = e {
                     let rt = self.resolve_ty(&self.expr_type(inner));
-                    Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i128)
+                    Some(if matches!(rt, Type::Void) {
+                        1
+                    } else {
+                        self.type_size(&rt)
+                    } as i128)
+                } else {
+                    None
                 }
-                else { None }
             }
             Expr::UnaryOp(op, a) => {
                 if !Self::is_wide_const_ty(&self.expr_type(a)) {
@@ -4614,19 +6174,27 @@ impl Parser {
                     BinOp::Mul => cx.wrapping_mul(cy),
                     BinOp::Div => {
                         if unsigned {
-                            if (cy as u128) == 0 { return None; }
+                            if (cy as u128) == 0 {
+                                return None;
+                            }
                             ((cx as u128) / (cy as u128)) as i128
                         } else {
-                            if cy == 0 { return None; }
+                            if cy == 0 {
+                                return None;
+                            }
                             cx.wrapping_div(cy)
                         }
                     }
                     BinOp::Mod => {
                         if unsigned {
-                            if (cy as u128) == 0 { return None; }
+                            if (cy as u128) == 0 {
+                                return None;
+                            }
                             ((cx as u128) % (cy as u128)) as i128
                         } else {
-                            if cy == 0 { return None; }
+                            if cy == 0 {
+                                return None;
+                            }
                             cx.wrapping_rem(cy)
                         }
                     }
@@ -4638,7 +6206,11 @@ impl Parser {
                 Some(Self::canon_const128(res, &c))
             }
             Expr::Cond(c, a, b) => {
-                if self.const_truthy(c)? { self.const_eval_i128(a) } else { self.const_eval_i128(b) }
+                if self.const_truthy(c)? {
+                    self.const_eval_i128(a)
+                } else {
+                    self.const_eval_i128(b)
+                }
             }
             _ => None,
         }
@@ -4654,7 +6226,11 @@ impl Parser {
             Expr::F80Lit(b) => Some(crate::ast::f80_to_f64(b)),
             Expr::Int(v) | Expr::Char(v) => Some(*v as f64),
             Expr::UInt(v) => Some(*v as f64),
-            Expr::Ident(sym) => self.syms.get(*sym).and_then(|s| s.const_value).map(|v| v as f64),
+            Expr::Ident(sym) => self
+                .syms
+                .get(*sym)
+                .and_then(|s| s.const_value)
+                .map(|v| v as f64),
             Expr::Cast(to, inner) => match self.ty(*to) {
                 Type::F32 => self.const_eval_f64(inner).map(|f| (f as f32) as f64),
                 Type::F64 | Type::F80 => self.const_eval_f64(inner),
@@ -4682,10 +6258,18 @@ impl Parser {
             Expr::BinOp(op, a, b) => {
                 match op {
                     BinOp::LogAnd => {
-                        return Some(if self.const_truthy(a)? && self.const_truthy(b)? { 1.0 } else { 0.0 });
+                        return Some(if self.const_truthy(a)? && self.const_truthy(b)? {
+                            1.0
+                        } else {
+                            0.0
+                        });
                     }
                     BinOp::LogOr => {
-                        return Some(if self.const_truthy(a)? || self.const_truthy(b)? { 1.0 } else { 0.0 });
+                        return Some(if self.const_truthy(a)? || self.const_truthy(b)? {
+                            1.0
+                        } else {
+                            0.0
+                        });
                     }
                     _ => {}
                 }
@@ -4727,7 +6311,11 @@ impl Parser {
                 }
             }
             Expr::Cond(c, a, b) => {
-                if self.const_truthy(c)? { self.const_eval_f64(a) } else { self.const_eval_f64(b) }
+                if self.const_truthy(c)? {
+                    self.const_eval_f64(a)
+                } else {
+                    self.const_eval_f64(b)
+                }
             }
             _ => None,
         }
@@ -4741,8 +6329,12 @@ impl Parser {
     /// floating expression is not an ICE and yields None, so truthiness
     /// contexts keep using plain `const_eval`.
     pub(super) fn eval_const_bit_builtin(&self, callee: &Expr, args: &[Expr]) -> Option<i64> {
-        let Expr::Ident(fsym) = callee else { return None; };
-        if args.len() != 1 { return None; }
+        let Expr::Ident(fsym) = callee else {
+            return None;
+        };
+        if args.len() != 1 {
+            return None;
+        }
         let name = self.syms[*fsym].name.as_str();
         let wide = match name {
             "__crusty_clz64" | "__crusty_ctz64" | "__crusty_popcnt64" => true,
@@ -4751,11 +6343,23 @@ impl Parser {
         };
         let v = self.const_eval_ice(&args[0])?;
         let ans = if name.contains("popcnt") {
-            if wide { (v as u64).count_ones() } else { (v as u32).count_ones() }
+            if wide {
+                (v as u64).count_ones()
+            } else {
+                (v as u32).count_ones()
+            }
         } else if name.contains("ctz") {
-            if wide { (v as u64).trailing_zeros() } else { (v as u32).trailing_zeros() }
+            if wide {
+                (v as u64).trailing_zeros()
+            } else {
+                (v as u32).trailing_zeros()
+            }
         } else {
-            if wide { (v as u64).leading_zeros() } else { (v as u32).leading_zeros() }
+            if wide {
+                (v as u64).leading_zeros()
+            } else {
+                (v as u32).leading_zeros()
+            }
         };
         Some(ans as i64)
     }
@@ -4786,21 +6390,37 @@ impl Parser {
                 }
                 let v = self.const_eval(inner)?;
                 match &rto {
-                    Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32
-                    | Type::I64 | Type::U64 | Type::Bool | Type::BitInt(..) => {
-                        Some(Self::canon_const(v, &rto))
-                    }
+                    Type::I8
+                    | Type::U8
+                    | Type::I16
+                    | Type::U16
+                    | Type::I32
+                    | Type::U32
+                    | Type::I64
+                    | Type::U64
+                    | Type::Bool
+                    | Type::BitInt(..) => Some(Self::canon_const(v, &rto)),
                     _ => Some(v),
                 }
             }
             Expr::Qual(_, inner) => self.const_eval(inner),
-            Expr::StmtExpr { stmts, value } if stmts.iter().all(stmt_is_noop) => self.const_eval(value),
-            Expr::Call { callee, args, ret_buf } if ret_buf.is_none() => {
-                self.eval_const_bit_builtin(callee, args)
+            Expr::StmtExpr { stmts, value } if stmts.iter().all(stmt_is_noop) => {
+                self.const_eval(value)
             }
+            Expr::Call {
+                callee,
+                args,
+                ret_buf,
+            } if ret_buf.is_none() => self.eval_const_bit_builtin(callee, args),
             Expr::BuiltinConstP(a) => {
                 if self.eval_builtin_const_p {
-                    Some(if self.const_eval_ice(a).is_some() || self.const_eval_f64(a).is_some() { 1 } else { 0 })
+                    Some(
+                        if self.const_eval_ice(a).is_some() || self.const_eval_f64(a).is_some() {
+                            1
+                        } else {
+                            0
+                        },
+                    )
                 } else {
                     None
                 }
@@ -4808,16 +6428,31 @@ impl Parser {
             Expr::Sizeof { ty, e } => {
                 if let Some(t) = ty {
                     let rt = self.resolve_ty(self.ty(*t));
-                    if crate::ast::type_has_vla(&rt) { None }
-                    else { Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i64) }
-                }
-                else if let Some(Expr::Str(s)) = e.as_deref() { Some((s.len() + 1) as i64) }
-                else if let Some(inner) = e {
+                    if crate::ast::type_has_vla(&rt) {
+                        None
+                    } else {
+                        Some(if matches!(rt, Type::Void) {
+                            1
+                        } else {
+                            self.type_size(&rt)
+                        } as i64)
+                    }
+                } else if let Some(Expr::Str(s)) = e.as_deref() {
+                    Some((s.len() + 1) as i64)
+                } else if let Some(inner) = e {
                     let rt = self.resolve_ty(&self.expr_type(inner));
-                    if crate::ast::type_has_vla(&rt) { None }
-                    else { Some(if matches!(rt, Type::Void) { 1 } else { self.type_size(&rt) } as i64) }
+                    if crate::ast::type_has_vla(&rt) {
+                        None
+                    } else {
+                        Some(if matches!(rt, Type::Void) {
+                            1
+                        } else {
+                            self.type_size(&rt)
+                        } as i64)
+                    }
+                } else {
+                    None
                 }
-                else { None }
             }
             Expr::UnaryOp(op, a) => {
                 if Self::is_wide_const_ty(&self.expr_type(a)) {
@@ -4837,17 +6472,27 @@ impl Parser {
                 // short-circuit forms first
                 match op {
                     BinOp::LogAnd => {
-                        return Some(if self.const_eval(a)? != 0 && self.const_eval(b)? != 0 { 1 } else { 0 });
+                        return Some(if self.const_eval(a)? != 0 && self.const_eval(b)? != 0 {
+                            1
+                        } else {
+                            0
+                        });
                     }
                     BinOp::LogOr => {
-                        return Some(if self.const_eval(a)? != 0 || self.const_eval(b)? != 0 { 1 } else { 0 });
+                        return Some(if self.const_eval(a)? != 0 || self.const_eval(b)? != 0 {
+                            1
+                        } else {
+                            0
+                        });
                     }
                     _ => {}
                 }
                 // Wide operands (__int128, _BitInt>64): values do not fit
                 // i64, so evaluate in i128 and keep the low 64 bits (exact
                 // for comparisons and for casts to narrower types).
-                if Self::is_wide_const_ty(&self.expr_type(a)) || Self::is_wide_const_ty(&self.expr_type(b)) {
+                if Self::is_wide_const_ty(&self.expr_type(a))
+                    || Self::is_wide_const_ty(&self.expr_type(b))
+                {
                     return self.const_eval_i128(e).map(|v| v as i64);
                 }
                 let x = self.const_eval(a)?;
@@ -4861,8 +6506,15 @@ impl Parser {
                 let int_ok = |t: &Type| {
                     matches!(
                         t,
-                        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16
-                            | Type::U32 | Type::U64 | Type::Bool
+                        Type::I8
+                            | Type::I16
+                            | Type::I32
+                            | Type::I64
+                            | Type::U8
+                            | Type::U16
+                            | Type::U32
+                            | Type::U64
+                            | Type::Bool
                     )
                 };
                 if int_ok(&la) && int_ok(&lb) {
@@ -4956,8 +6608,18 @@ impl Parser {
                     BinOp::Add => x.wrapping_add(y),
                     BinOp::Sub => x.wrapping_sub(y),
                     BinOp::Mul => x.wrapping_mul(y),
-                    BinOp::Div => { if y == 0 { return None; } x.wrapping_div(y) }
-                    BinOp::Mod => { if y == 0 { return None; } x.wrapping_rem(y) }
+                    BinOp::Div => {
+                        if y == 0 {
+                            return None;
+                        }
+                        x.wrapping_div(y)
+                    }
+                    BinOp::Mod => {
+                        if y == 0 {
+                            return None;
+                        }
+                        x.wrapping_rem(y)
+                    }
                     BinOp::BitAnd => x & y,
                     BinOp::BitOr => x | y,
                     BinOp::BitXor => x ^ y,
@@ -4974,7 +6636,11 @@ impl Parser {
                 Some(v)
             }
             Expr::Cond(c, a, b) => {
-                if self.const_truthy(c)? { self.const_eval(a) } else { self.const_eval(b) }
+                if self.const_truthy(c)? {
+                    self.const_eval(a)
+                } else {
+                    self.const_eval(b)
+                }
             }
             _ => None,
         }
@@ -4987,14 +6653,23 @@ impl Parser {
         match e {
             Expr::Int(_) | Expr::UInt(_) | Expr::Char(_) | Expr::Float(_) | Expr::Str(_) => true,
             Expr::Ident(sym) => {
-                self.constexpr_syms.contains(sym) || self.syms.get(*sym).map(|s| s.const_value.is_some()).unwrap_or(false)
+                self.constexpr_syms.contains(sym)
+                    || self
+                        .syms
+                        .get(*sym)
+                        .map(|s| s.const_value.is_some())
+                        .unwrap_or(false)
             }
             Expr::Cast(_, a) | Expr::Qual(_, a) => self.is_constant_expr(a),
             Expr::BuiltinConstP(_) => true,
             Expr::Sizeof { ty, e } => {
-                if let Some(t) = ty { !crate::ast::type_has_vla(self.ty(*t)) }
-                else if let Some(x) = e { !crate::ast::type_has_vla(&self.expr_type(x)) }
-                else { true }
+                if let Some(t) = ty {
+                    !crate::ast::type_has_vla(self.ty(*t))
+                } else if let Some(x) = e {
+                    !crate::ast::type_has_vla(&self.expr_type(x))
+                } else {
+                    true
+                }
             }
             Expr::UnaryOp(op, a) => match op {
                 UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot => self.is_constant_expr(a),
@@ -5047,15 +6722,17 @@ impl Parser {
                     }
                 }
             }
-            Type::Struct { fields: Some(fields), .. } => {
+            Type::Struct {
+                fields: Some(fields),
+                ..
+            } => {
                 if let Expr::InitList(entries) = e {
                     let mut idx = 0usize;
                     for en in entries {
                         let fty = match en.designator.first() {
-                            Some(DesignatorStep::Field(n)) => fields
-                                .iter()
-                                .find(|f| &f.name == n)
-                                .map(|f| f.ty.clone()),
+                            Some(DesignatorStep::Field(n)) => {
+                                fields.iter().find(|f| &f.name == n).map(|f| f.ty.clone())
+                            }
                             Some(DesignatorStep::Index(j)) => fields.get(*j).map(|f| f.ty.clone()),
                             None => {
                                 let t = fields.get(idx).map(|f| f.ty.clone());
@@ -5079,8 +6756,7 @@ impl Parser {
             if self.constexpr_syms.contains(sym) {
                 return Err(format!(
                     "{} of read-only variable '{}'",
-                    what,
-                    self.syms[*sym].name
+                    what, self.syms[*sym].name
                 ));
             }
         }
@@ -5089,8 +6765,7 @@ impl Parser {
             if let Expr::Ident(sym) = e {
                 return Err(format!(
                     "{} of read-only variable '{}'",
-                    what,
-                    self.syms[*sym].name
+                    what, self.syms[*sym].name
                 ));
             }
             return Err(format!("{} of read-only location", what));
@@ -5117,12 +6792,17 @@ impl Parser {
         self.expect_punct("(")?;
         let mut depth = 1;
         while depth > 0 {
-            if self.at_end() { return Err("unbalanced parens".into()); }
-            if self.is_punct("(") { depth += 1; }
-            if self.is_punct(")") { depth -= 1; }
+            if self.at_end() {
+                return Err("unbalanced parens".into());
+            }
+            if self.is_punct("(") {
+                depth += 1;
+            }
+            if self.is_punct(")") {
+                depth -= 1;
+            }
             self.advance();
         }
         Ok(())
     }
-
 }

@@ -210,10 +210,13 @@ const MAX_DEPTH: usize = 8192;
 
 #[derive(Default, Clone)]
 
-pub(super) struct ParamList { types: Vec<TRef>, quals: Vec<QNode>, varargs: bool }
+pub(super) struct ParamList {
+    types: Vec<TRef>,
+    quals: Vec<QNode>,
+    varargs: bool,
+}
 
 /// Slot allocation for inlined temporaries: mirrors `place_local` sizing.
-
 impl Parser {
     pub fn intern_ty(&mut self, ty: Type) -> TypeId {
         self.types.intern(ty)
@@ -239,8 +242,21 @@ impl Parser {
         Self::new_with_includes(src, this_file, vec![])
     }
 
-    pub fn new_with_includes(src: String, this_file: Option<std::path::PathBuf>, include_dirs: Vec<std::path::PathBuf>) -> Result<Parser, String> {
-        Self::new_with_options(src, this_file, include_dirs, vec![], vec![], crate::backend::Target::X86_64, vec![], crate::cpp::StdMode::default_permissive())
+    pub fn new_with_includes(
+        src: String,
+        this_file: Option<std::path::PathBuf>,
+        include_dirs: Vec<std::path::PathBuf>,
+    ) -> Result<Parser, String> {
+        Self::new_with_options(
+            src,
+            this_file,
+            include_dirs,
+            vec![],
+            vec![],
+            crate::backend::Target::X86_64,
+            vec![],
+            crate::cpp::StdMode::default_permissive(),
+        )
     }
 
     /// Like `new_with_includes`, but applies command-line `-D`/`-U` first.
@@ -258,11 +274,18 @@ impl Parser {
     ) -> Result<Parser, String> {
         let mut pp = crate::cpp::Cpp::with_target_and_std(include_dirs, target, std_mode);
         pp.set_forced_includes(forced_includes);
-        for (n, v) in &defines { pp.define(n, v); }
-        for n in &undefs { pp.undef(n); }
+        for (n, v) in &defines {
+            pp.define(n, v);
+        }
+        for n in &undefs {
+            pp.undef(n);
+        }
         let src = pp.run(&src, this_file.as_deref())?;
         let deps = pp.deps().to_vec();
-        let file_name = this_file.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let file_name = this_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         Self::new_from_preprocessed(src, file_name, deps, target, std_mode)
     }
 
@@ -292,7 +315,14 @@ impl Parser {
             in_func: false,
             target,
             char_unsigned: target.char_is_unsigned(),
-            long_size: if matches!(target, crate::backend::Target::Arm | crate::backend::Target::X86) { 4 } else { 8 },
+            long_size: if matches!(
+                target,
+                crate::backend::Target::Arm | crate::backend::Target::X86
+            ) {
+                4
+            } else {
+                8
+            },
             last_static: false,
             last_tls: false,
             pending_align: None,
@@ -348,7 +378,11 @@ impl Parser {
         if self.std_mode.allows(min_rank) || self.cxx_mode {
             Ok(())
         } else {
-            Err(format!("{} requires a newer C standard than -std={} provides", feat, self.std_mode.label()))
+            Err(format!(
+                "{} requires a newer C standard than -std={} provides",
+                feat,
+                self.std_mode.label()
+            ))
         }
     }
 
@@ -357,7 +391,11 @@ impl Parser {
     }
 
     pub(super) fn skip_std_qualifier(&mut self) {
-        if self.cxx_mode && self.is_kw("std") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":") && matches!(self.toks.get(self.pos + 2), Some(Tok::Punct(p)) if p == ":") {
+        if self.cxx_mode
+            && self.is_kw("std")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == ":")
+            && matches!(self.toks.get(self.pos + 2), Some(Tok::Punct(p)) if p == ":")
+        {
             self.pos += 3;
         }
     }
@@ -368,7 +406,9 @@ impl Parser {
     }
     pub(super) fn advance(&mut self) -> Option<Tok> {
         let t = self.toks.get(self.pos).cloned();
-        if t.is_some() { self.pos += 1; }
+        if t.is_some() {
+            self.pos += 1;
+        }
         t
     }
     pub(super) fn is_punct(&self, s: &str) -> bool {
@@ -385,7 +425,12 @@ impl Parser {
             if std::env::var_os("CRUSTY_DEBUG").is_some() {
                 let lo = self.pos.saturating_sub(25);
                 let hi = (self.pos + 25).min(self.toks.len());
-                eprintln!("expect_punct({:?}) at {}: {:?}", s, self.pos, &self.toks[lo..hi]);
+                eprintln!(
+                    "expect_punct({:?}) at {}: {:?}",
+                    s,
+                    self.pos,
+                    &self.toks[lo..hi]
+                );
             }
             Err(format!("expected '{}', found {:?}", s, self.cur()))
         }
@@ -396,7 +441,9 @@ impl Parser {
             other => Err(format!("expected identifier, found {:?}", other)),
         }
     }
-    pub(super) fn at_end(&self) -> bool { self.pos >= self.toks.len() }
+    pub(super) fn at_end(&self) -> bool {
+        self.pos >= self.toks.len()
+    }
 
     pub(super) fn is_cpp(&self) -> bool {
         #[cfg(feature = "cxx")]
@@ -414,7 +461,12 @@ impl Parser {
     pub fn type_align(&self, ty: &Type) -> usize {
         type_align_for(self.target, ty)
     }
-    pub(super) fn compute_layout(&self, fields: &[StructField], is_union: bool, packed: bool) -> Vec<FieldLayout> {
+    pub(super) fn compute_layout(
+        &self,
+        fields: &[StructField],
+        is_union: bool,
+        packed: bool,
+    ) -> Vec<FieldLayout> {
         compute_layout_for(self.target, fields, is_union, packed)
     }
     pub(super) fn struct_return_mem(&self, ty: &Type) -> bool {
@@ -424,7 +476,9 @@ impl Parser {
     // ---------- symbols ----------
     pub(super) fn lookup(&self, name: &str) -> Option<SymId> {
         for s in self.scopes.iter().rev() {
-            if let Some(id) = s.get(name) { return Some(*id); }
+            if let Some(id) = s.get(name) {
+                return Some(*id);
+            }
         }
         None
     }
@@ -450,7 +504,11 @@ impl Parser {
             section: None,
             is_noreturn: false,
             is_register: false,
-            decl_line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
+            decl_line: self
+                .tok_spans
+                .get(self.pos)
+                .map(|s| s.line as u32)
+                .unwrap_or(1),
         });
         let (dline, dcol) = self
             .tok_spans
@@ -473,7 +531,9 @@ impl Parser {
                 }
             }
         }
-        if let Some(sc) = self.scopes.last_mut() { sc.insert(name.to_string(), id); }
+        if let Some(sc) = self.scopes.last_mut() {
+            sc.insert(name.to_string(), id);
+        }
         id
     }
     pub(super) fn typedef_of_q(&self, name: &str) -> Option<(Type, QNode, Option<usize>)> {
@@ -489,7 +549,9 @@ impl Parser {
         }
     }
     pub(super) fn struct_lookup(&self, name: &str) -> Option<&Type> {
-        self.struct_scopes.iter().rev()
+        self.struct_scopes
+            .iter()
+            .rev()
             .find_map(|m| m.get(name).copied())
             .map(|id| self.ty(id))
     }
@@ -500,24 +562,34 @@ impl Parser {
     /// 8-byte incomplete type.
     pub fn resolve_ty(&self, ty: &Type) -> Type {
         match ty {
-            Type::Struct { name: Some(n), fields: None, align: ref_align, packed: ref_packed, .. } => {
-                match self.struct_lookup(n) {
-                    Some(Type::Struct { fields: Some(f), is_union, align, packed, .. }) => {
-                        let merged = match (*align, *ref_align) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            (a, b) => a.or(b),
-                        };
-                        Type::Struct {
-                            name: Some(n.clone()),
-                            fields: Some(f.clone()),
-                            is_union: *is_union,
-                            align: merged,
-                            packed: *packed || *ref_packed,
-                        }
+            Type::Struct {
+                name: Some(n),
+                fields: None,
+                align: ref_align,
+                packed: ref_packed,
+                ..
+            } => match self.struct_lookup(n) {
+                Some(Type::Struct {
+                    fields: Some(f),
+                    is_union,
+                    align,
+                    packed,
+                    ..
+                }) => {
+                    let merged = match (*align, *ref_align) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    Type::Struct {
+                        name: Some(n.clone()),
+                        fields: Some(f.clone()),
+                        is_union: *is_union,
+                        align: merged,
+                        packed: *packed || *ref_packed,
                     }
-                    _ => ty.clone(),
                 }
-            }
+                _ => ty.clone(),
+            },
             Type::Array(e, n) => Type::Array(Rc::new(self.resolve_ty(e)), *n),
             Type::Vla(e, d) => Type::Vla(Rc::new(self.resolve_ty(e)), *d),
             _ => ty.clone(),
@@ -527,7 +599,9 @@ impl Parser {
         match self.target {
             Target::X86_64 => Type::Array(Rc::new(Type::Ptr(Rc::new(Type::Void))), Some(3)),
             Target::Aarch64 => Type::Array(Rc::new(Type::Ptr(Rc::new(Type::Void))), Some(4)),
-            Target::RiscV64 | Target::LoongArch64 | Target::Ppc64 | Target::Arm | Target::X86 => Type::Ptr(Rc::new(Type::Void)),
+            Target::RiscV64 | Target::LoongArch64 | Target::Ppc64 | Target::Arm | Target::X86 => {
+                Type::Ptr(Rc::new(Type::Void))
+            }
         }
     }
     pub(super) fn va_area_bytes(&self) -> usize {
@@ -554,7 +628,9 @@ impl Parser {
     }
     pub(super) fn define_struct(&mut self, name: &str, ty: Type, also_typedef: bool) {
         let tid = self.intern_ty(ty.clone());
-        if let Some(sc) = self.struct_scopes.last_mut() { sc.insert(name.to_string(), tid); }
+        if let Some(sc) = self.struct_scopes.last_mut() {
+            sc.insert(name.to_string(), tid);
+        }
         // In C, struct/union tags live in their own namespace separate from
         // variables, functions, and typedefs. Bare tag lookup without `struct`
         // is only allowed for C++ `class` or C++ source files.
@@ -592,7 +668,11 @@ impl Parser {
             section: None,
             is_noreturn: false,
             is_register: false,
-            decl_line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
+            decl_line: self
+                .tok_spans
+                .get(self.pos)
+                .map(|s| s.line as u32)
+                .unwrap_or(1),
         });
         self.scopes[idx].insert(name.to_string(), id);
         id
@@ -602,7 +682,12 @@ impl Parser {
         self.alloc_local_aligned(name, ty, None)
     }
 
-    pub(super) fn alloc_local_aligned(&mut self, name: &str, ty: Type, align: Option<usize>) -> SymId {
+    pub(super) fn alloc_local_aligned(
+        &mut self,
+        name: &str,
+        ty: Type,
+        align: Option<usize>,
+    ) -> SymId {
         let sym = self.define(name, ty.clone(), false);
         self.place_local(sym, ty, align);
         sym
@@ -634,12 +719,21 @@ impl Parser {
         // wider implicit object alignment (e.g. 32/64-byte vector types) is
         // capped on the stack so aligned and plain local_addr() agree.
         let natural = self.type_align(&ty);
-        let eff_align = match align { Some(a) => a.max(8), None => natural.min(16).max(8) };
+        let eff_align = match align {
+            Some(a) => a.max(8),
+            None => natural.clamp(8, 16),
+        };
         let a = align.unwrap_or(8).max(8).max(eff_align);
-        let sym_align = if align.is_some() || a > 8 { Some(a) } else { None };
+        let sym_align = if align.is_some() || a > 8 {
+            Some(a)
+        } else {
+            None
+        };
         self.frame_size = align_up(self.frame_size, a);
         self.frame_size += align_up(nat, a);
-        if sym_align.is_some() { self.frame_size += a; } // room to align down
+        if sym_align.is_some() {
+            self.frame_size += a;
+        } // room to align down
         self.syms[sym].ty = self.intern_ty(ty);
         self.syms[sym].slot = Some(self.frame_size);
         self.syms[sym].align = sym_align;
@@ -647,11 +741,14 @@ impl Parser {
 
     /// Location (`file:line:col`) of the current token, for diagnostics.
     pub fn cur_loc(&self) -> String {
-        let sp = self.tok_spans.get(self.pos)
+        let sp = self
+            .tok_spans
+            .get(self.pos)
             .or_else(|| self.tok_spans.last());
         match sp {
-            Some(sp) if !self.file_name.is_empty() =>
-                format!("{}:{}:{}", self.file_name, sp.line, sp.col),
+            Some(sp) if !self.file_name.is_empty() => {
+                format!("{}:{}:{}", self.file_name, sp.line, sp.col)
+            }
             Some(sp) => format!("line {}, column {}", sp.line, sp.col),
             None => self.file_name.clone(),
         }
@@ -663,7 +760,11 @@ impl Parser {
             Ok(()) => Ok(()),
             Err(e) => {
                 let loc = self.cur_loc();
-                if loc.is_empty() { Err(e) } else { Err(format!("{} (at {})", e, loc)) }
+                if loc.is_empty() {
+                    Err(e)
+                } else {
+                    Err(format!("{} (at {})", e, loc))
+                }
             }
         }
     }
@@ -678,22 +779,33 @@ impl Parser {
                         let mut toks = Vec::new();
                         let mut depth = 1i32;
                         while !self.at_end() && depth > 0 {
-                            if self.is_punct("(") { depth += 1; }
-                            else if self.is_punct(")") {
+                            if self.is_punct("(") {
+                                depth += 1;
+                            } else if self.is_punct(")") {
                                 depth -= 1;
-                                if depth == 0 { self.advance(); break; }
+                                if depth == 0 {
+                                    self.advance();
+                                    break;
+                                }
                             }
-                            if let Some(t) = self.cur().cloned() { toks.push(t); }
+                            if let Some(t) = self.cur().cloned() {
+                                toks.push(t);
+                            }
                             self.advance();
                         }
                         if toks.is_empty() {
                             self.pack_current = None;
                         } else {
-                            let is_push = matches!(toks.first(), Some(Tok::Ident(s)) if s == "push");
+                            let is_push =
+                                matches!(toks.first(), Some(Tok::Ident(s)) if s == "push");
                             let is_pop = matches!(toks.first(), Some(Tok::Ident(s)) if s == "pop");
                             let num = toks.iter().rev().find_map(|t| match t {
-                                Tok::Int(v) if *v > 0 && (*v as usize).is_power_of_two() => Some(*v as usize),
-                                Tok::UInt(v) if *v > 0 && (*v as usize).is_power_of_two() => Some(*v as usize),
+                                Tok::Int(v) if *v > 0 && (*v as usize).is_power_of_two() => {
+                                    Some(*v as usize)
+                                }
+                                Tok::UInt(v) if *v > 0 && (*v as usize).is_power_of_two() => {
+                                    Some(*v as usize)
+                                }
                                 _ => None,
                             });
                             if is_push {
@@ -716,12 +828,18 @@ impl Parser {
                         let mut toks = Vec::new();
                         let mut depth = 1i32;
                         while !self.at_end() && depth > 0 {
-                            if self.is_punct("(") { depth += 1; }
-                            else if self.is_punct(")") {
+                            if self.is_punct("(") {
+                                depth += 1;
+                            } else if self.is_punct(")") {
                                 depth -= 1;
-                                if depth == 0 { self.advance(); break; }
+                                if depth == 0 {
+                                    self.advance();
+                                    break;
+                                }
                             }
-                            if let Some(t) = self.cur().cloned() { toks.push(t); }
+                            if let Some(t) = self.cur().cloned() {
+                                toks.push(t);
+                            }
                             self.advance();
                         }
                         if toks.len() == 3 && toks[1] == Tok::Punct("=".into()) {
@@ -748,27 +866,47 @@ impl Parser {
     pub(super) fn parse_program_inner(&mut self) -> Result<(), String> {
         while !self.at_end() {
             self.consume_pragmas();
-            if self.at_end() { break; }
-            if self.is_punct(";") { self.advance(); continue; }
+            if self.at_end() {
+                break;
+            }
+            if self.is_punct(";") {
+                self.advance();
+                continue;
+            }
             self.parse_item()?;
         }
         // Tentative definitions (`static const T tab[];` followed by an
         // initialised definition) must only produce one symbol, as GCC does.
         // Symbols are looked up by name because a redefinition allocates a
         // fresh SymId.
-        let names: Vec<String> = self.globals.iter().map(|g| self.syms[g.sym].link_name().to_string()).collect();
-        let initialized: HashSet<&str> = self.globals.iter().zip(&names)
-            .filter(|(g, _)| g.init.is_some()).map(|(_, n)| n.as_str()).collect();
+        let names: Vec<String> = self
+            .globals
+            .iter()
+            .map(|g| self.syms[g.sym].link_name().to_string())
+            .collect();
+        let initialized: HashSet<&str> = self
+            .globals
+            .iter()
+            .zip(&names)
+            .filter(|(g, _)| g.init.is_some())
+            .map(|(_, n)| n.as_str())
+            .collect();
         let mut emitted: HashSet<String> = HashSet::new();
         let mut keep = vec![true; self.globals.len()];
         for (i, g) in self.globals.iter().enumerate() {
-            if g.init.is_some() { continue; }
+            if g.init.is_some() {
+                continue;
+            }
             if initialized.contains(names[i].as_str()) || !emitted.insert(names[i].clone()) {
                 keep[i] = false;
             }
         }
         let mut idx = 0;
-        self.globals.retain(|_| { let k = keep[idx]; idx += 1; k });
+        self.globals.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
         // Resolve C99 `inline` linkage: pure inline definitions (no external
         // declaration or non-gnu_inline `extern inline` in this TU) emit with
         // internal linkage so shared header helpers link cleanly across TUs.
@@ -782,7 +920,9 @@ impl Parser {
             #[cfg(feature = "decimal")]
             self.inject_rt_c("<decimal_rt>", crate::decimal_rt::DECIMAL_RT_C)?;
             #[cfg(not(feature = "decimal"))]
-            return Err("_Decimal32/64/128 support is disabled (rebuild with `--features decimal`)".into());
+            return Err(
+                "_Decimal32/64/128 support is disabled (rebuild with `--features decimal`)".into(),
+            );
         }
         if self.uses_f128 {
             self.inject_rt_c("<f128_rt>", crate::f128_rt::F128_RT_C)?;
@@ -808,7 +948,10 @@ impl Parser {
         let saved_file = std::mem::replace(&mut self.file_name, tag.to_string());
         let res = (|| {
             while !self.at_end() {
-                if self.is_punct(";") { self.advance(); continue; }
+                if self.is_punct(";") {
+                    self.advance();
+                    continue;
+                }
                 self.parse_item()?;
             }
             Ok(())
@@ -819,5 +962,4 @@ impl Parser {
         self.file_name = saved_file;
         res
     }
-
 }

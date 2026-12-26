@@ -54,9 +54,27 @@ impl Ppc64 {
         }
     }
     fn update_extra_off(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
-        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let c = if self.nconst_regs == 0 {
+            0
+        } else if self.nconst_regs <= 2 {
+            16
+        } else {
+            32
+        };
         self.extra_off = g + f + c;
     }
     fn local_off(&self, slot: usize) -> isize {
@@ -66,20 +84,52 @@ impl Ppc64 {
         for i in 0..self.nregs {
             self.emit(format!("std {}, -{}(31)", PPC_CREGS[i], 8 * (i + 1)));
         }
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nfregs {
             self.emit(format!("stfd {}, -{}(31)", PPC_FREGS[i], g + 8 * (i + 1)));
         }
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nconst_regs {
-            self.emit(format!("stfd {}, -{}(31)", PPC_FCONST[i], g + f + 8 * (i + 1)));
+            self.emit(format!(
+                "stfd {}, -{}(31)",
+                PPC_FCONST[i],
+                g + f + 8 * (i + 1)
+            ));
         }
     }
     fn restore_callee_regs(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nconst_regs {
-            self.emit(format!("lfd {}, -{}(31)", PPC_FCONST[i], g + f + 8 * (i + 1)));
+            self.emit(format!(
+                "lfd {}, -{}(31)",
+                PPC_FCONST[i],
+                g + f + 8 * (i + 1)
+            ));
         }
         for i in 0..self.nfregs {
             self.emit(format!("lfd {}, -{}(31)", PPC_FREGS[i], g + 8 * (i + 1)));
@@ -216,6 +266,12 @@ impl Ppc64 {
     }
 }
 
+impl Default for Ppc64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backend for Ppc64 {
     fn emit(&mut self, s: String) {
         self.out.push(s);
@@ -233,13 +289,26 @@ impl Backend for Ppc64 {
         16
     }
     fn asm_gp_name(&self, root: &str, _ty_size: usize, _modc: Option<char>) -> String {
-        root.trim_start_matches('r').trim_start_matches('$').trim_start_matches('%').to_string()
+        root.trim_start_matches('r')
+            .trim_start_matches('$')
+            .trim_start_matches('%')
+            .to_string()
     }
-    fn asm_mem_text(&self, scratch: &str) -> String { format!("0({})", scratch) }
-    fn asm_imm_text(&self, v: i128) -> String { v.to_string() }
-    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mr 3, {}", reg) }
+    fn asm_mem_text(&self, scratch: &str) -> String {
+        format!("0({})", scratch)
+    }
+    fn asm_imm_text(&self, v: i128) -> String {
+        v.to_string()
+    }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String {
+        format!("mr 3, {}", reg)
+    }
     fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
-        if reg == "3" || reg == "r3" { None } else { Some(format!("mr {}, 3", reg)) }
+        if reg == "3" || reg == "r3" {
+            None
+        } else {
+            Some(format!("mr {}, 3", reg))
+        }
     }
     fn vec16_load_from_acc(&mut self) {
         self.emit("lfd 1, 0(3)".into());
@@ -454,11 +523,16 @@ impl Backend for Ppc64 {
         }
         self.emit(format!(".type {}, @function", name));
         self.emit(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
+        self.frameless = self.no_frame
+            && frame == 0
+            && self.va_save == 0
+            && self.nregs == 0
+            && self.nfregs == 0
+            && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
-        let total = ((frame + self.extra_off + self.va_save + 48 + 15) / 16) * 16;
+        let total = (frame + self.extra_off + self.va_save + 48).div_ceil(16) * 16;
         self.emit("mflr 0".into());
         self.emit("std 0, 16(1)".into());
         self.emit("std 31, -8(1)".into());
@@ -654,7 +728,14 @@ impl Backend for Ppc64 {
         match op {
             BinOp::Add => self.emit("add 3, 11, 3".into()),
             BinOp::Sub => self.emit("subf 3, 3, 11".into()),
-            BinOp::Mul => self.emit(if is32 { "mullw 3, 11, 3" } else { "mulld 3, 11, 3" }.into()),
+            BinOp::Mul => self.emit(
+                if is32 {
+                    "mullw 3, 11, 3"
+                } else {
+                    "mulld 3, 11, 3"
+                }
+                .into(),
+            ),
             BinOp::Div => {
                 let ins = match (is32, signed) {
                     (true, true) => "divw",
@@ -690,10 +771,8 @@ impl Backend for Ppc64 {
             }
             _ => {}
         }
-        if is32 {
-            if signed {
-                self.emit("extsw 3, 3".into());
-            }
+        if is32 && signed {
+            self.emit("extsw 3, 3".into());
         }
     }
 
@@ -819,7 +898,10 @@ impl Backend for Ppc64 {
         match (f_fp, t_fp) {
             (false, true) => {
                 self.emit("mtfprd 1, 3".into());
-                if matches!(from, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool) {
+                if matches!(
+                    from,
+                    Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool
+                ) {
                     self.emit("fcfidu 1, 1".into());
                 } else {
                     self.emit("fcfid 1, 1".into());
@@ -831,7 +913,10 @@ impl Backend for Ppc64 {
             }
             (true, false) => {
                 self.emit("mtfprd 1, 3".into());
-                if matches!(to, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool) {
+                if matches!(
+                    to,
+                    Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool
+                ) {
                     self.emit("fctiduz 1, 1".into());
                 } else {
                     self.emit("fctidz 1, 1".into());
@@ -898,7 +983,7 @@ impl Backend for Ppc64 {
     fn call_pre(&mut self, args: &[Arg], _sp_off: usize, _varargs: bool, indirect: bool) -> usize {
         // Reserve 16-byte aligned ELFv2 parameter save area (minimum 96 bytes).
         let n = args.len();
-        let bytes = ((n.max(8) * 8 + 32 + 15) / 16) * 16;
+        let bytes = (n.max(8) * 8 + 32).div_ceil(16) * 16;
         let _ = indirect;
         self.imm_to("12", -(bytes as i64));
         self.emit("stdux 1, 1, 12".into());
@@ -970,7 +1055,14 @@ impl Backend for Ppc64 {
     fn i128_from_double(&mut self, signed: bool) {
         self.need_i128_helpers = true;
         self.emit("mtfprd 1, 3".into());
-        self.emit(format!("bl {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.emit(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_fixdfti"
+            } else {
+                ".Lcrc_fixunsdfti"
+            }
+        ));
         self.emit("addi 1, 1, -16".into());
         self.emit("std 3, 0(1)".into());
         self.emit("std 4, 8(1)".into());
@@ -981,7 +1073,14 @@ impl Backend for Ppc64 {
         self.need_i128_helpers = true;
         self.emit("ld 4, 8(3)".into());
         self.emit("ld 3, 0(3)".into());
-        self.emit(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.emit(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_floattidf"
+            } else {
+                ".Lcrc_floatuntidf"
+            }
+        ));
         self.emit("mffprd 3, 1".into());
     }
 

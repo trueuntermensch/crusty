@@ -23,8 +23,14 @@ impl<'a> CodeGen<'a> {
                 if let Some(slot) = self.parser.syms[*sym].slot {
                     let scalar = !matches!(
                         ty,
-                        Type::Array(..) | Type::Struct { .. } | Type::F32 | Type::F64 | Type::F80
-                            | Type::Atomic(_) | Type::Complex(_) | Type::BitInt(..)
+                        Type::Array(..)
+                            | Type::Struct { .. }
+                            | Type::F32
+                            | Type::F64
+                            | Type::F80
+                            | Type::Atomic(_)
+                            | Type::Complex(_)
+                            | Type::BitInt(..)
                     );
                     if scalar {
                         self.b.add_const_to(slot, delta);
@@ -46,10 +52,18 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::InlineAsm(s) => {
                 for line in s.lines() {
-                    if !line.is_empty() { self.b.emit(line.to_string()); }
+                    if !line.is_empty() {
+                        self.b.emit(line.to_string());
+                    }
                 }
             }
-            Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels } => {
+            Stmt::InlineAsmExt {
+                template,
+                outputs,
+                inputs,
+                clobbers,
+                labels,
+            } => {
                 self.gen_inline_asm_ext(template, outputs, inputs, clobbers, labels);
             }
             Stmt::Block(stmts) | Stmt::Seq(stmts) => self.gen_stmts(stmts),
@@ -67,12 +81,14 @@ impl<'a> CodeGen<'a> {
                 for v in vars {
                     if let Some(init) = &v.init {
                         let is_agg_init = matches!(init, Expr::InitList(_))
-                            || (matches!(init, Expr::Str(_) | Expr::WStr(..)) && matches!(self.parser.sym_ty(v.sym), Type::Array(..)));
+                            || (matches!(init, Expr::Str(_) | Expr::WStr(..))
+                                && matches!(self.parser.sym_ty(v.sym), Type::Array(..)));
                         if is_agg_init {
                             self.emit_local_init(v.sym, init);
                         } else {
                             let ity = self.parser.expr_type(init);
-                            let target_agg = matches!(self.parser.sym_ty(v.sym), Type::Struct { .. });
+                            let target_agg =
+                                matches!(self.parser.sym_ty(v.sym), Type::Struct { .. });
                             if target_agg {
                                 if let Some(slot) = self.parser.syms[v.sym].slot {
                                     self.eval_lvalue(init);
@@ -81,7 +97,9 @@ impl<'a> CodeGen<'a> {
                                     self.pop_second();
                                     self.b.copy_ind(&ity);
                                 }
-                            } else if matches!(self.parser.sym_ty(v.sym), Type::Complex(_)) || is_wide_type(self.parser.sym_ty(v.sym)) {
+                            } else if matches!(self.parser.sym_ty(v.sym), Type::Complex(_))
+                                || is_wide_type(self.parser.sym_ty(v.sym))
+                            {
                                 let tty = self.parser.sym_ty(v.sym).clone();
                                 let sp_before_init = self.sp_off;
                                 if is_wide_type(&tty) {
@@ -98,7 +116,9 @@ impl<'a> CodeGen<'a> {
                                     self.drop_slots(1);
                                 }
                                 let leaked = self.sp_off - sp_before_init;
-                                if leaked > 0 { self.drop_slots(leaked / self.b.slot()); }
+                                if leaked > 0 {
+                                    self.drop_slots(leaked / self.b.slot());
+                                }
                             } else {
                                 self.eval(init);
                                 self.store_var(v.sym, &ity);
@@ -113,15 +133,15 @@ impl<'a> CodeGen<'a> {
                 if let Some(v) = self.parser.const_truthy(cond).map(|t| t as i64) {
                     // Never drop a branch containing labelled statements:
                     // `if (0) { fail: ... }` is a common "goto target" idiom.
-                    if stmt_has_label(then) || els.as_ref().map_or(false, |e| stmt_has_label(e)) {
+                    if stmt_has_label(then) || els.as_ref().is_some_and(|e| stmt_has_label(e)) {
                         // fall through to normal codegen
                     } else {
-                    if v != 0 {
-                        self.gen_stmt(then);
-                    } else if let Some(e) = els {
-                        self.gen_stmt(e);
-                    }
-                    return;
+                        if v != 0 {
+                            self.gen_stmt(then);
+                        } else if let Some(e) = els {
+                            self.gen_stmt(e);
+                        }
+                        return;
                     }
                 }
                 let else_label = self.new_label("else");
@@ -147,7 +167,8 @@ impl<'a> CodeGen<'a> {
                 self.b.jmp(&cond_label);
                 self.b.label(&start);
                 self.break_stack.push((end.clone(), self.vla_stack.len()));
-                self.cont_stack.push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
+                self.cont_stack
+                    .push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
                 self.gen_stmt(body);
                 self.break_stack.pop();
                 self.cont_stack.pop();
@@ -162,7 +183,8 @@ impl<'a> CodeGen<'a> {
                 let end = self.new_label("dowhend");
                 self.b.label(&start);
                 self.break_stack.push((end.clone(), self.vla_stack.len()));
-                self.cont_stack.push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
+                self.cont_stack
+                    .push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
                 self.gen_stmt(body);
                 self.break_stack.pop();
                 self.cont_stack.pop();
@@ -171,46 +193,61 @@ impl<'a> CodeGen<'a> {
                 self.b.jump_if_nonzero(&start);
                 self.b.label(&end);
             }
-            Stmt::For { init, cond, step, body } => {
-                let unrolled = self.opt_level >= 2 && self.opt_level < 4 && self.try_unroll_for(init, cond, step, body);
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                let unrolled = self.opt_level >= 2
+                    && self.opt_level < 4
+                    && self.try_unroll_for(init, cond, step, body);
                 if !unrolled {
-                if let Some(init) = init {
-                    self.gen_stmt(init);
-                }
-                let end = self.new_label("forend");
-                let step_label = self.new_label("forstep");
-                if let Some(cond) = cond {
-                    // Rotated loop: condition tested at the bottom.
-                    let body_label = self.new_label("forbody");
-                    let cond_label = self.new_label("forcond");
-                    self.b.jmp(&cond_label);
-                    self.b.label(&body_label);
-                    self.break_stack.push((end.clone(), self.vla_stack.len()));
-                    self.cont_stack.push((step_label.clone(), self.sw_depth, self.vla_stack.len()));
-                    self.gen_stmt(body);
-                    self.break_stack.pop();
-                    self.cont_stack.pop();
-                    self.b.label(&step_label);
-                    if let Some(step) = step {
-                        self.gen_expr_stmt(step);
+                    if let Some(init) = init {
+                        self.gen_stmt(init);
                     }
-                    self.b.label(&cond_label);
-                    self.eval_cond(cond);
-                    self.b.jump_if_nonzero(&body_label);
-                    self.b.label(&end);
-                } else {
-                    self.b.label(&step_label);
-                    self.break_stack.push((end.clone(), self.vla_stack.len()));
-                    self.cont_stack.push((step_label.clone(), self.sw_depth, self.vla_stack.len()));
-                    self.gen_stmt(body);
-                    self.break_stack.pop();
-                    self.cont_stack.pop();
-                    if let Some(step) = step {
-                        self.gen_expr_stmt(step);
+                    let end = self.new_label("forend");
+                    let step_label = self.new_label("forstep");
+                    if let Some(cond) = cond {
+                        // Rotated loop: condition tested at the bottom.
+                        let body_label = self.new_label("forbody");
+                        let cond_label = self.new_label("forcond");
+                        self.b.jmp(&cond_label);
+                        self.b.label(&body_label);
+                        self.break_stack.push((end.clone(), self.vla_stack.len()));
+                        self.cont_stack.push((
+                            step_label.clone(),
+                            self.sw_depth,
+                            self.vla_stack.len(),
+                        ));
+                        self.gen_stmt(body);
+                        self.break_stack.pop();
+                        self.cont_stack.pop();
+                        self.b.label(&step_label);
+                        if let Some(step) = step {
+                            self.gen_expr_stmt(step);
+                        }
+                        self.b.label(&cond_label);
+                        self.eval_cond(cond);
+                        self.b.jump_if_nonzero(&body_label);
+                        self.b.label(&end);
+                    } else {
+                        self.b.label(&step_label);
+                        self.break_stack.push((end.clone(), self.vla_stack.len()));
+                        self.cont_stack.push((
+                            step_label.clone(),
+                            self.sw_depth,
+                            self.vla_stack.len(),
+                        ));
+                        self.gen_stmt(body);
+                        self.break_stack.pop();
+                        self.cont_stack.pop();
+                        if let Some(step) = step {
+                            self.gen_expr_stmt(step);
+                        }
+                        self.b.jmp(&step_label);
+                        self.b.label(&end);
                     }
-                    self.b.jmp(&step_label);
-                    self.b.label(&end);
-                }
                 }
             }
             Stmt::Switch { tag, cases } => {
@@ -221,7 +258,8 @@ impl<'a> CodeGen<'a> {
                 self.sw_depth += 2;
                 let ty = self.parser.expr_type(tag);
                 let end_label = self.new_label("swend");
-                self.break_stack.push((end_label.clone(), self.vla_stack.len()));
+                self.break_stack
+                    .push((end_label.clone(), self.vla_stack.len()));
                 let mut labels: Vec<String> = vec![];
                 for _ in cases.iter() {
                     labels.push(self.new_label("case"));
@@ -270,7 +308,8 @@ impl<'a> CodeGen<'a> {
                     self.b.local_load(slot);
                     self.pop_second();
                     self.b.copy_ind(&self.cur_ret.clone());
-                    self.b.ret(&Type::Ptr(std::rc::Rc::new(self.cur_ret.clone())));
+                    self.b
+                        .ret(&Type::Ptr(std::rc::Rc::new(self.cur_ret.clone())));
                 } else {
                     let ret_ty = self.cur_ret.clone();
                     if self.is_f80(&ret_ty) {
@@ -297,7 +336,8 @@ impl<'a> CodeGen<'a> {
                             self.eval(e);
                             let from = self.parser.expr_type(e);
                             let to = self.cur_ret.clone();
-                            if matches!(to, Type::BitInt(..)) || self.is_f80(&from)
+                            if matches!(to, Type::BitInt(..))
+                                || self.is_f80(&from)
                                 || (from != to && (is_double_ty(&to) || is_double_ty(&from)))
                             {
                                 self.cast_conv(&from, &to);
@@ -309,7 +349,11 @@ impl<'a> CodeGen<'a> {
                     self.b.ret(&ret_ty);
                 }
             }
-            Stmt::Vla { sym, size, elem_size } => {
+            Stmt::Vla {
+                sym,
+                size,
+                elem_size,
+            } => {
                 self.eval(size);
                 if *elem_size != 1 {
                     self.b.push();
@@ -321,7 +365,9 @@ impl<'a> CodeGen<'a> {
                 let from = Type::I64;
                 self.store_var(*sym, &from);
             }
-            Stmt::Goto { label } => { self.b.jmp(&self.lgt_name(label)); }
+            Stmt::Goto { label } => {
+                self.b.jmp(&self.lgt_name(label));
+            }
             Stmt::CaseLabel(_) => {}
             Stmt::Label { name, body } => {
                 self.b.label(&self.lgt_name(name));
@@ -351,5 +397,4 @@ impl<'a> CodeGen<'a> {
             }
         }
     }
-
 }

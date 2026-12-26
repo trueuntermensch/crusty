@@ -28,7 +28,11 @@ fn alloc_scratch(
 
 fn finish_chunk(name: &str, is_static: bool, data: Vec<u8>, fixups: Vec<DirectFix>) -> DirectChunk {
     let sz = data.len() as u64;
-    let globals = if is_static { Vec::new() } else { vec![name.to_string()] };
+    let globals = if is_static {
+        Vec::new()
+    } else {
+        vec![name.to_string()]
+    };
     DirectChunk {
         data,
         labels: vec![(name.to_string(), 0)],
@@ -39,8 +43,17 @@ fn finish_chunk(name: &str, is_static: bool, data: Vec<u8>, fixups: Vec<DirectFi
     }
 }
 
-fn check_single_block(f: &IrFunc, allow_calls: bool, max_params: usize) -> Option<&[crate::ir::IrInst]> {
-    if (!allow_calls && f.has_calls) || f.blocks.len() != 1 || f.params.len() > max_params || has_alloca(f) || has_float(f) {
+fn check_single_block(
+    f: &IrFunc,
+    allow_calls: bool,
+    max_params: usize,
+) -> Option<&[crate::ir::IrInst]> {
+    if (!allow_calls && f.has_calls)
+        || f.blocks.len() != 1
+        || f.params.len() > max_params
+        || has_alloca(f)
+        || has_float(f)
+    {
         return None;
     }
     if f.blocks[0].insts.len() > 64 || !matches!(f.blocks[0].term, IrTerm::Return(_)) {
@@ -104,7 +117,11 @@ pub fn emit_aarch64_direct(f: &IrFunc) -> Option<DirectChunk> {
     }
     const A64_TMPS: [u32; 7] = [9, 10, 11, 12, 13, 14, 15];
     const A64_CALL_TMPS: [u32; 4] = [23, 24, 25, 26]; // callee-saved when has_calls
-    let pool: &[u32] = if f.has_calls { &A64_CALL_TMPS } else { &A64_TMPS };
+    let pool: &[u32] = if f.has_calls {
+        &A64_CALL_TMPS
+    } else {
+        &A64_TMPS
+    };
     if f.has_calls {
         // Save x23, x24, x25, x26 too
         code.extend_from_slice(&0xA9BF_63F7u32.to_le_bytes());
@@ -167,28 +184,55 @@ pub fn emit_aarch64_direct(f: &IrFunc) -> Option<DirectChunk> {
                 let w64 = f.vreg_tys[*a].is_64() || f.vreg_tys[*b].is_64();
                 let bsf = if w64 { 1u32 << 31 } else { 0 };
                 let ins = match op {
-                    BinOp::Add => bsf | 0x0B00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31),
-                    BinOp::Sub => bsf | 0x4B00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31),
-                    BinOp::BitAnd => bsf | 0x0A00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31),
-                    BinOp::BitOr => bsf | 0x2A00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31),
-                    BinOp::BitXor => bsf | 0x4A00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31),
-                    BinOp::Shl => bsf | 0x1AC0_2000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31),
+                    BinOp::Add => {
+                        bsf | 0x0B00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31)
+                    }
+                    BinOp::Sub => {
+                        bsf | 0x4B00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31)
+                    }
+                    BinOp::BitAnd => {
+                        bsf | 0x0A00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31)
+                    }
+                    BinOp::BitOr => {
+                        bsf | 0x2A00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31)
+                    }
+                    BinOp::BitXor => {
+                        bsf | 0x4A00_0000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31)
+                    }
+                    BinOp::Shl => {
+                        bsf | 0x1AC0_2000 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31)
+                    }
                     BinOp::Shr => {
-                        let op2 = if f.vreg_tys[*a].is_signed() { 0x1AC0_2800 } else { 0x1AC0_2400 };
+                        let op2 = if f.vreg_tys[*a].is_signed() {
+                            0x1AC0_2800
+                        } else {
+                            0x1AC0_2400
+                        };
                         bsf | op2 | ((rb & 31) << 16) | ((ra & 31) << 5) | (rd & 31)
                     }
                     _ => return None,
                 };
                 code.extend_from_slice(&ins.to_le_bytes());
             }
-            IrOp::Call { name, args, varargs, ret_void } if !*varargs && args.len() <= 6 => {
+            IrOp::Call {
+                name,
+                args,
+                varargs,
+                ret_void,
+            } if !*varargs && args.len() <= 6 => {
                 for (ai, &av) in args.iter().enumerate() {
                     let ar = *reg_map.get(&av)?;
                     a64_emit_mov_rr(&mut code, f.vreg_tys[av].is_64(), ai as u32, ar);
                 }
                 let off = code.len() as u64;
                 code.extend_from_slice(&0x9400_0000u32.to_le_bytes()); // BL sym
-                fixups.push(DirectFix { off, field_off: off, kind: Kind::A64Branch26, sym: name.clone(), add: 0 });
+                fixups.push(DirectFix {
+                    off,
+                    field_off: off,
+                    kind: Kind::A64Branch26,
+                    sym: name.clone(),
+                    add: 0,
+                });
                 if !*ret_void {
                     if let Some(d) = inst.dst {
                         let rd = alloc_scratch(&mut reg_map, &mut next_tmp, pool, d)?;
@@ -201,7 +245,7 @@ pub fn emit_aarch64_direct(f: &IrFunc) -> Option<DirectChunk> {
     }
     if let IrTerm::Return(Some(rv)) = blk.term {
         let r = *reg_map.get(&rv)?;
-        a64_emit_mov_rr(&mut code, f.ret_ty.map_or(true, |t| t.is_64()), 0, r);
+        a64_emit_mov_rr(&mut code, f.ret_ty.is_none_or(|t| t.is_64()), 0, r);
     }
     if f.has_calls {
         code.extend_from_slice(&0xA8C1_6BF9u32.to_le_bytes());
@@ -304,7 +348,11 @@ pub fn emit_riscv64_direct(f: &IrFunc) -> Option<DirectChunk> {
                     BinOp::BitXor => rv_r(0x00, rb, ra, 4, rd, 0x33),
                     BinOp::Shl => rv_r(0x00, rb, ra, 1, rd, opcode),
                     BinOp::Shr => {
-                        let f7 = if f.vreg_tys[*a].is_signed() { 0x20 } else { 0x00 };
+                        let f7 = if f.vreg_tys[*a].is_signed() {
+                            0x20
+                        } else {
+                            0x00
+                        };
                         rv_r(f7, rb, ra, 5, rd, opcode)
                     }
                     _ => return None,
@@ -401,7 +449,11 @@ pub fn emit_arm_direct(f: &IrFunc) -> Option<DirectChunk> {
     for (i, &p) in f.params.iter().enumerate() {
         param_map.insert(p, i as u32);
     }
-    let pool: &[u32] = if f.params.len() <= 2 { &[12, 3, 2] } else { &[12] };
+    let pool: &[u32] = if f.params.len() <= 2 {
+        &[12, 3, 2]
+    } else {
+        &[12]
+    };
     let mut reg_map: HashMap<VReg, u32> = HashMap::new();
     let mut next_tmp = 0usize;
     let mut code = Vec::new();
@@ -518,12 +570,30 @@ pub fn emit_loongarch64_direct(f: &IrFunc) -> Option<DirectChunk> {
                 let rd = alloc_scratch(&mut reg_map, &mut next_tmp, &LA_TMPS, d)?;
                 let w64 = f.vreg_tys[*a].is_64() || f.vreg_tys[*b].is_64();
                 let op17 = match op {
-                    BinOp::Add => if w64 { 0x00021 } else { 0x00020 },
-                    BinOp::Sub => if w64 { 0x00023 } else { 0x00022 },
+                    BinOp::Add => {
+                        if w64 {
+                            0x00021
+                        } else {
+                            0x00020
+                        }
+                    }
+                    BinOp::Sub => {
+                        if w64 {
+                            0x00023
+                        } else {
+                            0x00022
+                        }
+                    }
                     BinOp::BitAnd => 0x00029,
                     BinOp::BitOr => 0x0002A,
                     BinOp::BitXor => 0x0002B,
-                    BinOp::Mul => if w64 { 0x0003B } else { 0x00038 },
+                    BinOp::Mul => {
+                        if w64 {
+                            0x0003B
+                        } else {
+                            0x00038
+                        }
+                    }
                     _ => return None,
                 };
                 code.extend_from_slice(&la_3r(op17, rb, ra, rd).to_le_bytes());

@@ -40,7 +40,11 @@ fn plan(args: &[Arg]) -> Plan {
             let mut j = i;
             let (mut ni, mut ns) = (0usize, 0usize);
             while j < n && args[j].group == g {
-                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32) { ns += 1; } else { ni += 1; }
+                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32) {
+                    ns += 1;
+                } else {
+                    ni += 1;
+                }
                 j += 1;
             }
             if ic + ni <= 6 && sc + ns <= 8 {
@@ -62,7 +66,9 @@ fn plan(args: &[Arg]) -> Plan {
             i = j;
             continue;
         }
-        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32 | Type::Decimal128 | Type::Vector(..)) {
+        if is_sse(&args[i].ty)
+            || matches!(args[i].ty, Type::F32 | Type::Decimal128 | Type::Vector(..))
+        {
             if sc < 8 {
                 p.sse[i] = Some(sc);
                 sc += 1;
@@ -163,8 +169,12 @@ impl X86_64 {
                 let l = &src[i];
 
                 // Duplicate consecutive sign-extension: second is a no-op.
-                if (l.starts_with("movslq %") || l.starts_with("movsbq %") || l.starts_with("movswq %"))
-                    && i + 1 < src.len() && src[i + 1] == *l {
+                if (l.starts_with("movslq %")
+                    || l.starts_with("movsbq %")
+                    || l.starts_with("movswq %"))
+                    && i + 1 < src.len()
+                    && src[i + 1] == *l
+                {
                     out.push(l.clone());
                     i += 2;
                     changed = true;
@@ -190,7 +200,10 @@ impl X86_64 {
                             .and_then(|s| s.strip_suffix(", %rax"))
                         {
                             if let Ok(n) = c.parse::<u32>() {
-                                if n < 64 && (src[i + 3] == "sarq %cl, %rax" || src[i + 3] == "shrq %cl, %rax") {
+                                if n < 64
+                                    && (src[i + 3] == "sarq %cl, %rax"
+                                        || src[i + 3] == "shrq %cl, %rax")
+                                {
                                     out.push(format!("movq {}, %rax", a));
                                     out.push(format!("{} ${}, %rax", &src[i + 3][..4], n));
                                     i += 4;
@@ -207,7 +220,10 @@ impl X86_64 {
 
                 // movq %xmmN, %rcx; movq %rcx, %xmm0 -> movq %xmmN, %xmm0
                 if i + 1 < src.len() && src[i + 1] == "movq %rcx, %xmm0" {
-                    if let Some(srcxmm) = l.strip_prefix("movq ").and_then(|s| s.strip_suffix(", %rcx")) {
+                    if let Some(srcxmm) = l
+                        .strip_prefix("movq ")
+                        .and_then(|s| s.strip_suffix(", %rcx"))
+                    {
                         if srcxmm.starts_with("%xmm") {
                             out.push(format!("movq {}, %xmm0", srcxmm));
                             i += 2;
@@ -217,7 +233,8 @@ impl X86_64 {
                     }
                 }
                 // movq %xmm0, %rcx; movq %rcx, %xmm0 -> nothing (xmm0 unchanged)
-                if l == "movq %xmm0, %rcx" && i + 1 < src.len() && src[i + 1] == "movq %rcx, %xmm0" {
+                if l == "movq %xmm0, %rcx" && i + 1 < src.len() && src[i + 1] == "movq %rcx, %xmm0"
+                {
                     i += 2;
                     changed = true;
                     continue;
@@ -235,16 +252,22 @@ impl X86_64 {
                             // A label may be the target of a jump that skips
                             // `movq %xmm0, reg`, so the pair is only
                             // equivalent on the fallthrough path.
-                            if src[j].contains("%xmm0") || src[j].contains(reg)
+                            if src[j].contains("%xmm0")
+                                || src[j].contains(reg)
                                 || reg_partials(reg).iter().any(|pr| src[j].contains(pr))
-                                || src[j].starts_with("call") || src[j].ends_with(':')
+                                || src[j].starts_with("call")
+                                || src[j].ends_with(':')
                             {
                                 ok = false;
                                 break;
                             }
                             j += 1;
                         }
-                        if ok && j < src.len() && j < i + 8 && src[j] == format!("movq {}, %xmm0", reg) {
+                        if ok
+                            && j < src.len()
+                            && j < i + 8
+                            && src[j] == format!("movq {}, %xmm0", reg)
+                        {
                             for s in &src[i..j] {
                                 out.push(s.clone());
                             }
@@ -257,8 +280,14 @@ impl X86_64 {
 
                 // movq A, %rcx; movq B, %rax; cmpq %rax, %rcx
                 if i + 2 < src.len() && src[i + 2] == "cmpq %rax, %rcx" {
-                    if let Some(a) = src[i].strip_prefix("movq ").and_then(|s| s.strip_suffix(", %rcx")) {
-                        if let Some(b) = src[i + 1].strip_prefix("movq ").and_then(|s| s.strip_suffix(", %rax")) {
+                    if let Some(a) = src[i]
+                        .strip_prefix("movq ")
+                        .and_then(|s| s.strip_suffix(", %rcx"))
+                    {
+                        if let Some(b) = src[i + 1]
+                            .strip_prefix("movq ")
+                            .and_then(|s| s.strip_suffix(", %rax"))
+                        {
                             let a_mem = a.contains('(');
                             let b_mem = b.contains('(');
                             if !a.starts_with('$') && !(a_mem && b_mem) && !b.contains("%rcx") {
@@ -327,7 +356,10 @@ impl X86_64 {
                 // pushq %rax; movq 0(%rsp), %reg; addq $8, %rsp
                 if l == "pushq %rax" && i + 2 < src.len() {
                     if let Some(reg) = src[i + 1].strip_prefix("movq 0(%rsp), ") {
-                        if src[i + 2] == "addq $8, %rsp" && reg.starts_with('%') && !matches!(reg, "%rax" | "%rsp") {
+                        if src[i + 2] == "addq $8, %rsp"
+                            && reg.starts_with('%')
+                            && !matches!(reg, "%rax" | "%rsp")
+                        {
                             out.push(format!("movq %rax, {}", reg));
                             i += 3;
                             changed = true;
@@ -358,8 +390,10 @@ impl X86_64 {
                         while j < src.len() && j < i + 12 && src[j] != "popq %rcx" {
                             let s = &src[j];
                             if s.contains(&format!("%{}", dst))
-                                || reads_reg(s, "%rax") || reads_reg(s, "%eax")
-                                || s.contains("%rsp") || s.contains("%esp")
+                                || reads_reg(s, "%rax")
+                                || reads_reg(s, "%eax")
+                                || s.contains("%rsp")
+                                || s.contains("%esp")
                                 || s.starts_with("call")
                                 || s.starts_with('j')
                                 || s.ends_with(':')
@@ -402,9 +436,12 @@ impl X86_64 {
                         let mut ok = true;
                         while j < src.len() && j < i + 8 && src[j] != "popq %rcx" {
                             let s = &src[j];
-                            if s.contains("%rcx") || s.contains("%ecx") || s.contains("%cx")
+                            if s.contains("%rcx")
+                                || s.contains("%ecx")
+                                || s.contains("%cx")
                                 || s.contains("%cl")
-                                || s.contains("%rsp") || s.contains("%esp")
+                                || s.contains("%rsp")
+                                || s.contains("%esp")
                                 || s.starts_with("call")
                                 || s.starts_with("push")
                                 || s.starts_with("pop")
@@ -459,6 +496,12 @@ impl X86_64 {
     }
 }
 
+impl Default for X86_64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // Sub-register names aliasing the same physical register (for peephole
 // guards: a write to %eax/%ax/%al/%ah clobbers %rax).
 fn reg_partials(reg: &str) -> Vec<&'static str> {
@@ -488,7 +531,7 @@ fn reg_partials(reg: &str) -> Vec<&'static str> {
 // (the final ", <reg>" in two-operand AT&T form) and partial-register
 // spellings handled by the caller explicitly.
 fn reads_reg(s: &str, reg: &str) -> bool {
-    if let Some(rest) = s.rsplit_once(", ").map(|(a, b)| (a, b)).filter(|(_, d)| *d == reg) {
+    if let Some(rest) = s.rsplit_once(", ").filter(|(_, d)| *d == reg) {
         rest.0.contains(reg)
     } else {
         s.contains(reg)
@@ -498,7 +541,10 @@ fn reads_reg(s: &str, reg: &str) -> bool {
 fn split_mov(line: &str) -> Option<(&'static str, &str)> {
     for op in ["movq", "movabsq", "leaq"] {
         if let Some(rest) = line.strip_prefix(op) {
-            if let Some(src) = rest.strip_prefix(' ').and_then(|r| r.strip_suffix(", %rax")) {
+            if let Some(src) = rest
+                .strip_prefix(' ')
+                .and_then(|r| r.strip_suffix(", %rax"))
+            {
                 return Some((op, src));
             }
         }
@@ -525,7 +571,6 @@ fn inv_cc(cc: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
-
 
 impl X86_64 {
     fn append_i128_helpers(&mut self) {
@@ -562,7 +607,11 @@ impl X86_64 {
         self.e("movq %r9, %rdx");
         self.e("ret");
         self.e(".size __crc_smod128, .-__crc_smod128");
-        for (lbl, kind) in [("__crc_ashl128", 0), ("__crc_lshr128", 1), ("__crc_ashr128", 2)] {
+        for (lbl, kind) in [
+            ("__crc_ashl128", 0),
+            ("__crc_lshr128", 1),
+            ("__crc_ashr128", 2),
+        ] {
             self.emit_i128_shift(lbl, kind);
             self.e(format!(".type {}, @function", lbl));
             self.e(format!(".size {}, .-{}", lbl, lbl));
@@ -1008,7 +1057,9 @@ impl Backend for X86_64 {
                 if s.starts_with('r') && s.len() >= 3 && s.as_bytes()[1].is_ascii_digit() {
                     let bytes = s.as_bytes();
                     let mut end = 1;
-                    while end < bytes.len() && bytes[end].is_ascii_digit() { end += 1; }
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
                     if end < bytes.len() && matches!(bytes[end], b'd' | b'w' | b'b') {
                         return s[..end].to_string();
                     }
@@ -1018,7 +1069,12 @@ impl Backend for X86_64 {
         }
     }
     fn asm_gp_name(&self, root: &str, ty_size: usize, modc: Option<char>) -> String {
-        let default_bits = match ty_size { 1 => 8u8, 2 => 16, 4 => 32, _ => 64 };
+        let default_bits = match ty_size {
+            1 => 8u8,
+            2 => 16,
+            4 => 32,
+            _ => 64,
+        };
         let canon = self.asm_canonical_reg(root);
         let names: (&str, &str, &str, &str) = match canon.as_str() {
             "rax" => ("rax", "eax", "ax", "al"),
@@ -1041,29 +1097,54 @@ impl Backend for X86_64 {
         };
         if modc == Some('h') {
             let hi = match canon.as_str() {
-                "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh",
+                "rax" => "ah",
+                "rbx" => "bh",
+                "rcx" => "ch",
+                "rdx" => "dh",
                 _ => panic!("inline asm: register %{} has no high-byte part", canon),
             };
             return format!("%{}", hi);
         }
         let bits = match modc {
-            Some('b') => 8, Some('w') => 16, Some('k') => 32, Some('q') => 64,
+            Some('b') => 8,
+            Some('w') => 16,
+            Some('k') => 32,
+            Some('q') => 64,
             _ => default_bits,
         };
-        let nm = match bits { 64 => names.0, 32 => names.1, 16 => names.2, _ => names.3 };
+        let nm = match bits {
+            64 => names.0,
+            32 => names.1,
+            16 => names.2,
+            _ => names.3,
+        };
         format!("%{}", nm)
     }
-    fn asm_mem_text(&self, scratch: &str) -> String { format!("(%{})", scratch) }
-    fn asm_imm_text(&self, v: i128) -> String { format!("${}", v) }
-    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("movq %{}, %rax", reg) }
-    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
-        if reg == "rax" { None } else { Some(format!("movq %rax, %{}", reg)) }
+    fn asm_mem_text(&self, scratch: &str) -> String {
+        format!("(%{})", scratch)
     }
-    fn vec16_load_from_acc(&mut self) { self.emit("movups (%rax), %xmm0".into()); }
+    fn asm_imm_text(&self, v: i128) -> String {
+        format!("${}", v)
+    }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String {
+        format!("movq %{}, %rax", reg)
+    }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "rax" {
+            None
+        } else {
+            Some(format!("movq %rax, %{}", reg))
+        }
+    }
+    fn vec16_load_from_acc(&mut self) {
+        self.emit("movups (%rax), %xmm0".into());
+    }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         self.frame = frame;
-        if !is_static { self.e(format!(".globl {}", name)); }
+        if !is_static {
+            self.e(format!(".globl {}", name));
+        }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
         if !self.no_frame {
@@ -1105,13 +1186,21 @@ impl Backend for X86_64 {
     fn fconst_save(&mut self) {
         let base = self.frame + 8 * self.nregs + 16 * self.nconst_regs;
         for i in 0..self.nconst_regs {
-            self.e(format!("movups %xmm{}, -{}(%rbp)", 12 + i, base + 16 * (i + 1)));
+            self.e(format!(
+                "movups %xmm{}, -{}(%rbp)",
+                12 + i,
+                base + 16 * (i + 1)
+            ));
         }
     }
     fn fconst_restore(&mut self) {
         let base = self.frame + 8 * self.nregs + 16 * self.nconst_regs;
         for i in 0..self.nconst_regs {
-            self.e(format!("movups -{}(%rbp), %xmm{}", base + 16 * (i + 1), 12 + i));
+            self.e(format!(
+                "movups -{}(%rbp), %xmm{}",
+                base + 16 * (i + 1),
+                12 + i
+            ));
         }
     }
 
@@ -1125,10 +1214,15 @@ impl Backend for X86_64 {
         self.va_gp = p.ic.min(6) as u32;
         self.va_fp = p.sc.min(8) as u32;
         self.va_stack = p.nstack * 8;
-        let plan_map: std::collections::HashMap<usize, (Option<usize>, Option<usize>)> =
-            self.reg_param_plan.iter().map(|(k, c, f)| (*k, (*c, *f))).collect();
+        let plan_map: std::collections::HashMap<usize, (Option<usize>, Option<usize>)> = self
+            .reg_param_plan
+            .iter()
+            .map(|(k, c, f)| (*k, (*c, *f)))
+            .collect();
         for (k, (slot, ty)) in params.iter().enumerate() {
-            if matches!(ty.ty, Type::Decimal128) || (matches!(ty.ty, Type::Vector(..)) && crate::ast::type_size(&ty.ty) == 16) {
+            if matches!(ty.ty, Type::Decimal128)
+                || (matches!(ty.ty, Type::Vector(..)) && crate::ast::type_size(&ty.ty) == 16)
+            {
                 // Single 128-bit SSE lane: store the whole register.
                 if let Some(si) = p.sse[k] {
                     self.e(format!("movups %xmm{}, -{}(%rbp)", si, slot));
@@ -1438,7 +1532,14 @@ impl Backend for X86_64 {
 
     fn i128_from_double(&mut self, signed: bool) {
         self.e("movq %rax, %xmm0");
-        self.e(format!("call {}", if signed { "__crc_fixdfti" } else { "__crc_fixunsdfti" }));
+        self.e(format!(
+            "call {}",
+            if signed {
+                "__crc_fixdfti"
+            } else {
+                "__crc_fixunsdfti"
+            }
+        ));
         self.e("movq %rax, %r10");
         self.e("movq %rdx, %rax");
         self.e("pushq %rax");
@@ -1450,7 +1551,14 @@ impl Backend for X86_64 {
     fn i128_to_double(&mut self, signed: bool) {
         self.e("movq 8(%rax), %rsi");
         self.e("movq (%rax), %rdi");
-        self.e(format!("call {}", if signed { "__crc_floattidf" } else { "__crc_floatuntidf" }));
+        self.e(format!(
+            "call {}",
+            if signed {
+                "__crc_floattidf"
+            } else {
+                "__crc_floatuntidf"
+            }
+        ));
         self.e("movq %xmm0, %rax");
     }
 
@@ -1476,10 +1584,22 @@ impl Backend for X86_64 {
 
     fn atomic_exchange(&mut self, ty: &Type) {
         match crate::ast::type_size(ty) {
-            8 => { self.e("xchgq %rcx, (%rax)"); self.e("movq %rcx, %rax"); }
-            4 => { self.e("xchgl %ecx, (%rax)"); self.e("movl %ecx, %eax"); }
-            2 => { self.e("xchgw %cx, (%rax)"); self.e("movzwl %cx, %eax"); }
-            1 => { self.e("xchgb %cl, (%rax)"); self.e("movzbl %cl, %eax"); }
+            8 => {
+                self.e("xchgq %rcx, (%rax)");
+                self.e("movq %rcx, %rax");
+            }
+            4 => {
+                self.e("xchgl %ecx, (%rax)");
+                self.e("movl %ecx, %eax");
+            }
+            2 => {
+                self.e("xchgw %cx, (%rax)");
+                self.e("movzwl %cx, %eax");
+            }
+            1 => {
+                self.e("xchgb %cl, (%rax)");
+                self.e("movzbl %cl, %eax");
+            }
             n => panic!("atomic exchange of {}-byte type is not supported", n),
         }
     }
@@ -1494,7 +1614,10 @@ impl Backend for X86_64 {
             n => panic!("atomic fetch-op of {}-byte type is not supported", n),
         };
         match op {
-            BinOp::Add => { self.e(xadd_op); self.e(res_op); }
+            BinOp::Add => {
+                self.e(xadd_op);
+                self.e(res_op);
+            }
             BinOp::Sub => {
                 match size {
                     8 => self.e("negq %rcx"),
@@ -1502,7 +1625,8 @@ impl Backend for X86_64 {
                     2 => self.e("negw %cx"),
                     _ => self.e("negb %cl"),
                 }
-                self.e(xadd_op); self.e(res_op);
+                self.e(xadd_op);
+                self.e(res_op);
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 self.seq += 1;
@@ -1514,9 +1638,24 @@ impl Backend for X86_64 {
                     _ => ("movzbl (%r8), %eax", "%sil", "lock cmpxchgb %sil, (%r8)"),
                 };
                 let alu = match op {
-                    BinOp::BitAnd => match size { 8 => "andq %rdx, %rsi", 4 => "andl %edx, %esi", 2 => "andw %dx, %si", _ => "andb %dl, %sil" },
-                    BinOp::BitOr => match size { 8 => "orq %rdx, %rsi", 4 => "orl %edx, %esi", 2 => "orw %dx, %si", _ => "orb %dl, %sil" },
-                    _ => match size { 8 => "xorq %rdx, %rsi", 4 => "xorl %edx, %esi", 2 => "xorw %dx, %si", _ => "xorb %dl, %sil" },
+                    BinOp::BitAnd => match size {
+                        8 => "andq %rdx, %rsi",
+                        4 => "andl %edx, %esi",
+                        2 => "andw %dx, %si",
+                        _ => "andb %dl, %sil",
+                    },
+                    BinOp::BitOr => match size {
+                        8 => "orq %rdx, %rsi",
+                        4 => "orl %edx, %esi",
+                        2 => "orw %dx, %si",
+                        _ => "orb %dl, %sil",
+                    },
+                    _ => match size {
+                        8 => "xorq %rdx, %rsi",
+                        4 => "xorl %edx, %esi",
+                        2 => "xorw %dx, %si",
+                        _ => "xorb %dl, %sil",
+                    },
                 };
                 let _ = op_reg;
                 self.e("movq %rax, %r8");
@@ -1535,11 +1674,30 @@ impl Backend for X86_64 {
     fn atomic_cas(&mut self, ty: &Type) {
         let size = crate::ast::type_size(ty);
         let (load_exp, cmpx, store_act) = match size {
-            8 => ("movq (%rsi), %rax", "lock cmpxchgq %rdx, (%r8)", "movq %rax, (%rsi)"),
-            4 => ("movl (%rsi), %eax", "lock cmpxchgl %edx, (%r8)", "movl %eax, (%rsi)"),
-            2 => ("movzwl (%rsi), %eax", "lock cmpxchgw %dx, (%r8)", "movw %ax, (%rsi)"),
-            1 => ("movzbl (%rsi), %eax", "lock cmpxchgb %dl, (%r8)", "movb %al, (%rsi)"),
-            n => panic!("atomic compare-exchange of {}-byte type is not supported", n),
+            8 => (
+                "movq (%rsi), %rax",
+                "lock cmpxchgq %rdx, (%r8)",
+                "movq %rax, (%rsi)",
+            ),
+            4 => (
+                "movl (%rsi), %eax",
+                "lock cmpxchgl %edx, (%r8)",
+                "movl %eax, (%rsi)",
+            ),
+            2 => (
+                "movzwl (%rsi), %eax",
+                "lock cmpxchgw %dx, (%r8)",
+                "movw %ax, (%rsi)",
+            ),
+            1 => (
+                "movzbl (%rsi), %eax",
+                "lock cmpxchgb %dl, (%r8)",
+                "movb %al, (%rsi)",
+            ),
+            n => panic!(
+                "atomic compare-exchange of {}-byte type is not supported",
+                n
+            ),
         };
         self.seq += 1;
         let ok = format!(".Lcasok{}", self.seq);
@@ -1611,12 +1769,28 @@ impl Backend for X86_64 {
         }
         let is32 = matches!(ty, Type::I32 | Type::U32);
         match op {
-            BinOp::Add => self.e(if is32 { "addl %ecx, %eax" } else { "addq %rcx, %rax" }),
+            BinOp::Add => self.e(if is32 {
+                "addl %ecx, %eax"
+            } else {
+                "addq %rcx, %rax"
+            }),
             BinOp::Sub => {
-                self.e(if is32 { "subl %eax, %ecx" } else { "subq %rax, %rcx" });
-                self.e(if is32 { "movl %ecx, %eax" } else { "movq %rcx, %rax" });
+                self.e(if is32 {
+                    "subl %eax, %ecx"
+                } else {
+                    "subq %rax, %rcx"
+                });
+                self.e(if is32 {
+                    "movl %ecx, %eax"
+                } else {
+                    "movq %rcx, %rax"
+                });
             }
-            BinOp::Mul => self.e(if is32 { "imull %ecx, %eax" } else { "imulq %rcx, %rax" }),
+            BinOp::Mul => self.e(if is32 {
+                "imull %ecx, %eax"
+            } else {
+                "imulq %rcx, %rax"
+            }),
             BinOp::Div | BinOp::Mod => {
                 let signed = is_signed_ty(ty);
                 if is32 {
@@ -1652,7 +1826,11 @@ impl Backend for X86_64 {
             BinOp::BitXor => self.e("xorq %rcx, %rax"),
             BinOp::Shl => {
                 self.e("xchgq %rax, %rcx");
-                self.e(if is32 { "shll %cl, %eax" } else { "shlq %cl, %rax" });
+                self.e(if is32 {
+                    "shll %cl, %eax"
+                } else {
+                    "shlq %cl, %rax"
+                });
             }
             BinOp::Shr => {
                 self.e("xchgq %rax, %rcx");
@@ -1699,7 +1877,11 @@ impl Backend for X86_64 {
             }
         } else {
             let is32 = matches!(ty, Type::I32 | Type::U32);
-            self.e(if is32 { "cmpl %eax, %ecx" } else { "cmpq %rax, %rcx" });
+            self.e(if is32 {
+                "cmpl %eax, %ecx"
+            } else {
+                "cmpq %rax, %rcx"
+            });
             let signed = is_signed_ty(ty);
             match op {
                 BinOp::Eq => self.e("sete %al"),
@@ -1743,7 +1925,10 @@ impl Backend for X86_64 {
                 self.e("movq %xmm2, %rcx");
                 self.e("movl $1065353216, %r11d"); // 1.0f
                 self.e("movd %r11d, %xmm1");
-                self.e(format!("{} %xmm1, %xmm0", if inc { "addss" } else { "subss" }));
+                self.e(format!(
+                    "{} %xmm1, %xmm0",
+                    if inc { "addss" } else { "subss" }
+                ));
                 self.e("movss %xmm0, (%r10)");
                 self.e("cvtss2sd %xmm0, %xmm0");
                 self.e("movq %xmm0, %rdx");
@@ -1755,7 +1940,10 @@ impl Backend for X86_64 {
             self.e("movq %rdx, %xmm0");
             self.e("movabsq $4607182418800017408, %r11"); // 1.0
             self.e("movq %r11, %xmm1");
-            self.e(format!("{} %xmm1, %xmm0", if inc { "addsd" } else { "subsd" }));
+            self.e(format!(
+                "{} %xmm1, %xmm0",
+                if inc { "addsd" } else { "subsd" }
+            ));
             self.e("movq %xmm0, %rdx");
             self.e("movq %rdx, (%r10)");
             self.e(format!("movq %{}, %rax", if pre { "rdx" } else { "rcx" }));
@@ -1766,19 +1954,53 @@ impl Backend for X86_64 {
         // `s->streams[s->nb_streams++] = st` next to `max_streams` in the
         // same struct word would otherwise corrupt the following field.
         let narrow = match ty {
-            Type::I8 => Some(("movsbq (%r10), %rdx", "movb %dl, (%r10)", "movsbq %dl, %rax", "movsbq %cl, %rax")),
-            Type::U8 | Type::Bool => Some(("movzbq (%r10), %rdx", "movb %dl, (%r10)", "movzbq %dl, %rax", "movzbq %cl, %rax")),
-            Type::I16 => Some(("movswq (%r10), %rdx", "movw %dx, (%r10)", "movswq %dx, %rax", "movswq %cx, %rax")),
-            Type::U16 => Some(("movzwq (%r10), %rdx", "movw %dx, (%r10)", "movzwq %dx, %rax", "movzwq %cx, %rax")),
-            Type::I32 => Some(("movslq (%r10), %rdx", "movl %edx, (%r10)", "movslq %edx, %rax", "movslq %ecx, %rax")),
-            Type::U32 => Some(("movl (%r10), %edx", "movl %edx, (%r10)", "movl %edx, %eax", "movl %ecx, %eax")),
+            Type::I8 => Some((
+                "movsbq (%r10), %rdx",
+                "movb %dl, (%r10)",
+                "movsbq %dl, %rax",
+                "movsbq %cl, %rax",
+            )),
+            Type::U8 | Type::Bool => Some((
+                "movzbq (%r10), %rdx",
+                "movb %dl, (%r10)",
+                "movzbq %dl, %rax",
+                "movzbq %cl, %rax",
+            )),
+            Type::I16 => Some((
+                "movswq (%r10), %rdx",
+                "movw %dx, (%r10)",
+                "movswq %dx, %rax",
+                "movswq %cx, %rax",
+            )),
+            Type::U16 => Some((
+                "movzwq (%r10), %rdx",
+                "movw %dx, (%r10)",
+                "movzwq %dx, %rax",
+                "movzwq %cx, %rax",
+            )),
+            Type::I32 => Some((
+                "movslq (%r10), %rdx",
+                "movl %edx, (%r10)",
+                "movslq %edx, %rax",
+                "movslq %ecx, %rax",
+            )),
+            Type::U32 => Some((
+                "movl (%r10), %edx",
+                "movl %edx, (%r10)",
+                "movl %edx, %eax",
+                "movl %ecx, %eax",
+            )),
             _ => None,
         };
         if let Some((ld, st, ext_pre, ext_post)) = narrow {
             self.e(ld);
             self.e("movq %rdx, %rcx");
             let step = pointed_size(ty);
-            self.e(format!("{}q ${}, %rdx", if inc { "add" } else { "sub" }, step));
+            self.e(format!(
+                "{}q ${}, %rdx",
+                if inc { "add" } else { "sub" },
+                step
+            ));
             self.e(st);
             self.e(if pre { ext_pre } else { ext_post });
             return;
@@ -1786,7 +2008,11 @@ impl Backend for X86_64 {
         self.e("movq (%r10), %rdx");
         self.e("movq %rdx, %rcx");
         let step = pointed_size(ty);
-        self.e(format!("{}q ${}, %rdx", if inc { "add" } else { "sub" }, step));
+        self.e(format!(
+            "{}q ${}, %rdx",
+            if inc { "add" } else { "sub" },
+            step
+        ));
         self.e("movq %rdx, (%r10)");
         self.e(format!("movq %{}, %rax", if pre { "rdx" } else { "rcx" }));
     }
@@ -1954,14 +2180,28 @@ impl Backend for X86_64 {
         let p = plan(args);
         let n = args.len();
         // Lane sizes: _Decimal128 is one 16-byte SSE lane, others 8.
-        let sizes: Vec<usize> = args.iter().map(|a| if matches!(a.ty, Type::Decimal128) || (matches!(a.ty, Type::Vector(..)) && crate::ast::type_size(&a.ty) == 16) { 16 } else { 8 }).collect();
+        let sizes: Vec<usize> = args
+            .iter()
+            .map(|a| {
+                if matches!(a.ty, Type::Decimal128)
+                    || (matches!(a.ty, Type::Vector(..)) && crate::ast::type_size(&a.ty) == 16)
+                {
+                    16
+                } else {
+                    8
+                }
+            })
+            .collect();
         let total: usize = sizes.iter().sum();
         let mut off = total;
         for i in 0..n {
             off -= sizes[i];
             let src = off;
             if let Some(k) = p.sse[i] {
-                if matches!(args[i].ty, Type::Decimal128) || (matches!(args[i].ty, Type::Vector(..)) && crate::ast::type_size(&args[i].ty) == 16) {
+                if matches!(args[i].ty, Type::Decimal128)
+                    || (matches!(args[i].ty, Type::Vector(..))
+                        && crate::ast::type_size(&args[i].ty) == 16)
+                {
                     self.e(format!("movups {}(%rsp), %xmm{}", src, k));
                 } else {
                     self.e(format!("movq {}(%rsp), %xmm{}", src, k));
@@ -1990,14 +2230,28 @@ impl Backend for X86_64 {
     fn call_indirect(&mut self, args: &[Arg], _varargs: bool) {
         let p = plan(args);
         let n = args.len();
-        let sizes: Vec<usize> = args.iter().map(|a| if matches!(a.ty, Type::Decimal128) || (matches!(a.ty, Type::Vector(..)) && crate::ast::type_size(&a.ty) == 16) { 16 } else { 8 }).collect();
+        let sizes: Vec<usize> = args
+            .iter()
+            .map(|a| {
+                if matches!(a.ty, Type::Decimal128)
+                    || (matches!(a.ty, Type::Vector(..)) && crate::ast::type_size(&a.ty) == 16)
+                {
+                    16
+                } else {
+                    8
+                }
+            })
+            .collect();
         let total: usize = sizes.iter().sum();
         let mut off = total;
         for i in 0..n {
             off -= sizes[i];
             let src = off;
             if let Some(k) = p.sse[i] {
-                if matches!(args[i].ty, Type::Decimal128) || (matches!(args[i].ty, Type::Vector(..)) && crate::ast::type_size(&args[i].ty) == 16) {
+                if matches!(args[i].ty, Type::Decimal128)
+                    || (matches!(args[i].ty, Type::Vector(..))
+                        && crate::ast::type_size(&args[i].ty) == 16)
+                {
                     self.e(format!("movups {}(%rsp), %xmm{}", src, k));
                 } else {
                     self.e(format!("movq {}(%rsp), %xmm{}", src, k));
@@ -2091,7 +2345,7 @@ impl Backend for X86_64 {
         if matches!(ret, Type::Struct { .. }) {
             // Register-returned struct: acc = address of the value.
             // Return registers: INTEGER lanes in %rax/%rdx, SSE in %xmm.
-            let lanes = (crate::ast::type_size(ret) + 7) / 8;
+            let lanes = crate::ast::type_size(ret).div_ceil(8);
             let (mut si, mut ic) = (0usize, 0usize);
             self.e("movq %rax, %r10");
             for k in 0..lanes {
@@ -2179,7 +2433,9 @@ impl Backend for X86_64 {
     fn nregs(&self) -> usize {
         CREGS.len()
     }
-    fn supports_tail_call(&self) -> bool { true }
+    fn supports_tail_call(&self) -> bool {
+        true
+    }
     fn tail_call(&mut self, name: &str) {
         if self.no_frame {
             for i in (0..self.nconst_regs).rev() {

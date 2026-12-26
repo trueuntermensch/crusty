@@ -46,9 +46,27 @@ impl LoongArch64 {
         }
     }
     fn update_extra_off(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
-        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let c = if self.nconst_regs == 0 {
+            0
+        } else if self.nconst_regs <= 2 {
+            16
+        } else {
+            32
+        };
         self.extra_off = g + f + c;
     }
     fn local_off(&self, slot: usize) -> isize {
@@ -56,28 +74,76 @@ impl LoongArch64 {
     }
     fn save_callee_regs(&mut self) {
         for i in 0..self.nregs {
-            self.emit(format!("st.d {}, $fp, {}", LA_CREGS[i], -16 - 8 * (i as isize + 1)));
+            self.emit(format!(
+                "st.d {}, $fp, {}",
+                LA_CREGS[i],
+                -16 - 8 * (i as isize + 1)
+            ));
         }
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nfregs {
-            self.emit(format!("fst.d {}, $fp, {}", LA_FREGS[i], -16 - g - 8 * (i as isize + 1)));
+            self.emit(format!(
+                "fst.d {}, $fp, {}",
+                LA_FREGS[i],
+                -16 - g - 8 * (i as isize + 1)
+            ));
         }
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nconst_regs {
-            self.emit(format!("fst.d {}, $fp, {}", LA_FCONST[i], -16 - g - f - 8 * (i as isize + 1)));
+            self.emit(format!(
+                "fst.d {}, $fp, {}",
+                LA_FCONST[i],
+                -16 - g - f - 8 * (i as isize + 1)
+            ));
         }
     }
     fn restore_callee_regs(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         for i in 0..self.nconst_regs {
-            self.emit(format!("fld.d {}, $fp, {}", LA_FCONST[i], -16 - g - f - 8 * (i as isize + 1)));
+            self.emit(format!(
+                "fld.d {}, $fp, {}",
+                LA_FCONST[i],
+                -16 - g - f - 8 * (i as isize + 1)
+            ));
         }
         for i in 0..self.nfregs {
-            self.emit(format!("fld.d {}, $fp, {}", LA_FREGS[i], -16 - g - 8 * (i as isize + 1)));
+            self.emit(format!(
+                "fld.d {}, $fp, {}",
+                LA_FREGS[i],
+                -16 - g - 8 * (i as isize + 1)
+            ));
         }
         for i in 0..self.nregs {
-            self.emit(format!("ld.d {}, $fp, {}", LA_CREGS[i], -16 - 8 * (i as isize + 1)));
+            self.emit(format!(
+                "ld.d {}, $fp, {}",
+                LA_CREGS[i],
+                -16 - 8 * (i as isize + 1)
+            ));
         }
     }
 
@@ -256,8 +322,12 @@ impl LoongArch64 {
                 }
             }
             let any_mem = (i..end).any(|k| args[k].mem);
-            let need_gp = (i..end).filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64)).count();
-            let need_fp = (i..end).filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64)).count();
+            let need_gp = (i..end)
+                .filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
+            let need_fp = (i..end)
+                .filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
             if any_mem || gp + need_gp > 8 || fp + need_fp > 8 {
                 for k in i..end {
                     stack_slots.push(k);
@@ -475,6 +545,12 @@ impl LoongArch64 {
     }
 }
 
+impl Default for LoongArch64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backend for LoongArch64 {
     fn emit(&mut self, s: String) {
         self.out.push(s);
@@ -491,11 +567,21 @@ impl Backend for LoongArch64 {
     fn asm_gp_name(&self, root: &str, _ty_size: usize, _modc: Option<char>) -> String {
         format!("${}", root.trim_start_matches('$').trim_start_matches('%'))
     }
-    fn asm_mem_text(&self, scratch: &str) -> String { format!("{}, 0", scratch) }
-    fn asm_imm_text(&self, v: i128) -> String { v.to_string() }
-    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("move $a0, {}", reg) }
+    fn asm_mem_text(&self, scratch: &str) -> String {
+        format!("{}, 0", scratch)
+    }
+    fn asm_imm_text(&self, v: i128) -> String {
+        v.to_string()
+    }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String {
+        format!("move $a0, {}", reg)
+    }
     fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
-        if reg == "$a0" || reg == "a0" { None } else { Some(format!("move {}, $a0", reg)) }
+        if reg == "$a0" || reg == "a0" {
+            None
+        } else {
+            Some(format!("move {}, $a0", reg))
+        }
     }
     fn vec16_load_from_acc(&mut self) {
         self.emit("fld.d $fa0, $a0, 0".into());
@@ -577,7 +663,12 @@ impl Backend for LoongArch64 {
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
-        self.frameless = self.no_frame && frame == 0 && self.va_save == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
+        self.frameless = self.no_frame
+            && frame == 0
+            && self.va_save == 0
+            && self.nregs == 0
+            && self.nfregs == 0
+            && self.nconst_regs == 0;
         let mut f = (frame + self.extra_off + 16 + 15) & !15;
         if f < 16 {
             f = 16;
@@ -629,8 +720,12 @@ impl Backend for LoongArch64 {
                 }
             }
             let any_mem = (i..end).any(|k| params[k].1.mem);
-            let need_gp = (i..end).filter(|k| !matches!(params[*k].1.ty, Type::F32 | Type::F64)).count();
-            let need_fp = (i..end).filter(|k| matches!(params[*k].1.ty, Type::F32 | Type::F64)).count();
+            let need_gp = (i..end)
+                .filter(|k| !matches!(params[*k].1.ty, Type::F32 | Type::F64))
+                .count();
+            let need_fp = (i..end)
+                .filter(|k| matches!(params[*k].1.ty, Type::F32 | Type::F64))
+                .count();
             if any_mem || gp + need_gp > 8 || fp + need_fp > 8 {
                 for k in i..end {
                     let (slot, arg) = &params[k];
@@ -672,7 +767,10 @@ impl Backend for LoongArch64 {
 
     fn va_save_regs(&mut self, area: usize) {
         for i in 0..8 {
-            self.fp_store(&format!("$a{}", i), -(area as isize) - 16 + (i as isize) * 8);
+            self.fp_store(
+                &format!("$a{}", i),
+                -(area as isize) - 16 + (i as isize) * 8,
+            );
         }
     }
 
@@ -804,7 +902,11 @@ impl Backend for LoongArch64 {
         let is64 = matches!(ty, Type::I64 | Type::U64 | Type::Ptr(_));
         self.emit("dbar 0".into());
         if matches!(ty, Type::I8 | Type::U8 | Type::Bool | Type::I16 | Type::U16) {
-            let bits = if matches!(ty, Type::I8 | Type::U8 | Type::Bool) { 8 } else { 16 };
+            let bits = if matches!(ty, Type::I8 | Type::U8 | Type::Bool) {
+                8
+            } else {
+                16
+            };
             let mask_imm = if bits == 8 { 0xffi64 } else { 0xffffi64 };
             self.emit("andi $t4, $t2, 3".into());
             self.emit("slli.d $t4, $t4, 3".into());
@@ -852,8 +954,16 @@ impl Backend for LoongArch64 {
             self.emit("move $t1, $t3".into());
         } else {
             match op {
-                BinOp::Add => self.emit(if is64 { "add.d $t1, $a0, $t3".into() } else { "add.w $t1, $a0, $t3".into() }),
-                BinOp::Sub => self.emit(if is64 { "sub.d $t1, $a0, $t3".into() } else { "sub.w $t1, $a0, $t3".into() }),
+                BinOp::Add => self.emit(if is64 {
+                    "add.d $t1, $a0, $t3".into()
+                } else {
+                    "add.w $t1, $a0, $t3".into()
+                }),
+                BinOp::Sub => self.emit(if is64 {
+                    "sub.d $t1, $a0, $t3".into()
+                } else {
+                    "sub.w $t1, $a0, $t3".into()
+                }),
                 BinOp::BitAnd => self.emit("and $t1, $a0, $t3".into()),
                 BinOp::BitOr => self.emit("or $t1, $a0, $t3".into()),
                 BinOp::BitXor => self.emit("xor $t1, $a0, $t3".into()),
@@ -875,7 +985,11 @@ impl Backend for LoongArch64 {
         self.load_typed_at("$t3", 0, ty);
         self.emit("move $t5, $a0".into()); // expected
         if matches!(ty, Type::I8 | Type::U8 | Type::Bool | Type::I16 | Type::U16) {
-            let bits = if matches!(ty, Type::I8 | Type::U8 | Type::Bool) { 8 } else { 16 };
+            let bits = if matches!(ty, Type::I8 | Type::U8 | Type::Bool) {
+                8
+            } else {
+                16
+            };
             let mask_imm = if bits == 8 { 0xffi64 } else { 0xffffi64 };
             self.emit("andi $t6, $t2, 3".into());
             self.emit("slli.d $t6, $t6, 3".into());
@@ -960,7 +1074,14 @@ impl Backend for LoongArch64 {
     fn i128_from_double(&mut self, signed: bool) {
         self.i128_helpers = true;
         self.emit("movgr2fr.d $fa0, $a0".into());
-        self.emit(format!("bl {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.emit(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_fixdfti"
+            } else {
+                ".Lcrc_fixunsdfti"
+            }
+        ));
         self.emit("addi.d $sp, $sp, -16".into());
         self.emit("st.d $a0, $sp, 0".into());
         self.emit("st.d $a1, $sp, 8".into());
@@ -971,7 +1092,14 @@ impl Backend for LoongArch64 {
         self.i128_helpers = true;
         self.emit("ld.d $a1, $a0, 8".into());
         self.emit("ld.d $a0, $a0, 0".into());
-        self.emit(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.emit(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_floattidf"
+            } else {
+                ".Lcrc_floatuntidf"
+            }
+        ));
         self.emit("movfr2gr.d $a0, $fa0".into());
     }
 
@@ -1046,33 +1174,73 @@ impl Backend for LoongArch64 {
             return;
         }
         let is32 = matches!(ty, Type::I32 | Type::U32);
-        let uns = matches!(ty, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool);
+        let uns = matches!(
+            ty,
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Bool
+        );
         match op {
-            BinOp::Add => self.emit((if is32 { "add.w $a0, $t0, $a0" } else { "add.d $a0, $t0, $a0" }).into()),
-            BinOp::Sub => self.emit((if is32 { "sub.w $a0, $t0, $a0" } else { "sub.d $a0, $t0, $a0" }).into()),
-            BinOp::Mul => self.emit((if is32 { "mul.w $a0, $t0, $a0" } else { "mul.d $a0, $t0, $a0" }).into()),
-            BinOp::Div => self.emit(match (is32, uns) {
-                (true, true) => "div.wu $a0, $t0, $a0",
-                (true, false) => "div.w $a0, $t0, $a0",
-                (false, true) => "div.du $a0, $t0, $a0",
-                (false, false) => "div.d $a0, $t0, $a0",
-            }.into()),
-            BinOp::Mod => self.emit(match (is32, uns) {
-                (true, true) => "mod.wu $a0, $t0, $a0",
-                (true, false) => "mod.w $a0, $t0, $a0",
-                (false, true) => "mod.du $a0, $t0, $a0",
-                (false, false) => "mod.d $a0, $t0, $a0",
-            }.into()),
+            BinOp::Add => self.emit(
+                (if is32 {
+                    "add.w $a0, $t0, $a0"
+                } else {
+                    "add.d $a0, $t0, $a0"
+                })
+                .into(),
+            ),
+            BinOp::Sub => self.emit(
+                (if is32 {
+                    "sub.w $a0, $t0, $a0"
+                } else {
+                    "sub.d $a0, $t0, $a0"
+                })
+                .into(),
+            ),
+            BinOp::Mul => self.emit(
+                (if is32 {
+                    "mul.w $a0, $t0, $a0"
+                } else {
+                    "mul.d $a0, $t0, $a0"
+                })
+                .into(),
+            ),
+            BinOp::Div => self.emit(
+                match (is32, uns) {
+                    (true, true) => "div.wu $a0, $t0, $a0",
+                    (true, false) => "div.w $a0, $t0, $a0",
+                    (false, true) => "div.du $a0, $t0, $a0",
+                    (false, false) => "div.d $a0, $t0, $a0",
+                }
+                .into(),
+            ),
+            BinOp::Mod => self.emit(
+                match (is32, uns) {
+                    (true, true) => "mod.wu $a0, $t0, $a0",
+                    (true, false) => "mod.w $a0, $t0, $a0",
+                    (false, true) => "mod.du $a0, $t0, $a0",
+                    (false, false) => "mod.d $a0, $t0, $a0",
+                }
+                .into(),
+            ),
             BinOp::BitAnd => self.emit("and $a0, $t0, $a0".into()),
             BinOp::BitOr => self.emit("or $a0, $t0, $a0".into()),
             BinOp::BitXor => self.emit("xor $a0, $t0, $a0".into()),
-            BinOp::Shl => self.emit((if is32 { "sll.w $a0, $t0, $a0" } else { "sll.d $a0, $t0, $a0" }).into()),
-            BinOp::Shr => self.emit(match (is32, uns) {
-                (true, true) => "srl.w $a0, $t0, $a0",
-                (true, false) => "sra.w $a0, $t0, $a0",
-                (false, true) => "srl.d $a0, $t0, $a0",
-                (false, false) => "sra.d $a0, $t0, $a0",
-            }.into()),
+            BinOp::Shl => self.emit(
+                (if is32 {
+                    "sll.w $a0, $t0, $a0"
+                } else {
+                    "sll.d $a0, $t0, $a0"
+                })
+                .into(),
+            ),
+            BinOp::Shr => self.emit(
+                match (is32, uns) {
+                    (true, true) => "srl.w $a0, $t0, $a0",
+                    (true, false) => "sra.w $a0, $t0, $a0",
+                    (false, true) => "srl.d $a0, $t0, $a0",
+                    (false, false) => "sra.d $a0, $t0, $a0",
+                }
+                .into(),
+            ),
             _ => {}
         }
         if matches!(ty, Type::U32) {
@@ -1114,7 +1282,10 @@ impl Backend for LoongArch64 {
             }
             return;
         }
-        let uns = matches!(ty, Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Ptr(_) | Type::Bool);
+        let uns = matches!(
+            ty,
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Ptr(_) | Type::Bool
+        );
         match op {
             BinOp::Eq => {
                 self.emit("xor $a0, $t0, $a0".into());
@@ -1124,14 +1295,42 @@ impl Backend for LoongArch64 {
                 self.emit("xor $a0, $t0, $a0".into());
                 self.emit("sltu $a0, $zero, $a0".into());
             }
-            BinOp::Lt => self.emit((if uns { "sltu $a0, $t0, $a0" } else { "slt $a0, $t0, $a0" }).into()),
+            BinOp::Lt => self.emit(
+                (if uns {
+                    "sltu $a0, $t0, $a0"
+                } else {
+                    "slt $a0, $t0, $a0"
+                })
+                .into(),
+            ),
             BinOp::Ge => {
-                self.emit((if uns { "sltu $a0, $t0, $a0" } else { "slt $a0, $t0, $a0" }).into());
+                self.emit(
+                    (if uns {
+                        "sltu $a0, $t0, $a0"
+                    } else {
+                        "slt $a0, $t0, $a0"
+                    })
+                    .into(),
+                );
                 self.emit("xori $a0, $a0, 1".into());
             }
-            BinOp::Gt => self.emit((if uns { "sltu $a0, $a0, $t0" } else { "slt $a0, $a0, $t0" }).into()),
+            BinOp::Gt => self.emit(
+                (if uns {
+                    "sltu $a0, $a0, $t0"
+                } else {
+                    "slt $a0, $a0, $t0"
+                })
+                .into(),
+            ),
             BinOp::Le => {
-                self.emit((if uns { "sltu $a0, $a0, $t0" } else { "slt $a0, $a0, $t0" }).into());
+                self.emit(
+                    (if uns {
+                        "sltu $a0, $a0, $t0"
+                    } else {
+                        "slt $a0, $a0, $t0"
+                    })
+                    .into(),
+                );
                 self.emit("xori $a0, $a0, 1".into());
             }
             _ => {}
@@ -1367,8 +1566,12 @@ impl Backend for LoongArch64 {
                 }
             }
             let any_mem = (i..end).any(|k| args[k].mem);
-            let need_gp = (i..end).filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64)).count();
-            let need_fp = (i..end).filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64)).count();
+            let need_gp = (i..end)
+                .filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
+            let need_fp = (i..end)
+                .filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
             if any_mem || gp + need_gp > 8 || fp + need_fp > 8 {
                 sc += end - i;
             } else {
@@ -1377,7 +1580,11 @@ impl Backend for LoongArch64 {
             }
             i = end;
         }
-        let stack_bytes = if sc > 0 { ((sc * 8 + 15) / 16) * 16 } else { 0 };
+        let stack_bytes = if sc > 0 {
+            (sc * 8).div_ceil(16) * 16
+        } else {
+            0
+        };
         if stack_bytes > 0 {
             self.add_imm("$sp", "$sp", -(stack_bytes as isize));
         }
@@ -1399,8 +1606,12 @@ impl Backend for LoongArch64 {
                 }
             }
             let any_mem = (i..end).any(|k| args[k].mem);
-            let need_gp = (i..end).filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64)).count();
-            let need_fp = (i..end).filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64)).count();
+            let need_gp = (i..end)
+                .filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
+            let need_fp = (i..end)
+                .filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
             if any_mem || gp + need_gp > 8 || fp + need_fp > 8 {
                 for k in i..end {
                     stack_slots.push(k);
@@ -1412,7 +1623,7 @@ impl Backend for LoongArch64 {
             i = end;
         }
         let stack_bytes = if !stack_slots.is_empty() {
-            ((stack_slots.len() * 8 + 15) / 16) * 16
+            (stack_slots.len() * 8).div_ceil(16) * 16
         } else {
             0
         };
@@ -1451,8 +1662,12 @@ impl Backend for LoongArch64 {
                 }
             }
             let any_mem = (i..end).any(|k| args[k].mem);
-            let need_gp = (i..end).filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64)).count();
-            let need_fp = (i..end).filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64)).count();
+            let need_gp = (i..end)
+                .filter(|k| !matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
+            let need_fp = (i..end)
+                .filter(|k| matches!(args[*k].ty, Type::F32 | Type::F64))
+                .count();
             if any_mem || gp + need_gp > 8 || fp + need_fp > 8 {
                 for k in i..end {
                     stack_slots.push(k);
@@ -1464,7 +1679,7 @@ impl Backend for LoongArch64 {
             i = end;
         }
         let stack_bytes = if !stack_slots.is_empty() {
-            ((stack_slots.len() * 8 + 15) / 16) * 16
+            (stack_slots.len() * 8).div_ceil(16) * 16
         } else {
             0
         };

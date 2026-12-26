@@ -170,7 +170,17 @@ pub fn write(
 
     let mut shstr = StrTab::new();
     let mut outs: Vec<Out> = Vec::new();
-    outs.push(Out { name_off: 0, typ: SHT_NULL, flags: 0, offset: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
+    outs.push(Out {
+        name_off: 0,
+        typ: SHT_NULL,
+        flags: 0,
+        offset: 0,
+        size: 0,
+        link: 0,
+        info: 0,
+        align: 0,
+        entsize: 0,
+    });
 
     // User sections' contents.
     for s in secs {
@@ -204,7 +214,13 @@ pub fn write(
     };
     let mut strtab = StrTab::new();
     let mut symtab: Vec<u8> = Vec::new();
-    let emit_sym = |name_off: u32, info: u8, other: u8, shndx: u16, value: u64, size: u64, buf: &mut Vec<u8>| {
+    let emit_sym = |name_off: u32,
+                    info: u8,
+                    other: u8,
+                    shndx: u16,
+                    value: u64,
+                    size: u64,
+                    buf: &mut Vec<u8>| {
         if is64 {
             put32(buf, name_off);
             buf.push(info);
@@ -223,7 +239,15 @@ pub fn write(
     };
     emit_sym(0, 0, 0, 0, 0, 0, &mut symtab);
     for i in 0..nuser {
-        emit_sym(0, (STB_LOCAL << 4) | STT_SECTION, 0, (i + 1) as u16, 0, 0, &mut symtab);
+        emit_sym(
+            0,
+            (STB_LOCAL << 4) | STT_SECTION,
+            0,
+            (i + 1) as u16,
+            0,
+            0,
+            &mut symtab,
+        );
     }
     // Locals (bind == STB_LOCAL at the head of `syms`) precede globals/weaks.
     let mut first_global = (1 + nuser) as u32;
@@ -235,12 +259,24 @@ pub fn write(
         }
     }
     for s in syms {
-        let name_off = if s.name.is_empty() { 0 } else { strtab.add(&s.name) };
+        let name_off = if s.name.is_empty() {
+            0
+        } else {
+            strtab.add(&s.name)
+        };
         let shndx = match s.sec {
             None => 0u16,
             Some(i) => (i + 1) as u16,
         };
-        emit_sym(name_off, (s.bind << 4) | s.typ, s.other, shndx, s.value, s.size, &mut symtab);
+        emit_sym(
+            name_off,
+            (s.bind << 4) | s.typ,
+            s.other,
+            shndx,
+            s.value,
+            s.size,
+            &mut symtab,
+        );
     }
     let symtab_off = align_up(out.len() as u64, if is64 { 8 } else { 4 });
     out.resize(symtab_off as usize, 0);
@@ -296,9 +332,9 @@ pub fn write(
         let file_off = out.len() as u64;
         out.extend_from_slice(&data);
         let rname = if rela {
-            format!(".rela{}", &secs[usec].name)
+            format!(".rela{}", secs[usec].name)
         } else {
-            format!(".rel{}", &secs[usec].name)
+            format!(".rel{}", secs[usec].name)
         };
         outs.push(Out {
             name_off: shstr.add(&rname),
@@ -309,7 +345,19 @@ pub fn write(
             link: symtab_idx,
             info: (usec + 1) as u32,
             align: if is64 { 8 } else { 4 },
-            entsize: if is64 { if rela { 24 } else { 16 } } else { if rela { 12 } else { 8 } },
+            entsize: if is64 {
+                if rela {
+                    24
+                } else {
+                    16
+                }
+            } else {
+                if rela {
+                    12
+                } else {
+                    8
+                }
+            },
         });
     }
 

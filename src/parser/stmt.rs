@@ -1,16 +1,20 @@
-use super::*;
 use super::attr::GnuAttrs;
+use super::*;
 
 impl Parser {
     // ---------- statements ----------
     pub(super) fn emit_cleanup_calls(&self, pairs: &[(SymId, SymId)]) -> Vec<Stmt> {
-        pairs.iter().rev().map(|&(var_sym, fn_sym)| {
-            Stmt::Expr(Expr::Call {
-                callee: Box::new(Expr::Ident(fn_sym)),
-                args: vec![Expr::UnaryOp(UnOp::Addr, Box::new(Expr::Ident(var_sym)))],
-                ret_buf: None,
+        pairs
+            .iter()
+            .rev()
+            .map(|&(var_sym, fn_sym)| {
+                Stmt::Expr(Expr::Call {
+                    callee: Box::new(Expr::Ident(fn_sym)),
+                    args: vec![Expr::UnaryOp(UnOp::Addr, Box::new(Expr::Ident(var_sym)))],
+                    ret_buf: None,
+                })
             })
-        }).collect()
+            .collect()
     }
 
     pub(super) fn resolve_label(&self, name: &str) -> String {
@@ -25,7 +29,10 @@ impl Parser {
     pub(super) fn parse_block(&mut self) -> Result<Stmt, String> {
         let (mut stmts, cleanups) = self.parse_block_raw()?;
         if !cleanups.is_empty()
-            && !matches!(stmts.last(), Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. }))
+            && !matches!(
+                stmts.last(),
+                Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. })
+            )
         {
             stmts.extend(self.emit_cleanup_calls(&cleanups));
         }
@@ -52,14 +59,19 @@ impl Parser {
                 if let Some(top) = self.local_label_scopes.last_mut() {
                     top.insert(lname, mangled);
                 }
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             self.expect_punct(";")?;
         }
         while !self.is_punct("}") && !self.at_end() {
             self.consume_pragmas();
-            if self.is_punct("}") || self.at_end() { break; }
+            if self.is_punct("}") || self.at_end() {
+                break;
+            }
             match self.parse_stmt()? {
                 Stmt::Seq(v) => stmts.extend(v),
                 s => stmts.push(s),
@@ -78,13 +90,14 @@ impl Parser {
         self.parse_c23_attr_into(&mut dummy)
     }
 
-
     pub(super) fn parse_static_assert(&mut self) -> Result<(), String> {
         self.advance(); // _Static_assert / static_assert
         self.expect_punct("(")?;
         let cond = self.parse_assign()?;
         // optional message (C99 string; C23 allows omitting); skip to `)`
-        while !self.is_punct(")") && !self.at_end() { self.advance(); }
+        while !self.is_punct(")") && !self.at_end() {
+            self.advance();
+        }
         self.expect_punct(")")?;
         self.expect_punct(";")?;
         match self.const_eval_ice(&cond) {
@@ -96,14 +109,22 @@ impl Parser {
 
     pub(super) fn parse_stmt(&mut self) -> Result<Stmt, String> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("statement nesting too deep".into()); }
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err("statement nesting too deep".into());
+        }
         let sp = self.tok_spans.get(self.pos).cloned();
         let r = self.parse_stmt_inner();
         self.depth -= 1;
         match (r, sp) {
-            (Ok(s), Some(sp)) if sp.line > 0 && !matches!(s, Stmt::Empty | Stmt::Block(_) | Stmt::Loc { .. }) => {
+            (Ok(s), Some(sp))
+                if sp.line > 0 && !matches!(s, Stmt::Empty | Stmt::Block(_) | Stmt::Loc { .. }) =>
+            {
                 Ok(Stmt::Seq(vec![
-                    Stmt::Loc { line: sp.line as u32, col: sp.col as u32 },
+                    Stmt::Loc {
+                        line: sp.line as u32,
+                        col: sp.col as u32,
+                    },
                     s,
                 ]))
             }
@@ -123,11 +144,15 @@ impl Parser {
                 // scan the parenthesized group, noting `fallthrough`
                 let mut depth = 0i32;
                 while !self.at_end() {
-                    if self.is_punct("(") { depth += 1; }
+                    if self.is_punct("(") {
+                        depth += 1;
+                    }
                     if self.is_punct(")") {
                         depth -= 1;
                         self.advance();
-                        if depth == 0 { break; }
+                        if depth == 0 {
+                            break;
+                        }
                         continue;
                     }
                     if matches!(self.cur(), Some(Tok::Ident(s)) if s == "fallthrough") {
@@ -137,14 +162,20 @@ impl Parser {
                 }
                 continue;
             }
-            if self.is_punct("[") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[") {
+            if self.is_punct("[")
+                && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "[")
+            {
                 let mut depth = 0i32;
                 while !self.at_end() {
-                    if self.is_punct("[") { depth += 1; }
+                    if self.is_punct("[") {
+                        depth += 1;
+                    }
                     if self.is_punct("]") {
                         depth -= 1;
                         self.advance();
-                        if depth == 0 { break; }
+                        if depth == 0 {
+                            break;
+                        }
                         continue;
                     }
                     if matches!(self.cur(), Some(Tok::Ident(s)) if s == "fallthrough") {
@@ -169,20 +200,36 @@ impl Parser {
                 return Err("fallthrough statement out of place".into());
             }
         }
-        if self.is_punct("{") { return self.parse_block(); }
-        if self.is_punct(";") { self.advance(); return Ok(Stmt::Empty); }
-        if self.is_kw("__extension__") { self.advance(); return self.parse_stmt(); }
+        if self.is_punct("{") {
+            return self.parse_block();
+        }
+        if self.is_punct(";") {
+            self.advance();
+            return Ok(Stmt::Empty);
+        }
+        if self.is_kw("__extension__") {
+            self.advance();
+            return self.parse_stmt();
+        }
         if self.at_asm_keyword() {
             let (template, outputs, inputs, clobbers, labels) = self.parse_asm_body_full()?;
             self.expect_punct(";")?;
             if outputs.is_empty() && inputs.is_empty() && clobbers.is_empty() && labels.is_empty() {
                 return Ok(Stmt::InlineAsm(template));
             }
-            return Ok(Stmt::InlineAsmExt { template, outputs, inputs, clobbers, labels });
+            return Ok(Stmt::InlineAsmExt {
+                template,
+                outputs,
+                inputs,
+                clobbers,
+                labels,
+            });
         }
         // C11 `_Static_assert` / C23 `static_assert` (verified).
         if self.is_kw("_Static_assert") || self.is_kw("static_assert") {
-            if self.is_kw("_Static_assert") { self.require_std(3, "_Static_assert")?; }
+            if self.is_kw("_Static_assert") {
+                self.require_std(3, "_Static_assert")?;
+            }
             self.parse_static_assert()?;
             return Ok(Stmt::Empty);
         }
@@ -192,7 +239,12 @@ impl Parser {
             let cond = self.parse_expr()?;
             self.expect_punct(")")?;
             let then = Box::new(self.parse_stmt()?);
-            let els = if self.is_kw("else") { self.advance(); Some(Box::new(self.parse_stmt()?)) } else { None };
+            let els = if self.is_kw("else") {
+                self.advance();
+                Some(Box::new(self.parse_stmt()?))
+            } else {
+                None
+            };
             return Ok(Stmt::If { cond, then, els });
         }
         if self.is_kw("while") {
@@ -236,9 +288,17 @@ impl Parser {
             } else {
                 Some(Box::new(self.parse_for_init()?))
             };
-            let cond = if self.is_punct(";") { None } else { Some(self.parse_expr()?) };
+            let cond = if self.is_punct(";") {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
             self.expect_punct(";")?;
-            let step = if self.is_punct(")") { None } else { Some(self.parse_expr()?) };
+            let step = if self.is_punct(")") {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
             self.expect_punct(")")?;
             let d = self.cleanup_scopes.len();
             self.break_depths.push(d);
@@ -250,9 +310,19 @@ impl Parser {
             self.scopes.pop();
             self.struct_scopes.pop();
             if for_cleanups.is_empty() {
-                return Ok(Stmt::For { init, cond, step, body });
+                return Ok(Stmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                });
             }
-            let mut seq = vec![Stmt::For { init, cond, step, body }];
+            let mut seq = vec![Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            }];
             seq.extend(self.emit_cleanup_calls(&for_cleanups));
             return Ok(Stmt::Block(seq));
         }
@@ -274,11 +344,21 @@ impl Parser {
                 self.advance();
                 let hi_e = self.parse_expr()?;
                 self.expect_punct(":")?;
-                let lo = self.const_eval_ice(&e).ok_or("case range lower bound must be constant")?;
-                let hi = self.const_eval_ice(&hi_e).ok_or("case range upper bound must be constant")?;
-                if lo > hi { return Ok(Stmt::Empty); }
-                if hi - lo > 8192 { return Err("case range too large".into()); }
-                let seq = (lo..=hi).map(|v| Stmt::CaseLabel(Some(Expr::Int(v)))).collect();
+                let lo = self
+                    .const_eval_ice(&e)
+                    .ok_or("case range lower bound must be constant")?;
+                let hi = self
+                    .const_eval_ice(&hi_e)
+                    .ok_or("case range upper bound must be constant")?;
+                if lo > hi {
+                    return Ok(Stmt::Empty);
+                }
+                if hi - lo > 8192 {
+                    return Err("case range too large".into());
+                }
+                let seq = (lo..=hi)
+                    .map(|v| Stmt::CaseLabel(Some(Expr::Int(v))))
+                    .collect();
                 return Ok(Stmt::Seq(seq));
             }
             self.expect_punct(":")?;
@@ -305,35 +385,54 @@ impl Parser {
             let name = self.resolve_label(&raw);
             self.advance(); // ':'
             let body = self.parse_stmt()?;
-            return Ok(Stmt::Label { name, body: Box::new(body) });
+            return Ok(Stmt::Label {
+                name,
+                body: Box::new(body),
+            });
         }
         if self.is_kw("break") {
             self.advance();
             self.expect_punct(";")?;
-            let depth = self.break_depths.last().copied().unwrap_or(self.cleanup_scopes.len());
+            let depth = self
+                .break_depths
+                .last()
+                .copied()
+                .unwrap_or(self.cleanup_scopes.len());
             let mut cs = Vec::new();
             for scope in self.cleanup_scopes[depth..].iter().rev() {
                 cs.extend(self.emit_cleanup_calls(scope));
             }
-            if cs.is_empty() { return Ok(Stmt::Break); }
+            if cs.is_empty() {
+                return Ok(Stmt::Break);
+            }
             cs.push(Stmt::Break);
             return Ok(Stmt::Seq(cs));
         }
         if self.is_kw("continue") {
             self.advance();
             self.expect_punct(";")?;
-            let depth = self.continue_depths.last().copied().unwrap_or(self.cleanup_scopes.len());
+            let depth = self
+                .continue_depths
+                .last()
+                .copied()
+                .unwrap_or(self.cleanup_scopes.len());
             let mut cs = Vec::new();
             for scope in self.cleanup_scopes[depth..].iter().rev() {
                 cs.extend(self.emit_cleanup_calls(scope));
             }
-            if cs.is_empty() { return Ok(Stmt::Continue); }
+            if cs.is_empty() {
+                return Ok(Stmt::Continue);
+            }
             cs.push(Stmt::Continue);
             return Ok(Stmt::Seq(cs));
         }
         if self.is_kw("return") {
             self.advance();
-            let e = if self.is_punct(";") || self.at_end() { None } else { Some(self.parse_expr()?) };
+            let e = if self.is_punct(";") || self.at_end() {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
             self.expect_punct(";")?;
             let mut cs = Vec::new();
             for scope in self.cleanup_scopes.iter().rev() {
@@ -350,7 +449,10 @@ impl Parser {
                     None
                 } else {
                     let tmp = self.alloc_local("", rty);
-                    seq.push(Stmt::Decl(vec![VarDef { sym: tmp, init: Some(val) }]));
+                    seq.push(Stmt::Decl(vec![VarDef {
+                        sym: tmp,
+                        init: Some(val),
+                    }]));
                     Some(Expr::Ident(tmp))
                 }
             } else {
@@ -362,14 +464,18 @@ impl Parser {
         }
         // local declaration?
         if self.peek_decl() {
-            return Ok(self.parse_local_decl()?);
+            return self.parse_local_decl();
         }
-        Ok(self.parse_expr_stmt()?)
+        self.parse_expr_stmt()
     }
 
     pub(super) fn expect_kw(&mut self, kw: &str) -> Result<(), String> {
-        if self.is_kw(kw) { self.advance(); Ok(()) }
-        else { Err(format!("expected '{}', found {:?}", kw, self.cur())) }
+        if self.is_kw(kw) {
+            self.advance();
+            Ok(())
+        } else {
+            Err(format!("expected '{}', found {:?}", kw, self.cur()))
+        }
     }
 
     pub(super) fn parse_for_init(&mut self) -> Result<Stmt, String> {
@@ -381,7 +487,9 @@ impl Parser {
     }
 
     pub(super) fn peek_decl(&mut self) -> bool {
-        if self.is_kw("typedef") { return true; }
+        if self.is_kw("typedef") {
+            return true;
+        }
         let save = self.pos;
         let ok = self.parse_type_spec().is_ok();
         self.pos = save;
@@ -414,15 +522,18 @@ impl Parser {
                         self.advance();
                         let hi_e = self.parse_cond()?;
                         self.expect_punct("]")?;
-                        let lo = self.const_eval_ice(&e)
+                        let lo = self
+                            .const_eval_ice(&e)
                             .ok_or_else(|| "array designator must be constant".to_string())?;
-                        let hi = self.const_eval_ice(&hi_e)
+                        let hi = self
+                            .const_eval_ice(&hi_e)
                             .ok_or_else(|| "array designator must be constant".to_string())?;
                         range_bounds = Some((lo.max(0) as usize, hi.max(0) as usize));
                         designator.push(DesignatorStep::Index(lo.max(0) as usize));
                     } else {
                         self.expect_punct("]")?;
-                        let idx = self.const_eval_ice(&e)
+                        let idx = self
+                            .const_eval_ice(&e)
                             .ok_or_else(|| "array designator must be constant".to_string())?;
                         designator.push(DesignatorStep::Index(idx.max(0) as usize));
                     }
@@ -441,7 +552,10 @@ impl Parser {
                         if let Some(DesignatorStep::Index(slot)) = d.last_mut() {
                             *slot = idx;
                         }
-                        entries.push(InitEntry { designator: d, value: value.clone() });
+                        entries.push(InitEntry {
+                            designator: d,
+                            value: value.clone(),
+                        });
                     }
                 }
             } else {
@@ -470,37 +584,59 @@ impl Parser {
             }
             let mut td_vla = vec![];
             loop {
-                let (name, ty, q, d_attrs) = self.parse_declarator_q(base.clone(), base_q.clone())?;
+                let (name, ty, q, d_attrs) =
+                    self.parse_declarator_q(base.clone(), base_q.clone())?;
                 for (dsym, expr) in self.pending_vla.drain(..) {
-                    td_vla.push(VarDef { sym: dsym, init: Some(expr) });
+                    td_vla.push(VarDef {
+                        sym: dsym,
+                        init: Some(expr),
+                    });
                 }
                 let name = name.ok_or("typedef without name")?;
                 let id = self.define(&name, ty, false);
-            self.syms[id].is_typedef = true;
-            self.syms[id].qnode = q;
-            self.syms[id].align = match (spec_align, d_attrs.aligned) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            if d_attrs.transparent_union || self.last_attrs.transparent_union {
-                if let Type::Struct { name: un, fields, is_union: true, align, packed } = self.ty(self.syms[id].ty).clone() {
-                    let eff_name = if un.is_none() {
-                        self.static_counter += 1;
-                        let n = format!("__anon_tu_{}", self.static_counter);
-                        let new_tid = self.intern_ty(Type::Struct { name: Some(n.clone()), fields, is_union: true, align, packed });
-                        self.syms[id].ty = new_tid;
-                        n
-                    } else {
-                        un.unwrap_or_default()
-                    };
-                    self.transparent_unions.insert(eff_name);
+                self.syms[id].is_typedef = true;
+                self.syms[id].qnode = q;
+                self.syms[id].align = match (spec_align, d_attrs.aligned) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if d_attrs.transparent_union || self.last_attrs.transparent_union {
+                    if let Type::Struct {
+                        name: un,
+                        fields,
+                        is_union: true,
+                        align,
+                        packed,
+                    } = self.ty(self.syms[id].ty).clone()
+                    {
+                        let eff_name = if un.is_none() {
+                            self.static_counter += 1;
+                            let n = format!("__anon_tu_{}", self.static_counter);
+                            let new_tid = self.intern_ty(Type::Struct {
+                                name: Some(n.clone()),
+                                fields,
+                                is_union: true,
+                                align,
+                                packed,
+                            });
+                            self.syms[id].ty = new_tid;
+                            n
+                        } else {
+                            un.unwrap_or_default()
+                        };
+                        self.transparent_unions.insert(eff_name);
+                    }
                 }
-            }
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             self.expect_punct(";")?;
-            if td_vla.is_empty() { return Ok(Stmt::Empty); }
+            if td_vla.is_empty() {
+                return Ok(Stmt::Empty);
+            }
             return Ok(Stmt::Decl(td_vla));
         }
         let (base, base_q) = self.parse_type_spec_q()?;
@@ -509,7 +645,9 @@ impl Parser {
         let is_tls = self.last_tls;
         if is_tls && !is_static && !is_extern {
             // C11: a block-scope _Thread_local object needs static/extern.
-            return Err("function-scope variable implicitly auto and declared '_Thread_local'".into());
+            return Err(
+                "function-scope variable implicitly auto and declared '_Thread_local'".into(),
+            );
         }
         let is_constexpr = self.last_constexpr;
         let is_auto = self.last_auto;
@@ -531,7 +669,12 @@ impl Parser {
                 }
                 let name = self.expect_ident()?;
                 let d_attrs = self.parse_gnu_attrs()?;
-                (Some(name), Type::Void, QNode::from_quals(base_q.quals), d_attrs)
+                (
+                    Some(name),
+                    Type::Void,
+                    QNode::from_quals(base_q.quals),
+                    d_attrs,
+                )
             } else {
                 self.parse_declarator_q(base.clone(), base_q.clone())?
             };
@@ -566,7 +709,9 @@ impl Parser {
                         let saved_ll = std::mem::take(&mut self.local_label_scopes);
                         let body_pos = self.pos;
                         let mut p_open = decl_start;
-                        while p_open < body_pos && !matches!(self.toks.get(p_open), Some(Tok::Punct(p)) if p == "(") {
+                        while p_open < body_pos
+                            && !matches!(self.toks.get(p_open), Some(Tok::Punct(p)) if p == "(")
+                        {
                             p_open += 1;
                         }
                         self.frame_size = 0;
@@ -577,12 +722,17 @@ impl Parser {
                         let _ = self.parse_declarator_q(base.clone(), base_q.clone())?;
                         self.collect_params_at = None;
                         self.pos = body_pos;
-                        let nparams: Vec<SymId> = self.def_params.iter().cloned()
+                        let nparams: Vec<SymId> = self
+                            .def_params
+                            .iter()
+                            .cloned()
                             .filter(|p| !matches!(self.sym_ty(*p), Type::Void))
                             .collect();
                         let sret = if self.struct_return_mem(ret) {
                             Some(self.alloc_local("", Type::Ptr(ret.clone())))
-                        } else { None };
+                        } else {
+                            None
+                        };
                         let nbody = match self.parse_block()? {
                             Stmt::Block(v) => v,
                             other => vec![other],
@@ -603,7 +753,11 @@ impl Parser {
                             always_inline: d_attrs.always_inline,
                             is_inline: false,
                             noinline: d_attrs.noinline,
-                            line: self.tok_spans.get(self.pos).map(|s| s.line as u32).unwrap_or(1),
+                            line: self
+                                .tok_spans
+                                .get(self.pos)
+                                .map(|s| s.line as u32)
+                                .unwrap_or(1),
                         });
                         self.scopes.pop();
                         self.frame_size = saved_frame;
@@ -618,23 +772,33 @@ impl Parser {
                 if let Some(n) = &name {
                     let prior = self.scopes.first().and_then(|m| m.get(n)).copied();
                     let final_ty = match (&ty, prior) {
-                        (Type::Array(_, None), Some(pid)) if matches!(self.sym_ty(pid), Type::Array(_, Some(_))) => {
+                        (Type::Array(_, None), Some(pid))
+                            if matches!(self.sym_ty(pid), Type::Array(_, Some(_))) =>
+                        {
                             self.sym_ty(pid).clone()
                         }
                         _ => ty.clone(),
                     };
                     let sym = self.define(n, final_ty, true);
-                    self.syms[sym].is_func = is_func_decl || prior.map_or(false, |pid| self.syms[pid].is_func);
-                    self.syms[sym].tls = is_tls || prior.map_or(false, |pid| self.syms[pid].tls);
+                    self.syms[sym].is_func =
+                        is_func_decl || prior.is_some_and(|pid| self.syms[pid].is_func);
+                    self.syms[sym].tls = is_tls || prior.is_some_and(|pid| self.syms[pid].tls);
                     self.syms[sym].align = eff_align;
                     self.syms[sym].qnode = q;
-                    self.syms[sym].asm_name = asm_name.or_else(|| prior.and_then(|pid| self.syms[pid].asm_name.clone()));
+                    self.syms[sym].asm_name =
+                        asm_name.or_else(|| prior.and_then(|pid| self.syms[pid].asm_name.clone()));
                 }
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             if name.is_none() && vla_dims.is_empty() {
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             let mut init = None;
@@ -646,7 +810,9 @@ impl Parser {
                     if is_static {
                         self.static_counter += 1;
                         self.syms[sym].name = format!(
-                            "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
+                            "__crusty_static_{}_{}",
+                            self.static_counter,
+                            sanitize(&self.cur_func)
                         );
                         self.syms[sym].defined = true;
                         self.syms[sym].tls = is_tls;
@@ -662,7 +828,9 @@ impl Parser {
                 let i = self.parse_initializer()?;
                 if is_auto {
                     if matches!(i, Expr::InitList(_)) {
-                        return Err("'auto' cannot deduce a type from a braced initializer list".into());
+                        return Err(
+                            "'auto' cannot deduce a type from a braced initializer list".into()
+                        );
                     }
                     ty = self.deduce_auto_ty(&i);
                     if self.is_punct(",") {
@@ -686,7 +854,10 @@ impl Parser {
                 None
             };
             for (dsym, dexpr) in vla_dims {
-                vars.push(VarDef { sym: dsym, init: Some(dexpr) });
+                vars.push(VarDef {
+                    sym: dsym,
+                    init: Some(dexpr),
+                });
             }
             if is_vla_arr {
                 let sym = self.alloc_local(name.as_deref().unwrap_or(""), ty.clone());
@@ -697,8 +868,15 @@ impl Parser {
                 if !vars.is_empty() {
                     extra_stmts.push(Stmt::Decl(std::mem::take(&mut vars)));
                 }
-                extra_stmts.push(Stmt::Vla { sym, size: size_expr, elem_size: 1 });
-                if self.is_punct(",") { self.advance(); continue; }
+                extra_stmts.push(Stmt::Vla {
+                    sym,
+                    size: size_expr,
+                    elem_size: 1,
+                });
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             if is_static {
@@ -707,35 +885,50 @@ impl Parser {
                     let s = self.define(name.as_deref().unwrap_or(""), ty.clone(), true);
                     self.static_counter += 1;
                     self.syms[s].name = format!(
-                        "__crusty_static_{}_{}", self.static_counter, sanitize(&self.cur_func)
+                        "__crusty_static_{}_{}",
+                        self.static_counter,
+                        sanitize(&self.cur_func)
                     );
                     s
                 });
                 self.syms[sym].ty = self.intern_ty(ty.clone());
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
-                    if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
+                    if let Some(v) = cexpr_val {
+                        self.syms[sym].const_value = Some(v);
+                    }
                     q.quals.is_const = true;
                 }
                 self.syms[sym].defined = true;
                 self.syms[sym].tls = is_tls;
                 self.syms[sym].align = eff_align;
                 self.syms[sym].qnode = q;
-                self.globals.push(GlobalVar { sym, init, is_static: true, tls: is_tls });
+                self.globals.push(GlobalVar {
+                    sym,
+                    init,
+                    is_static: true,
+                    tls: is_tls,
+                });
             } else {
                 let sym = match pre_sym {
-                    Some(sym) => { self.place_local(sym, ty, eff_align); sym }
+                    Some(sym) => {
+                        self.place_local(sym, ty, eff_align);
+                        sym
+                    }
                     None => self.alloc_local_aligned(name.as_deref().unwrap_or(""), ty, eff_align),
                 };
                 self.syms[sym].asm_name = asm_name;
                 if is_constexpr {
                     self.constexpr_syms.insert(sym);
-                    if let Some(v) = cexpr_val { self.syms[sym].const_value = Some(v); }
+                    if let Some(v) = cexpr_val {
+                        self.syms[sym].const_value = Some(v);
+                    }
                     q.quals.is_const = true;
                 }
                 self.syms[sym].qnode = q;
                 if let Some(cfn) = d_attrs.cleanup.or_else(|| spec_cleanup.clone()) {
-                    let fsym = self.lookup(&cfn)
+                    let fsym = self
+                        .lookup(&cfn)
                         .ok_or_else(|| format!("cleanup function '{}' not declared", cfn))?;
                     if let Some(top) = self.cleanup_scopes.last_mut() {
                         top.push((sym, fsym));
@@ -743,7 +936,10 @@ impl Parser {
                 }
                 vars.push(VarDef { sym, init });
             }
-            if self.is_punct(",") { self.advance(); continue; }
+            if self.is_punct(",") {
+                self.advance();
+                continue;
+            }
             break;
         }
         self.expect_punct(";")?;
@@ -770,9 +966,12 @@ impl Parser {
         let mut cur_stmts: Vec<Stmt> = vec![];
         fn stmt_has_case_label(s: &Stmt) -> bool {
             match s {
-                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(stmt_has_case_label),
+                Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                    v.iter().any(stmt_has_case_label)
+                }
                 Stmt::If { then, els, .. } => {
-                    stmt_has_case_label(then) || els.as_ref().map_or(false, |e| stmt_has_case_label(e))
+                    stmt_has_case_label(then)
+                        || els.as_ref().is_some_and(|e| stmt_has_case_label(e))
                 }
                 Stmt::CaseLabel(_) => true,
                 _ => false,
@@ -781,50 +980,83 @@ impl Parser {
         fn flatten_block_labels(p: &mut Parser, s: Stmt, out: &mut Vec<Stmt>) {
             match s {
                 Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                    for x in v { flatten_block_labels(p, x, out); }
+                    for x in v {
+                        flatten_block_labels(p, x, out);
+                    }
                 }
-                Stmt::If { cond, then, els } if stmt_has_case_label(&then) || els.as_ref().map_or(false, |e| stmt_has_case_label(e)) => {
+                Stmt::If { cond, then, els }
+                    if stmt_has_case_label(&then)
+                        || els.as_ref().is_some_and(|e| stmt_has_case_label(e)) =>
+                {
                     p.static_counter += 1;
                     let skip_lbl = format!("__sw_if_skip_{}", p.static_counter);
                     out.push(Stmt::If {
                         cond: Expr::UnaryOp(UnOp::Not, Box::new(cond)),
-                        then: Box::new(Stmt::Goto { label: skip_lbl.clone() }),
+                        then: Box::new(Stmt::Goto {
+                            label: skip_lbl.clone(),
+                        }),
                         els: None,
                     });
                     flatten_block_labels(p, *then, out);
                     if let Some(e) = els {
                         p.static_counter += 1;
                         let end_lbl = format!("__sw_if_end_{}", p.static_counter);
-                        out.push(Stmt::Goto { label: end_lbl.clone() });
-                        out.push(Stmt::Label { name: skip_lbl, body: Box::new(Stmt::Block(vec![])) });
+                        out.push(Stmt::Goto {
+                            label: end_lbl.clone(),
+                        });
+                        out.push(Stmt::Label {
+                            name: skip_lbl,
+                            body: Box::new(Stmt::Block(vec![])),
+                        });
                         flatten_block_labels(p, *e, out);
-                        out.push(Stmt::Label { name: end_lbl, body: Box::new(Stmt::Block(vec![])) });
+                        out.push(Stmt::Label {
+                            name: end_lbl,
+                            body: Box::new(Stmt::Block(vec![])),
+                        });
                     } else {
-                        out.push(Stmt::Label { name: skip_lbl, body: Box::new(Stmt::Block(vec![])) });
+                        out.push(Stmt::Label {
+                            name: skip_lbl,
+                            body: Box::new(Stmt::Block(vec![])),
+                        });
                     }
                 }
                 other => out.push(other),
             }
         }
         loop {
-            if self.is_punct("}") || self.at_end() { break; }
+            if self.is_punct("}") || self.at_end() {
+                break;
+            }
             if self.is_kw("case") {
                 self.advance();
                 let e = self.parse_expr()?;
                 let range_hi = if self.is_punct("...") {
                     self.advance();
                     Some(self.parse_expr()?)
-                } else { None };
+                } else {
+                    None
+                };
                 self.expect_punct(":")?;
                 if !cur_stmts.is_empty() {
-                    let is_def = matches!(&cur_exprs, Some(v) if v.is_empty()); cases.push(CaseDef { exprs: cur_exprs.take().unwrap_or_default(), is_default: is_def, body: Stmt::Block(std::mem::take(&mut cur_stmts)) });
+                    let is_def = matches!(&cur_exprs, Some(v) if v.is_empty());
+                    cases.push(CaseDef {
+                        exprs: cur_exprs.take().unwrap_or_default(),
+                        is_default: is_def,
+                        body: Stmt::Block(std::mem::take(&mut cur_stmts)),
+                    });
                 }
                 if let Some(hi_e) = range_hi {
-                    let lo = self.const_eval_ice(&e).ok_or("case range lower bound must be constant")?;
-                    let hi = self.const_eval_ice(&hi_e).ok_or("case range upper bound must be constant")?;
+                    let lo = self
+                        .const_eval_ice(&e)
+                        .ok_or("case range lower bound must be constant")?;
+                    let hi = self
+                        .const_eval_ice(&hi_e)
+                        .ok_or("case range upper bound must be constant")?;
                     let v = cur_exprs.get_or_insert_with(Vec::new);
                     if lo <= hi && hi - lo <= 8192 {
-                        for val in lo..=hi { v.push(Expr::Int(val)); }
+                        for val in lo..=hi {
+                            v.push(Expr::Int(val));
+                        }
                     }
                 } else {
                     match &mut cur_exprs {
@@ -836,7 +1068,12 @@ impl Parser {
                 self.advance();
                 self.expect_punct(":")?;
                 if !cur_stmts.is_empty() {
-                    let is_def = matches!(&cur_exprs, Some(v) if v.is_empty()); cases.push(CaseDef { exprs: cur_exprs.take().unwrap_or_default(), is_default: is_def, body: Stmt::Block(std::mem::take(&mut cur_stmts)) });
+                    let is_def = matches!(&cur_exprs, Some(v) if v.is_empty());
+                    cases.push(CaseDef {
+                        exprs: cur_exprs.take().unwrap_or_default(),
+                        is_default: is_def,
+                        body: Stmt::Block(std::mem::take(&mut cur_stmts)),
+                    });
                 }
                 cur_exprs = Some(vec![]);
             } else {
@@ -849,7 +1086,11 @@ impl Parser {
                             Stmt::CaseLabel(Some(e)) => {
                                 if !cur_stmts.is_empty() {
                                     let is_def = matches!(&cur_exprs, Some(v) if v.is_empty());
-                                    cases.push(CaseDef { exprs: cur_exprs.take().unwrap_or_default(), is_default: is_def, body: Stmt::Block(std::mem::take(&mut cur_stmts)) });
+                                    cases.push(CaseDef {
+                                        exprs: cur_exprs.take().unwrap_or_default(),
+                                        is_default: is_def,
+                                        body: Stmt::Block(std::mem::take(&mut cur_stmts)),
+                                    });
                                 }
                                 match &mut cur_exprs {
                                     Some(v) => v.push(e),
@@ -859,7 +1100,11 @@ impl Parser {
                             Stmt::CaseLabel(None) => {
                                 if !cur_stmts.is_empty() {
                                     let is_def = matches!(&cur_exprs, Some(v) if v.is_empty());
-                                    cases.push(CaseDef { exprs: cur_exprs.take().unwrap_or_default(), is_default: is_def, body: Stmt::Block(std::mem::take(&mut cur_stmts)) });
+                                    cases.push(CaseDef {
+                                        exprs: cur_exprs.take().unwrap_or_default(),
+                                        is_default: is_def,
+                                        body: Stmt::Block(std::mem::take(&mut cur_stmts)),
+                                    });
                                 }
                                 cur_exprs = Some(vec![]);
                             }
@@ -873,9 +1118,13 @@ impl Parser {
         }
         self.expect_punct("}")?;
         if cur_exprs.is_some() || !cur_stmts.is_empty() {
-            let is_def = matches!(&cur_exprs, Some(v) if v.is_empty()); cases.push(CaseDef { exprs: cur_exprs.unwrap_or_default(), is_default: is_def, body: Stmt::Block(cur_stmts) });
+            let is_def = matches!(&cur_exprs, Some(v) if v.is_empty());
+            cases.push(CaseDef {
+                exprs: cur_exprs.unwrap_or_default(),
+                is_default: is_def,
+                body: Stmt::Block(cur_stmts),
+            });
         }
         Ok(cases)
     }
-
 }

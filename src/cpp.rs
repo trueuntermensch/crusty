@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 enum Tok {
     Ident(String),
     Num(String),
-    Str(String),   // raw, including quotes
-    Chr(String),   // raw, including quotes
+    Str(String), // raw, including quotes
+    Chr(String), // raw, including quotes
     Punct(String),
     FuncParen, // '(' immediately after identifier (function-like #define)
-    NL,            // newline (directive boundary)
+    NL,        // newline (directive boundary)
     EOF,
 }
 
@@ -24,16 +24,18 @@ impl Tok {
             Tok::EOF => String::new(),
         }
     }
-    fn is_ident(&self, name: &str) -> bool { matches!(self, Tok::Ident(s) if s == name) }
+    fn is_ident(&self, name: &str) -> bool {
+        matches!(self, Tok::Ident(s) if s == name)
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Macro {
     func: bool,
     params: Vec<String>,
-    varargs: bool,            // `...` or GNU NAME...
+    varargs: bool, // `...` or GNU NAME...
     vararg_name: Option<String>,
-    body: Vec<Tok>,           // tokens (no NL inside body)
+    body: Vec<Tok>, // tokens (no NL inside body)
 }
 
 /// C standard dialect selected by `-std`.
@@ -47,17 +49,28 @@ pub struct StdMode {
 }
 
 impl StdMode {
-    pub fn default_permissive() -> Self { StdMode { rank: 5, gnu: true } }
-    pub fn rank(&self) -> u8 { self.rank }
-    pub fn is_gnu(&self) -> bool { self.gnu }
+    pub fn default_permissive() -> Self {
+        StdMode { rank: 5, gnu: true }
+    }
+    pub fn rank(&self) -> u8 {
+        self.rank
+    }
+    pub fn is_gnu(&self) -> bool {
+        self.gnu
+    }
     /// True if a feature requiring standard rank `min` may be used:
     /// always in GNU modes, otherwise only at or above its standard.
-    pub fn allows(&self, min_rank: u8) -> bool { self.gnu || self.rank >= min_rank }
+    pub fn allows(&self, min_rank: u8) -> bool {
+        self.gnu || self.rank >= min_rank
+    }
     pub fn from_name(name: &str) -> Option<StdMode> {
         // GCC spellings: `c11`, `gnu11`, `iso9899:2011`.
         let owned;
         let (gnu, base) = match name.strip_prefix("gnu") {
-            Some(rest) => { owned = format!("c{}", rest); (true, owned.as_str()) }
+            Some(rest) => {
+                owned = format!("c{}", rest);
+                (true, owned.as_str())
+            }
             None => (false, name),
         };
         let rank = match base {
@@ -81,8 +94,18 @@ impl StdMode {
         }
     }
     pub fn label(&self) -> String {
-        let base = match self.rank { 1 => "c89", 2 => "c99", 3 => "c11", 4 => "c17", _ => "c23" };
-        if self.gnu { format!("gnu{}", &base[1..]) } else { base.to_string() }
+        let base = match self.rank {
+            1 => "c89",
+            2 => "c99",
+            3 => "c11",
+            4 => "c17",
+            _ => "c23",
+        };
+        if self.gnu {
+            format!("gnu{}", &base[1..])
+        } else {
+            base.to_string()
+        }
     }
 }
 
@@ -114,26 +137,44 @@ pub struct Cpp {
     counter: u64,
 }
 
-fn is_id_start(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' }
-fn is_id(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
-fn is_num(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'.' || c == b'_' }
+fn is_id_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+fn is_id(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+fn is_num(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'.' || c == b'_'
+}
 
 /// Translation phase 1 trigraph replacement (`??=`→`#`, `??(`→`[`, …),
 /// applied everywhere including string literals, as the standard requires.
 pub fn replace_trigraphs(src: &str) -> String {
-    if !src.contains("??") { return src.to_string(); }
+    if !src.contains("??") {
+        return src.to_string();
+    }
     let mut out = String::with_capacity(src.len());
     let b = src.as_bytes();
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'?' && i + 2 < b.len() && b[i + 1] == b'?' {
             let rep = match b[i + 2] {
-                b'=' => Some('#'), b'/' => Some('\\'), b'\'' => Some('^'),
-                b'(' => Some('['), b')' => Some(']'), b'!' => Some('|'),
-                b'<' => Some('{'), b'>' => Some('}'), b'-' => Some('~'),
+                b'=' => Some('#'),
+                b'/' => Some('\\'),
+                b'\'' => Some('^'),
+                b'(' => Some('['),
+                b')' => Some(']'),
+                b'!' => Some('|'),
+                b'<' => Some('{'),
+                b'>' => Some('}'),
+                b'-' => Some('~'),
                 _ => None,
             };
-            if let Some(r) = rep { out.push(r); i += 3; continue; }
+            if let Some(r) = rep {
+                out.push(r);
+                i += 3;
+                continue;
+            }
         }
         // copy one UTF-8 char verbatim
         let ch_len = utf8_len(b[i]);
@@ -144,18 +185,32 @@ pub fn replace_trigraphs(src: &str) -> String {
 }
 
 fn utf8_len(first: u8) -> usize {
-    if first < 0x80 { 1 } else if first >= 0xF0 { 4 } else if first >= 0xE0 { 3 } else if first >= 0xC0 { 2 } else { 1 }
+    if first < 0x80 {
+        1
+    } else if first >= 0xF0 {
+        4
+    } else if first >= 0xE0 {
+        3
+    } else if first >= 0xC0 {
+        2
+    } else {
+        1
+    }
 }
 
 /// Decode a `\uXXXX`/`\UXXXXXXXX` at `b[*i..]` (i at the backslash);
 /// on success returns the char and advances past the sequence.
 fn decode_ucn(b: &[u8], i: &mut usize) -> Option<char> {
-    if *i + 1 >= b.len() || b[*i] != b'\\' || !matches!(b[*i + 1], b'u' | b'U') { return None; }
+    if *i + 1 >= b.len() || b[*i] != b'\\' || !matches!(b[*i + 1], b'u' | b'U') {
+        return None;
+    }
     let ndig = if b[*i + 1] == b'u' { 4 } else { 8 };
     let mut v: u32 = 0;
     for k in 0..ndig {
         let pos = *i + 2 + k;
-        if pos >= b.len() { return None; }
+        if pos >= b.len() {
+            return None;
+        }
         let d = (b[pos] as char).to_digit(16)?;
         v = v * 16 + d;
     }
@@ -170,7 +225,9 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
     let src: &str = if src_in.contains("??") {
         owned = replace_trigraphs(src_in);
         &owned
-    } else { src_in };
+    } else {
+        src_in
+    };
     let b = src.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -179,32 +236,69 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
     while i < n {
         let c = b[i];
         // line continuation
-        if c == b'\\' && i + 1 < n && b[i + 1] == b'\n' { i += 2; adjacent = false; continue; }
-        if c == b'\\' && i + 1 < n && b[i + 1] == b'\r' { i += 1; if i + 1 < n && b[i + 1] == b'\n' { i += 1; } i += 1; continue; }
+        if c == b'\\' && i + 1 < n && b[i + 1] == b'\n' {
+            i += 2;
+            adjacent = false;
+            continue;
+        }
+        if c == b'\\' && i + 1 < n && b[i + 1] == b'\r' {
+            i += 1;
+            if i + 1 < n && b[i + 1] == b'\n' {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
         // comments
         if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
-            while i < n && b[i] != b'\n' { i += 1; }
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
             continue;
         }
         if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
             i += 2;
-            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; }
-            if i + 1 < n { i += 2; }
+            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < n {
+                i += 2;
+            }
             out.push(Tok::Punct(" ".into())); // a space marker (dropped later)
-            adjacent = false; continue;
+            adjacent = false;
+            continue;
         }
         // newline
-        if c == b'\n' { out.push(Tok::NL); i += 1; adjacent = false; continue; }
-        if c == b'\r' { i += 1; continue; }
+        if c == b'\n' {
+            out.push(Tok::NL);
+            i += 1;
+            adjacent = false;
+            continue;
+        }
+        if c == b'\r' {
+            i += 1;
+            continue;
+        }
         // whitespace
-        if c == b' ' || c == b'\t' || c == 0x0b || c == 0x0c { i += 1; adjacent = false; continue; }
+        if c == b' ' || c == b'\t' || c == 0x0b || c == 0x0c {
+            i += 1;
+            adjacent = false;
+            continue;
+        }
         // prefixed string / char (L"...", u"...", U"...", u8"...", and
         // the char forms): one raw token including the prefix, so the
         // serialized output re-lexes as a single prefixed literal.
         {
-            let plen = if c == b'u' && i + 2 < n && b[i + 1] == b'8' && (b[i + 2] == b'"' || b[i + 2] == b'\'') {
+            let plen = if c == b'u'
+                && i + 2 < n
+                && b[i + 1] == b'8'
+                && (b[i + 2] == b'"' || b[i + 2] == b'\'')
+            {
                 Some(2)
-            } else if (c == b'u' || c == b'U' || c == b'L') && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'\'') {
+            } else if (c == b'u' || c == b'U' || c == b'L')
+                && i + 1 < n
+                && (b[i + 1] == b'"' || b[i + 1] == b'\'')
+            {
                 Some(1)
             } else {
                 None
@@ -215,13 +309,25 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
                 let quote = b[i];
                 i += 1;
                 while i < n {
-                    if b[i] == b'\\' { i += 2; continue; }
-                    if b[i] == quote { i += 1; break; }
-                    if b[i] == b'\n' { break; }
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    if b[i] == b'\n' {
+                        break;
+                    }
                     i += 1;
                 }
                 let raw = String::from_utf8_lossy(&b[start..i.min(n)]).to_string();
-                out.push(if quote == b'"' { Tok::Str(raw) } else { Tok::Chr(raw) });
+                out.push(if quote == b'"' {
+                    Tok::Str(raw)
+                } else {
+                    Tok::Chr(raw)
+                });
                 adjacent = true;
                 continue;
             }
@@ -232,14 +338,27 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
             let start = i;
             i += 1;
             while i < n {
-                if b[i] == b'\\' { i += 2; continue; }
-                if b[i] == quote { i += 1; break; }
-                if b[i] == b'\n' { break; }
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if b[i] == b'\n' {
+                    break;
+                }
                 i += 1;
             }
             let raw = String::from_utf8_lossy(&b[start..i.min(n)]).to_string();
-            out.push(if quote == b'"' { Tok::Str(raw) } else { Tok::Chr(raw) });
-            adjacent = true; continue;
+            out.push(if quote == b'"' {
+                Tok::Str(raw)
+            } else {
+                Tok::Chr(raw)
+            });
+            adjacent = true;
+            continue;
         }
         // pp-number
         if c.is_ascii_digit() || (c == b'.' && i + 1 < n && b[i + 1].is_ascii_digit()) {
@@ -254,7 +373,9 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
                     continue;
                 }
                 // `+`/`-` belong to a pp-number only after an exponent marker.
-                if is_num(ch) || ((ch == b'+' || ch == b'-') && matches!(prev, b'e' | b'E' | b'p' | b'P')) {
+                if is_num(ch)
+                    || ((ch == b'+' || ch == b'-') && matches!(prev, b'e' | b'E' | b'p' | b'P'))
+                {
                     prev = ch;
                     i += 1;
                 } else {
@@ -262,24 +383,43 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
                 }
             }
             out.push(Tok::Num(String::from_utf8_lossy(&b[start..i]).to_string()));
-            adjacent = true; continue;
+            adjacent = true;
+            continue;
         }
         // identifier (+ string literal prefixes); `\uXXXX`/`\UXXXXXXXX`
         // universal character names may appear in identifiers too.
-        if is_id_start(c) || c >= 0x80 || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U') && { let mut tmp = i; decode_ucn(b, &mut tmp).is_some() }) {
+        if is_id_start(c)
+            || c >= 0x80
+            || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U') && {
+                let mut tmp = i;
+                decode_ucn(b, &mut tmp).is_some()
+            })
+        {
             let start = i;
             let mut word = String::new();
             let mut saw_ucn = false;
             while i < n {
                 if b[i] == b'\\' {
                     let save = i;
-                    if let Some(ch) = decode_ucn(b, &mut i) { word.push(ch); saw_ucn = true; continue; }
+                    if let Some(ch) = decode_ucn(b, &mut i) {
+                        word.push(ch);
+                        saw_ucn = true;
+                        continue;
+                    }
                     i = save;
                     break;
                 }
-                if is_id(b[i]) { word.push(b[i] as char); i += 1; continue; }
+                if is_id(b[i]) {
+                    word.push(b[i] as char);
+                    i += 1;
+                    continue;
+                }
                 if b[i] >= 0x80 {
-                    if let Some(ch) = src[i..].chars().next() { word.push(ch); i += ch.len_utf8(); continue; }
+                    if let Some(ch) = src[i..].chars().next() {
+                        word.push(ch);
+                        i += ch.len_utf8();
+                        continue;
+                    }
                 }
                 break;
             }
@@ -287,28 +427,47 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
                 word = String::from_utf8_lossy(&b[start..i]).to_string();
             }
             // string prefix L"..." u8"..." u"..." U"..." R"..."
-            if (word == "L" || word == "u8" || word == "u" || word == "U" || word == "R") && i < n && (b[i] == b'"' || b[i] == b'\'') {
+            if (word == "L" || word == "u8" || word == "u" || word == "U" || word == "R")
+                && i < n
+                && (b[i] == b'"' || b[i] == b'\'')
+            {
                 // re-process; simplest: backtrack and let next iteration handle quote, mark prefix by merging
                 out.push(Tok::Ident(word));
                 continue;
             }
             out.push(Tok::Ident(word));
-            adjacent = true; continue;
+            adjacent = true;
+            continue;
         }
         // punctuator (greedy multi-char)
         let three = if i + 2 < n { Some(&b[i..i + 3]) } else { None };
         let two = if i + 1 < n { Some(&b[i..i + 2]) } else { None };
         let punct = match three {
-            Some(b"...") => { i += 3; "...".to_string() }
-            Some(b"<<=") | Some(b">>=") | Some(b"###") => { let s = String::from_utf8_lossy(three.unwrap_or_default()).to_string(); i += 3; s }
-            _ => match two {
-                Some(b"<<") | Some(b">>") | Some(b"<=") | Some(b">=") | Some(b"==") | Some(b"!=")
-                | Some(b"&&") | Some(b"||") | Some(b"++") | Some(b"--") | Some(b"+=") | Some(b"-=")
-                | Some(b"*=") | Some(b"/=") | Some(b"%=") | Some(b"&=") | Some(b"|=") | Some(b"^=")
-                | Some(b"->") | Some(b"::") | Some(b"##") | Some(b"<:") | Some(b":>") | Some(b"<%")
-                | Some(b"%>") | Some(b"%:") => { let s = String::from_utf8_lossy(two.unwrap_or_default()).to_string(); i += 2; s }
-                _ => { i += 1; (c as char).to_string() }
+            Some(b"...") => {
+                i += 3;
+                "...".to_string()
             }
+            Some(b"<<=") | Some(b">>=") | Some(b"###") => {
+                let s = String::from_utf8_lossy(three.unwrap_or_default()).to_string();
+                i += 3;
+                s
+            }
+            _ => match two {
+                Some(b"<<") | Some(b">>") | Some(b"<=") | Some(b">=") | Some(b"==")
+                | Some(b"!=") | Some(b"&&") | Some(b"||") | Some(b"++") | Some(b"--")
+                | Some(b"+=") | Some(b"-=") | Some(b"*=") | Some(b"/=") | Some(b"%=")
+                | Some(b"&=") | Some(b"|=") | Some(b"^=") | Some(b"->") | Some(b"::")
+                | Some(b"##") | Some(b"<:") | Some(b":>") | Some(b"<%") | Some(b"%>")
+                | Some(b"%:") => {
+                    let s = String::from_utf8_lossy(two.unwrap_or_default()).to_string();
+                    i += 2;
+                    s
+                }
+                _ => {
+                    i += 1;
+                    (c as char).to_string()
+                }
+            },
         };
         if punct == "(" && adjacent && matches!(out.last(), Some(Tok::Ident(_))) {
             out.push(Tok::FuncParen);
@@ -325,7 +484,13 @@ fn tokenize(src_in: &str) -> Vec<Tok> {
 fn clean(toks: Vec<Tok>) -> Vec<Tok> {
     toks.into_iter()
         .filter(|t| !matches!(t, Tok::Punct(p) if p == " "))
-        .map(|t| if matches!(t, Tok::FuncParen) { Tok::Punct("(".into()) } else { t })
+        .map(|t| {
+            if matches!(t, Tok::FuncParen) {
+                Tok::Punct("(".into())
+            } else {
+                t
+            }
+        })
         .collect()
 }
 
@@ -337,7 +502,14 @@ struct HTok {
 }
 
 fn expand(pp: &mut Cpp, toks: &[Tok], hidden: &[String]) -> Vec<Tok> {
-    let htoks: Vec<HTok> = toks.iter().cloned().map(|tok| HTok { tok, hide: hidden.to_vec() }).collect();
+    let htoks: Vec<HTok> = toks
+        .iter()
+        .cloned()
+        .map(|tok| HTok {
+            tok,
+            hide: hidden.to_vec(),
+        })
+        .collect();
     expand_h(pp, &htoks).into_iter().map(|h| h.tok).collect()
 }
 
@@ -361,7 +533,10 @@ fn expand_h(pp: &mut Cpp, toks: &[HTok]) -> Vec<HTok> {
                 if name == "__COUNTER__" && !pp.macros.contains_key("__COUNTER__") {
                     let c = pp.counter;
                     pp.counter += 1;
-                    out.push(HTok { tok: Tok::Num(c.to_string()), hide: ht.hide });
+                    out.push(HTok {
+                        tok: Tok::Num(c.to_string()),
+                        hide: ht.hide,
+                    });
                     i += 1;
                     continue;
                 }
@@ -372,8 +547,12 @@ fn expand_h(pp: &mut Cpp, toks: &[HTok]) -> Vec<HTok> {
                             if let Some((args, end)) = collect_args_h(toks, j) {
                                 let mut h2 = ht.hide.clone();
                                 h2.push(name.clone());
-                                let raw_args: Vec<Vec<Tok>> = args.iter().map(|a| a.iter().map(|x| x.tok.clone()).collect()).collect();
-                                let pargs: Vec<Vec<HTok>> = args.iter().map(|a| expand_h(pp, a)).collect();
+                                let raw_args: Vec<Vec<Tok>> = args
+                                    .iter()
+                                    .map(|a| a.iter().map(|x| x.tok.clone()).collect())
+                                    .collect();
+                                let pargs: Vec<Vec<HTok>> =
+                                    args.iter().map(|a| expand_h(pp, a)).collect();
                                 let repl = substitute_h(pp, &m, &raw_args, &pargs, &h2, name);
                                 let mut repl = expand_h(pp, &repl);
                                 let mut next_i = end;
@@ -382,15 +561,35 @@ fn expand_h(pp: &mut Cpp, toks: &[HTok]) -> Vec<HTok> {
                                     if let Some(last_ht) = repl.last().cloned() {
                                         if let Tok::Ident(last) = &last_ht.tok {
                                             if !last_ht.hide.iter().any(|h| h == last) {
-                                                if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
-                                                    if next_i < n && toks[next_i].tok == Tok::Punct("(".into()) {
-                                                        if let Some((args2, end2)) = collect_args_h(toks, next_i) {
+                                                if let Some(m2) =
+                                                    pp.macros.get(last).filter(|m| m.func).cloned()
+                                                {
+                                                    if next_i < n
+                                                        && toks[next_i].tok
+                                                            == Tok::Punct("(".into())
+                                                    {
+                                                        if let Some((args2, end2)) =
+                                                            collect_args_h(toks, next_i)
+                                                        {
                                                             let mut h3 = last_ht.hide.clone();
                                                             h3.push(last.clone());
-                                                            let raw2: Vec<Vec<Tok>> = args2.iter().map(|a| a.iter().map(|x| x.tok.clone()).collect()).collect();
-                                                            let pargs2: Vec<Vec<HTok>> = args2.iter().map(|a| expand_h(pp, a)).collect();
-                                                            let sub = substitute_h(pp, &m2, &raw2, &pargs2, &h3, last);
-                                                            let mut combined = repl[..repl.len() - 1].to_vec();
+                                                            let raw2: Vec<Vec<Tok>> = args2
+                                                                .iter()
+                                                                .map(|a| {
+                                                                    a.iter()
+                                                                        .map(|x| x.tok.clone())
+                                                                        .collect()
+                                                                })
+                                                                .collect();
+                                                            let pargs2: Vec<Vec<HTok>> = args2
+                                                                .iter()
+                                                                .map(|a| expand_h(pp, a))
+                                                                .collect();
+                                                            let sub = substitute_h(
+                                                                pp, &m2, &raw2, &pargs2, &h3, last,
+                                                            );
+                                                            let mut combined =
+                                                                repl[..repl.len() - 1].to_vec();
                                                             combined.extend(expand_h(pp, &sub));
                                                             repl = combined;
                                                             next_i = end2;
@@ -401,7 +600,9 @@ fn expand_h(pp: &mut Cpp, toks: &[HTok]) -> Vec<HTok> {
                                             }
                                         }
                                     }
-                                    if !merged { break; }
+                                    if !merged {
+                                        break;
+                                    }
                                 }
                                 out.extend(repl);
                                 i = next_i;
@@ -422,14 +623,32 @@ fn expand_h(pp: &mut Cpp, toks: &[HTok]) -> Vec<HTok> {
                             if let Some(last_ht) = r.last().cloned() {
                                 if let Tok::Ident(last) = &last_ht.tok {
                                     if !last_ht.hide.iter().any(|h| h == last) {
-                                        if let Some(m2) = pp.macros.get(last).filter(|m| m.func).cloned() {
-                                            if next_i < n && toks[next_i].tok == Tok::Punct("(".into()) {
-                                                if let Some((args, end)) = collect_args_h(toks, next_i) {
+                                        if let Some(m2) =
+                                            pp.macros.get(last).filter(|m| m.func).cloned()
+                                        {
+                                            if next_i < n
+                                                && toks[next_i].tok == Tok::Punct("(".into())
+                                            {
+                                                if let Some((args, end)) =
+                                                    collect_args_h(toks, next_i)
+                                                {
                                                     let mut h3 = last_ht.hide.clone();
                                                     h3.push(last.clone());
-                                                    let raw_args: Vec<Vec<Tok>> = args.iter().map(|a| a.iter().map(|x| x.tok.clone()).collect()).collect();
-                                                    let pargs: Vec<Vec<HTok>> = args.iter().map(|a| expand_h(pp, a)).collect();
-                                                    let sub = substitute_h(pp, &m2, &raw_args, &pargs, &h3, last);
+                                                    let raw_args: Vec<Vec<Tok>> = args
+                                                        .iter()
+                                                        .map(|a| {
+                                                            a.iter()
+                                                                .map(|x| x.tok.clone())
+                                                                .collect()
+                                                        })
+                                                        .collect();
+                                                    let pargs: Vec<Vec<HTok>> = args
+                                                        .iter()
+                                                        .map(|a| expand_h(pp, a))
+                                                        .collect();
+                                                    let sub = substitute_h(
+                                                        pp, &m2, &raw_args, &pargs, &h3, last,
+                                                    );
                                                     let mut combined = r[..r.len() - 1].to_vec();
                                                     combined.extend(expand_h(pp, &sub));
                                                     repl = combined;
@@ -466,17 +685,34 @@ fn collect_args(toks: &[Tok], open: usize) -> Option<(Vec<Vec<Tok>>, usize)> {
     while i < n {
         match &toks[i] {
             Tok::EOF => return None,
-            Tok::Punct(p) if p == "(" => { depth += 1; if depth > 1 { if let Some(last) = args.last_mut() { last.push(toks[i].clone()); } } }
+            Tok::Punct(p) if p == "(" => {
+                depth += 1;
+                if depth > 1 {
+                    if let Some(last) = args.last_mut() {
+                        last.push(toks[i].clone());
+                    }
+                }
+            }
             Tok::Punct(p) if p == ")" => {
                 depth -= 1;
                 if depth == 0 {
-                    if args.len() == 1 && args[0].is_empty() { args.clear(); }
+                    if args.len() == 1 && args[0].is_empty() {
+                        args.clear();
+                    }
                     return Some((args, i + 1));
                 }
-                if let Some(last) = args.last_mut() { last.push(toks[i].clone()); }
+                if let Some(last) = args.last_mut() {
+                    last.push(toks[i].clone());
+                }
             }
-            Tok::Punct(p) if p == "," && depth == 1 => { args.push(vec![]); }
-            _ => if let Some(last) = args.last_mut() { last.push(toks[i].clone()); },
+            Tok::Punct(p) if p == "," && depth == 1 => {
+                args.push(vec![]);
+            }
+            _ => {
+                if let Some(last) = args.last_mut() {
+                    last.push(toks[i].clone());
+                }
+            }
         }
         i += 1;
     }
@@ -491,17 +727,34 @@ fn collect_args_h(toks: &[HTok], open: usize) -> Option<(Vec<Vec<HTok>>, usize)>
     while i < n {
         match &toks[i].tok {
             Tok::EOF => return None,
-            Tok::Punct(p) if p == "(" => { depth += 1; if depth > 1 { if let Some(last) = args.last_mut() { last.push(toks[i].clone()); } } }
+            Tok::Punct(p) if p == "(" => {
+                depth += 1;
+                if depth > 1 {
+                    if let Some(last) = args.last_mut() {
+                        last.push(toks[i].clone());
+                    }
+                }
+            }
             Tok::Punct(p) if p == ")" => {
                 depth -= 1;
                 if depth == 0 {
-                    if args.len() == 1 && args[0].is_empty() { args.clear(); }
+                    if args.len() == 1 && args[0].is_empty() {
+                        args.clear();
+                    }
                     return Some((args, i + 1));
                 }
-                if let Some(last) = args.last_mut() { last.push(toks[i].clone()); }
+                if let Some(last) = args.last_mut() {
+                    last.push(toks[i].clone());
+                }
             }
-            Tok::Punct(p) if p == "," && depth == 1 => { args.push(vec![]); }
-            _ => if let Some(last) = args.last_mut() { last.push(toks[i].clone()); },
+            Tok::Punct(p) if p == "," && depth == 1 => {
+                args.push(vec![]);
+            }
+            _ => {
+                if let Some(last) = args.last_mut() {
+                    last.push(toks[i].clone());
+                }
+            }
         }
         i += 1;
     }
@@ -511,13 +764,25 @@ fn collect_args_h(toks: &[HTok], open: usize) -> Option<(Vec<Vec<HTok>>, usize)>
 fn join_commas_h(parts: &[Vec<HTok>], hide: &[String]) -> Vec<HTok> {
     let mut out = vec![];
     for (i, p) in parts.iter().enumerate() {
-        if i > 0 { out.push(HTok { tok: Tok::Punct(",".into()), hide: hide.to_vec() }); }
+        if i > 0 {
+            out.push(HTok {
+                tok: Tok::Punct(",".into()),
+                hide: hide.to_vec(),
+            });
+        }
         out.extend(p.clone());
     }
     out
 }
 
-fn substitute_h(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<HTok>], hidden: &[String], macro_name: &str) -> Vec<HTok> {
+fn substitute_h(
+    pp: &mut Cpp,
+    m: &Macro,
+    raw_args: &[Vec<Tok>],
+    pargs: &[Vec<HTok>],
+    hidden: &[String],
+    macro_name: &str,
+) -> Vec<HTok> {
     let mut map: HashMap<String, Vec<HTok>> = HashMap::new();
     let mut rawmap: HashMap<String, Vec<Tok>> = HashMap::new();
     for (k, name) in m.params.iter().enumerate() {
@@ -526,10 +791,21 @@ fn substitute_h(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<HTo
         map.insert(name.clone(), exp);
         rawmap.insert(name.clone(), raw);
     }
-    let extra_raw = if m.varargs && raw_args.len() > m.params.len() { raw_args[m.params.len()..].to_vec() } else { vec![] };
+    let extra_raw = if m.varargs && raw_args.len() > m.params.len() {
+        raw_args[m.params.len()..].to_vec()
+    } else {
+        vec![]
+    };
     let va_raw: Vec<Tok> = join_commas(&extra_raw);
     let va_exp: Vec<HTok> = with_hide(
-        join_commas_h(&if pargs.len() > m.params.len() { pargs[m.params.len()..].to_vec() } else { vec![] }, hidden),
+        join_commas_h(
+            &if pargs.len() > m.params.len() {
+                pargs[m.params.len()..].to_vec()
+            } else {
+                vec![]
+            },
+            hidden,
+        ),
         macro_name,
     );
     map.insert("__VA_ARGS__".into(), va_exp.clone());
@@ -553,9 +829,15 @@ fn substitute_h(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<HTo
             Tok::Ident(name) if !from_paste && name == "__COUNTER__" => {
                 let c = pp.counter;
                 pp.counter += 1;
-                out.push(HTok { tok: Tok::Num(c.to_string()), hide: hidden.to_vec() });
+                out.push(HTok {
+                    tok: Tok::Num(c.to_string()),
+                    hide: hidden.to_vec(),
+                });
             }
-            _ => out.push(HTok { tok: t, hide: hidden.to_vec() }),
+            _ => out.push(HTok {
+                tok: t,
+                hide: hidden.to_vec(),
+            }),
         }
     }
     out
@@ -564,7 +846,9 @@ fn substitute_h(pp: &mut Cpp, m: &Macro, raw_args: &[Vec<Tok>], pargs: &[Vec<HTo
 fn join_commas(parts: &[Vec<Tok>]) -> Vec<Tok> {
     let mut out = vec![];
     for (i, p) in parts.iter().enumerate() {
-        if i > 0 { out.push(Tok::Punct(",".into())); }
+        if i > 0 {
+            out.push(Tok::Punct(",".into()));
+        }
         out.extend(p.clone());
     }
     out
@@ -586,7 +870,9 @@ fn toks_to_string_opts(toks: &[Tok], asm_eq: bool, is_lds: bool) -> String {
         match t {
             Tok::EOF => {}
             Tok::NL => {
-                if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
+                if !s.is_empty() && !s.ends_with('\n') {
+                    s.push('\n');
+                }
                 first = true;
                 prev_no_space_after = false;
                 prev_text.clear();
@@ -606,74 +892,152 @@ fn toks_to_string_opts(toks: &[Tok], asm_eq: bool, is_lds: bool) -> String {
                         && idx >= 3
                         && toks[idx - 2].text() == "("
                         && toks[idx - 3].text() == "\\";
-                    let next_is_sec_body = txt == ":" && toks[idx + 1..]
-                        .iter()
-                        .find(|nt| !matches!(nt, Tok::NL | Tok::EOF))
-                        .map_or(false, |nt| matches!(nt.text().as_str(), "{" | "AT" | "SUBALIGN"));
+                    let next_is_sec_body = txt == ":"
+                        && toks[idx + 1..]
+                            .iter()
+                            .find(|nt| !matches!(nt, Tok::NL | Tok::EOF))
+                            .is_some_and(|nt| {
+                                matches!(nt.text().as_str(), "{" | "AT" | "SUBALIGN")
+                            });
                     let eq_no_space = asm_eq
                         && txt == "="
                         && prev_text != "."
                         && !prev_text.is_empty()
-                        && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && prev_text
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
                         && !matches!(next_txt.as_deref(), Some("=" | "."));
-                    let lds_arch_dash = is_lds && (
-                        (prev_text == "x86" && txt == "-" && next_txt.as_deref() == Some("64"))
-                        || (paren_depth > 0 && matches!(txt.as_str(), "+" | "-")
-                            && !prev_text.is_empty()
-                            && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                            && next_txt.as_deref().map_or(false, |nt| nt == "*" || nt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
-                    );
-                    let dollar_sign = asm_eq && prev_text == "$" && matches!(txt.as_str(), "-" | "+");
-                    let in_arith_op = dollar_sign || lds_arch_dash || (paren_depth == 0
-                        && matches!(txt.as_str(), "+" | "-" | "*")
-                        && ((prev_text.ends_with(|c: char| c.is_ascii_digit() || c == 'b' || c == 'f' || c == ')')
-                            && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '(')))
-                            || (asm_eq
+                    let lds_arch_dash = is_lds
+                        && ((prev_text == "x86"
+                            && txt == "-"
+                            && next_txt.as_deref() == Some("64"))
+                            || (paren_depth > 0
+                                && matches!(txt.as_str(), "+" | "-")
+                                && !prev_text.is_empty()
+                                && prev_text
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                && next_txt.as_deref().is_some_and(|nt| {
+                                    nt == "*"
+                                        || nt.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                                })));
+                    let dollar_sign =
+                        asm_eq && prev_text == "$" && matches!(txt.as_str(), "-" | "+");
+                    let in_arith_op = dollar_sign
+                        || lds_arch_dash
+                        || (paren_depth == 0
+                            && matches!(txt.as_str(), "+" | "-" | "*")
+                            && ((prev_text.ends_with(|c: char| {
+                                c.is_ascii_digit() || c == 'b' || c == 'f' || c == ')'
+                            }) && next_txt.as_deref().is_some_and(|nt| {
+                                nt.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '(')
+                            })) || (asm_eq
                                 && stmt_pos >= 2
-                                && prev_text.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ')')
-                                && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '(' || c == '\\')))));
+                                && prev_text.ends_with(|c: char| {
+                                    c.is_ascii_alphanumeric() || c == '_' || c == ')'
+                                })
+                                && next_txt.as_deref().is_some_and(|nt| {
+                                    nt.starts_with(|c: char| {
+                                        c.is_ascii_alphanumeric()
+                                            || c == '_'
+                                            || c == '.'
+                                            || c == '('
+                                            || c == '\\'
+                                    })
+                                }))));
                     let disp_paren = txt == "("
                         && !prev_text.is_empty()
-                        && (prev_text == ")" || prev_text.bytes().all(|b| b.is_ascii_digit() || b == b'x' || b == b'X'));
-                    let dot_member = (is_lds || paren_depth > 0) && ((txt == "."
-                        && !prev_text.is_empty()
-                        && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        && !matches!(prev_text.as_str(), "section" | "pushsection" | "subsection")
-                        && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '*' || c == '.')))
-                        || (txt.starts_with('.') && txt.len() > 1
-                            && txt.as_bytes().get(1).map_or(false, |b| b.is_ascii_digit())
+                        && (prev_text == ")"
+                            || prev_text
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || b == b'x' || b == b'X'));
+                    let dot_member = (is_lds || paren_depth > 0)
+                        && ((txt == "."
                             && !prev_text.is_empty()
-                            && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')));
+                            && prev_text
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && !matches!(
+                                prev_text.as_str(),
+                                "section" | "pushsection" | "subsection"
+                            )
+                            && next_txt.as_deref().is_some_and(|nt| {
+                                nt.starts_with(|c: char| {
+                                    c.is_ascii_alphabetic() || c == '_' || c == '*' || c == '.'
+                                })
+                            }))
+                            || (txt.starts_with('.')
+                                && txt.len() > 1
+                                && txt.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit())
+                                && !prev_text.is_empty()
+                                && prev_text
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || c == '_')));
                     let avoid_paste = (prev_text == "-" && txt == "-")
                         || (prev_text == "+" && txt == "+")
-                        || (prev_text == "." && (matches!(txt.as_str(), "=" | "+=" | "-=" | "+" | "-" | "/") || (txt == "*" && paren_depth == 0)))
+                        || (prev_text == "."
+                            && (matches!(txt.as_str(), "=" | "+=" | "-=" | "+" | "-" | "/")
+                                || (txt == "*" && paren_depth == 0)))
                         || (prev_text == "=" && txt == "=")
                         || (is_lds && txt == ":" && paren_depth == 0)
                         || (is_lds && prev_text == "}" && txt == "/")
                         || next_is_sec_body;
-                    let no_space_before = !avoid_paste && (matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | ")")
-                        || (is_lds && paren_depth > 0 && txt == "*" && (prev_text == "]" || (!prev_text.is_empty() && prev_text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))))
-                        || eq_no_space
-                        || in_arith_op
-                        || disp_paren
-                        || dot_member
-                        || after_gas_empty
-                        || (txt == "." && in_sec_name && prev_text != "section" && prev_text != "pushsection")
-                        || (txt.starts_with('.') && prev_text.ends_with('_'))
-                        || (txt == "\\" && (next_is_at || prev_text.ends_with('_') || next_txt.as_deref() == Some("("))));
+                    let no_space_before = !avoid_paste
+                        && (matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | ")")
+                            || (is_lds
+                                && paren_depth > 0
+                                && txt == "*"
+                                && (prev_text == "]"
+                                    || (!prev_text.is_empty()
+                                        && prev_text
+                                            .chars()
+                                            .all(|c| c.is_ascii_alphanumeric() || c == '_'))))
+                            || eq_no_space
+                            || in_arith_op
+                            || disp_paren
+                            || dot_member
+                            || after_gas_empty
+                            || (txt == "."
+                                && in_sec_name
+                                && prev_text != "section"
+                                && prev_text != "pushsection")
+                            || (txt.starts_with('.') && prev_text.ends_with('_'))
+                            || (txt == "\\"
+                                && (next_is_at
+                                    || prev_text.ends_with('_')
+                                    || next_txt.as_deref() == Some("("))));
                     if !first && (avoid_paste || (!prev_no_space_after && !no_space_before)) {
                         s.push(' ');
                     }
                     s.push_str(&txt);
-                    if txt == "(" { paren_depth += 1; }
-                    else if txt == ")" { paren_depth = paren_depth.saturating_sub(1); }
+                    if txt == "(" {
+                        paren_depth += 1;
+                    } else if txt == ")" {
+                        paren_depth = paren_depth.saturating_sub(1);
+                    }
                     first = false;
-                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "\\" | "(" | "@")
-                        || eq_no_space
-                        || in_arith_op
-                        || (is_lds && paren_depth > 0 && txt == ":")
-                        || (is_lds && paren_depth > 0 && txt == "$" && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')))
-                        || (is_lds && paren_depth > 0 && txt == "*" && next_txt.as_deref().map_or(false, |nt| nt.starts_with(|c: char| c == '.' || c == '$' || c.is_ascii_alphanumeric() || c == '_')));
+                    prev_no_space_after =
+                        matches!(txt.as_str(), "[" | "%" | "." | "/" | "\\" | "(" | "@")
+                            || eq_no_space
+                            || in_arith_op
+                            || (is_lds && paren_depth > 0 && txt == ":")
+                            || (is_lds
+                                && paren_depth > 0
+                                && txt == "$"
+                                && next_txt.as_deref().is_some_and(|nt| {
+                                    nt.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                                }))
+                            || (is_lds
+                                && paren_depth > 0
+                                && txt == "*"
+                                && next_txt.as_deref().is_some_and(|nt| {
+                                    nt.starts_with(|c: char| {
+                                        c == '.'
+                                            || c == '$'
+                                            || c.is_ascii_alphanumeric()
+                                            || c == '_'
+                                    })
+                                }));
                     if prev_text == "." && matches!(txt.as_str(), "section" | "pushsection") {
                         in_sec_name = true;
                     }
@@ -698,15 +1062,22 @@ fn toks_to_string_tight(toks: &[Tok]) -> String {
         match t {
             Tok::EOF => {}
             Tok::NL => {
-                if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
+                if !s.is_empty() && !s.ends_with('\n') {
+                    s.push('\n');
+                }
                 first = true;
                 prev_no_space_after = false;
             }
             _ => {
                 let txt = t.text();
                 if !txt.is_empty() {
-                    let mut no_space_before = matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | "-" | ".");
-                    if txt == "." && (s.ends_with(".pushsection") || s.ends_with(".section") || s.ends_with(".subsection")) {
+                    let mut no_space_before =
+                        matches!(txt.as_str(), "[" | "]" | ":" | "," | ";" | "/" | "-" | ".");
+                    if txt == "."
+                        && (s.ends_with(".pushsection")
+                            || s.ends_with(".section")
+                            || s.ends_with(".subsection"))
+                    {
                         no_space_before = false;
                     }
                     if !first && !prev_no_space_after && !no_space_before {
@@ -714,7 +1085,8 @@ fn toks_to_string_tight(toks: &[Tok]) -> String {
                     }
                     s.push_str(&txt);
                     first = false;
-                    prev_no_space_after = matches!(txt.as_str(), "[" | "%" | "." | "/" | "-" | "\\");
+                    prev_no_space_after =
+                        matches!(txt.as_str(), "[" | "%" | "." | "/" | "-" | "\\");
                 }
             }
         }
@@ -729,19 +1101,22 @@ fn stringize(body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<Tok> {
     while i < body.len() {
         if body[i] == Tok::Punct("#".into()) {
             if let Some(Tok::Ident(name)) = body.get(i + 1) {
-                let s = rawmap.get(name).map(|toks| {
-                    let mut parts: Vec<Tok> = Vec::with_capacity(toks.len());
-                    for tok in toks {
-                        match tok {
-                            Tok::Str(lit) | Tok::Chr(lit) => {
-                                let esc = lit.replace('\\', "\\\\").replace('"', "\\\"");
-                                parts.push(Tok::Ident(esc));
+                let s = rawmap
+                    .get(name)
+                    .map(|toks| {
+                        let mut parts: Vec<Tok> = Vec::with_capacity(toks.len());
+                        for tok in toks {
+                            match tok {
+                                Tok::Str(lit) | Tok::Chr(lit) => {
+                                    let esc = lit.replace('\\', "\\\\").replace('"', "\\\"");
+                                    parts.push(Tok::Ident(esc));
+                                }
+                                _ => parts.push(tok.clone()),
                             }
-                            _ => parts.push(tok.clone()),
                         }
-                    }
-                    toks_to_string_tight(&parts)
-                }).unwrap_or_default();
+                        toks_to_string_tight(&parts)
+                    })
+                    .unwrap_or_default();
                 out.push(Tok::Str(format!("\"{}\"", s)));
                 i += 2;
                 continue;
@@ -761,21 +1136,33 @@ fn paste(pp: &Cpp, body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<(Tok
         if body[i] == Tok::Punct("##".into()) {
             let left = out.pop().map(|(t, _)| t);
             let right_toks = match body.get(i + 1) {
-                Some(Tok::Ident(name)) if rawmap.contains_key(name) => rawmap.get(name).cloned().unwrap_or_default(),
-                Some(Tok::Ident(name)) if name == "__VA_ARGS__" => rawmap.get("__VA_ARGS__").cloned().unwrap_or_default(),
+                Some(Tok::Ident(name)) if rawmap.contains_key(name) => {
+                    rawmap.get(name).cloned().unwrap_or_default()
+                }
+                Some(Tok::Ident(name)) if name == "__VA_ARGS__" => {
+                    rawmap.get("__VA_ARGS__").cloned().unwrap_or_default()
+                }
                 Some(other) => vec![other.clone()],
                 None => vec![],
             };
             // expand left name if it's a param
             let left_toks = match &left {
-                Some(Tok::Ident(name)) if rawmap.contains_key(name) => rawmap.get(name).cloned().unwrap_or_default(),
-                Some(Tok::Ident(name)) if name == "__VA_ARGS__" => rawmap.get("__VA_ARGS__").cloned().unwrap_or_default(),
+                Some(Tok::Ident(name)) if rawmap.contains_key(name) => {
+                    rawmap.get(name).cloned().unwrap_or_default()
+                }
+                Some(Tok::Ident(name)) if name == "__VA_ARGS__" => {
+                    rawmap.get("__VA_ARGS__").cloned().unwrap_or_default()
+                }
                 Some(t) => vec![t.clone()],
                 None => vec![],
             };
             // handle `, ## __VA_ARGS__` empty-removal
             let left_is_comma = matches!(left, Some(Tok::Punct(p)) if p == ",");
-            if left_is_comma && right_toks.is_empty() && (matches!(body.get(i + 1), Some(Tok::Ident(n)) if n == "__VA_ARGS__") || right_is_vararg(body, i, rawmap)) {
+            if left_is_comma
+                && right_toks.is_empty()
+                && (matches!(body.get(i + 1), Some(Tok::Ident(n)) if n == "__VA_ARGS__")
+                    || right_is_vararg(body, i, rawmap))
+            {
                 // drop comma
                 i += 2;
                 continue;
@@ -802,7 +1189,9 @@ fn paste(pp: &Cpp, body: &[Tok], rawmap: &HashMap<String, Vec<Tok>>) -> Vec<(Tok
 
 fn right_is_vararg(body: &[Tok], i: usize, rawmap: &HashMap<String, Vec<Tok>>) -> bool {
     match body.get(i + 1) {
-        Some(Tok::Ident(name)) => name == "__VA_ARGS__" || rawmap.get(name).map(|v| v.is_empty()).unwrap_or(false),
+        Some(Tok::Ident(name)) => {
+            name == "__VA_ARGS__" || rawmap.get(name).map(|v| v.is_empty()).unwrap_or(false)
+        }
         _ => false,
     }
 }
@@ -812,10 +1201,14 @@ fn process_va_opt(pp: &Cpp, body: &[Tok], va_empty: bool) -> Vec<Tok> {
     let mut i = 0;
     let _ = pp;
     while i < body.len() {
-        if matches!(&body[i], Tok::Ident(s) if s == "__VA_OPT__") && body.get(i + 1) == Some(&Tok::Punct("(".into())) {
+        if matches!(&body[i], Tok::Ident(s) if s == "__VA_OPT__")
+            && body.get(i + 1) == Some(&Tok::Punct("(".into()))
+        {
             if let Some((inner, end)) = collect_args(body, i + 1) {
                 let content = join_commas(&inner);
-                if !va_empty { out.extend(content); }
+                if !va_empty {
+                    out.extend(content);
+                }
                 i = end;
                 continue;
             }
@@ -859,13 +1252,27 @@ fn expand_defined_toks(pp: &Cpp, toks: &[Tok]) -> Vec<Tok> {
             if is_lp {
                 if let Some(Tok::Ident(name)) = toks.get(i + 2) {
                     if matches!(toks.get(i + 3), Some(Tok::Punct(p)) if p == ")") {
-                        out.push(Tok::Num(if pp.macros.contains_key(name) { "1" } else { "0" }.into()));
+                        out.push(Tok::Num(
+                            if pp.macros.contains_key(name) {
+                                "1"
+                            } else {
+                                "0"
+                            }
+                            .into(),
+                        ));
                         i += 4;
                         continue;
                     }
                 }
             } else if let Some(Tok::Ident(name)) = toks.get(i + 1) {
-                out.push(Tok::Num(if pp.macros.contains_key(name) { "1" } else { "0" }.into()));
+                out.push(Tok::Num(
+                    if pp.macros.contains_key(name) {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                    .into(),
+                ));
                 i += 2;
                 continue;
             }
@@ -890,15 +1297,21 @@ fn collect_paren_toks(toks: &[Tok], open: usize) -> Option<(Vec<Tok>, usize)> {
             Tok::EOF => return None,
             Tok::Punct(p) if p == "(" => {
                 depth += 1;
-                if depth > 1 { inner.push(toks[i].clone()); }
+                if depth > 1 {
+                    inner.push(toks[i].clone());
+                }
             }
             Tok::FuncParen => {
                 depth += 1;
-                if depth > 1 { inner.push(Tok::Punct("(".into())); }
+                if depth > 1 {
+                    inner.push(Tok::Punct("(".into()));
+                }
             }
             Tok::Punct(p) if p == ")" => {
                 depth -= 1;
-                if depth == 0 { return Some((inner, i + 1)); }
+                if depth == 0 {
+                    return Some((inner, i + 1));
+                }
                 inner.push(toks[i].clone());
             }
             other => inner.push(other.clone()),
@@ -933,24 +1346,47 @@ fn expand_has_toks(pp: &mut Cpp, toks: &[Tok], this_file: Option<&Path>) -> Vec<
                         }
                         "__has_builtin" => {
                             let s = toks_to_string(&inner);
-                            if is_known_builtin(s.trim()) { "1".into() } else { "0".into() }
+                            if is_known_builtin(s.trim()) {
+                                "1".into()
+                            } else {
+                                "0".into()
+                            }
                         }
                         "__has_extension" => {
-                            if pp.std_mode.is_gnu() { "1".into() } else { "0".into() }
+                            if pp.std_mode.is_gnu() {
+                                "1".into()
+                            } else {
+                                "0".into()
+                            }
                         }
                         "__has_include" | "__has_embed" => {
                             let is_lit = matches!(inner.first(), Some(Tok::Str(_)))
                                 || matches!(inner.first(), Some(Tok::Punct(p)) if p == "<");
-                            let probed = if is_lit { inner } else { expand(pp, &clean(inner), &[]) };
+                            let probed = if is_lit {
+                                inner
+                            } else {
+                                expand(pp, &clean(inner), &[])
+                            };
                             let s = toks_to_string(&probed);
-                            if file_probe(pp, &s, this_file) { "1".into() } else { "0".into() }
+                            if file_probe(pp, &s, this_file) {
+                                "1".into()
+                            } else {
+                                "0".into()
+                            }
                         }
                         "__has_feature" => {
                             let s = toks_to_string(&inner);
                             match s.trim() {
-                                "c_alignas" | "c_alignof" | "c_atomic" | "c_generic_selections"
-                                | "c_static_assert" | "c_thread_local" | "c_auto" | "c_constexpr"
-                                | "c_typeof" | "c_attributes" => "1".into(),
+                                "c_alignas"
+                                | "c_alignof"
+                                | "c_atomic"
+                                | "c_generic_selections"
+                                | "c_static_assert"
+                                | "c_thread_local"
+                                | "c_auto"
+                                | "c_constexpr"
+                                | "c_typeof"
+                                | "c_attributes" => "1".into(),
                                 _ => "0".into(),
                             }
                         }
@@ -976,7 +1412,9 @@ fn file_probe(pp: &Cpp, inner: &str, this_file: Option<&Path>) -> bool {
     let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
     let quoted = compact.starts_with('"');
     let header = compact.trim_matches(|c| c == '<' || c == '>' || c == '"');
-    pp.include_candidates(header, this_file, quoted).iter().any(|(p, _)| p.is_file())
+    pp.include_candidates(header, this_file, quoted)
+        .iter()
+        .any(|(p, _)| p.is_file())
 }
 
 /// `__has_c_attribute` value: standard C23 attributes report the
@@ -985,10 +1423,19 @@ fn file_probe(pp: &Cpp, inner: &str, this_file: Option<&Path>) -> bool {
 pub(crate) fn attr_value(inner: &str) -> i64 {
     let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
     let last = compact.rsplit("::").next().unwrap_or(&compact);
-    let name = last.split('(').next().unwrap_or(last).trim_matches('"').trim_matches('_');
+    let name = last
+        .split('(')
+        .next()
+        .unwrap_or(last)
+        .trim_matches('"')
+        .trim_matches('_');
     const STD23: &[&str] = &[
-        "noreturn", "deprecated", "fallthrough", "maybe_unused",
-        "unsequenced", "reproducible",
+        "noreturn",
+        "deprecated",
+        "fallthrough",
+        "maybe_unused",
+        "unsequenced",
+        "reproducible",
     ];
     if STD23.contains(&name) {
         202311
@@ -1002,62 +1449,163 @@ pub(crate) fn attr_value(inner: &str) -> i64 {
 pub(crate) fn attr_known(inner: &str) -> bool {
     let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
     let last = compact.rsplit("::").next().unwrap_or(&compact);
-    let name = last.split('(').next().unwrap_or(last).trim_matches('"').trim_matches('_');
+    let name = last
+        .split('(')
+        .next()
+        .unwrap_or(last)
+        .trim_matches('"')
+        .trim_matches('_');
     const KNOWN: &[&str] = &[
         // Standard C23 attributes.
-        "noreturn", "fallthrough", "unused", "deprecated", "maybe_unused",
-        "unsequenced", "reproducible", "experimental", "fatal",
+        "noreturn",
+        "fallthrough",
+        "unused",
+        "deprecated",
+        "maybe_unused",
+        "unsequenced",
+        "reproducible",
+        "experimental",
+        "fatal",
         // Common GNU attributes accepted by the parser.
-        "aligned", "packed", "always_inline", "format", "visibility",
-        "nonnull", "wur", "warn_unused_result", "pure", "const", "malloc",
-        "used", "noinline", "hot", "cold", "weak", "alias", "constructor",
-        "destructor", "section", "transparent_union",
+        "aligned",
+        "packed",
+        "always_inline",
+        "format",
+        "visibility",
+        "nonnull",
+        "wur",
+        "warn_unused_result",
+        "pure",
+        "const",
+        "malloc",
+        "used",
+        "noinline",
+        "hot",
+        "cold",
+        "weak",
+        "alias",
+        "constructor",
+        "destructor",
+        "section",
+        "transparent_union",
     ];
     KNOWN.contains(&name)
 }
 
 pub(crate) fn is_known_builtin(name: &str) -> bool {
     const KNOWN: &[&str] = &[
-        "__builtin_expect", "__builtin_expect_with_probability",
-        "__builtin_assume_aligned", "__builtin_constant_p",
-        "__builtin_unreachable", "__builtin_trap", "__builtin_debugtrap",
-        "__builtin_types_compatible_p", "__builtin_offsetof",
-        "__builtin_inf", "__builtin_inff", "__builtin_infl",
-        "__builtin_huge_val", "__builtin_huge_valf", "__builtin_huge_vall",
-        "__builtin_nan", "__builtin_nanf", "__builtin_nanl",
-        "__builtin_nans", "__builtin_nansf", "__builtin_nansl",
-        "__builtin_va_start", "__builtin_c23_va_start", "__builtin_va_arg",
-        "__builtin_va_end", "__builtin_va_copy", "__builtin_va_list",
-        "__builtin_choose_expr", "__builtin_tgmath",
-        "__builtin_bswap16", "__builtin_bswap32", "__builtin_bswap64",
-        "__builtin_clz", "__builtin_clzl", "__builtin_clzll",
-        "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
-        "__builtin_popcount", "__builtin_popcountl", "__builtin_popcountll",
-        "__builtin_ffs", "__builtin_ffsl", "__builtin_ffsll",
-        "__builtin_parity", "__builtin_parityl", "__builtin_parityll",
-        "__builtin_clrsb", "__builtin_clrsbl", "__builtin_clrsbll",
+        "__builtin_expect",
+        "__builtin_expect_with_probability",
+        "__builtin_assume_aligned",
+        "__builtin_constant_p",
+        "__builtin_unreachable",
+        "__builtin_trap",
+        "__builtin_debugtrap",
+        "__builtin_types_compatible_p",
+        "__builtin_offsetof",
+        "__builtin_inf",
+        "__builtin_inff",
+        "__builtin_infl",
+        "__builtin_huge_val",
+        "__builtin_huge_valf",
+        "__builtin_huge_vall",
+        "__builtin_nan",
+        "__builtin_nanf",
+        "__builtin_nanl",
+        "__builtin_nans",
+        "__builtin_nansf",
+        "__builtin_nansl",
+        "__builtin_va_start",
+        "__builtin_c23_va_start",
+        "__builtin_va_arg",
+        "__builtin_va_end",
+        "__builtin_va_copy",
+        "__builtin_va_list",
+        "__builtin_choose_expr",
+        "__builtin_tgmath",
+        "__builtin_bswap16",
+        "__builtin_bswap32",
+        "__builtin_bswap64",
+        "__builtin_clz",
+        "__builtin_clzl",
+        "__builtin_clzll",
+        "__builtin_ctz",
+        "__builtin_ctzl",
+        "__builtin_ctzll",
+        "__builtin_popcount",
+        "__builtin_popcountl",
+        "__builtin_popcountll",
+        "__builtin_ffs",
+        "__builtin_ffsl",
+        "__builtin_ffsll",
+        "__builtin_parity",
+        "__builtin_parityl",
+        "__builtin_parityll",
+        "__builtin_clrsb",
+        "__builtin_clrsbl",
+        "__builtin_clrsbll",
         "__builtin_object_size",
-        "__builtin___memcpy_chk", "__builtin___memmove_chk", "__builtin___memset_chk",
-        "__builtin___strcpy_chk", "__builtin___strncpy_chk",
-        "__builtin___strcat_chk", "__builtin___strncat_chk",
-        "__builtin_memcpy", "__builtin_memmove", "__builtin_memset", "__builtin_memcmp",
-        "__builtin_strlen", "__builtin_strcmp", "__builtin_strcpy", "__builtin_strncpy",
-        "__builtin_strcat", "__builtin_strncat", "__builtin_strchr", "__builtin_strrchr",
-        "__builtin_strstr", "__builtin_abort", "__builtin_exit",
-        "__builtin_malloc", "__builtin_calloc", "__builtin_realloc", "__builtin_free",
-        "__builtin_alloca", "__builtin_return_address", "__builtin_frame_address",
-        "__builtin_prefetch", "__builtin_assume",
-        "__builtin_shufflevector", "__builtin_convertvector",
-        "__builtin_add_overflow", "__builtin_sub_overflow", "__builtin_mul_overflow",
-        "__builtin_uadd_overflow", "__builtin_usub_overflow", "__builtin_umul_overflow",
-        "__atomic_load", "__atomic_load_n", "__atomic_store", "__atomic_store_n",
-        "__atomic_exchange", "__atomic_exchange_n", "__atomic_fetch_add",
-        "__atomic_fetch_add_n", "__atomic_fetch_sub", "__atomic_fetch_sub_n",
-        "__atomic_fetch_and", "__atomic_fetch_and_n", "__atomic_fetch_or",
-        "__atomic_fetch_or_n", "__atomic_fetch_xor", "__atomic_fetch_xor_n",
-        "__atomic_compare_exchange", "__atomic_compare_exchange_n",
-        "__atomic_test_and_set", "__atomic_clear",
-        "__atomic_is_lock_free", "__atomic_always_lock_free",
+        "__builtin___memcpy_chk",
+        "__builtin___memmove_chk",
+        "__builtin___memset_chk",
+        "__builtin___strcpy_chk",
+        "__builtin___strncpy_chk",
+        "__builtin___strcat_chk",
+        "__builtin___strncat_chk",
+        "__builtin_memcpy",
+        "__builtin_memmove",
+        "__builtin_memset",
+        "__builtin_memcmp",
+        "__builtin_strlen",
+        "__builtin_strcmp",
+        "__builtin_strcpy",
+        "__builtin_strncpy",
+        "__builtin_strcat",
+        "__builtin_strncat",
+        "__builtin_strchr",
+        "__builtin_strrchr",
+        "__builtin_strstr",
+        "__builtin_abort",
+        "__builtin_exit",
+        "__builtin_malloc",
+        "__builtin_calloc",
+        "__builtin_realloc",
+        "__builtin_free",
+        "__builtin_alloca",
+        "__builtin_return_address",
+        "__builtin_frame_address",
+        "__builtin_prefetch",
+        "__builtin_assume",
+        "__builtin_shufflevector",
+        "__builtin_convertvector",
+        "__builtin_add_overflow",
+        "__builtin_sub_overflow",
+        "__builtin_mul_overflow",
+        "__builtin_uadd_overflow",
+        "__builtin_usub_overflow",
+        "__builtin_umul_overflow",
+        "__atomic_load",
+        "__atomic_load_n",
+        "__atomic_store",
+        "__atomic_store_n",
+        "__atomic_exchange",
+        "__atomic_exchange_n",
+        "__atomic_fetch_add",
+        "__atomic_fetch_add_n",
+        "__atomic_fetch_sub",
+        "__atomic_fetch_sub_n",
+        "__atomic_fetch_and",
+        "__atomic_fetch_and_n",
+        "__atomic_fetch_or",
+        "__atomic_fetch_or_n",
+        "__atomic_fetch_xor",
+        "__atomic_fetch_xor_n",
+        "__atomic_compare_exchange",
+        "__atomic_compare_exchange_n",
+        "__atomic_test_and_set",
+        "__atomic_clear",
+        "__atomic_is_lock_free",
+        "__atomic_always_lock_free",
     ];
     KNOWN.contains(&name)
 }
@@ -1093,11 +1641,22 @@ fn char_value_u64(raw: &str) -> u64 {
         .trim_start_matches('U')
         .trim_matches('\'');
     let b = inner.as_bytes();
-    if b.is_empty() { return 0; }
+    if b.is_empty() {
+        return 0;
+    }
     if b[0] == b'\\' && b.len() >= 2 {
         return match b[1] {
-            b'n' => 10, b't' => 9, b'r' => 13, b'a' => 7, b'b' => 8, b'f' => 12, b'v' => 11,
-            b'\\' => 92, b'\'' => 39, b'"' => 34, b'?' => 63,
+            b'n' => 10,
+            b't' => 9,
+            b'r' => 13,
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'\\' => 92,
+            b'\'' => 39,
+            b'"' => 34,
+            b'?' => 63,
             b'x' => {
                 let mut v = 0u64;
                 for &x in &b[2..] {
@@ -1114,7 +1673,10 @@ fn char_value_u64(raw: &str) -> u64 {
                 match decode_ucn(b, &mut idx) {
                     Some(ch) => {
                         let mut buf = [0u8; 4];
-                        ch.encode_utf8(&mut buf).as_bytes().iter().fold(0u64, |a, &x| (a << 8) | x as u64)
+                        ch.encode_utf8(&mut buf)
+                            .as_bytes()
+                            .iter()
+                            .fold(0u64, |a, &x| (a << 8) | x as u64)
                     }
                     None => 0,
                 }
@@ -1141,13 +1703,20 @@ fn char_value_u64(raw: &str) -> u64 {
 
 fn parse_pp_num(t: &str) -> PpVal {
     let clean_s: String = t.chars().filter(|&c| c != '\'').collect();
-    let has_u = clean_s.bytes().rev().take_while(|c| matches!(c, b'u' | b'U' | b'l' | b'L')).any(|c| matches!(c, b'u' | b'U'));
-    let s = clean_s.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L'));
+    let has_u = clean_s
+        .bytes()
+        .rev()
+        .take_while(|c| matches!(c, b'u' | b'U' | b'l' | b'L'))
+        .any(|c| matches!(c, b'u' | b'U'));
+    let s = clean_s.trim_end_matches(['u', 'U', 'l', 'L']);
     let (v, _radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         (u64::from_str_radix(hex, 16).unwrap_or(0), 16u32)
     } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
         (u64::from_str_radix(bin, 2).unwrap_or(0), 2u32)
-    } else if s.starts_with('0') && s.len() > 1 && s[1..].bytes().all(|c| (b'0'..=b'7').contains(&c)) {
+    } else if s.starts_with('0')
+        && s.len() > 1
+        && s[1..].bytes().all(|c| (b'0'..=b'7').contains(&c))
+    {
         (u64::from_str_radix(&s[1..], 8).unwrap_or(0), 8u32)
     } else {
         (s.parse::<u64>().unwrap_or(0), 10u32)
@@ -1157,17 +1726,26 @@ fn parse_pp_num(t: &str) -> PpVal {
 }
 
 // recursive descent on token stream for C preprocessor constant expressions (intmax_t / uintmax_t)
-fn peek_p(ts: &[Tok], pos: usize, p: &str) -> bool { ts.get(pos) == Some(&Tok::Punct(p.into())) }
+fn peek_p(ts: &[Tok], pos: usize, p: &str) -> bool {
+    ts.get(pos) == Some(&Tok::Punct(p.into()))
+}
 
 fn pp_cond(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     let c = pp_or(ts, pos, eval)?;
     if peek_p(ts, *pos, "?") {
         *pos += 1;
         let a = pp_cond(ts, pos, eval && c.v != 0)?;
-        if peek_p(ts, *pos, ":") { *pos += 1; } else { return Err("expected ':' in #if".into()); }
+        if peek_p(ts, *pos, ":") {
+            *pos += 1;
+        } else {
+            return Err("expected ':' in #if".into());
+        }
         let b = pp_cond(ts, pos, eval && c.v == 0)?;
         let cu = a.u || b.u;
-        return Ok(PpVal { v: if c.v != 0 { a.v } else { b.v }, u: cu });
+        return Ok(PpVal {
+            v: if c.v != 0 { a.v } else { b.v },
+            u: cu,
+        });
     }
     Ok(c)
 }
@@ -1177,7 +1755,10 @@ fn pp_or(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     while peek_p(ts, *pos, "||") {
         *pos += 1;
         let r = pp_and(ts, pos, eval && cur.v == 0)?;
-        cur = PpVal { v: ((cur.v != 0) || (r.v != 0)) as u64, u: false };
+        cur = PpVal {
+            v: ((cur.v != 0) || (r.v != 0)) as u64,
+            u: false,
+        };
     }
     Ok(cur)
 }
@@ -1187,7 +1768,10 @@ fn pp_and(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     while peek_p(ts, *pos, "&&") {
         *pos += 1;
         let r = pp_bor(ts, pos, eval && cur.v != 0)?;
-        cur = PpVal { v: ((cur.v != 0) && (r.v != 0)) as u64, u: false };
+        cur = PpVal {
+            v: ((cur.v != 0) && (r.v != 0)) as u64,
+            u: false,
+        };
     }
     Ok(cur)
 }
@@ -1197,7 +1781,10 @@ fn pp_bor(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     while peek_p(ts, *pos, "|") {
         *pos += 1;
         let r = pp_bxor(ts, pos, eval)?;
-        cur = PpVal { v: cur.v | r.v, u: cur.u || r.u };
+        cur = PpVal {
+            v: cur.v | r.v,
+            u: cur.u || r.u,
+        };
     }
     Ok(cur)
 }
@@ -1207,7 +1794,10 @@ fn pp_bxor(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     while peek_p(ts, *pos, "^") {
         *pos += 1;
         let r = pp_band(ts, pos, eval)?;
-        cur = PpVal { v: cur.v ^ r.v, u: cur.u || r.u };
+        cur = PpVal {
+            v: cur.v ^ r.v,
+            u: cur.u || r.u,
+        };
     }
     Ok(cur)
 }
@@ -1217,7 +1807,10 @@ fn pp_band(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     while peek_p(ts, *pos, "&") {
         *pos += 1;
         let r = pp_eq(ts, pos, eval)?;
-        cur = PpVal { v: cur.v & r.v, u: cur.u || r.u };
+        cur = PpVal {
+            v: cur.v & r.v,
+            u: cur.u || r.u,
+        };
     }
     Ok(cur)
 }
@@ -1228,11 +1821,17 @@ fn pp_eq(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
         if peek_p(ts, *pos, "==") {
             *pos += 1;
             let r = pp_rel(ts, pos, eval)?;
-            cur = PpVal { v: (cur.v == r.v) as u64, u: false };
+            cur = PpVal {
+                v: (cur.v == r.v) as u64,
+                u: false,
+            };
         } else if peek_p(ts, *pos, "!=") {
             *pos += 1;
             let r = pp_rel(ts, pos, eval)?;
-            cur = PpVal { v: (cur.v != r.v) as u64, u: false };
+            cur = PpVal {
+                v: (cur.v != r.v) as u64,
+                u: false,
+            };
         } else {
             break;
         }
@@ -1243,21 +1842,40 @@ fn pp_eq(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
 fn pp_rel(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     let mut cur = pp_shift(ts, pos, eval)?;
     loop {
-        let op = if peek_p(ts, *pos, "<") { 0 }
-            else if peek_p(ts, *pos, "<=") { 1 }
-            else if peek_p(ts, *pos, ">") { 2 }
-            else if peek_p(ts, *pos, ">=") { 3 }
-            else { break; };
+        let op = if peek_p(ts, *pos, "<") {
+            0
+        } else if peek_p(ts, *pos, "<=") {
+            1
+        } else if peek_p(ts, *pos, ">") {
+            2
+        } else if peek_p(ts, *pos, ">=") {
+            3
+        } else {
+            break;
+        };
         *pos += 1;
         let r = pp_shift(ts, pos, eval)?;
         let cu = cur.u || r.u;
         let b = if cu {
-            match op { 0 => cur.v < r.v, 1 => cur.v <= r.v, 2 => cur.v > r.v, _ => cur.v >= r.v }
+            match op {
+                0 => cur.v < r.v,
+                1 => cur.v <= r.v,
+                2 => cur.v > r.v,
+                _ => cur.v >= r.v,
+            }
         } else {
             let (a, b) = (cur.v as i64, r.v as i64);
-            match op { 0 => a < b, 1 => a <= b, 2 => a > b, _ => a >= b }
+            match op {
+                0 => a < b,
+                1 => a <= b,
+                2 => a > b,
+                _ => a >= b,
+            }
         };
-        cur = PpVal { v: b as u64, u: false };
+        cur = PpVal {
+            v: b as u64,
+            u: false,
+        };
     }
     Ok(cur)
 }
@@ -1265,12 +1883,22 @@ fn pp_rel(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
 fn pp_shift(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     let mut cur = pp_add(ts, pos, eval)?;
     loop {
-        let is_shl = if peek_p(ts, *pos, "<<") { true } else if peek_p(ts, *pos, ">>") { false } else { break };
+        let is_shl = if peek_p(ts, *pos, "<<") {
+            true
+        } else if peek_p(ts, *pos, ">>") {
+            false
+        } else {
+            break;
+        };
         *pos += 1;
         let r = pp_add(ts, pos, eval)?;
         let neg_shift = !r.u && (r.v as i64) < 0;
         let v = if neg_shift || r.v >= 64 {
-            if !is_shl && !cur.u && (cur.v as i64) < 0 && !neg_shift { u64::MAX } else { 0 }
+            if !is_shl && !cur.u && (cur.v as i64) < 0 && !neg_shift {
+                u64::MAX
+            } else {
+                0
+            }
         } else if is_shl {
             cur.v << r.v
         } else if cur.u {
@@ -1289,11 +1917,17 @@ fn pp_add(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
         if peek_p(ts, *pos, "+") {
             *pos += 1;
             let r = pp_mul(ts, pos, eval)?;
-            cur = PpVal { v: cur.v.wrapping_add(r.v), u: cur.u || r.u };
+            cur = PpVal {
+                v: cur.v.wrapping_add(r.v),
+                u: cur.u || r.u,
+            };
         } else if peek_p(ts, *pos, "-") {
             *pos += 1;
             let r = pp_mul(ts, pos, eval)?;
-            cur = PpVal { v: cur.v.wrapping_sub(r.v), u: cur.u || r.u };
+            cur = PpVal {
+                v: cur.v.wrapping_sub(r.v),
+                u: cur.u || r.u,
+            };
         } else {
             break;
         }
@@ -1307,7 +1941,10 @@ fn pp_mul(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
         if peek_p(ts, *pos, "*") {
             *pos += 1;
             let r = pp_unary(ts, pos, eval)?;
-            cur = PpVal { v: cur.v.wrapping_mul(r.v), u: cur.u || r.u };
+            cur = PpVal {
+                v: cur.v.wrapping_mul(r.v),
+                u: cur.u || r.u,
+            };
         } else if peek_p(ts, *pos, "/") || peek_p(ts, *pos, "%") {
             let is_div = peek_p(ts, *pos, "/");
             *pos += 1;
@@ -1321,11 +1958,19 @@ fn pp_mul(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
                 return Err("division by zero in #if".into());
             }
             let v = if cu {
-                if is_div { cur.v / r.v } else { cur.v % r.v }
+                if is_div {
+                    cur.v / r.v
+                } else {
+                    cur.v % r.v
+                }
             } else {
                 let (a, b) = (cur.v as i64, r.v as i64);
                 if a == i64::MIN && b == -1 {
-                    if is_div { i64::MIN as u64 } else { 0 }
+                    if is_div {
+                        i64::MIN as u64
+                    } else {
+                        0
+                    }
                 } else if is_div {
                     (a / b) as u64
                 } else {
@@ -1344,7 +1989,10 @@ fn pp_unary(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     if peek_p(ts, *pos, "!") {
         *pos += 1;
         let x = pp_unary(ts, pos, eval)?;
-        return Ok(PpVal { v: (x.v == 0) as u64, u: false });
+        return Ok(PpVal {
+            v: (x.v == 0) as u64,
+            u: false,
+        });
     }
     if peek_p(ts, *pos, "~") {
         *pos += 1;
@@ -1354,7 +2002,10 @@ fn pp_unary(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     if peek_p(ts, *pos, "-") {
         *pos += 1;
         let x = pp_unary(ts, pos, eval)?;
-        return Ok(PpVal { v: x.v.wrapping_neg(), u: x.u });
+        return Ok(PpVal {
+            v: x.v.wrapping_neg(),
+            u: x.u,
+        });
     }
     if peek_p(ts, *pos, "+") {
         *pos += 1;
@@ -1363,11 +2014,18 @@ fn pp_unary(ts: &[Tok], pos: &mut usize, eval: bool) -> Result<PpVal, String> {
     if peek_p(ts, *pos, "(") {
         *pos += 1;
         let v = pp_cond(ts, pos, eval)?;
-        if peek_p(ts, *pos, ")") { *pos += 1; } else { return Err("expected ')' in #if".into()); }
+        if peek_p(ts, *pos, ")") {
+            *pos += 1;
+        } else {
+            return Err("expected ')' in #if".into());
+        }
         return Ok(v);
     }
     match ts.get(*pos) {
-        Some(Tok::Num(s)) => { *pos += 1; Ok(parse_pp_num(s)) }
+        Some(Tok::Num(s)) => {
+            *pos += 1;
+            Ok(parse_pp_num(s))
+        }
         _ => Err("expected constant expression in #if".into()),
     }
 }
@@ -1384,7 +2042,10 @@ struct Cond {
 
 fn date_time_strings() -> (String, String) {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
     let days = secs.div_euclid(86400);
     let sod = secs.rem_euclid(86400);
     let z = days + 719468;
@@ -1396,10 +2057,16 @@ fn date_time_strings() -> (String, String) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    if m <= 2 { y += 1; }
-    const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    (format!("{} {:2} {}", MON[(m - 1) as usize], d, y),
-     format!("{:02}:{:02}:{:02}", sod / 3600, (sod / 60) % 60, sod % 60))
+    if m <= 2 {
+        y += 1;
+    }
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    (
+        format!("{} {:2} {}", MON[(m - 1) as usize], d, y),
+        format!("{:02}:{:02}:{:02}", sod / 3600, (sod / 60) % 60, sod % 60),
+    )
 }
 
 impl Cpp {
@@ -1411,7 +2078,11 @@ impl Cpp {
         Self::with_target_and_std(include_dirs, target, StdMode::default_permissive())
     }
 
-    pub fn with_target_and_std(include_dirs: Vec<PathBuf>, target: crate::backend::Target, std_mode: StdMode) -> Cpp {
+    pub fn with_target_and_std(
+        include_dirs: Vec<PathBuf>,
+        target: crate::backend::Target,
+        std_mode: StdMode,
+    ) -> Cpp {
         let (arch, long_size) = match target {
             crate::backend::Target::Arm => (2usize, 4usize),
             crate::backend::Target::Aarch64 => (1usize, 8usize),
@@ -1422,9 +2093,25 @@ impl Cpp {
             crate::backend::Target::Ppc64 => (6usize, 8usize),
         };
         let mut macros = HashMap::new();
-        let mut put = |name: &str, body: &str| { macros.insert(name.into(), Macro { func: false, params: vec![], varargs: false, vararg_name: None, body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect() }); };
+        let mut put = |name: &str, body: &str| {
+            macros.insert(
+                name.into(),
+                Macro {
+                    func: false,
+                    params: vec![],
+                    varargs: false,
+                    vararg_name: None,
+                    body: clean(tokenize(body))
+                        .into_iter()
+                        .filter(|t| !matches!(t, Tok::EOF))
+                        .collect(),
+                },
+            );
+        };
         put("__STDC__", "1");
-        if let Some(v) = std_mode.version_macro() { put("__STDC_VERSION__", v); }
+        if let Some(v) = std_mode.version_macro() {
+            put("__STDC_VERSION__", v);
+        }
         put("__STDC_HOSTED__", "1");
         put("__STDC_UTF_16__", "1");
         put("__STDC_UTF_32__", "1");
@@ -1472,10 +2159,19 @@ impl Cpp {
         put("__FLT_MAX_10_EXP__", "38");
         put("__FLT_DECIMAL_DIG__", "9");
         put("__FLT_MAX__", "3.40282346638528859811704183484516925e+38F");
-        put("__FLT_NORM_MAX__", "3.40282346638528859811704183484516925e+38F");
+        put(
+            "__FLT_NORM_MAX__",
+            "3.40282346638528859811704183484516925e+38F",
+        );
         put("__FLT_MIN__", "1.17549435082228750796873653722224568e-38F");
-        put("__FLT_EPSILON__", "1.19209289550781250000000000000000000e-7F");
-        put("__FLT_DENORM_MIN__", "1.40129846432481707092372958328991613e-45F");
+        put(
+            "__FLT_EPSILON__",
+            "1.19209289550781250000000000000000000e-7F",
+        );
+        put(
+            "__FLT_DENORM_MIN__",
+            "1.40129846432481707092372958328991613e-45F",
+        );
         put("__FLT_HAS_DENORM__", "1");
         put("__FLT_HAS_INFINITY__", "1");
         put("__FLT_HAS_QUIET_NAN__", "1");
@@ -1487,11 +2183,26 @@ impl Cpp {
         put("__DBL_MAX_EXP__", "1024");
         put("__DBL_MAX_10_EXP__", "308");
         put("__DBL_DECIMAL_DIG__", "17");
-        put("__DBL_MAX__", "((double)1.79769313486231570814527423731704357e+308L)");
-        put("__DBL_NORM_MAX__", "((double)1.79769313486231570814527423731704357e+308L)");
-        put("__DBL_MIN__", "((double)2.22507385850720138309023271733240406e-308L)");
-        put("__DBL_EPSILON__", "((double)2.22044604925031308084726333618164062e-16L)");
-        put("__DBL_DENORM_MIN__", "((double)4.94065645841246544176568792868221372e-324L)");
+        put(
+            "__DBL_MAX__",
+            "((double)1.79769313486231570814527423731704357e+308L)",
+        );
+        put(
+            "__DBL_NORM_MAX__",
+            "((double)1.79769313486231570814527423731704357e+308L)",
+        );
+        put(
+            "__DBL_MIN__",
+            "((double)2.22507385850720138309023271733240406e-308L)",
+        );
+        put(
+            "__DBL_EPSILON__",
+            "((double)2.22044604925031308084726333618164062e-16L)",
+        );
+        put(
+            "__DBL_DENORM_MIN__",
+            "((double)4.94065645841246544176568792868221372e-324L)",
+        );
         put("__DBL_HAS_DENORM__", "1");
         put("__DBL_HAS_INFINITY__", "1");
         put("__DBL_HAS_QUIET_NAN__", "1");
@@ -1505,11 +2216,26 @@ impl Cpp {
             put("__LDBL_MAX_10_EXP__", "4932");
             put("__LDBL_DECIMAL_DIG__", "21");
             put("__DECIMAL_DIG__", "21");
-            put("__LDBL_MAX__", "1.18973149535723176502126385303097021e+4932L");
-            put("__LDBL_NORM_MAX__", "1.18973149535723176502126385303097021e+4932L");
-            put("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L");
-            put("__LDBL_EPSILON__", "1.08420217248550443400745280086994171e-19L");
-            put("__LDBL_DENORM_MIN__", "3.64519953188247460252840593361941982e-4951L");
+            put(
+                "__LDBL_MAX__",
+                "1.18973149535723176502126385303097021e+4932L",
+            );
+            put(
+                "__LDBL_NORM_MAX__",
+                "1.18973149535723176502126385303097021e+4932L",
+            );
+            put(
+                "__LDBL_MIN__",
+                "3.36210314311209350626267781732175260e-4932L",
+            );
+            put(
+                "__LDBL_EPSILON__",
+                "1.08420217248550443400745280086994171e-19L",
+            );
+            put(
+                "__LDBL_DENORM_MIN__",
+                "3.64519953188247460252840593361941982e-4951L",
+            );
             put("__LDBL_IS_IEC_60559__", "1");
         } else {
             put("__LDBL_MANT_DIG__", "53");
@@ -1520,11 +2246,26 @@ impl Cpp {
             put("__LDBL_MAX_10_EXP__", "308");
             put("__LDBL_DECIMAL_DIG__", "17");
             put("__DECIMAL_DIG__", "17");
-            put("__LDBL_MAX__", "1.79769313486231570814527423731704357e+308L");
-            put("__LDBL_NORM_MAX__", "1.79769313486231570814527423731704357e+308L");
-            put("__LDBL_MIN__", "2.22507385850720138309023271733240406e-308L");
-            put("__LDBL_EPSILON__", "2.22044604925031308084726333618164062e-16L");
-            put("__LDBL_DENORM_MIN__", "4.94065645841246544176568792868221372e-324L");
+            put(
+                "__LDBL_MAX__",
+                "1.79769313486231570814527423731704357e+308L",
+            );
+            put(
+                "__LDBL_NORM_MAX__",
+                "1.79769313486231570814527423731704357e+308L",
+            );
+            put(
+                "__LDBL_MIN__",
+                "2.22507385850720138309023271733240406e-308L",
+            );
+            put(
+                "__LDBL_EPSILON__",
+                "2.22044604925031308084726333618164062e-16L",
+            );
+            put(
+                "__LDBL_DENORM_MIN__",
+                "4.94065645841246544176568792868221372e-324L",
+            );
             put("__LDBL_IS_IEC_60559__", "2");
         }
         put("__LDBL_HAS_DENORM__", "1");
@@ -1575,7 +2316,14 @@ impl Cpp {
             put("__SIZEOF_POINTER__", "4");
             put("__SIZEOF_SIZE_T__", "4");
             put("__SIZEOF_PTRDIFF_T__", "4");
-            put("__SIZEOF_LONG_DOUBLE__", if target == crate::backend::Target::X86 { "12" } else { "8" });
+            put(
+                "__SIZEOF_LONG_DOUBLE__",
+                if target == crate::backend::Target::X86 {
+                    "12"
+                } else {
+                    "8"
+                },
+            );
             put("__LONG_MAX__", "2147483647L");
             put("__ULONG_MAX__", "4294967295UL");
             put("__INTMAX_MAX__", "9223372036854775807LL");
@@ -1643,40 +2391,108 @@ impl Cpp {
         put("unix", "1");
         put("__ELF__", "1");
         match arch {
-            1 => { put("__aarch64__", "1"); put("__ARM_64BIT_STATE", "1"); put("__ARM_ARCH", "8"); }
-            2 => { put("__arm__", "1"); put("__ARM_ARCH", "7"); put("__ARM_EABI__", "1"); put("__ILP32__", "1"); put("__ARM_PCS_VFP", "1"); put("__ARM_PCS", "1"); }
-            3 => { put("__i386__", "1"); put("__i386", "1"); put("__ILP32__", "1"); }
-            4 => { put("__riscv", "1"); put("__riscv_xlen", "64"); put("__LP64__", "1"); put("__riscv_float_abi_double", "1"); put("__riscv_flen", "64"); }
-            5 => { put("__loongarch__", "1"); put("__loongarch64", "1"); put("__loongarch_lp64", "1"); put("__loongarch_grlen", "64"); put("__loongarch_frlen", "64"); put("__loongarch_hard_float", "1"); put("__loongarch_double_float", "1"); }
-            6 => { put("__powerpc__", "1"); put("__powerpc64__", "1"); put("__ppc__", "1"); put("__ppc64__", "1"); put("__PPC__", "1"); put("__PPC64__", "1"); put("__LP64__", "1"); put("__LITTLE_ENDIAN__", "1"); put("_CALL_ELF", "2"); put("_ARCH_PPC64", "1"); }
-            _ => { put("__x86_64__", "1"); put("__x86_64", "1"); put("__amd64__", "1"); put("__amd64", "1"); }
+            1 => {
+                put("__aarch64__", "1");
+                put("__ARM_64BIT_STATE", "1");
+                put("__ARM_ARCH", "8");
+            }
+            2 => {
+                put("__arm__", "1");
+                put("__ARM_ARCH", "7");
+                put("__ARM_EABI__", "1");
+                put("__ILP32__", "1");
+                put("__ARM_PCS_VFP", "1");
+                put("__ARM_PCS", "1");
+            }
+            3 => {
+                put("__i386__", "1");
+                put("__i386", "1");
+                put("__ILP32__", "1");
+            }
+            4 => {
+                put("__riscv", "1");
+                put("__riscv_xlen", "64");
+                put("__LP64__", "1");
+                put("__riscv_float_abi_double", "1");
+                put("__riscv_flen", "64");
+            }
+            5 => {
+                put("__loongarch__", "1");
+                put("__loongarch64", "1");
+                put("__loongarch_lp64", "1");
+                put("__loongarch_grlen", "64");
+                put("__loongarch_frlen", "64");
+                put("__loongarch_hard_float", "1");
+                put("__loongarch_double_float", "1");
+            }
+            6 => {
+                put("__powerpc__", "1");
+                put("__powerpc64__", "1");
+                put("__ppc__", "1");
+                put("__ppc64__", "1");
+                put("__PPC__", "1");
+                put("__PPC64__", "1");
+                put("__LP64__", "1");
+                put("__LITTLE_ENDIAN__", "1");
+                put("_CALL_ELF", "2");
+                put("_ARCH_PPC64", "1");
+            }
+            _ => {
+                put("__x86_64__", "1");
+                put("__x86_64", "1");
+                put("__amd64__", "1");
+                put("__amd64", "1");
+            }
         }
         match arch {
             1 => {
-                put("__ARM_NEON", "1"); put("__ARM_NEON__", "1"); put("__ARM_FEATURE_FMA", "1");
-                put("__ARM_FEATURE_SIMD32", "1"); put("__ARM_FP", "14");
+                put("__ARM_NEON", "1");
+                put("__ARM_NEON__", "1");
+                put("__ARM_FEATURE_FMA", "1");
+                put("__ARM_FEATURE_SIMD32", "1");
+                put("__ARM_FP", "14");
             }
             2 => {
-                put("__ARM_NEON", "1"); put("__ARM_NEON__", "1"); put("__ARM_FEATURE_FMA", "1"); put("__ARM_FP", "14");
+                put("__ARM_NEON", "1");
+                put("__ARM_NEON__", "1");
+                put("__ARM_FEATURE_FMA", "1");
+                put("__ARM_FP", "14");
             }
             3 => {}
             4 => {
-                put("__riscv_vector", "1"); put("__riscv_v", "1");
-                put("__riscv_v_min_vlen", "128"); put("__riscv_v_elen", "64");
+                put("__riscv_vector", "1");
+                put("__riscv_v", "1");
+                put("__riscv_v_min_vlen", "128");
+                put("__riscv_v_elen", "64");
             }
             5 => {}
             _ => {
-                put("__SSE__", "1"); put("__SSE2__", "1"); put("__SSE2_MATH__", "1");
-                put("__SSE_MATH__", "1"); put("__SSE3__", "1"); put("__SSSE3__", "1");
-                put("__SSE4_1__", "1"); put("__SSE4_2__", "1");
-                put("__AVX__", "1"); put("__AVX2__", "1"); put("__FMA__", "1");
-                put("__AVX512F__", "1"); put("__AVX512BW__", "1"); put("__AVX512DQ__", "1");
-                put("__AES__", "1"); put("__SHA__", "1"); put("__BMI__", "1"); put("__BMI2__", "1");
+                put("__SSE__", "1");
+                put("__SSE2__", "1");
+                put("__SSE2_MATH__", "1");
+                put("__SSE_MATH__", "1");
+                put("__SSE3__", "1");
+                put("__SSSE3__", "1");
+                put("__SSE4_1__", "1");
+                put("__SSE4_2__", "1");
+                put("__AVX__", "1");
+                put("__AVX2__", "1");
+                put("__FMA__", "1");
+                put("__AVX512F__", "1");
+                put("__AVX512BW__", "1");
+                put("__AVX512DQ__", "1");
+                put("__AES__", "1");
+                put("__SHA__", "1");
+                put("__BMI__", "1");
+                put("__BMI2__", "1");
             }
         }
         drop(put);
         Cpp {
-            macros, include_dirs, target, std_mode,
+            macros,
+            include_dirs,
+            target,
+            std_mode,
             once_files: std::collections::HashSet::new(),
             guard_cache: HashMap::new(),
             forced_includes: Vec::new(),
@@ -1686,20 +2502,37 @@ impl Cpp {
             cxx_mode: false,
             deps: Vec::new(),
             deps_set: std::collections::HashSet::new(),
-            depth: 0, counter: 0,
+            depth: 0,
+            counter: 0,
         }
     }
 
-    pub fn set_no_stdinc(&mut self, v: bool) { self.no_stdinc = v; }
-    pub fn set_no_builtininc(&mut self, v: bool) { self.no_builtininc = v; }
-    pub fn set_sysroot(&mut self, sr: Option<PathBuf>) { self.sysroot = sr; }
-    pub fn set_cxx_mode(&mut self, v: bool) { self.cxx_mode = v; }
+    pub fn set_no_stdinc(&mut self, v: bool) {
+        self.no_stdinc = v;
+    }
+    pub fn set_no_builtininc(&mut self, v: bool) {
+        self.no_builtininc = v;
+    }
+    pub fn set_sysroot(&mut self, sr: Option<PathBuf>) {
+        self.sysroot = sr;
+    }
+    pub fn set_cxx_mode(&mut self, v: bool) {
+        self.cxx_mode = v;
+    }
 
     pub fn undef_all(&mut self) {
-        self.macros.retain(|k, _| matches!(k.as_str(),
-            "__STDC__" | "__STDC_VERSION__" | "__STDC_HOSTED__"
-            | "__DATE__" | "__TIME__" | "__FILE__" | "__LINE__"
-        ));
+        self.macros.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "__STDC__"
+                    | "__STDC_VERSION__"
+                    | "__STDC_HOSTED__"
+                    | "__DATE__"
+                    | "__TIME__"
+                    | "__FILE__"
+                    | "__LINE__"
+            )
+        });
     }
 
     pub fn dump_macros(&self) -> String {
@@ -1713,11 +2546,15 @@ impl Cpp {
             if m.func {
                 out.push('(');
                 for (idx, p) in m.params.iter().enumerate() {
-                    if idx > 0 { out.push(','); }
+                    if idx > 0 {
+                        out.push(',');
+                    }
                     out.push_str(p);
                 }
                 if m.varargs {
-                    if !m.params.is_empty() { out.push(','); }
+                    if !m.params.is_empty() {
+                        out.push(',');
+                    }
                     out.push_str("...");
                 }
                 out.push(')');
@@ -1738,10 +2575,19 @@ impl Cpp {
     }
 
     pub fn define(&mut self, name: &str, body: &str) {
-        self.macros.insert(name.into(), Macro {
-            func: false, params: vec![], varargs: false, vararg_name: None,
-            body: clean(tokenize(body)).into_iter().filter(|t| !matches!(t, Tok::EOF)).collect(),
-        });
+        self.macros.insert(
+            name.into(),
+            Macro {
+                func: false,
+                params: vec![],
+                varargs: false,
+                vararg_name: None,
+                body: clean(tokenize(body))
+                    .into_iter()
+                    .filter(|t| !matches!(t, Tok::EOF))
+                    .collect(),
+            },
+        );
     }
 
     /// Remove a macro (used for command-line `-U`).
@@ -1765,7 +2611,10 @@ impl Cpp {
             let incs = std::mem::take(&mut self.forced_includes);
             let mut combined = String::new();
             for f in &incs {
-                let name = f.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+                let name = f
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
                 combined.push_str(&format!("#include \"{}\"\n", name));
             }
             combined.push_str(src);
@@ -1793,7 +2642,9 @@ impl Cpp {
         let mut pending: Vec<Tok> = vec![];
         let mut pending_nls: usize = 0;
         let mut logical_offset: isize = 0;
-        let mut cur_file = this_file.map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let mut cur_file = this_file
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         let mut last_line: usize = 1;
         let mut last_file = cur_file.clone();
         let active = |conds: &Vec<Cond>| conds.iter().all(|c| c.active);
@@ -1810,52 +2661,98 @@ impl Cpp {
                     let mut ex = expand(self, &p, &[]);
                     substitute_builtin(&mut ex, last_line, &last_file);
                     out.extend(ex);
-                    for _ in 0..pending_nls { out.push(Tok::NL); }
+                    for _ in 0..pending_nls {
+                        out.push(Tok::NL);
+                    }
                     pending_nls = 0;
                 }
                 let rest = &line[1..];
-                let dir = match rest.first() { Some(Tok::Ident(d)) => d.clone(), _ => String::new() };
+                let dir = match rest.first() {
+                    Some(Tok::Ident(d)) => d.clone(),
+                    _ => String::new(),
+                };
                 let arg = rest.get(1..).unwrap_or(&[]);
                 let act = active(&conds);
                 match dir.as_str() {
                     "ifdef" => {
                         let name = ident_of(arg);
-                        let cond = act && name.map(|n| self.macros.contains_key(&n)).unwrap_or(false);
-                        conds.push(Cond { parent_active: act, taken: cond, active: cond, seen_else: false });
+                        let cond =
+                            act && name.map(|n| self.macros.contains_key(&n)).unwrap_or(false);
+                        conds.push(Cond {
+                            parent_active: act,
+                            taken: cond,
+                            active: cond,
+                            seen_else: false,
+                        });
                     }
                     "ifndef" => {
                         let name = ident_of(arg);
-                        let cond = act && !name.map(|n| self.macros.contains_key(&n)).unwrap_or(true);
-                        conds.push(Cond { parent_active: act, taken: cond, active: cond, seen_else: false });
+                        let cond =
+                            act && !name.map(|n| self.macros.contains_key(&n)).unwrap_or(true);
+                        conds.push(Cond {
+                            parent_active: act,
+                            taken: cond,
+                            active: cond,
+                            seen_else: false,
+                        });
                     }
                     "if" => {
                         let cond = act && eval_if(self, arg, this_file);
-                        conds.push(Cond { parent_active: act, taken: cond, active: cond, seen_else: false });
+                        conds.push(Cond {
+                            parent_active: act,
+                            taken: cond,
+                            active: cond,
+                            seen_else: false,
+                        });
                     }
                     "elif" => {
-                        let c = conds.last_mut().ok_or_else(|| "#elif without #if".to_string())?;
-                        if c.seen_else { return Err("#elif after #else".into()); }
+                        let c = conds
+                            .last_mut()
+                            .ok_or_else(|| "#elif without #if".to_string())?;
+                        if c.seen_else {
+                            return Err("#elif after #else".into());
+                        }
                         let cond = c.parent_active && !c.taken && eval_if(self, arg, this_file);
                         c.active = cond;
                         c.taken = c.taken || cond;
                     }
                     "elifdef" => {
-                        let c = conds.last_mut().ok_or_else(|| "#elifdef without #if".to_string())?;
-                        if c.seen_else { return Err("#elifdef after #else".into()); }
-                        let cond = c.parent_active && !c.taken && ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(false);
+                        let c = conds
+                            .last_mut()
+                            .ok_or_else(|| "#elifdef without #if".to_string())?;
+                        if c.seen_else {
+                            return Err("#elifdef after #else".into());
+                        }
+                        let cond = c.parent_active
+                            && !c.taken
+                            && ident_of(arg)
+                                .map(|n| self.macros.contains_key(&n))
+                                .unwrap_or(false);
                         c.active = cond;
                         c.taken = c.taken || cond;
                     }
                     "elifndef" => {
-                        let c = conds.last_mut().ok_or_else(|| "#elifndef without #if".to_string())?;
-                        if c.seen_else { return Err("#elifndef after #else".into()); }
-                        let cond = c.parent_active && !c.taken && !ident_of(arg).map(|n| self.macros.contains_key(&n)).unwrap_or(true);
+                        let c = conds
+                            .last_mut()
+                            .ok_or_else(|| "#elifndef without #if".to_string())?;
+                        if c.seen_else {
+                            return Err("#elifndef after #else".into());
+                        }
+                        let cond = c.parent_active
+                            && !c.taken
+                            && !ident_of(arg)
+                                .map(|n| self.macros.contains_key(&n))
+                                .unwrap_or(true);
                         c.active = cond;
                         c.taken = c.taken || cond;
                     }
                     "else" => {
-                        let c = conds.last_mut().ok_or_else(|| "#else without #if".to_string())?;
-                        if c.seen_else { return Err("duplicate #else".into()); }
+                        let c = conds
+                            .last_mut()
+                            .ok_or_else(|| "#else without #if".to_string())?;
+                        if c.seen_else {
+                            return Err("duplicate #else".into());
+                        }
                         c.active = c.parent_active && !c.taken;
                         c.taken = true;
                         c.seen_else = true;
@@ -1866,12 +2763,27 @@ impl Cpp {
                         }
                     }
                     "define" if act => self.do_define(arg)?,
-                    "undef" if act => { if let Some(Tok::Ident(name)) = arg.first() { self.macros.remove(name); } }
-                    "include" if act => { let inc = self.do_include(&clean(arg.to_vec()), this_file)?; out.extend(inc); }
-                    "include_next" if act => { let inc = self.do_include_next(&clean(arg.to_vec()), this_file)?; out.extend(inc); }
-                    "embed" if act => { let toks = self.read_embed(arg, this_file)?; out.extend(toks); }
+                    "undef" if act => {
+                        if let Some(Tok::Ident(name)) = arg.first() {
+                            self.macros.remove(name);
+                        }
+                    }
+                    "include" if act => {
+                        let inc = self.do_include(&clean(arg.to_vec()), this_file)?;
+                        out.extend(inc);
+                    }
+                    "include_next" if act => {
+                        let inc = self.do_include_next(&clean(arg.to_vec()), this_file)?;
+                        out.extend(inc);
+                    }
+                    "embed" if act => {
+                        let toks = self.read_embed(arg, this_file)?;
+                        out.extend(toks);
+                    }
                     "error" if act => return Err(format!("#error {}", toks_to_string(arg))),
-                    "warning" if act => { eprintln!("#warning {}", toks_to_string(arg)); }
+                    "warning" if act => {
+                        eprintln!("#warning {}", toks_to_string(arg));
+                    }
                     "line" if act => {
                         let mut expanded = expand(self, &clean(arg.to_vec()), &[]);
                         substitute_builtin(&mut expanded, cur_line, &cur_file);
@@ -1885,11 +2797,9 @@ impl Cpp {
                             cur_file = s.replace("\\\\", "\\").replace("\\\"", "\"");
                         }
                     }
-                    "pragma" => {
-                        if act {
-                            let pt = self.handle_pragma(arg, this_file);
-                            out.extend(pt);
-                        }
+                    "pragma" if act => {
+                        let pt = self.handle_pragma(arg, this_file);
+                        out.extend(pt);
                     }
                     _ => {}
                 }
@@ -1903,7 +2813,10 @@ impl Cpp {
                     && !self.macros.contains_key("__arm__")
                     && !self.macros.contains_key("__aarch64__")
                 {
-                    if let Some(pos) = t.iter().position(|tok| matches!(tok, Tok::Punct(p) if p == "#" || p == "##")) {
+                    if let Some(pos) = t
+                        .iter()
+                        .position(|tok| matches!(tok, Tok::Punct(p) if p == "#" || p == "##"))
+                    {
                         t.truncate(pos);
                     }
                 }
@@ -1917,7 +2830,9 @@ impl Cpp {
                     let mut ex = expand(self, &p, &[]);
                     substitute_builtin(&mut ex, last_line, &last_file);
                     out.extend(ex);
-                    for _ in 0..pending_nls { out.push(Tok::NL); }
+                    for _ in 0..pending_nls {
+                        out.push(Tok::NL);
+                    }
                     pending_nls = 0;
                 }
             } else {
@@ -1930,7 +2845,9 @@ impl Cpp {
             let mut ex = expand(self, &p, &[]);
             substitute_builtin(&mut ex, last_line, &last_file);
             out.extend(ex);
-            for _ in 0..pending_nls { out.push(Tok::NL); }
+            for _ in 0..pending_nls {
+                out.push(Tok::NL);
+            }
         }
         if !conds.is_empty() {
             return Err("unterminated #if conditional directive".into());
@@ -1940,7 +2857,6 @@ impl Cpp {
     }
 
     fn handle_pragma(&mut self, arg: &[Tok], this_file: Option<&Path>) -> Vec<Tok> {
-        let arg = arg;
         if matches!(arg.first(), Some(Tok::Ident(s)) if s == "once") {
             if let Some(f) = this_file {
                 let canon = std::fs::canonicalize(f).unwrap_or_else(|_| f.to_path_buf());
@@ -1955,14 +2871,20 @@ impl Cpp {
             return out;
         }
         if matches!(arg.first(), Some(Tok::Ident(s)) if s == "weak") {
-            let mut out = vec![Tok::Ident("__crusty_pragma_weak".into()), Tok::Punct("(".into())];
+            let mut out = vec![
+                Tok::Ident("__crusty_pragma_weak".into()),
+                Tok::Punct("(".into()),
+            ];
             out.extend(arg[1..].iter().cloned());
             out.push(Tok::Punct(")".into()));
             out.push(Tok::NL);
             return out;
         }
         if matches!(arg.first(), Some(Tok::Ident(s)) if s == "GCC" || s == "STDC") {
-            let mut out = vec![Tok::Ident("__crusty_pragma_ctrl".into()), Tok::Punct("(".into())];
+            let mut out = vec![
+                Tok::Ident("__crusty_pragma_ctrl".into()),
+                Tok::Punct("(".into()),
+            ];
             out.extend(arg.iter().cloned());
             out.push(Tok::Punct(")".into()));
             out.push(Tok::NL);
@@ -1980,14 +2902,21 @@ impl Cpp {
                 let mut depth = 1;
                 let mut raw = String::new();
                 while j < toks.len() && depth > 0 {
-                    if toks[j] == Tok::Punct("(".into()) { depth += 1; }
-                    else if toks[j] == Tok::Punct(")".into()) {
+                    if toks[j] == Tok::Punct("(".into()) {
+                        depth += 1;
+                    } else if toks[j] == Tok::Punct(")".into()) {
                         depth -= 1;
-                        if depth == 0 { j += 1; break; }
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
                     } else if depth == 1 {
                         if let Tok::Str(s) = &toks[j] {
                             let s0 = s.trim_start_matches('L');
-                            let inner = s0.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(s0);
+                            let inner = s0
+                                .strip_prefix('"')
+                                .and_then(|x| x.strip_suffix('"'))
+                                .unwrap_or(s0);
                             let unesc = inner.replace("\\\"", "\"").replace("\\\\", "\\");
                             raw.push_str(&unesc);
                         }
@@ -2009,8 +2938,13 @@ impl Cpp {
 
     fn do_define(&mut self, arg: &[Tok]) -> Result<(), String> {
         let mut arg = arg.to_vec();
-        if arg.is_empty() { return Err("#define without name".into()); }
-        let name = match arg.remove(0) { Tok::Ident(n) => n, other => return Err(format!("#define name expected, got {:?}", other)) };
+        if arg.is_empty() {
+            return Err("#define without name".into());
+        }
+        let name = match arg.remove(0) {
+            Tok::Ident(n) => n,
+            other => return Err(format!("#define name expected, got {:?}", other)),
+        };
         // function-like iff `(` immediately after name in source (FuncParen marker).
         let func_like = matches!(arg.first(), Some(Tok::FuncParen));
         if func_like {
@@ -2022,8 +2956,12 @@ impl Cpp {
             let mut k = 0;
             while k < arg.len() && arg[k] != Tok::Punct(")".into()) {
                 match &arg[k] {
-                    Tok::Ident(p) if p == "..." => { varargs = true; }
-                    Tok::Punct(p) if p == "..." => { varargs = true; }
+                    Tok::Ident(p) if p == "..." => {
+                        varargs = true;
+                    }
+                    Tok::Punct(p) if p == "..." => {
+                        varargs = true;
+                    }
                     Tok::Ident(p) => {
                         // GNU NAME...
                         if arg.get(k + 1) == Some(&Tok::Punct("...".into())) {
@@ -2039,10 +2977,32 @@ impl Cpp {
                 k += 1;
             }
             let body_start = k + 1;
-            let body = if body_start <= arg.len() { clean(arg[body_start.min(arg.len())..].to_vec()) } else { vec![] };
-            self.macros.insert(name.clone(), Macro { func: true, params, varargs, vararg_name, body });
+            let body = if body_start <= arg.len() {
+                clean(arg[body_start.min(arg.len())..].to_vec())
+            } else {
+                vec![]
+            };
+            self.macros.insert(
+                name.clone(),
+                Macro {
+                    func: true,
+                    params,
+                    varargs,
+                    vararg_name,
+                    body,
+                },
+            );
         } else {
-            self.macros.insert(name.clone(), Macro { func: false, params: vec![], varargs: false, vararg_name: None, body: clean(arg) });
+            self.macros.insert(
+                name.clone(),
+                Macro {
+                    func: false,
+                    params: vec![],
+                    varargs: false,
+                    vararg_name: None,
+                    body: clean(arg),
+                },
+            );
         }
         Ok(())
     }
@@ -2051,7 +3011,12 @@ impl Cpp {
         self.do_include_inner(arg, this_file, true)
     }
 
-    fn do_include_inner(&mut self, arg: &[Tok], this_file: Option<&Path>, allow_expand: bool) -> Result<Vec<Tok>, String> {
+    fn do_include_inner(
+        &mut self,
+        arg: &[Tok],
+        this_file: Option<&Path>,
+        allow_expand: bool,
+    ) -> Result<Vec<Tok>, String> {
         // header name; `quoted` selects whether the including file's directory
         // is searched (for <...> it must not be: <signal.h> inside
         // sys/wait.h resolves to /usr/include/signal.h, not sys/signal.h).
@@ -2059,34 +3024,48 @@ impl Cpp {
             [Tok::Str(s), ..] => (s.trim_matches('"').to_string(), true),
             [Tok::Punct(p), ..] if p == "<" => {
                 let mut s = String::new();
-                for t in &arg[1..] { if t == &Tok::Punct(">".into()) { break; } s.push_str(&t.text()); }
+                for t in &arg[1..] {
+                    if t == &Tok::Punct(">".into()) {
+                        break;
+                    }
+                    s.push_str(&t.text());
+                }
                 (s, false)
             }
             _ => {
                 if !allow_expand {
-                    return Err(format!("invalid computed #include: '{}'", toks_to_string(arg)));
+                    return Err(format!(
+                        "invalid computed #include: '{}'",
+                        toks_to_string(arg)
+                    ));
                 }
                 // computed include: expand then re-read
                 let expanded = expand(self, arg, &[]);
                 return self.do_include_inner(&expanded, this_file, false);
             }
         };
-        if self.depth > 128 { return Err("#include recursion too deep".into()); }
+        if self.depth > 128 {
+            return Err("#include recursion too deep".into());
+        }
         let (text, path, sys) = self.read_include(&name, this_file, quoted)?;
         // `#pragma once` or classic include-guard hit (read_include skips I/O).
         let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if self.once_files.contains(&canon) { return Ok(vec![]); }
+        if self.once_files.contains(&canon) {
+            return Ok(vec![]);
+        }
         if let Some(g) = self.guard_cache.get(&canon) {
-            if self.macros.contains_key(g) { return Ok(vec![]); }
+            if self.macros.contains_key(g) {
+                return Ok(vec![]);
+            }
         }
         if self.deps_set.insert(path.clone()) {
             self.deps.push((path.clone(), sys));
         }
         self.depth += 1;
         let toks = tokenize(&text);
-        if !self.guard_cache.contains_key(&canon) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.guard_cache.entry(canon) {
             if let Some(g) = detect_include_guard(&toks) {
-                self.guard_cache.insert(canon, g);
+                e.insert(g);
             }
         }
         let res = self.process(toks, Some(&path));
@@ -2096,27 +3075,46 @@ impl Cpp {
 
     /// GNU `#include_next`: keep searching after the directory that provided
     /// the current file (used by FFmpeg's `compat/float/limits.h`).
-    fn do_include_next(&mut self, arg: &[Tok], this_file: Option<&Path>) -> Result<Vec<Tok>, String> {
+    fn do_include_next(
+        &mut self,
+        arg: &[Tok],
+        this_file: Option<&Path>,
+    ) -> Result<Vec<Tok>, String> {
         self.do_include_next_inner(arg, this_file, true)
     }
 
-    fn do_include_next_inner(&mut self, arg: &[Tok], this_file: Option<&Path>, allow_expand: bool) -> Result<Vec<Tok>, String> {
+    fn do_include_next_inner(
+        &mut self,
+        arg: &[Tok],
+        this_file: Option<&Path>,
+        allow_expand: bool,
+    ) -> Result<Vec<Tok>, String> {
         let (name, quoted) = match arg {
             [Tok::Str(s), ..] => (s.trim_matches('"').to_string(), true),
             [Tok::Punct(p), ..] if p == "<" => {
                 let mut s = String::new();
-                for t in &arg[1..] { if t == &Tok::Punct(">".into()) { break; } s.push_str(&t.text()); }
+                for t in &arg[1..] {
+                    if t == &Tok::Punct(">".into()) {
+                        break;
+                    }
+                    s.push_str(&t.text());
+                }
                 (s, false)
             }
             _ => {
                 if !allow_expand {
-                    return Err(format!("invalid computed #include_next: '{}'", toks_to_string(arg)));
+                    return Err(format!(
+                        "invalid computed #include_next: '{}'",
+                        toks_to_string(arg)
+                    ));
                 }
                 let expanded = expand(self, arg, &[]);
                 return self.do_include_next_inner(&expanded, this_file, false);
             }
         };
-        if self.depth > 128 { return Err("#include recursion too deep".into()); }
+        if self.depth > 128 {
+            return Err("#include recursion too deep".into());
+        }
         let (text, path, sys) = self.read_include_next(&name, this_file, quoted)?;
         if !self.deps.iter().any(|(p, _)| p == &path) {
             self.deps.push((path.clone(), sys));
@@ -2128,10 +3126,21 @@ impl Cpp {
         res
     }
 
-    fn include_candidates(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Vec<(PathBuf, bool)> {
+    fn include_candidates(
+        &self,
+        name: &str,
+        this_file: Option<&Path>,
+        quoted: bool,
+    ) -> Vec<(PathBuf, bool)> {
         let mut candidates: Vec<(PathBuf, bool)> = vec![];
-        if quoted { if let Some(dir) = this_file.and_then(|f| f.parent()) { candidates.push((dir.join(name), false)); } }
-        for d in &self.include_dirs { candidates.push((d.join(name), false)); }
+        if quoted {
+            if let Some(dir) = this_file.and_then(|f| f.parent()) {
+                candidates.push((dir.join(name), false));
+            }
+        }
+        for d in &self.include_dirs {
+            candidates.push((d.join(name), false));
+        }
         candidates.push((PathBuf::from(name), false));
         if !self.no_stdinc {
             if let Some(sr) = &self.sysroot {
@@ -2141,15 +3150,32 @@ impl Cpp {
                 candidates.push((PathBuf::from("/usr/include").join(name), true));
                 candidates.push((PathBuf::from("/usr/local/include").join(name), true));
                 if self.target == crate::backend::Target::X86_64 {
-                    candidates.push((PathBuf::from("/usr/include/x86_64-linux-gnu").join(name), true));
+                    candidates.push((
+                        PathBuf::from("/usr/include/x86_64-linux-gnu").join(name),
+                        true,
+                    ));
                 }
             }
             if !self.no_builtininc {
                 if let Ok(gcc) = std::fs::read_dir("/usr/lib/gcc") {
                     for e in gcc.flatten() {
                         let v = e.path();
-                        for sub in ["include", "include-fixed"] { let d = v.join(sub).join(name); if d.exists() { candidates.push((d, true)); } }
-                        if let Ok(vv) = std::fs::read_dir(&v) { for v2 in vv.flatten() { for sub in ["include", "include-fixed"] { let d = v2.path().join(sub).join(name); if d.exists() { candidates.push((d, true)); } } } }
+                        for sub in ["include", "include-fixed"] {
+                            let d = v.join(sub).join(name);
+                            if d.exists() {
+                                candidates.push((d, true));
+                            }
+                        }
+                        if let Ok(vv) = std::fs::read_dir(&v) {
+                            for v2 in vv.flatten() {
+                                for sub in ["include", "include-fixed"] {
+                                    let d = v2.path().join(sub).join(name);
+                                    if d.exists() {
+                                        candidates.push((d, true));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2176,8 +3202,16 @@ impl Cpp {
         s.push_str("#define _CMP_EQ_OQ 0x00\n#define _CMP_LT_OS 0x01\n#define _CMP_LE_OS 0x02\n#define _CMP_UNORD_Q 0x03\n#define _CMP_NEQ_UQ 0x04\n#define _CMP_NLT_US 0x05\n#define _CMP_NLE_US 0x06\n#define _CMP_ORD_Q 0x07\n#define _CMP_EQ_UQ 0x08\n#define _CMP_NGE_US 0x09\n#define _CMP_NGT_US 0x0a\n#define _CMP_FALSE_OQ 0x0b\n#define _CMP_NEQ_OQ 0x0c\n#define _CMP_GE_OS 0x0d\n#define _CMP_GT_OS 0x0e\n#define _CMP_TRUE_UQ 0x0f\n#define _CMP_EQ_OS 0x10\n#define _CMP_LT_OQ 0x11\n#define _CMP_LE_OQ 0x12\n#define _CMP_UNORD_S 0x13\n#define _CMP_NEQ_US 0x14\n#define _CMP_NLT_UQ 0x15\n#define _CMP_NLE_UQ 0x16\n#define _CMP_ORD_S 0x17\n#define _CMP_EQ_US 0x18\n#define _CMP_NGE_UQ 0x19\n#define _CMP_NGT_UQ 0x1a\n#define _CMP_FALSE_OS 0x1b\n#define _CMP_NEQ_OS 0x1c\n#define _CMP_GE_OQ 0x1d\n#define _CMP_GT_OQ 0x1e\n#define _CMP_TRUE_US 0x1f\n");
         s.push_str("typedef long long __v2di __attribute__((vector_size(16)));\n");
         for (name, ret, params) in crate::ast::IA32_TABLE {
-            let ps: Vec<String> = params.iter().map(|c| crate::ast::ia32_code_spelling(c).to_string()).collect();
-            s.push_str(&format!("extern {} _mm_{}({});\n", crate::ast::ia32_code_spelling(ret), name, ps.join(", ")));
+            let ps: Vec<String> = params
+                .iter()
+                .map(|c| crate::ast::ia32_code_spelling(c).to_string())
+                .collect();
+            s.push_str(&format!(
+                "extern {} _mm_{}({});\n",
+                crate::ast::ia32_code_spelling(ret),
+                name,
+                ps.join(", ")
+            ));
         }
         s.push_str(r#"
 static const unsigned char __crusty_aes_sbox[256] = {99,124,119,123,242,107,111,197,48,1,103,43,254,215,171,118,202,130,201,125,250,89,71,240,173,212,162,175,156,164,114,192,183,253,147,38,54,63,247,204,52,165,229,241,113,216,49,21,4,199,35,195,24,150,5,154,7,18,128,226,235,39,178,117,9,131,44,26,27,110,90,160,82,59,214,179,41,227,47,132,83,209,0,237,32,252,177,91,106,203,190,57,74,76,88,207,208,239,170,251,67,77,51,133,69,249,2,127,80,60,159,168,81,163,64,143,146,157,56,245,188,182,218,33,16,255,243,210,205,12,19,236,95,151,68,23,196,167,126,61,100,93,25,115,96,129,79,220,34,42,144,136,70,238,184,20,222,94,11,219,224,50,58,10,73,6,36,92,194,211,172,98,145,149,228,121,231,200,55,109,141,213,78,169,108,86,244,234,101,122,174,8,186,120,37,46,28,166,180,198,232,221,116,31,75,189,139,138,112,62,181,102,72,3,246,14,97,53,87,185,134,193,29,158,225,248,152,17,105,217,142,148,155,30,135,233,206,85,40,223,140,161,137,13,191,230,66,104,65,153,45,15,176,84,187,22};
@@ -2503,49 +3537,124 @@ static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
         let mut s = String::new();
         s.push_str("#include <stdint.h>\n");
         let defs: &[(&str, &str, usize)] = &[
-            ("int8x8_t", "int8_t", 8), ("int8x16_t", "int8_t", 16),
-            ("int16x4_t", "int16_t", 8), ("int16x8_t", "int16_t", 16),
-            ("int32x2_t", "int32_t", 8), ("int32x4_t", "int32_t", 16),
-            ("int64x1_t", "int64_t", 8), ("int64x2_t", "int64_t", 16),
-            ("uint8x8_t", "uint8_t", 8), ("uint8x16_t", "uint8_t", 16),
-            ("uint16x4_t", "uint16_t", 8), ("uint16x8_t", "uint16_t", 16),
-            ("uint32x2_t", "uint32_t", 8), ("uint32x4_t", "uint32_t", 16),
-            ("uint64x1_t", "uint64_t", 8), ("uint64x2_t", "uint64_t", 16),
-            ("float32x2_t", "float", 8), ("float32x4_t", "float", 16),
-            ("float64x1_t", "double", 8), ("float64x2_t", "double", 16),
-            ("poly8x8_t", "uint8_t", 8), ("poly8x16_t", "uint8_t", 16),
-            ("poly16x4_t", "uint16_t", 8), ("poly16x8_t", "uint16_t", 16),
-            ("poly64x1_t", "uint64_t", 8), ("poly64x2_t", "uint64_t", 16),
+            ("int8x8_t", "int8_t", 8),
+            ("int8x16_t", "int8_t", 16),
+            ("int16x4_t", "int16_t", 8),
+            ("int16x8_t", "int16_t", 16),
+            ("int32x2_t", "int32_t", 8),
+            ("int32x4_t", "int32_t", 16),
+            ("int64x1_t", "int64_t", 8),
+            ("int64x2_t", "int64_t", 16),
+            ("uint8x8_t", "uint8_t", 8),
+            ("uint8x16_t", "uint8_t", 16),
+            ("uint16x4_t", "uint16_t", 8),
+            ("uint16x8_t", "uint16_t", 16),
+            ("uint32x2_t", "uint32_t", 8),
+            ("uint32x4_t", "uint32_t", 16),
+            ("uint64x1_t", "uint64_t", 8),
+            ("uint64x2_t", "uint64_t", 16),
+            ("float32x2_t", "float", 8),
+            ("float32x4_t", "float", 16),
+            ("float64x1_t", "double", 8),
+            ("float64x2_t", "double", 16),
+            ("poly8x8_t", "uint8_t", 8),
+            ("poly8x16_t", "uint8_t", 16),
+            ("poly16x4_t", "uint16_t", 8),
+            ("poly16x8_t", "uint16_t", 16),
+            ("poly64x1_t", "uint64_t", 8),
+            ("poly64x2_t", "uint64_t", 16),
         ];
         for (name, cty, sz) in defs {
-            s.push_str(&format!("typedef {} {} __attribute__((vector_size({})));\n", cty, name, sz));
+            s.push_str(&format!(
+                "typedef {} {} __attribute__((vector_size({})));\n",
+                cty, name, sz
+            ));
         }
-        let suffixes = ["s8", "u8", "p8", "s16", "u16", "p16", "s32", "u32", "s64", "u64", "f32", "f64"];
+        let suffixes = [
+            "s8", "u8", "p8", "s16", "u16", "p16", "s32", "u32", "s64", "u64", "f32", "f64",
+        ];
         let stems: &[(&str, bool)] = &[
-            ("vadd", true), ("vsub", true), ("vmul", true), ("vmla", true), ("vmls", true),
-            ("vabd", true), ("vmax", true), ("vmin", true), ("vceq", true), ("vcge", true),
-            ("vcgt", true), ("vcle", true), ("vclt", true), ("vtst", true),
-            ("vand", true), ("vorr", true), ("veor", true), ("vbic", true), ("vorn", true),
-            ("vbsl", true), ("vabs", true), ("vneg", true), ("vnot", true), ("vmvn", true),
-            ("vsqrt", true), ("vrecpe", true), ("vrsqrte", true),
-            ("vqadd", true), ("vqsub", true), ("vqabs", true), ("vqneg", true),
-            ("vqshl", true), ("vqrshl", true), ("vfma", true), ("vfms", true),
-            ("vshl_n", true), ("vshr_n", true), ("vqshl_n", true), ("vqrshl_n", true),
-            ("vdup_n", true), ("vmov_n", true), ("vmul_n", true), ("vmla_n", true), ("vmls_n", true),
-            ("vqdmulh_n", true), ("vqrdmulh_n", true),
-            ("vld1", true), ("vst1", true), ("vext", true),
-            ("vrev64", true), ("vrev32", true), ("vrev16", true),
-            ("vget_low", false), ("vget_high", false), ("vcombine", false),
-            ("vget_lane", true), ("vset_lane", true), ("vld1_lane", true), ("vst1_lane", true),
-            ("vaddv", true), ("vaddlv", true), ("vmaxv", true), ("vminv", true),
-            ("vmovl", false), ("vmovn", false), ("vqmovn", false), ("vqmovun", false),
-            ("vaddl", false), ("vsubl", false), ("vaddw", false), ("vsubw", false),
+            ("vadd", true),
+            ("vsub", true),
+            ("vmul", true),
+            ("vmla", true),
+            ("vmls", true),
+            ("vabd", true),
+            ("vmax", true),
+            ("vmin", true),
+            ("vceq", true),
+            ("vcge", true),
+            ("vcgt", true),
+            ("vcle", true),
+            ("vclt", true),
+            ("vtst", true),
+            ("vand", true),
+            ("vorr", true),
+            ("veor", true),
+            ("vbic", true),
+            ("vorn", true),
+            ("vbsl", true),
+            ("vabs", true),
+            ("vneg", true),
+            ("vnot", true),
+            ("vmvn", true),
+            ("vsqrt", true),
+            ("vrecpe", true),
+            ("vrsqrte", true),
+            ("vqadd", true),
+            ("vqsub", true),
+            ("vqabs", true),
+            ("vqneg", true),
+            ("vqshl", true),
+            ("vqrshl", true),
+            ("vfma", true),
+            ("vfms", true),
+            ("vshl_n", true),
+            ("vshr_n", true),
+            ("vqshl_n", true),
+            ("vqrshl_n", true),
+            ("vdup_n", true),
+            ("vmov_n", true),
+            ("vmul_n", true),
+            ("vmla_n", true),
+            ("vmls_n", true),
+            ("vqdmulh_n", true),
+            ("vqrdmulh_n", true),
+            ("vld1", true),
+            ("vst1", true),
+            ("vext", true),
+            ("vrev64", true),
+            ("vrev32", true),
+            ("vrev16", true),
+            ("vget_low", false),
+            ("vget_high", false),
+            ("vcombine", false),
+            ("vget_lane", true),
+            ("vset_lane", true),
+            ("vld1_lane", true),
+            ("vst1_lane", true),
+            ("vaddv", true),
+            ("vaddlv", true),
+            ("vmaxv", true),
+            ("vminv", true),
+            ("vmovl", false),
+            ("vmovn", false),
+            ("vqmovn", false),
+            ("vqmovun", false),
+            ("vaddl", false),
+            ("vsubl", false),
+            ("vaddw", false),
+            ("vsubw", false),
         ];
         let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let qname = |n: &str| -> String {
-            if let Some(b) = n.strip_suffix("_n") { format!("{}q_n", b) }
-            else if let Some(b) = n.strip_suffix("_lane") { format!("{}q_lane", b) }
-            else { format!("{}q", n) }
+            if let Some(b) = n.strip_suffix("_n") {
+                format!("{}q_n", b)
+            } else if let Some(b) = n.strip_suffix("_lane") {
+                format!("{}q_lane", b)
+            } else {
+                format!("{}q", n)
+            }
         };
         for (stem, has_q) in stems {
             for suf in suffixes {
@@ -2575,26 +3684,48 @@ static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
         let mut s = String::new();
         s.push_str("#include <stdint.h>\n#include <stddef.h>\n");
         let lanes: &[(&str, &str)] = &[
-            ("int8", "int8_t"), ("uint8", "uint8_t"),
-            ("int16", "int16_t"), ("uint16", "uint16_t"),
-            ("int32", "int32_t"), ("uint32", "uint32_t"),
-            ("int64", "int64_t"), ("uint64", "uint64_t"),
-            ("float32", "float"), ("float64", "double"),
+            ("int8", "int8_t"),
+            ("uint8", "uint8_t"),
+            ("int16", "int16_t"),
+            ("uint16", "uint16_t"),
+            ("int32", "int32_t"),
+            ("uint32", "uint32_t"),
+            ("int64", "int64_t"),
+            ("uint64", "uint64_t"),
+            ("float32", "float"),
+            ("float64", "double"),
         ];
         let lmuls: &[(&str, usize)] = &[
-            ("mf8", 2), ("mf4", 4), ("mf2", 8), ("m1", 16),
-            ("m2", 32), ("m4", 64), ("m8", 128),
+            ("mf8", 2),
+            ("mf4", 4),
+            ("mf2", 8),
+            ("m1", 16),
+            ("m2", 32),
+            ("m4", 64),
+            ("m8", 128),
         ];
         for (base, cty) in lanes {
-            let esz = if base.ends_with("8") && !base.ends_with("16") && !base.ends_with("64") { 1 }
-                else if base.ends_with("16") { 2 }
-                else if base.ends_with("32") { 4 }
-                else if base.ends_with("64") { 8 }
-                else if *base == "float64" { 8 }
-                else { 4 };
+            let esz = if base.ends_with("8") && !base.ends_with("16") && !base.ends_with("64") {
+                1
+            } else if base.ends_with("16") {
+                2
+            } else if base.ends_with("32") {
+                4
+            } else if base.ends_with("64") {
+                8
+            } else if *base == "float64" {
+                8
+            } else {
+                4
+            };
             for (lm, bytes) in lmuls {
-                if *bytes < esz { continue; }
-                s.push_str(&format!("typedef {} v{}{}_t __attribute__((vector_size({})));\n", cty, base, lm, bytes));
+                if *bytes < esz {
+                    continue;
+                }
+                s.push_str(&format!(
+                    "typedef {} v{}{}_t __attribute__((vector_size({})));\n",
+                    cty, base, lm, bytes
+                ));
             }
         }
         for bits in [1, 2, 4, 8, 16, 32, 64] {
@@ -2603,7 +3734,12 @@ static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
         s
     }
 
-    fn read_include(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
+    fn read_include(
+        &self,
+        name: &str,
+        this_file: Option<&Path>,
+        quoted: bool,
+    ) -> Result<(String, PathBuf, bool), String> {
         #[cfg(feature = "cxx")]
         let mapped_name = if self.cxx_mode && !quoted {
             crusty_cxx::map_cxx_std_header(name).unwrap_or(name)
@@ -2615,15 +3751,27 @@ static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
         let name = mapped_name;
         if self.target == crate::backend::Target::X86_64 {
             let base = name.rsplit('/').next().unwrap_or(name);
-            if matches!(base,
-                "immintrin.h" | "emmintrin.h" | "xmmintrin.h" | "x86intrin.h"
-                | "smmintrin.h" | "tmmintrin.h" | "pmmintrin.h" | "nmmintrin.h"
-                | "wmmintrin.h" | "amxintrin.h" | "ia32intrin.h")
-            {
+            if matches!(
+                base,
+                "immintrin.h"
+                    | "emmintrin.h"
+                    | "xmmintrin.h"
+                    | "x86intrin.h"
+                    | "smmintrin.h"
+                    | "tmmintrin.h"
+                    | "pmmintrin.h"
+                    | "nmmintrin.h"
+                    | "wmmintrin.h"
+                    | "amxintrin.h"
+                    | "ia32intrin.h"
+            ) {
                 return Ok((Self::ia32_header_text(), PathBuf::from(base), true));
             }
         }
-        if matches!(self.target, crate::backend::Target::Aarch64 | crate::backend::Target::Arm) {
+        if matches!(
+            self.target,
+            crate::backend::Target::Aarch64 | crate::backend::Target::Arm
+        ) {
             let base = name.rsplit('/').next().unwrap_or(name);
             if base == "arm_neon.h" {
                 return Ok((Self::neon_header_text(), PathBuf::from(base), true));
@@ -2647,30 +3795,54 @@ static inline unsigned int _mm_crc32_u32(unsigned int crc, unsigned int v);
                         }
                     }
                 }
-                if let Ok(text) = std::fs::read_to_string(&c) { return Ok((text, c, sys)); }
+                if let Ok(text) = std::fs::read_to_string(&c) {
+                    return Ok((text, c, sys));
+                }
             }
         }
         Err(format!("#include: cannot open {}", name))
     }
-
 }
 
 fn detect_include_guard(toks: &[Tok]) -> Option<String> {
     let mut i = 0;
-    while i < toks.len() && matches!(toks[i], Tok::NL) { i += 1; }
+    while i < toks.len() && matches!(toks[i], Tok::NL) {
+        i += 1;
+    }
     // Expect: `#` `ifndef` GUARD `\n`
-    if i + 3 >= toks.len() { return None; }
-    if !matches!(&toks[i], Tok::Punct(p) if p == "#") { return None; }
-    if !toks[i + 1].is_ident("ifndef") { return None; }
-    let guard = match &toks[i + 2] { Tok::Ident(s) => s.clone(), _ => return None };
-    if !matches!(toks[i + 3], Tok::NL) { return None; }
+    if i + 3 >= toks.len() {
+        return None;
+    }
+    if !matches!(&toks[i], Tok::Punct(p) if p == "#") {
+        return None;
+    }
+    if !toks[i + 1].is_ident("ifndef") {
+        return None;
+    }
+    let guard = match &toks[i + 2] {
+        Tok::Ident(s) => s.clone(),
+        _ => return None,
+    };
+    if !matches!(toks[i + 3], Tok::NL) {
+        return None;
+    }
     i += 4;
-    while i < toks.len() && matches!(toks[i], Tok::NL) { i += 1; }
+    while i < toks.len() && matches!(toks[i], Tok::NL) {
+        i += 1;
+    }
     // Expect: `#` `define` GUARD
-    if i + 2 >= toks.len() { return None; }
-    if !matches!(&toks[i], Tok::Punct(p) if p == "#") { return None; }
-    if !toks[i + 1].is_ident("define") { return None; }
-    if !matches!(&toks[i + 2], Tok::Ident(s) if s == &guard) { return None; }
+    if i + 2 >= toks.len() {
+        return None;
+    }
+    if !matches!(&toks[i], Tok::Punct(p) if p == "#") {
+        return None;
+    }
+    if !toks[i + 1].is_ident("define") {
+        return None;
+    }
+    if !matches!(&toks[i + 2], Tok::Ident(s) if s == &guard) {
+        return None;
+    }
     // Walk to matching closing `#endif`; must be the last directive in the file.
     let mut depth = 1usize;
     let mut at_bol = false;
@@ -2678,7 +3850,9 @@ fn detect_include_guard(toks: &[Tok]) -> Option<String> {
     let mut end_idx = None;
     while j < toks.len() {
         match &toks[j] {
-            Tok::NL => { at_bol = true; }
+            Tok::NL => {
+                at_bol = true;
+            }
             Tok::EOF => break,
             Tok::Punct(p) if p == "#" && at_bol => {
                 at_bol = false;
@@ -2698,7 +3872,9 @@ fn detect_include_guard(toks: &[Tok]) -> Option<String> {
                     }
                 }
             }
-            _ => { at_bol = false; }
+            _ => {
+                at_bol = false;
+            }
         }
         j += 1;
     }
@@ -2712,18 +3888,35 @@ fn detect_include_guard(toks: &[Tok]) -> Option<String> {
 }
 
 impl Cpp {
-    fn read_include_next(&self, name: &str, this_file: Option<&Path>, quoted: bool) -> Result<(String, PathBuf, bool), String> {
+    fn read_include_next(
+        &self,
+        name: &str,
+        this_file: Option<&Path>,
+        quoted: bool,
+    ) -> Result<(String, PathBuf, bool), String> {
         if self.target == crate::backend::Target::X86_64 {
             let base = name.rsplit('/').next().unwrap_or(name);
-            if matches!(base,
-                "immintrin.h" | "emmintrin.h" | "xmmintrin.h" | "x86intrin.h"
-                | "smmintrin.h" | "tmmintrin.h" | "pmmintrin.h" | "nmmintrin.h"
-                | "wmmintrin.h" | "amxintrin.h" | "ia32intrin.h")
-            {
+            if matches!(
+                base,
+                "immintrin.h"
+                    | "emmintrin.h"
+                    | "xmmintrin.h"
+                    | "x86intrin.h"
+                    | "smmintrin.h"
+                    | "tmmintrin.h"
+                    | "pmmintrin.h"
+                    | "nmmintrin.h"
+                    | "wmmintrin.h"
+                    | "amxintrin.h"
+                    | "ia32intrin.h"
+            ) {
                 return Ok((Self::ia32_header_text(), PathBuf::from(base), true));
             }
         }
-        if matches!(self.target, crate::backend::Target::Aarch64 | crate::backend::Target::Arm) {
+        if matches!(
+            self.target,
+            crate::backend::Target::Aarch64 | crate::backend::Target::Arm
+        ) {
             let base = name.rsplit('/').next().unwrap_or(name);
             if base == "arm_neon.h" {
                 return Ok((Self::neon_header_text(), PathBuf::from(base), true));
@@ -2741,11 +3934,16 @@ impl Cpp {
         if let Some(cur) = &cur {
             for (i, (c, _)) in candidates.iter().enumerate() {
                 let cc = std::fs::canonicalize(c).unwrap_or_else(|_| c.clone());
-                if &cc == cur { start = i + 1; break; }
+                if &cc == cur {
+                    start = i + 1;
+                    break;
+                }
             }
         }
         for (c, sys) in candidates.iter().skip(start) {
-            if let Ok(text) = std::fs::read_to_string(c) { return Ok((text, c.clone(), *sys)); }
+            if let Ok(text) = std::fs::read_to_string(c) {
+                return Ok((text, c.clone(), *sys));
+            }
         }
         Err(format!("#include_next: cannot open {}", name))
     }
@@ -2775,7 +3973,9 @@ impl Cpp {
             }
             _ => {
                 let expanded = expand(self, &clean(arg.to_vec()), &[]);
-                if matches!(expanded.first(), Some(Tok::Str(_)) | Some(Tok::Punct(_))) && expanded != arg {
+                if matches!(expanded.first(), Some(Tok::Str(_)) | Some(Tok::Punct(_)))
+                    && expanded != arg
+                {
                     return self.read_embed(&expanded, this_file);
                 }
                 return Err("#embed: expected resource name".into());
@@ -2786,7 +3986,13 @@ impl Cpp {
         let mut suffix: Vec<Tok> = vec![];
         let mut if_empty: Vec<Tok> = vec![];
         while j < arg.len() {
-            let pname = match &arg[j] { Tok::Ident(s) => s.clone(), _ => { j += 1; continue; } };
+            let pname = match &arg[j] {
+                Tok::Ident(s) => s.clone(),
+                _ => {
+                    j += 1;
+                    continue;
+                }
+            };
             if !matches!(pname.as_str(), "prefix" | "suffix" | "limit" | "if_empty") {
                 return Err(format!("#embed: unknown parameter {}", pname));
             }
@@ -2802,7 +4008,9 @@ impl Cpp {
                     if !v.u && (v.v as i64) < 0 {
                         return Err("#embed: limit must be non-negative".into());
                     }
-                    limit = Some(usize::try_from(v.v).map_err(|_| "#embed: limit too large".to_string())?);
+                    limit = Some(
+                        usize::try_from(v.v).map_err(|_| "#embed: limit too large".to_string())?,
+                    );
                 }
                 _ => unreachable!(),
             }
@@ -2810,13 +4018,23 @@ impl Cpp {
         }
         for (c, _) in self.include_candidates(&name, this_file, quoted) {
             if let Ok(mut b) = std::fs::read(&c) {
-                if let Some(n) = limit { b.truncate(n); }
+                if let Some(n) = limit {
+                    b.truncate(n);
+                }
                 if b.is_empty() {
                     return Ok(if_empty);
                 }
-                let list = b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+                let list = b
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
                 let mut out = prefix;
-                out.extend(clean(tokenize(&list)).into_iter().filter(|t| !matches!(t, Tok::EOF)));
+                out.extend(
+                    clean(tokenize(&list))
+                        .into_iter()
+                        .filter(|t| !matches!(t, Tok::EOF)),
+                );
                 out.extend(suffix);
                 return Ok(out);
             }
@@ -2842,7 +4060,7 @@ fn ends_with_macro(pp: &Cpp, toks: &[Tok]) -> bool {
     for t in toks.iter().rev() {
         match t {
             Tok::Punct(p) if p == " " => continue,
-            Tok::Ident(name) => return pp.macros.get(name).map_or(false, |m| m.func),
+            Tok::Ident(name) => return pp.macros.get(name).is_some_and(|m| m.func),
             _ => return false,
         }
     }
@@ -2863,7 +4081,12 @@ fn substitute_builtin(toks: &mut [Tok], line: usize, file: &str) {
     }
 }
 
-fn ident_of(toks: &[Tok]) -> Option<String> { match toks.first() { Some(Tok::Ident(s)) => Some(s.clone()), _ => None } }
+fn ident_of(toks: &[Tok]) -> Option<String> {
+    match toks.first() {
+        Some(Tok::Ident(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2881,7 +4104,9 @@ mod tests {
     fn conditional_branches_follow_defines() {
         let mut pp = Cpp::new(vec![]);
         pp.define("FEAT", "1");
-        let out = pp.run("#ifdef FEAT\nyes\n#else\nno\n#endif\n", None).unwrap();
+        let out = pp
+            .run("#ifdef FEAT\nyes\n#else\nno\n#endif\n", None)
+            .unwrap();
         assert!(out.contains("yes"), "{}", out);
         assert!(!out.contains("no"), "{}", out);
     }

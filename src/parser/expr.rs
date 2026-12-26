@@ -1,10 +1,13 @@
-use super::*;
 use super::types::*;
+use super::*;
 impl Parser {
     // ---------- expressions ----------
     pub(super) fn parse_expr(&mut self) -> Result<Expr, String> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err("expression nesting too deep".into());
+        }
         let r = self.parse_expr_inner();
         self.depth -= 1;
         r
@@ -16,7 +19,10 @@ impl Parser {
             self.advance();
             let rhs = self.parse_assign()?;
             e = match e {
-                Expr::Comma(mut v) => { v.push(rhs); Expr::Comma(v) }
+                Expr::Comma(mut v) => {
+                    v.push(rhs);
+                    Expr::Comma(v)
+                }
                 other => Expr::Comma(vec![other, rhs]),
             };
         }
@@ -25,7 +31,10 @@ impl Parser {
 
     pub(super) fn parse_assign(&mut self) -> Result<Expr, String> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err("expression nesting too deep".into());
+        }
         let r = self.parse_assign_inner();
         self.depth -= 1;
         r
@@ -33,7 +42,9 @@ impl Parser {
 
     pub(super) fn parse_assign_inner(&mut self) -> Result<Expr, String> {
         let l = self.parse_cond()?;
-        let ops = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
+        let ops = [
+            "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+        ];
         if let Some(op) = ops.iter().find(|op| self.is_punct(op)) {
             self.advance();
             self.check_constexpr_target(&l, "assignment")?;
@@ -45,7 +56,12 @@ impl Parser {
                     "-=" => BinOp::Sub,
                     "*=" => BinOp::Mul,
                     "/=" => BinOp::Div,
-                    _ => return Err(format!("operator {} is not defined for vector operands", op)),
+                    _ => {
+                        return Err(format!(
+                            "operator {} is not defined for vector operands",
+                            op
+                        ))
+                    }
                 };
                 let lt = self.expr_type(&l);
                 let rt = self.expr_type(&r);
@@ -66,7 +82,12 @@ impl Parser {
                     "^=" => BinOp::BitXor,
                     "<<=" => BinOp::Shl,
                     ">>=" => BinOp::Shr,
-                    _ => return Err(format!("operator {} is not defined for wide integer operands", op)),
+                    _ => {
+                        return Err(format!(
+                            "operator {} is not defined for wide integer operands",
+                            op
+                        ))
+                    }
                 };
                 return Ok(Expr::Assign(
                     AssignOp::Set,
@@ -81,7 +102,12 @@ impl Parser {
                     "-=" => BinOp::Sub,
                     "*=" => BinOp::Mul,
                     "/=" => BinOp::Div,
-                    _ => return Err(format!("operator {} is not defined for decimal operands", op)),
+                    _ => {
+                        return Err(format!(
+                            "operator {} is not defined for decimal operands",
+                            op
+                        ))
+                    }
                 };
                 let lt = self.expr_type(&l);
                 let rt = self.expr_type(&r);
@@ -96,7 +122,12 @@ impl Parser {
                     "-=" => BinOp::Sub,
                     "*=" => BinOp::Mul,
                     "/=" => BinOp::Div,
-                    _ => return Err(format!("operator {} is not defined for _Complex operands", op)),
+                    _ => {
+                        return Err(format!(
+                            "operator {} is not defined for _Complex operands",
+                            op
+                        ))
+                    }
                 };
                 let lt = self.expr_type(&l);
                 let rt = self.expr_type(&r);
@@ -119,18 +150,29 @@ impl Parser {
                         let tr = self.alloc_local("", self.expr_type(&r));
                         let told = self.alloc_local("", inner.as_ref().clone());
                         let stmts = vec![
-                            Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tr)), Box::new(r))),
-                            Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(told)),
+                            Stmt::Expr(Expr::Assign(
+                                AssignOp::Set,
+                                Box::new(Expr::Ident(tr)),
+                                Box::new(r),
+                            )),
+                            Stmt::Expr(Expr::Assign(
+                                AssignOp::Set,
+                                Box::new(Expr::Ident(told)),
                                 Box::new(Expr::AtomicOp {
                                     kind,
                                     ptr: Box::new(Expr::UnaryOp(UnOp::Addr, Box::new(l.clone()))),
                                     val: Some(Box::new(Expr::Ident(tr))),
                                     expected: None,
-                                }))),
+                                }),
+                            )),
                         ];
                         return Ok(Expr::StmtExpr {
                             stmts,
-                            value: Box::new(Expr::BinOp(bop, Box::new(Expr::Ident(told)), Box::new(Expr::Ident(tr)))),
+                            value: Box::new(Expr::BinOp(
+                                bop,
+                                Box::new(Expr::Ident(told)),
+                                Box::new(Expr::Ident(tr)),
+                            )),
                         });
                     }
                 }
@@ -155,7 +197,10 @@ impl Parser {
 
     pub(super) fn parse_cond(&mut self) -> Result<Expr, String> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err("expression nesting too deep".into());
+        }
         let r = self.parse_cond_inner();
         self.depth -= 1;
         r
@@ -171,7 +216,10 @@ impl Parser {
                 let cty = self.expr_type(&cond);
                 let tmp = self.alloc_local("", cty);
                 return Ok(Expr::StmtExpr {
-                    stmts: vec![Stmt::Decl(vec![VarDef { sym: tmp, init: Some(cond) }])],
+                    stmts: vec![Stmt::Decl(vec![VarDef {
+                        sym: tmp,
+                        init: Some(cond),
+                    }])],
                     value: Box::new(Expr::Cond(
                         Box::new(Expr::Ident(tmp)),
                         Box::new(Expr::Ident(tmp)),
@@ -188,7 +236,10 @@ impl Parser {
     }
 
     pub(super) fn cur_binary_op(&self) -> Option<(BinOp, u8)> {
-        let s = match self.cur() { Some(Tok::Punct(p)) => p.clone(), _ => return None };
+        let s = match self.cur() {
+            Some(Tok::Punct(p)) => p.clone(),
+            _ => return None,
+        };
         Some(match s.as_str() {
             "||" => (BinOp::LogOr, 2),
             "&&" => (BinOp::LogAnd, 3),
@@ -230,7 +281,11 @@ impl Parser {
             Expr::BinOp(_, l, r) => self.expr_contains_leaky(l) || self.expr_contains_leaky(r),
             Expr::UnaryOp(_, a) | Expr::Cast(_, a) => self.expr_contains_leaky(a),
             Expr::IncDec { e: a, .. } => self.expr_contains_leaky(a),
-            Expr::Cond(a, b, c) => self.expr_contains_leaky(a) || self.expr_contains_leaky(b) || self.expr_contains_leaky(c),
+            Expr::Cond(a, b, c) => {
+                self.expr_contains_leaky(a)
+                    || self.expr_contains_leaky(b)
+                    || self.expr_contains_leaky(c)
+            }
             Expr::Comma(v) => v.iter().any(|x| self.expr_contains_leaky(x)),
             Expr::Assign(_, l, r) => self.expr_contains_leaky(l) || self.expr_contains_leaky(r),
             Expr::Index(a, b) => self.expr_contains_leaky(a) || self.expr_contains_leaky(b),
@@ -246,19 +301,29 @@ impl Parser {
 
     pub(super) fn cx_materialize_ty(&mut self, e: Expr, ty: Type) -> (SymId, Stmt) {
         let t = self.alloc_local("", ty);
-        let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(e)));
+        let stmt = Stmt::Expr(Expr::Assign(
+            AssignOp::Set,
+            Box::new(Expr::Ident(t)),
+            Box::new(e),
+        ));
         (t, stmt)
     }
 
     pub(super) fn cx_part_ident(sym: SymId, imag: bool) -> Expr {
-        Expr::ComplexPart { imag, e: Box::new(Expr::Ident(sym)) }
+        Expr::ComplexPart {
+            imag,
+            e: Box::new(Expr::Ident(sym)),
+        }
     }
 
     /// `__real__ e` / `__imag__ e`, materializing non-variable operands
     /// once (their parts are then pure loads).
     pub(super) fn cx_part_expr(&mut self, imag: bool, e: Expr) -> Expr {
         if matches!(e, Expr::Ident(_)) {
-            return Expr::ComplexPart { imag, e: Box::new(e) };
+            return Expr::ComplexPart {
+                imag,
+                e: Box::new(e),
+            };
         }
         let elem = match self.expr_type(&e) {
             Type::Complex(el) => el.as_ref().clone(),
@@ -278,7 +343,12 @@ impl Parser {
     /// Materialize a complex operand and rebuild it with optional part
     /// negations: `-z` = (-re, -im), `~z` = (re, -im) (GCC's complex
     /// `~` is the conjugate).
-    pub(super) fn cx_desugar_sign(&mut self, e: Expr, neg_re: bool, neg_im: bool) -> Result<Expr, String> {
+    pub(super) fn cx_desugar_sign(
+        &mut self,
+        e: Expr,
+        neg_re: bool,
+        neg_im: bool,
+    ) -> Result<Expr, String> {
         let elem = match self.expr_type(&e) {
             Type::Complex(el) => el.as_ref().clone(),
             _ => Type::F64,
@@ -286,7 +356,11 @@ impl Parser {
         let (t, stmt) = self.cx_materialize(e, &elem);
         let part = |imag: bool, neg: bool| {
             let p = Self::cx_part_ident(t, imag);
-            if neg { Expr::UnaryOp(UnOp::Neg, Box::new(p)) } else { p }
+            if neg {
+                Expr::UnaryOp(UnOp::Neg, Box::new(p))
+            } else {
+                p
+            }
         };
         let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
         Ok(Expr::StmtExpr {
@@ -304,18 +378,30 @@ impl Parser {
         if let Some(id) = self.lookup(name) {
             return id;
         }
-        self.define(name, Type::Func {
-            ret: Rc::new(ret),
-            params: params.into_iter().map(Rc::new).collect(),
-            varargs: false,
-        }, false)
+        self.define(
+            name,
+            Type::Func {
+                ret: Rc::new(ret),
+                params: params.into_iter().map(Rc::new).collect(),
+                varargs: false,
+            },
+            false,
+        )
     }
 
     /// Desugar decimal arithmetic/comparison into a self-contained BID call
     /// over materialized operands converted to the result width.
-    pub(super) fn dec_desugar_binop(&mut self, op: BinOp, l: Expr, r: Expr, lt: &Type, rt: &Type) -> Result<Expr, String> {
+    pub(super) fn dec_desugar_binop(
+        &mut self,
+        op: BinOp,
+        l: Expr,
+        r: Expr,
+        lt: &Type,
+        rt: &Type,
+    ) -> Result<Expr, String> {
         self.uses_decimal = true;
-        let width = crate::ast::decimal_width(lt).unwrap_or(0)
+        let width = crate::ast::decimal_width(lt)
+            .unwrap_or(0)
             .max(crate::ast::decimal_width(rt).unwrap_or(0));
         let (res_ty, code) = match width {
             128 => (Type::Decimal128, "td"),
@@ -326,7 +412,11 @@ impl Parser {
         let (tr, sr) = self.cx_materialize_ty(r, res_ty.clone());
         let mut stmts = vec![sl, sr];
         let call = |p: &mut Self, name: String, ret: Type| Expr::Call {
-            callee: Box::new(Expr::Ident(p.dec_libcall(&name, ret, vec![res_ty.clone(), res_ty.clone()]))),
+            callee: Box::new(Expr::Ident(p.dec_libcall(
+                &name,
+                ret,
+                vec![res_ty.clone(), res_ty.clone()],
+            ))),
             args: vec![Expr::Ident(tl), Expr::Ident(tr)],
             ret_buf: None,
         };
@@ -339,8 +429,16 @@ impl Parser {
                     _ => "div",
                 };
                 let tres = self.alloc_local("", res_ty.clone());
-                let c = call(self, format!("__crusty_bid_{}{}3", opn, code), res_ty.clone());
-                stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(c))));
+                let c = call(
+                    self,
+                    format!("__crusty_bid_{}{}3", opn, code),
+                    res_ty.clone(),
+                );
+                stmts.push(Stmt::Expr(Expr::Assign(
+                    AssignOp::Set,
+                    Box::new(Expr::Ident(tres)),
+                    Box::new(c),
+                )));
                 Expr::Ident(tres)
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -357,15 +455,30 @@ impl Parser {
                 let c = call(self, format!("__crusty_bid_{}{}2", opn, code), Type::I32);
                 Expr::BinOp(op, Box::new(c), Box::new(Expr::Int(0)))
             }
-            _ => return Err(format!("invalid operands to binary {:?} (decimal float)", op)),
+            _ => {
+                return Err(format!(
+                    "invalid operands to binary {:?} (decimal float)",
+                    op
+                ))
+            }
         };
-        Ok(Expr::StmtExpr { stmts, value: Box::new(value) })
+        Ok(Expr::StmtExpr {
+            stmts,
+            value: Box::new(value),
+        })
     }
 
     /// Desugar a vector binary operation elementwise over materialized
     /// operands (scalar operands broadcast). Float comparisons go
     /// through the SSE compare intrinsics.
-    pub(super) fn vec_desugar_binop(&mut self, op: BinOp, l: Expr, r: Expr, lt: &Type, rt: &Type) -> Result<Expr, String> {
+    pub(super) fn vec_desugar_binop(
+        &mut self,
+        op: BinOp,
+        l: Expr,
+        r: Expr,
+        lt: &Type,
+        rt: &Type,
+    ) -> Result<Expr, String> {
         let vec_parts = |t: &Type| -> Option<(Type, usize)> {
             match t {
                 Type::Vector(e, n) => Some(((**e).clone(), *n)),
@@ -387,8 +500,16 @@ impl Parser {
             }
             le.clone()
         } else {
-            let le2 = self.intern_ty(if lvec.is_some() { le.clone() } else { lt.clone() });
-            let re2 = self.intern_ty(if rvec.is_some() { re_.clone() } else { rt.clone() });
+            let le2 = self.intern_ty(if lvec.is_some() {
+                le.clone()
+            } else {
+                lt.clone()
+            });
+            let re2 = self.intern_ty(if rvec.is_some() {
+                re_.clone()
+            } else {
+                rt.clone()
+            });
             let fake = Expr::BinOp(
                 BinOp::Add,
                 Box::new(Expr::Cast(le2, Box::new(Expr::Int(0)))),
@@ -396,8 +517,15 @@ impl Parser {
             );
             self.expr_type(&fake)
         };
-        let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-        if is_cmp && matches!(res_elem, Type::F32 | Type::F64) && type_size(lt) == 16 && type_size(rt) == 16 {
+        let is_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        if is_cmp
+            && matches!(res_elem, Type::F32 | Type::F64)
+            && type_size(lt) == 16
+            && type_size(rt) == 16
+        {
             // Route through the SSE compare intrinsics (correct masks).
             let (nm, vt) = if matches!(res_elem, Type::F32) {
                 let m = match op {
@@ -455,30 +583,49 @@ impl Parser {
         let res_elem_tid = self.intern_ty(res_elem.clone());
         let entries: Vec<InitEntry> = (0..count)
             .map(|i| {
-                let lv = Expr::Cast(res_elem_tid, Box::new(elem_at(tl, i, vec_parts(lt).is_some(), &res_elem)));
+                let lv = Expr::Cast(
+                    res_elem_tid,
+                    Box::new(elem_at(tl, i, vec_parts(lt).is_some(), &res_elem)),
+                );
                 let value = if is_cmp {
-                    let rv = Expr::Cast(res_elem_tid, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    let rv = Expr::Cast(
+                        res_elem_tid,
+                        Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)),
+                    );
                     Expr::Cond(
                         Box::new(Expr::BinOp(op, Box::new(lv), Box::new(rv))),
                         Box::new(Expr::Cast(res_elem_tid, Box::new(Expr::Int(-1)))),
                         Box::new(Expr::Cast(res_elem_tid, Box::new(Expr::Int(0)))),
                     )
                 } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    let rv = Expr::Cast(TID_I32, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    let rv = Expr::Cast(
+                        TID_I32,
+                        Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)),
+                    );
                     Expr::BinOp(op, Box::new(lv), Box::new(rv))
                 } else {
-                    let rv = Expr::Cast(res_elem_tid, Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)));
+                    let rv = Expr::Cast(
+                        res_elem_tid,
+                        Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)),
+                    );
                     Expr::BinOp(op, Box::new(lv), Box::new(rv))
                 };
-                InitEntry { designator: vec![], value }
+                InitEntry {
+                    designator: vec![],
+                    value,
+                }
             })
             .collect();
         let tres = self.alloc_local("", res_ty.clone());
-        stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::CompoundLit {
-            sym: tres,
-            entries,
-        }))));
-        Ok(Expr::StmtExpr { stmts, value: Box::new(Expr::Ident(tres)) })
+        stmts.push(Stmt::Expr(Expr::Assign(
+            AssignOp::Set,
+            Box::new(Expr::Ident(tres)),
+            Box::new(Expr::CompoundLit { sym: tres, entries }),
+        )));
+        Ok(Expr::StmtExpr {
+            stmts,
+            value: Box::new(Expr::Ident(tres)),
+        })
     }
 
     /// Materialize a vector/scalar operand into a named temp of type
@@ -490,11 +637,19 @@ impl Parser {
             // lane-by-lane through the scalar expression path.
             let st = self.alloc_local("", ety.clone());
             let etid = self.intern_ty(ety.clone());
-            let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(st)), Box::new(Expr::Cast(etid, Box::new(e)))));
+            let stmt = Stmt::Expr(Expr::Assign(
+                AssignOp::Set,
+                Box::new(Expr::Ident(st)),
+                Box::new(Expr::Cast(etid, Box::new(e))),
+            ));
             return (st, stmt);
         }
         let t = self.alloc_local("", want_ty.clone());
-        let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(t)), Box::new(e)));
+        let stmt = Stmt::Expr(Expr::Assign(
+            AssignOp::Set,
+            Box::new(Expr::Ident(t)),
+            Box::new(e),
+        ));
         (t, stmt)
     }
 
@@ -502,11 +657,15 @@ impl Parser {
         if let Some(id) = self.lookup(name) {
             return id;
         }
-        self.define(name, Type::Func {
-            ret: Rc::new(ret),
-            params: params.into_iter().map(Rc::new).collect(),
-            varargs: false,
-        }, false)
+        self.define(
+            name,
+            Type::Func {
+                ret: Rc::new(ret),
+                params: params.into_iter().map(Rc::new).collect(),
+                varargs: false,
+            },
+            false,
+        )
     }
 
     pub(super) fn vec_desugar_neg(&mut self, e: Expr) -> Result<Expr, String> {
@@ -520,14 +679,24 @@ impl Parser {
         let entries: Vec<InitEntry> = (0..count)
             .map(|i| InitEntry {
                 designator: vec![],
-                value: Expr::UnaryOp(UnOp::Neg, Box::new(Expr::Index(Box::new(Expr::Ident(tl)), Box::new(Expr::Int(i as i64))))),
+                value: Expr::UnaryOp(
+                    UnOp::Neg,
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Ident(tl)),
+                        Box::new(Expr::Int(i as i64)),
+                    )),
+                ),
             })
             .collect();
         let _ = elem;
         Ok(Expr::StmtExpr {
             stmts: vec![
                 sl,
-                Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::CompoundLit { sym: tres, entries }))),
+                Stmt::Expr(Expr::Assign(
+                    AssignOp::Set,
+                    Box::new(Expr::Ident(tres)),
+                    Box::new(Expr::CompoundLit { sym: tres, entries }),
+                )),
             ],
             value: Box::new(Expr::Ident(tres)),
         })
@@ -536,7 +705,14 @@ impl Parser {
     /// Desugar complex binary arithmetic/equality into scalar ops on
     /// __real__/__imag__ parts over materialized temps (GNU statement
     /// expression form). `lt`/`rt` are the operand types.
-    pub(super) fn cx_desugar_binop(&mut self, op: BinOp, l: Expr, r: Expr, lt: &Type, rt: &Type) -> Result<Expr, String> {
+    pub(super) fn cx_desugar_binop(
+        &mut self,
+        op: BinOp,
+        l: Expr,
+        r: Expr,
+        lt: &Type,
+        rt: &Type,
+    ) -> Result<Expr, String> {
         let elem = match (lt, rt) {
             (Type::Complex(el), _) => el.as_ref().clone(),
             (_, Type::Complex(el)) => el.as_ref().clone(),
@@ -562,54 +738,101 @@ impl Parser {
                         bop(BinOp::Mul, rr.clone(), rr.clone()),
                         bop(BinOp::Mul, ri.clone(), ri.clone()),
                     );
-                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tden)), Box::new(den))));
+                    stmts.push(Stmt::Expr(Expr::Assign(
+                        AssignOp::Set,
+                        Box::new(Expr::Ident(tden)),
+                        Box::new(den),
+                    )));
                     let re = bop(
                         BinOp::Div,
-                        bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())),
+                        bop(
+                            BinOp::Add,
+                            bop(BinOp::Mul, lr.clone(), rr.clone()),
+                            bop(BinOp::Mul, li.clone(), ri.clone()),
+                        ),
                         Expr::Ident(tden),
                     );
                     let im = bop(
                         BinOp::Div,
-                        bop(BinOp::Sub, bop(BinOp::Mul, li.clone(), rr.clone()), bop(BinOp::Mul, lr.clone(), ri.clone())),
+                        bop(
+                            BinOp::Sub,
+                            bop(BinOp::Mul, li.clone(), rr.clone()),
+                            bop(BinOp::Mul, lr.clone(), ri.clone()),
+                        ),
                         Expr::Ident(tden),
                     );
                     let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
-                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
-                        ty: cx_tid,
-                        re: Box::new(re),
-                        im: Box::new(im),
-                    }))));
+                    stmts.push(Stmt::Expr(Expr::Assign(
+                        AssignOp::Set,
+                        Box::new(Expr::Ident(tres)),
+                        Box::new(Expr::ComplexLit {
+                            ty: cx_tid,
+                            re: Box::new(re),
+                            im: Box::new(im),
+                        }),
+                    )));
                     Expr::Ident(tres)
                 } else {
                     let (re, im) = match op {
-                        BinOp::Add => (bop(BinOp::Add, lr.clone(), rr.clone()), bop(BinOp::Add, li.clone(), ri.clone())),
-                        BinOp::Sub => (bop(BinOp::Sub, lr.clone(), rr.clone()), bop(BinOp::Sub, li.clone(), ri.clone())),
+                        BinOp::Add => (
+                            bop(BinOp::Add, lr.clone(), rr.clone()),
+                            bop(BinOp::Add, li.clone(), ri.clone()),
+                        ),
+                        BinOp::Sub => (
+                            bop(BinOp::Sub, lr.clone(), rr.clone()),
+                            bop(BinOp::Sub, li.clone(), ri.clone()),
+                        ),
                         _ => (
-                            bop(BinOp::Sub, bop(BinOp::Mul, lr.clone(), rr.clone()), bop(BinOp::Mul, li.clone(), ri.clone())),
-                            bop(BinOp::Add, bop(BinOp::Mul, lr.clone(), ri.clone()), bop(BinOp::Mul, li.clone(), rr.clone())),
+                            bop(
+                                BinOp::Sub,
+                                bop(BinOp::Mul, lr.clone(), rr.clone()),
+                                bop(BinOp::Mul, li.clone(), ri.clone()),
+                            ),
+                            bop(
+                                BinOp::Add,
+                                bop(BinOp::Mul, lr.clone(), ri.clone()),
+                                bop(BinOp::Mul, li.clone(), rr.clone()),
+                            ),
                         ),
                     };
                     let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
-                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tres)), Box::new(Expr::ComplexLit {
-                        ty: cx_tid,
-                        re: Box::new(re),
-                        im: Box::new(im),
-                    }))));
+                    stmts.push(Stmt::Expr(Expr::Assign(
+                        AssignOp::Set,
+                        Box::new(Expr::Ident(tres)),
+                        Box::new(Expr::ComplexLit {
+                            ty: cx_tid,
+                            re: Box::new(re),
+                            im: Box::new(im),
+                        }),
+                    )));
                     Expr::Ident(tres)
                 }
             }
-            BinOp::Eq => bop(BinOp::LogAnd, bop(BinOp::Eq, lr, rr), bop(BinOp::Eq, li, ri)),
+            BinOp::Eq => bop(
+                BinOp::LogAnd,
+                bop(BinOp::Eq, lr, rr),
+                bop(BinOp::Eq, li, ri),
+            ),
             BinOp::Ne => bop(BinOp::LogOr, bop(BinOp::Ne, lr, rr), bop(BinOp::Ne, li, ri)),
-            _ => return Err(format!("operator {:?} is not defined for _Complex operands", op)),
+            _ => {
+                return Err(format!(
+                    "operator {:?} is not defined for _Complex operands",
+                    op
+                ))
+            }
         };
-        Ok(Expr::StmtExpr { stmts, value: Box::new(value) })
+        Ok(Expr::StmtExpr {
+            stmts,
+            value: Box::new(value),
+        })
     }
 
     pub(super) fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
-        loop {
-            let (op, prec) = match self.cur_binary_op() { Some(x) => x, None => break };
-            if prec < min_prec { break; }
+        while let Some((op, prec)) = self.cur_binary_op() {
+            if prec < min_prec {
+                break;
+            }
             self.advance();
             let rhs = self.parse_binary(prec + 1)?;
             let lt = self.expr_type(&lhs);
@@ -633,7 +856,10 @@ impl Parser {
 
     pub(super) fn parse_unary(&mut self) -> Result<Expr, String> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH { self.depth -= 1; return Err("expression nesting too deep".into()); }
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            return Err("expression nesting too deep".into());
+        }
         let r = self.parse_unary_inner();
         self.depth -= 1;
         r
@@ -655,7 +881,11 @@ impl Parser {
                 self.expect_punct("]")?;
             }
             let sz = self.type_size(&base_ty).max(1) as i64;
-            let calloc_sym = self.ensure_synthetic_fn("calloc", Type::Ptr(Rc::new(Type::Void)), vec![Type::U64, Type::U64]);
+            let calloc_sym = self.ensure_synthetic_fn(
+                "calloc",
+                Type::Ptr(Rc::new(Type::Void)),
+                vec![Type::U64, Type::U64],
+            );
             let ptr_ty = self.intern_ty(Type::Ptr(Rc::new(base_ty)));
             let call = Expr::Call {
                 callee: Box::new(Expr::Ident(calloc_sym)),
@@ -671,7 +901,8 @@ impl Parser {
                 self.expect_punct("]")?;
             }
             let arg = self.parse_unary()?;
-            let free_sym = self.ensure_synthetic_fn("free", Type::Void, vec![Type::Ptr(Rc::new(Type::Void))]);
+            let free_sym =
+                self.ensure_synthetic_fn("free", Type::Void, vec![Type::Ptr(Rc::new(Type::Void))]);
             return Ok(Expr::Call {
                 callee: Box::new(Expr::Ident(free_sym)),
                 args: vec![arg],
@@ -679,20 +910,34 @@ impl Parser {
             });
         }
         // GNU statement expression `({ stmts; expr; })`.
-        if self.is_punct("(") && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "{") {
+        if self.is_punct("(")
+            && matches!(self.toks.get(self.pos + 1), Some(Tok::Punct(p)) if p == "{")
+        {
             self.advance();
             let (mut stmts, cleanups) = self.parse_block_raw()?;
             self.expect_punct(")")?;
             let mut value = if matches!(stmts.last(), Some(Stmt::Expr(_))) {
-                match stmts.pop() { Some(Stmt::Expr(e)) => e, _ => Expr::Int(0) }
-            } else { Expr::Int(0) };
+                match stmts.pop() {
+                    Some(Stmt::Expr(e)) => e,
+                    _ => Expr::Int(0),
+                }
+            } else {
+                Expr::Int(0)
+            };
             if !cleanups.is_empty()
-                && !matches!(stmts.last(), Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. }))
+                && !matches!(
+                    stmts.last(),
+                    Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Goto { .. })
+                )
             {
                 let vty = self.expr_type(&value);
                 if !matches!(vty, Type::Void) {
                     let tmp = self.alloc_local("", vty);
-                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tmp)), Box::new(value))));
+                    stmts.push(Stmt::Expr(Expr::Assign(
+                        AssignOp::Set,
+                        Box::new(Expr::Ident(tmp)),
+                        Box::new(value),
+                    )));
                     stmts.extend(self.emit_cleanup_calls(&cleanups));
                     value = Expr::Ident(tmp);
                 } else {
@@ -701,7 +946,10 @@ impl Parser {
                     value = Expr::Int(0);
                 }
             }
-            return self.parse_postfix_from(Expr::StmtExpr { stmts, value: Box::new(value) });
+            return self.parse_postfix_from(Expr::StmtExpr {
+                stmts,
+                value: Box::new(value),
+            });
         }
         if self.is_punct("(") {
             let save = self.pos;
@@ -713,7 +961,10 @@ impl Parser {
                         let init = self.parse_initializer()?;
                         let entries = match init {
                             Expr::InitList(v) => v,
-                            other => vec![InitEntry { designator: vec![], value: other }],
+                            other => vec![InitEntry {
+                                designator: vec![],
+                                value: other,
+                            }],
                         };
                         let ty = self.complete_array(ty, &Expr::InitList(entries.clone()));
                         let sym = if !self.in_func {
@@ -723,13 +974,21 @@ impl Parser {
                         };
                         self.syms[sym].qnode = q.clone();
                         let lit = Expr::CompoundLit { sym, entries };
-                        let wrapped = if q.has_any() { Expr::Qual(q, Box::new(lit)) } else { lit };
+                        let wrapped = if q.has_any() {
+                            Expr::Qual(q, Box::new(lit))
+                        } else {
+                            lit
+                        };
                         return self.parse_postfix_from(wrapped);
                     }
                     let e = self.parse_unary()?;
                     let tid = self.intern_ty(ty);
                     let c = Expr::Cast(tid, Box::new(e));
-                    return Ok(if q.has_any() { Expr::Qual(q, Box::new(c)) } else { c });
+                    return Ok(if q.has_any() {
+                        Expr::Qual(q, Box::new(c))
+                    } else {
+                        c
+                    });
                 }
             }
             self.pos = save;
@@ -738,13 +997,21 @@ impl Parser {
             self.advance();
             let e = self.parse_unary()?;
             self.check_constexpr_target(&e, "increment")?;
-            return Ok(Expr::IncDec { inc: true, pre: true, e: Box::new(e) });
+            return Ok(Expr::IncDec {
+                inc: true,
+                pre: true,
+                e: Box::new(e),
+            });
         }
         if self.is_punct("--") {
             self.advance();
             let e = self.parse_unary()?;
             self.check_constexpr_target(&e, "decrement")?;
-            return Ok(Expr::IncDec { inc: false, pre: true, e: Box::new(e) });
+            return Ok(Expr::IncDec {
+                inc: false,
+                pre: true,
+                e: Box::new(e),
+            });
         }
         // GNU `__real__` / `__imag__` operators.
         if self.is_kw("__real__") || self.is_kw("__imag__") {
@@ -800,28 +1067,48 @@ impl Parser {
                 if let Ok(ty) = self.parse_type_name() {
                     if self.is_punct(")") {
                         self.advance();
-                        let vla_dims: Vec<(SymId, Expr)> = self.pending_vla.drain(pv_len..).collect();
+                        let vla_dims: Vec<(SymId, Expr)> =
+                            self.pending_vla.drain(pv_len..).collect();
                         let tid = self.intern_ty(ty);
                         if !vla_dims.is_empty() {
-                            let defs = vla_dims.into_iter().map(|(sym, e)| VarDef { sym, init: Some(e) }).collect();
+                            let defs = vla_dims
+                                .into_iter()
+                                .map(|(sym, e)| VarDef { sym, init: Some(e) })
+                                .collect();
                             return Ok(Expr::StmtExpr {
                                 stmts: vec![Stmt::Decl(defs)],
-                                value: Box::new(Expr::Sizeof { ty: Some(tid), e: None }),
+                                value: Box::new(Expr::Sizeof {
+                                    ty: Some(tid),
+                                    e: None,
+                                }),
                             });
                         }
-                        return Ok(Expr::Sizeof { ty: Some(tid), e: None });
+                        return Ok(Expr::Sizeof {
+                            ty: Some(tid),
+                            e: None,
+                        });
                     }
                 }
                 self.pending_vla.truncate(pv_len);
                 self.pos = save;
             }
             let e = self.parse_unary()?;
-            return Ok(Expr::Sizeof { ty: None, e: Some(Box::new(e)) });
+            return Ok(Expr::Sizeof {
+                ty: None,
+                e: Some(Box::new(e)),
+            });
         }
         // C11 `_Alignof` / C23 `alignof`.
-        if self.is_kw("_Alignof") || self.is_kw("alignof") || self.is_kw("__alignof__") || self.is_kw("__alignof") {
-            if self.is_kw("alignof") { self.require_std(5, "alignof")?; }
-            else if self.is_kw("_Alignof") { self.require_std(3, "_Alignof")?; }
+        if self.is_kw("_Alignof")
+            || self.is_kw("alignof")
+            || self.is_kw("__alignof__")
+            || self.is_kw("__alignof")
+        {
+            if self.is_kw("alignof") {
+                self.require_std(5, "alignof")?;
+            } else if self.is_kw("_Alignof") {
+                self.require_std(3, "_Alignof")?;
+            }
             self.advance();
             self.expect_punct("(")?;
             let save = self.pos;
@@ -829,17 +1116,25 @@ impl Parser {
                 if self.is_punct(")") {
                     // C11: _Alignof applied to an incomplete type is a
                     // constraint violation.
-                    let incomplete = matches!(ty,
+                    let incomplete = matches!(
+                        ty,
                         Type::Struct { fields: None, .. }
-                        | Type::Array(_, None)
-                        | Type::Func { .. }
-                        | Type::Void);
+                            | Type::Array(_, None)
+                            | Type::Func { .. }
+                            | Type::Void
+                    );
                     if incomplete {
                         return Err("_Alignof applied to an incomplete type".into());
                     }
                     self.type_align(&ty)
-                } else { self.pos = save; 0 }
-            } else { self.pos = save; 0 };
+                } else {
+                    self.pos = save;
+                    0
+                }
+            } else {
+                self.pos = save;
+                0
+            };
             let align = if align == 0 {
                 // fall back to expression form
                 let e = self.parse_unary()?;
@@ -851,7 +1146,9 @@ impl Parser {
                     }
                 }
                 al
-            } else { align };
+            } else {
+                align
+            };
             self.expect_punct(")")?;
             return Ok(Expr::Int(align as i64));
         }
@@ -872,14 +1169,21 @@ impl Parser {
                     self.advance();
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
-                    if default.is_none() { default = Some(e); }
+                    if default.is_none() {
+                        default = Some(e);
+                    }
                 } else {
                     let (ty, q, _) = self.parse_type_name_q()?;
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
-                    if chosen.is_none() && match_q_assoc(&ty, &q) == ctrl_key { chosen = Some(e); }
+                    if chosen.is_none() && match_q_assoc(&ty, &q) == ctrl_key {
+                        chosen = Some(e);
+                    }
                 }
-                if self.is_punct(",") { self.advance(); continue; }
+                if self.is_punct(",") {
+                    self.advance();
+                    continue;
+                }
                 break;
             }
             self.expect_punct(")")?;
@@ -904,8 +1208,12 @@ impl Parser {
                 self.advance();
                 let mut args = vec![];
                 while !self.is_punct(")") && !self.at_end() {
-                    if !args.is_empty() { self.expect_punct(",")?; }
-                    if self.is_punct(")") { break; }
+                    if !args.is_empty() {
+                        self.expect_punct(",")?;
+                    }
+                    if self.is_punct(")") {
+                        break;
+                    }
                     args.push(self.parse_assign()?);
                 }
                 self.expect_punct(")")?;
@@ -916,16 +1224,22 @@ impl Parser {
                 {
                     let fty = match &e {
                         Expr::Ident(sym) => match self.sym_ty(*sym) {
-                            Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
+                            Type::Func {
+                                params, varargs, ..
+                            } => Some((params.len(), *varargs)),
                             Type::Ptr(inner) => match inner.as_ref() {
-                                Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
+                                Type::Func {
+                                    params, varargs, ..
+                                } => Some((params.len(), *varargs)),
                                 _ => None,
                             },
                             _ => None,
                         },
                         other => match self.expr_type(other) {
                             Type::Ptr(inner) => match inner.as_ref() {
-                                Type::Func { params, varargs, .. } => Some((params.len(), *varargs)),
+                                Type::Func {
+                                    params, varargs, ..
+                                } => Some((params.len(), *varargs)),
                                 _ => None,
                             },
                             _ => None,
@@ -933,10 +1247,18 @@ impl Parser {
                     };
                     if let Some((nparams, varargs)) = fty {
                         if nparams > 0 && args.len() < nparams {
-                            return Err(format!("too few arguments to function call: expected {}, got {}", nparams, args.len()));
+                            return Err(format!(
+                                "too few arguments to function call: expected {}, got {}",
+                                nparams,
+                                args.len()
+                            ));
                         }
                         if nparams > 0 && !varargs && args.len() > nparams {
-                            return Err(format!("too many arguments to function call: expected {}, got {}", nparams, args.len()));
+                            return Err(format!(
+                                "too many arguments to function call: expected {}, got {}",
+                                nparams,
+                                args.len()
+                            ));
                         }
                     }
                 }
@@ -950,8 +1272,12 @@ impl Parser {
                         || self.expr_contains_leaky(arg))
                         && !matches!(aty, Type::Struct { .. } | Type::Array(..))
                     {
-                        let (t, stmt) = self.cx_materialize_ty(std::mem::replace(arg, Expr::Int(0)), aty);
-                        *arg = Expr::StmtExpr { stmts: vec![stmt], value: Box::new(Expr::Ident(t)) };
+                        let (t, stmt) =
+                            self.cx_materialize_ty(std::mem::replace(arg, Expr::Int(0)), aty);
+                        *arg = Expr::StmtExpr {
+                            stmts: vec![stmt],
+                            value: Box::new(Expr::Ident(t)),
+                        };
                     }
                 }
                 let ret = match &e {
@@ -975,7 +1301,11 @@ impl Parser {
                     Some(t) if self.struct_return_mem(&t) => Some(self.alloc_local("", t)),
                     _ => None,
                 };
-                e = Expr::Call { callee: Box::new(e), args, ret_buf };
+                e = Expr::Call {
+                    callee: Box::new(e),
+                    args,
+                    ret_buf,
+                };
             } else if self.is_punct(".") {
                 self.advance();
                 let name = self.expect_ident()?;
@@ -988,7 +1318,11 @@ impl Parser {
                 let inc = self.is_punct("++");
                 self.advance();
                 self.check_constexpr_target(&e, if inc { "increment" } else { "decrement" })?;
-                e = Expr::IncDec { inc, pre: false, e: Box::new(e) };
+                e = Expr::IncDec {
+                    inc,
+                    pre: false,
+                    e: Box::new(e),
+                };
             } else {
                 break;
             }
@@ -1003,7 +1337,9 @@ impl Parser {
         if !self.is_punct(")") {
             loop {
                 args.push(self.parse_assign()?);
-                if !self.is_punct(",") { break; }
+                if !self.is_punct(",") {
+                    break;
+                }
                 self.advance();
             }
         }
@@ -1011,40 +1347,56 @@ impl Parser {
         Ok(args)
     }
 
-    pub(super) fn ensure_synthetic_fn(&mut self, name: &str, ret: Type, params: Vec<Type>) -> SymId {
+    pub(super) fn ensure_synthetic_fn(
+        &mut self,
+        name: &str,
+        ret: Type,
+        params: Vec<Type>,
+    ) -> SymId {
         if let Some(id) = self.lookup(name) {
             return id;
         }
-        let id = self.define(name, Type::Func {
-            ret: Rc::new(ret),
-            params: params.into_iter().map(Rc::new).collect(),
-            varargs: false,
-        }, true);
+        let id = self.define(
+            name,
+            Type::Func {
+                ret: Rc::new(ret),
+                params: params.into_iter().map(Rc::new).collect(),
+                varargs: false,
+            },
+            true,
+        );
         self.syms[id].is_func = true;
         id
     }
 
     /// Handle the handful of `__builtin_*` calls that real code relies on.
     /// Returns `None` for unknown builtins so normal lookup can report them.
-
-
     pub(super) fn parse_primary(&mut self) -> Result<Expr, String> {
         self.skip_std_qualifier();
         // `__has_*` feature-test macros are also accepted in expressions
         // by GCC (extension); mirror the preprocessor's answers.
         if let Some(Tok::Ident(name)) = self.cur().cloned() {
-            if matches!(name.as_str(),
-                "__has_c_attribute" | "__has_attribute" | "__has_builtin"
-                | "__has_feature" | "__has_extension" | "__has_warning")
-            {
+            if matches!(
+                name.as_str(),
+                "__has_c_attribute"
+                    | "__has_attribute"
+                    | "__has_builtin"
+                    | "__has_feature"
+                    | "__has_extension"
+                    | "__has_warning"
+            ) {
                 self.advance();
                 self.expect_punct("(")?;
                 let mut inner = String::new();
                 let mut depth = 0i32;
                 while !self.at_end() {
-                    if self.is_punct("(") { depth += 1; }
+                    if self.is_punct("(") {
+                        depth += 1;
+                    }
                     if self.is_punct(")") {
-                        if depth == 0 { break; }
+                        if depth == 0 {
+                            break;
+                        }
                         depth -= 1;
                     }
                     match self.advance() {
@@ -1055,7 +1407,9 @@ impl Parser {
                 }
                 self.expect_punct(")")?;
                 let v = match name.as_str() {
-                    "__has_c_attribute" | "__has_attribute" => return Ok(Expr::Int(crate::cpp::attr_value(&inner))),
+                    "__has_c_attribute" | "__has_attribute" => {
+                        return Ok(Expr::Int(crate::cpp::attr_value(&inner)))
+                    }
                     "__has_builtin" => crate::cpp::is_known_builtin(inner.trim()),
                     "__has_feature" => false,
                     "__has_extension" => self.std_mode.is_gnu(),
@@ -1065,14 +1419,27 @@ impl Parser {
             }
         }
         if let Some(Tok::Ident(name)) = self.cur().cloned() {
-            if name.starts_with("__builtin_") || name.starts_with("__atomic_") || name.starts_with("__sync_") || name.starts_with("_mm_") || name.starts_with("_mm256_") || name.starts_with("_mm512_") || name.starts_with("__riscv_") {
+            if name.starts_with("__builtin_")
+                || name.starts_with("__atomic_")
+                || name.starts_with("__sync_")
+                || name.starts_with("_mm_")
+                || name.starts_with("_mm256_")
+                || name.starts_with("_mm512_")
+                || name.starts_with("__riscv_")
+            {
                 if let Some(e) = self.parse_builtin(&name)? {
                     return Ok(e);
                 }
             }
         }
-        if self.is_kw("true") { self.advance(); return Ok(Expr::Int(1)); }
-        if self.is_kw("false") { self.advance(); return Ok(Expr::Int(0)); }
+        if self.is_kw("true") {
+            self.advance();
+            return Ok(Expr::Int(1));
+        }
+        if self.is_kw("false") {
+            self.advance();
+            return Ok(Expr::Int(0));
+        }
         if self.is_kw("nullptr") {
             self.require_std(5, "nullptr")?;
             self.advance();
@@ -1082,8 +1449,14 @@ impl Parser {
         }
         let t = self.cur().cloned();
         match t {
-            Some(Tok::Int(v)) => { self.advance(); Ok(Expr::Int(v)) }
-            Some(Tok::UInt(v)) => { self.advance(); Ok(Expr::UInt(v)) }
+            Some(Tok::Int(v)) => {
+                self.advance();
+                Ok(Expr::Int(v))
+            }
+            Some(Tok::UInt(v)) => {
+                self.advance();
+                Ok(Expr::UInt(v))
+            }
             Some(Tok::Long(v)) => {
                 self.advance();
                 if self.long_size == 8 || v > i32::MAX as i64 || v < i32::MIN as i64 {
@@ -1189,7 +1562,11 @@ impl Parser {
             }
             Some(Tok::Imag(v, kind)) => {
                 self.advance();
-                let elem = match kind { 1 => Type::F32, 2 => Type::F80, _ => Type::F64 };
+                let elem = match kind {
+                    1 => Type::F32,
+                    2 => Type::F80,
+                    _ => Type::F64,
+                };
                 let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
                 Ok(Expr::ComplexLit {
                     ty: cx_tid,
@@ -1197,10 +1574,20 @@ impl Parser {
                     im: Box::new(Expr::Float(v)),
                 })
             }
-            Some(Tok::Char(v)) => { self.advance(); Ok(Expr::Char(v)) }
-            Some(Tok::Str(s)) => { self.advance(); Ok(Expr::Str(s)) }
+            Some(Tok::Char(v)) => {
+                self.advance();
+                Ok(Expr::Char(v))
+            }
+            Some(Tok::Str(s)) => {
+                self.advance();
+                Ok(Expr::Str(s))
+            }
             Some(Tok::Ident(name)) => {
-                if self.in_func && (name == "__func__" || name == "__FUNCTION__" || name == "__PRETTY_FUNCTION__") {
+                if self.in_func
+                    && (name == "__func__"
+                        || name == "__FUNCTION__"
+                        || name == "__PRETTY_FUNCTION__")
+                {
                     self.advance();
                     return Ok(Expr::Str(self.cur_func.as_bytes().to_vec()));
                 }
@@ -1210,7 +1597,12 @@ impl Parser {
                         if std::env::var_os("CRUSTY_DEBUG").is_some() {
                             let lo = self.pos.saturating_sub(30);
                             let hi = (self.pos + 25).min(self.toks.len());
-                            eprintln!("undefined {} at {}: {:?}", name, self.pos, &self.toks[lo..hi]);
+                            eprintln!(
+                                "undefined {} at {}: {:?}",
+                                name,
+                                self.pos,
+                                &self.toks[lo..hi]
+                            );
                             for sc in self.scopes.iter().rev() {
                                 let keys: Vec<&String> = sc.keys().collect();
                                 eprintln!("scope({}): {:?}", sc.len(), keys);
@@ -1231,5 +1623,4 @@ impl Parser {
             other => Err(format!("unexpected token in expression: {:?}", other)),
         }
     }
-
 }

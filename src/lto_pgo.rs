@@ -10,10 +10,18 @@ const IR_MAGIC: &[u8; 5] = b"CRIR1";
 
 struct Writer(Vec<u8>);
 impl Writer {
-    fn u8(&mut self, v: u8) { self.0.push(v); }
-    fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
-    fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
-    fn i64(&mut self, v: i64) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i64(&mut self, v: i64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     fn str(&mut self, s: &str) {
         self.u32(s.len() as u32);
         self.0.extend_from_slice(s.as_bytes());
@@ -166,60 +174,121 @@ pub fn serialize_ir_funcs(funcs: &[IrFunc]) -> Vec<u8> {
     for f in funcs {
         w.str(&f.name);
         match f.ret_ty {
-            Some(t) => { w.u8(1); w.u8(enc_ty(t)); }
+            Some(t) => {
+                w.u8(1);
+                w.u8(enc_ty(t));
+            }
             None => w.u8(0),
         }
         w.u8(if f.has_calls { 1 } else { 0 });
         w.u8(if f.is_static { 1 } else { 0 });
         w.u8(if f.ptr_is_64 { 1 } else { 0 });
         w.u32(f.params.len() as u32);
-        for &p in &f.params { w.u64(p as u64); }
+        for &p in &f.params {
+            w.u64(p as u64);
+        }
         w.u32(f.locals.len() as u32);
-        for &l in &f.locals { w.u64(l as u64); }
+        for &l in &f.locals {
+            w.u64(l as u64);
+        }
         w.u32(f.sym_tys.len() as u32);
-        for (&s, &t) in &f.sym_tys { w.u64(s as u64); w.u8(enc_ty(t)); }
+        for (&s, &t) in &f.sym_tys {
+            w.u64(s as u64);
+            w.u8(enc_ty(t));
+        }
         w.u32(f.vreg_tys.len() as u32);
-        for &t in &f.vreg_tys { w.u8(enc_ty(t)); }
+        for &t in &f.vreg_tys {
+            w.u8(enc_ty(t));
+        }
         w.u32(f.loops.len() as u32);
-        for &(a, b) in &f.loops { w.u32(a as u32); w.u32(b as u32); }
+        for &(a, b) in &f.loops {
+            w.u32(a as u32);
+            w.u32(b as u32);
+        }
         w.u32(f.blocks.len() as u32);
         for blk in &f.blocks {
             w.u32(blk.id as u32);
             w.u32(blk.insts.len() as u32);
             for inst in &blk.insts {
                 match inst.dst {
-                    Some(d) => { w.u8(1); w.u32(d as u32); }
+                    Some(d) => {
+                        w.u8(1);
+                        w.u32(d as u32);
+                    }
                     None => w.u8(0),
                 }
                 w.u8(enc_ty(inst.ty));
                 match &inst.op {
-                    IrOp::Const(c) => { w.u8(0); w.i64(*c); }
-                    IrOp::Str(b) => { w.u8(1); w.bytes(b); }
-                    IrOp::Copy(s) => { w.u8(2); w.u32(*s as u32); }
+                    IrOp::Const(c) => {
+                        w.u8(0);
+                        w.i64(*c);
+                    }
+                    IrOp::Str(b) => {
+                        w.u8(1);
+                        w.bytes(b);
+                    }
+                    IrOp::Copy(s) => {
+                        w.u8(2);
+                        w.u32(*s as u32);
+                    }
                     IrOp::BinOp(op, a, b) => {
                         w.u8(3);
                         w.u8(enc_binop(*op));
                         w.u32(*a as u32);
                         w.u32(*b as u32);
                     }
-                    IrOp::UnaryOp(op, a) => { w.u8(4); w.u8(enc_unop(*op)); w.u32(*a as u32); }
-                    IrOp::Cast(t, a) => { w.u8(5); w.u8(enc_ty(*t)); w.u32(*a as u32); }
-                    IrOp::LoadLocal(s) => { w.u8(6); w.u64(*s as u64); }
-                    IrOp::StoreLocal(s, v) => { w.u8(7); w.u64(*s as u64); w.u32(*v as u32); }
-                    IrOp::LoadPtr(t, p) => { w.u8(8); w.u8(enc_ty(*t)); w.u32(*p as u32); }
-                    IrOp::StorePtr(t, p, v) => { w.u8(9); w.u8(enc_ty(*t)); w.u32(*p as u32); w.u32(*v as u32); }
+                    IrOp::UnaryOp(op, a) => {
+                        w.u8(4);
+                        w.u8(enc_unop(*op));
+                        w.u32(*a as u32);
+                    }
+                    IrOp::Cast(t, a) => {
+                        w.u8(5);
+                        w.u8(enc_ty(*t));
+                        w.u32(*a as u32);
+                    }
+                    IrOp::LoadLocal(s) => {
+                        w.u8(6);
+                        w.u64(*s as u64);
+                    }
+                    IrOp::StoreLocal(s, v) => {
+                        w.u8(7);
+                        w.u64(*s as u64);
+                        w.u32(*v as u32);
+                    }
+                    IrOp::LoadPtr(t, p) => {
+                        w.u8(8);
+                        w.u8(enc_ty(*t));
+                        w.u32(*p as u32);
+                    }
+                    IrOp::StorePtr(t, p, v) => {
+                        w.u8(9);
+                        w.u8(enc_ty(*t));
+                        w.u32(*p as u32);
+                        w.u32(*v as u32);
+                    }
                     IrOp::Phi(arms) => {
                         w.u8(10);
                         w.u32(arms.len() as u32);
-                        for &(bb, vr) in arms { w.u32(bb as u32); w.u32(vr as u32); }
+                        for &(bb, vr) in arms {
+                            w.u32(bb as u32);
+                            w.u32(vr as u32);
+                        }
                     }
-                    IrOp::Call { name, args, varargs, ret_void } => {
+                    IrOp::Call {
+                        name,
+                        args,
+                        varargs,
+                        ret_void,
+                    } => {
                         w.u8(11);
                         w.str(name);
                         w.u8(if *varargs { 1 } else { 0 });
                         w.u8(if *ret_void { 1 } else { 0 });
                         w.u32(args.len() as u32);
-                        for &a in args { w.u32(a as u32); }
+                        for &a in args {
+                            w.u32(a as u32);
+                        }
                     }
                     IrOp::Select(c, t, e) => {
                         w.u8(12);
@@ -234,11 +303,28 @@ pub fn serialize_ir_funcs(funcs: &[IrFunc]) -> Vec<u8> {
                 }
             }
             match blk.term {
-                IrTerm::Jump(t) => { w.u8(0); w.u32(t as u32); }
-                IrTerm::Branch(c, t, e) => { w.u8(1); w.u32(c as u32); w.u32(t as u32); w.u32(e as u32); }
-                IrTerm::Return(Some(v)) => { w.u8(2); w.u8(1); w.u32(v as u32); }
-                IrTerm::Return(None) => { w.u8(2); w.u8(0); }
-                IrTerm::Unreachable => { w.u8(3); }
+                IrTerm::Jump(t) => {
+                    w.u8(0);
+                    w.u32(t as u32);
+                }
+                IrTerm::Branch(c, t, e) => {
+                    w.u8(1);
+                    w.u32(c as u32);
+                    w.u32(t as u32);
+                    w.u32(e as u32);
+                }
+                IrTerm::Return(Some(v)) => {
+                    w.u8(2);
+                    w.u8(1);
+                    w.u32(v as u32);
+                }
+                IrTerm::Return(None) => {
+                    w.u8(2);
+                    w.u8(0);
+                }
+                IrTerm::Unreachable => {
+                    w.u8(3);
+                }
             }
         }
     }
@@ -264,10 +350,14 @@ pub fn deserialize_ir_funcs(bytes: &[u8]) -> Option<Vec<IrFunc>> {
         let ptr_is_64 = r.u8()? != 0;
         let np = r.u32()? as usize;
         let mut params = Vec::with_capacity(np);
-        for _ in 0..np { params.push(r.u64()? as SymId); }
+        for _ in 0..np {
+            params.push(r.u64()? as SymId);
+        }
         let nl = r.u32()? as usize;
         let mut locals = Vec::with_capacity(nl);
-        for _ in 0..nl { locals.push(r.u64()? as SymId); }
+        for _ in 0..nl {
+            locals.push(r.u64()? as SymId);
+        }
         let nst = r.u32()? as usize;
         let mut sym_tys = HashMap::with_capacity(nst);
         for _ in 0..nst {
@@ -277,10 +367,14 @@ pub fn deserialize_ir_funcs(bytes: &[u8]) -> Option<Vec<IrFunc>> {
         }
         let nvt = r.u32()? as usize;
         let mut vreg_tys = Vec::with_capacity(nvt);
-        for _ in 0..nvt { vreg_tys.push(dec_ty(r.u8()?)?); }
+        for _ in 0..nvt {
+            vreg_tys.push(dec_ty(r.u8()?)?);
+        }
         let nlp = r.u32()? as usize;
         let mut loops = Vec::with_capacity(nlp);
-        for _ in 0..nlp { loops.push((r.u32()? as BlockId, r.u32()? as BlockId)); }
+        for _ in 0..nlp {
+            loops.push((r.u32()? as BlockId, r.u32()? as BlockId));
+        }
         let nblk = r.u32()? as usize;
         let mut blocks = Vec::with_capacity(nblk);
         for _ in 0..nblk {
@@ -308,7 +402,9 @@ pub fn deserialize_ir_funcs(bytes: &[u8]) -> Option<Vec<IrFunc>> {
                     10 => {
                         let na = r.u32()? as usize;
                         let mut arms = Vec::with_capacity(na);
-                        for _ in 0..na { arms.push((r.u32()? as BlockId, r.u32()? as VReg)); }
+                        for _ in 0..na {
+                            arms.push((r.u32()? as BlockId, r.u32()? as VReg));
+                        }
                         IrOp::Phi(arms)
                     }
                     11 => {
@@ -317,8 +413,15 @@ pub fn deserialize_ir_funcs(bytes: &[u8]) -> Option<Vec<IrFunc>> {
                         let ret_void = r.u8()? != 0;
                         let na = r.u32()? as usize;
                         let mut args = Vec::with_capacity(na);
-                        for _ in 0..na { args.push(r.u32()? as VReg); }
-                        IrOp::Call { name: cname, args, varargs, ret_void }
+                        for _ in 0..na {
+                            args.push(r.u32()? as VReg);
+                        }
+                        IrOp::Call {
+                            name: cname,
+                            args,
+                            varargs,
+                            ret_void,
+                        }
                     }
                     12 => IrOp::Select(r.u32()? as VReg, r.u32()? as VReg, r.u32()? as VReg),
                     13 => IrOp::Alloca(r.u32()?),
@@ -369,11 +472,13 @@ pub fn extract_crusty_ir_from_elf(obj: &[u8]) -> Option<(Vec<IrFunc>, bool)> {
         return None;
     }
     let shstr_hdr = shoff + shstrndx * shentsize;
-    let shstr_off = u64::from_le_bytes(obj.get(shstr_hdr + 24..shstr_hdr + 32)?.try_into().ok()?) as usize;
-    let shstr_size = u64::from_le_bytes(obj.get(shstr_hdr + 32..shstr_hdr + 40)?.try_into().ok()?) as usize;
+    let shstr_off =
+        u64::from_le_bytes(obj.get(shstr_hdr + 24..shstr_hdr + 32)?.try_into().ok()?) as usize;
+    let shstr_size =
+        u64::from_le_bytes(obj.get(shstr_hdr + 32..shstr_hdr + 40)?.try_into().ok()?) as usize;
     let shstr = obj.get(shstr_off..shstr_off + shstr_size)?;
 
-    fn read_cstr<'b>(tab: &'b [u8], off: usize) -> &'b str {
+    fn read_cstr(tab: &[u8], off: usize) -> &str {
         let s = tab.get(off..).unwrap_or(&[]);
         let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
         std::str::from_utf8(&s[..end]).unwrap_or("")
@@ -387,7 +492,7 @@ pub fn extract_crusty_ir_from_elf(obj: &[u8]) -> Option<(Vec<IrFunc>, bool)> {
     for i in 0..shnum {
         let h = shoff + i * shentsize;
         let name_off = u32::from_le_bytes(obj.get(h..h + 4)?.try_into().ok()?) as usize;
-        let sh_type = u32::from_le_bytes(obj.get(h + 4..h + 8)?.try_into().ok()?) ;
+        let sh_type = u32::from_le_bytes(obj.get(h + 4..h + 8)?.try_into().ok()?);
         let off = u64::from_le_bytes(obj.get(h + 24..h + 32)?.try_into().ok()?) as usize;
         let size = u64::from_le_bytes(obj.get(h + 32..h + 40)?.try_into().ok()?) as usize;
         let link = u32::from_le_bytes(obj.get(h + 40..h + 44)?.try_into().ok()?) as usize;
@@ -452,8 +557,12 @@ impl PgoProfile {
             let mut parts = line.split_whitespace();
             let Some(name) = parts.next() else { continue };
             let Some(bi_str) = parts.next() else { continue };
-            let Some(cnt_str) = parts.next() else { continue };
-            let (Ok(bi), Ok(cnt)) = (bi_str.parse::<usize>(), cnt_str.parse::<u64>()) else { continue };
+            let Some(cnt_str) = parts.next() else {
+                continue;
+            };
+            let (Ok(bi), Ok(cnt)) = (bi_str.parse::<usize>(), cnt_str.parse::<u64>()) else {
+                continue;
+            };
             let entry = func_counts.entry(name.to_string()).or_default();
             if entry.len() <= bi {
                 entry.resize(bi + 1, 0);
@@ -467,7 +576,13 @@ impl PgoProfile {
         match self.func_counts.get(func) {
             Some(v) => {
                 let total: u64 = v.iter().copied().sum();
-                if total >= 100 { 96 } else if total == 0 { 12 } else { 32 }
+                if total >= 100 {
+                    96
+                } else if total == 0 {
+                    12
+                } else {
+                    32
+                }
             }
             None => 32,
         }
@@ -540,7 +655,11 @@ pub fn apply_pgo_layout(f: &mut IrFunc, counts: &[u64]) {
 }
 
 /// Instrument x86_64 IR assembly lines to increment per-block 64-bit counters.
-pub fn instrument_x86_64_ir_lines(lines: Vec<String>, func_name: &str, num_blocks: usize) -> Vec<String> {
+pub fn instrument_x86_64_ir_lines(
+    lines: Vec<String>,
+    func_name: &str,
+    num_blocks: usize,
+) -> Vec<String> {
     let mut out = Vec::with_capacity(lines.len() + num_blocks * 2);
     let cnt_sym = format!("__crusty_pgo_cnt_{}", func_name);
     let entry_lbl = format!("{}:", func_name);
@@ -572,15 +691,28 @@ pub fn emit_pgo_runtime_x86_64(funcs: &[(String, usize)], prof_path: &str, tu_id
     s.push_str(".section .bss\n");
     for (name, nblocks) in funcs {
         let sym = format!("__crusty_pgo_cnt_{}", name);
-        s.push_str(&format!(".balign 8\n{}:\n.zero {}\n", sym, (*nblocks).max(1) * 8));
+        s.push_str(&format!(
+            ".balign 8\n{}:\n.zero {}\n",
+            sym,
+            (*nblocks).max(1) * 8
+        ));
     }
     let esc_path = prof_path.replace('\\', "\\\\").replace('"', "\\\"");
     s.push_str(".section .rodata\n");
-    s.push_str(&format!(".Lpgo_path_{}:\n.string \"{}\"\n", tu_id, esc_path));
+    s.push_str(&format!(
+        ".Lpgo_path_{}:\n.string \"{}\"\n",
+        tu_id, esc_path
+    ));
     s.push_str(&format!(".Lpgo_mode_{}:\n.string \"a\"\n", tu_id));
-    s.push_str(&format!(".Lpgo_fmt_{}:\n.string \"%s %lu %llu\\n\"\n", tu_id));
+    s.push_str(&format!(
+        ".Lpgo_fmt_{}:\n.string \"%s %lu %llu\\n\"\n",
+        tu_id
+    ));
     for (idx, (name, _)) in funcs.iter().enumerate() {
-        s.push_str(&format!(".Lpgo_fn_{}_{}:\n.string \"{}\"\n", tu_id, idx, name));
+        s.push_str(&format!(
+            ".Lpgo_fn_{}_{}:\n.string \"{}\"\n",
+            tu_id, idx, name
+        ));
     }
     s.push_str(".section .text\n");
     let dump_fn = format!("__crusty_pgo_dump_{}", tu_id);
@@ -603,11 +735,19 @@ pub fn emit_pgo_runtime_x86_64(funcs: &[(String, usize)], prof_path: &str, tu_id
         s.push_str(&format!("leaq .Lpgo_fn_{}_{}(%rip), %rdx\n", tu_id, idx));
         s.push_str("movq %rbx, %r8\nmovq %rcx, %r9\n");
         // fprintf(fp, "%s %lu %llu\n", fn_name, bi, cnt): rdi=fp, rsi=fmt, rdx=fn, rcx=bi, r8=cnt
-        s.push_str("movq %rbx, %rcx\nmovq (%rax, %rbx, 8), %r8\nxorl %eax, %eax\ncall fprintf@PLT\n");
-        s.push_str(&format!("{}:\naddq $1, %rbx\ncmpq ${}, %rbx\njb {}\n", sk, nblocks, lp));
+        s.push_str(
+            "movq %rbx, %rcx\nmovq (%rax, %rbx, 8), %r8\nxorl %eax, %eax\ncall fprintf@PLT\n",
+        );
+        s.push_str(&format!(
+            "{}:\naddq $1, %rbx\ncmpq ${}, %rbx\njb {}\n",
+            sk, nblocks, lp
+        ));
     }
     s.push_str("movq %r12, %rdi\ncall fclose@PLT\n");
-    s.push_str(&format!(".Lpgo_done_{}:\npopq %r12\npopq %rbx\npopq %rbp\nret\n", tu_id));
+    s.push_str(&format!(
+        ".Lpgo_done_{}:\npopq %r12\npopq %rbx\npopq %rbp\nret\n",
+        tu_id
+    ));
     s.push_str(".section .fini_array,\"aw\",@fini_array\n.balign 8\n");
     s.push_str(&format!(".quad {}\n", dump_fn));
     s

@@ -247,7 +247,7 @@ pub fn emit_x86_64(
                 _ => {}
             }
         }
-        for (&lv, _) in &live_loads {
+        for &lv in live_loads.keys() {
             if !dirty_loads.contains(&lv) && !is_used_in_other_block(f, bi, lv) {
                 aliased_loads.insert(lv);
             }
@@ -287,11 +287,7 @@ pub fn emit_x86_64(
                     && use_count[*d] == 1
                     && matches!(
                         op,
-                        BinOp::Add
-                            | BinOp::Sub
-                            | BinOp::BitAnd
-                            | BinOp::BitOr
-                            | BinOp::BitXor
+                        BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
                     )
                 {
                     if let Some(&lsym) = live_loads.get(a) {
@@ -384,7 +380,9 @@ pub fn emit_x86_64(
         active = still_active;
 
         let chosen_reg = (vreg_pool_start..pool.names64.len()).find(|&r| {
-            !active.iter().any(|&(_, al)| matches!(al, Loc::Reg64(ar) if ar == r))
+            !active
+                .iter()
+                .any(|&(_, al)| matches!(al, Loc::Reg64(ar) if ar == r))
         });
         let loc = if let Some(r) = chosen_reg {
             if pool.is_callee(r) {
@@ -444,7 +442,7 @@ pub fn emit_x86_64(
     let use_rbp = f.has_calls || raw_spill > 0;
     let total = raw_spill + callee_bytes + if use_rbp { 0 } else { 8 };
     let pad = if f.has_calls || raw_spill > 0 {
-        if total % 16 != 0 {
+        if !total.is_multiple_of(16) {
             16 - (total % 16)
         } else {
             0
@@ -532,8 +530,12 @@ pub fn emit_x86_64(
         ));
         match sw.fast_ret {
             SwRet::Param(pi) => {
-                let r64 = f.ret_ty.map_or(false, |t| t.is_64());
-                let src = if r64 { ARG_REGS_64[pi] } else { ARG_REGS_32[pi] };
+                let r64 = f.ret_ty.is_some_and(|t| t.is_64());
+                let src = if r64 {
+                    ARG_REGS_64[pi]
+                } else {
+                    ARG_REGS_32[pi]
+                };
                 out.push(format!(
                     "{} {}, {}",
                     if r64 { "movq" } else { "movl" },
@@ -542,7 +544,7 @@ pub fn emit_x86_64(
                 ));
             }
             SwRet::Const(c) => {
-                let r64 = f.ret_ty.map_or(false, |t| t.is_64());
+                let r64 = f.ret_ty.is_some_and(|t| t.is_64());
                 if c == 0 {
                     out.push("xorl %eax, %eax".into());
                 } else if r64 && !fits_i32(c) {
@@ -596,7 +598,11 @@ pub fn emit_x86_64(
             }
             continue;
         }
-        let src = if is64 { ARG_REGS_64[int_pi] } else { ARG_REGS_32[int_pi] };
+        let src = if is64 {
+            ARG_REGS_64[int_pi]
+        } else {
+            ARG_REGS_32[int_pi]
+        };
         int_pi += 1;
         match dst_loc {
             Loc::Reg64(r) => {
@@ -635,29 +641,60 @@ pub fn emit_x86_64(
     };
 
     // Helpers for loading/storing operands.
-    let load_val = |out: &mut Vec<String>, v: VReg, dst_reg64: &str, dst_reg32: &str, is64: bool| {
-        let dst = if is64 { dst_reg64 } else { dst_reg32 };
-        match &vlocs[v] {
-            VLoc::Const(c) => {
-                if *c == 0 {
-                    out.push(format!("xorl {}, {}", dst_reg32, dst_reg32));
-                } else if is64 && !fits_i32(*c) {
-                    out.push(format!("movabsq ${}, {}", c, dst_reg64));
-                } else {
-                    out.push(format!("{} ${}, {}", if is64 { "movq" } else { "movl" }, c, dst));
-                }
-            }
-            VLoc::StrLabel(l) => {
-                out.push(format!("leaq {}(%rip), {}", l, dst_reg64));
-            }
-            VLoc::LocalAlias(sym) => match local_homes[sym] {
-                Loc::Reg64(r) => {
-                    let src = pool.name(r, is64);
-                    if src != dst {
-                        out.push(format!("{} {}, {}", if is64 { "movq" } else { "movl" }, src, dst));
+    let load_val =
+        |out: &mut Vec<String>, v: VReg, dst_reg64: &str, dst_reg32: &str, is64: bool| {
+            let dst = if is64 { dst_reg64 } else { dst_reg32 };
+            match &vlocs[v] {
+                VLoc::Const(c) => {
+                    if *c == 0 {
+                        out.push(format!("xorl {}, {}", dst_reg32, dst_reg32));
+                    } else if is64 && !fits_i32(*c) {
+                        out.push(format!("movabsq ${}, {}", c, dst_reg64));
+                    } else {
+                        out.push(format!(
+                            "{} ${}, {}",
+                            if is64 { "movq" } else { "movl" },
+                            c,
+                            dst
+                        ));
                     }
                 }
-                Loc::Spill(off) => {
+                VLoc::StrLabel(l) => {
+                    out.push(format!("leaq {}(%rip), {}", l, dst_reg64));
+                }
+                VLoc::LocalAlias(sym) => match local_homes[sym] {
+                    Loc::Reg64(r) => {
+                        let src = pool.name(r, is64);
+                        if src != dst {
+                            out.push(format!(
+                                "{} {}, {}",
+                                if is64 { "movq" } else { "movl" },
+                                src,
+                                dst
+                            ));
+                        }
+                    }
+                    Loc::Spill(off) => {
+                        out.push(format!(
+                            "{} -{}(%rbp), {}",
+                            if is64 { "movq" } else { "movl" },
+                            off,
+                            dst
+                        ));
+                    }
+                },
+                VLoc::Home(Loc::Reg64(r)) => {
+                    let src = pool.name(*r, is64);
+                    if src != dst {
+                        out.push(format!(
+                            "{} {}, {}",
+                            if is64 { "movq" } else { "movl" },
+                            src,
+                            dst
+                        ));
+                    }
+                }
+                VLoc::Home(Loc::Spill(off)) => {
                     out.push(format!(
                         "{} -{}(%rbp), {}",
                         if is64 { "movq" } else { "movl" },
@@ -665,23 +702,8 @@ pub fn emit_x86_64(
                         dst
                     ));
                 }
-            },
-            VLoc::Home(Loc::Reg64(r)) => {
-                let src = pool.name(*r, is64);
-                if src != dst {
-                    out.push(format!("{} {}, {}", if is64 { "movq" } else { "movl" }, src, dst));
-                }
             }
-            VLoc::Home(Loc::Spill(off)) => {
-                out.push(format!(
-                    "{} -{}(%rbp), {}",
-                    if is64 { "movq" } else { "movl" },
-                    off,
-                    dst
-                ));
-            }
-        }
-    };
+        };
 
     let store_loc = |out: &mut Vec<String>, loc: Loc, src64: &str, src32: &str, is64: bool| {
         let src = if is64 { src64 } else { src32 };
@@ -689,7 +711,12 @@ pub fn emit_x86_64(
             Loc::Reg64(r) => {
                 let dst = pool.name(r, is64);
                 if dst != src {
-                    out.push(format!("{} {}, {}", if is64 { "movq" } else { "movl" }, src, dst));
+                    out.push(format!(
+                        "{} {}, {}",
+                        if is64 { "movq" } else { "movl" },
+                        src,
+                        dst
+                    ));
                 }
             }
             Loc::Spill(off) => {
@@ -732,10 +759,8 @@ pub fn emit_x86_64(
             // Check fused BinOp + StoreLocal.
             if let Some(d) = inst.dst {
                 if fused_store_binops.contains(&d) && ii + 1 < blk.insts.len() {
-                    if let (
-                        IrOp::BinOp(op, _a, b),
-                        IrOp::StoreLocal(sym, _),
-                    ) = (&inst.op, &blk.insts[ii + 1].op)
+                    if let (IrOp::BinOp(op, _a, b), IrOp::StoreLocal(sym, _)) =
+                        (&inst.op, &blk.insts[ii + 1].op)
                     {
                         let l_loc = local_homes[sym];
                         let mn = match (op, is64) {
@@ -758,7 +783,9 @@ pub fn emit_x86_64(
                             (VLoc::LocalAlias(bsym), Loc::Reg64(r))
                                 if matches!(local_homes[bsym], Loc::Reg64(_)) =>
                             {
-                                let Loc::Reg64(br) = local_homes[bsym] else { unreachable!() };
+                                let Loc::Reg64(br) = local_homes[bsym] else {
+                                    unreachable!()
+                                };
                                 out.push(format!(
                                     "{} {}, {}",
                                     mn,
@@ -793,17 +820,16 @@ pub fn emit_x86_64(
 
             // Skip instructions whose vreg is fused, constant, string, or aliased.
             if let Some(d) = inst.dst {
-                if fused_cmp_for_term.contains_key(&d)
+                if (fused_cmp_for_term.contains_key(&d)
                     || matches!(
                         vlocs[d],
                         VLoc::Const(_) | VLoc::StrLabel(_) | VLoc::LocalAlias(_)
                     )
-                    || use_count[d] == 0
+                    || use_count[d] == 0)
+                    && !matches!(inst.op, IrOp::Call { .. })
                 {
-                    if !matches!(inst.op, IrOp::Call { .. }) {
-                        ii += 1;
-                        continue;
-                    }
+                    ii += 1;
+                    continue;
                 }
             }
 
@@ -870,27 +896,25 @@ pub fn emit_x86_64(
                                 ));
                             }
                         }
-                        (VLoc::LocalAlias(ssym), Loc::Reg64(dr)) => {
-                            match local_homes[ssym] {
-                                Loc::Reg64(sr) if sr != dr => {
-                                    out.push(format!(
-                                        "{} {}, {}",
-                                        if is64 { "movq" } else { "movl" },
-                                        pool.name(sr, is64),
-                                        pool.name(dr, is64)
-                                    ));
-                                }
-                                Loc::Reg64(_) => {}
-                                Loc::Spill(off) => {
-                                    out.push(format!(
-                                        "{} -{}(%rbp), {}",
-                                        if is64 { "movq" } else { "movl" },
-                                        off,
-                                        pool.name(dr, is64)
-                                    ));
-                                }
+                        (VLoc::LocalAlias(ssym), Loc::Reg64(dr)) => match local_homes[ssym] {
+                            Loc::Reg64(sr) if sr != dr => {
+                                out.push(format!(
+                                    "{} {}, {}",
+                                    if is64 { "movq" } else { "movl" },
+                                    pool.name(sr, is64),
+                                    pool.name(dr, is64)
+                                ));
                             }
-                        }
+                            Loc::Reg64(_) => {}
+                            Loc::Spill(off) => {
+                                out.push(format!(
+                                    "{} -{}(%rbp), {}",
+                                    if is64 { "movq" } else { "movl" },
+                                    off,
+                                    pool.name(dr, is64)
+                                ));
+                            }
+                        },
                         _ => {
                             load_val(&mut out, *v, "%rax", "%eax", is64);
                             store_loc(&mut out, dloc, "%rax", "%eax", is64);
@@ -930,15 +954,23 @@ pub fn emit_x86_64(
                     if let Some(d) = inst.dst {
                         if let VLoc::Home(dloc) = vlocs[d] {
                             let mut emitted_sib = false;
-                            if let Some((base_v, idx_sc, disp)) = match_sib_expr(f, bi, ii, *p, &vlocs) {
-                                if let (VLoc::Home(Loc::Reg64(br)), true) = (&vlocs[base_v], (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
+                            if let Some((base_v, idx_sc, disp)) =
+                                match_sib_expr(f, bi, ii, *p, &vlocs)
+                            {
+                                if let (VLoc::Home(Loc::Reg64(br)), true) = (
+                                    &vlocs[base_v],
+                                    (i32::MIN as i64..=i32::MAX as i64).contains(&disp),
+                                ) {
                                     let bname = pool.names64[*br];
                                     let mem = if let Some((iv, sc)) = idx_sc {
                                         if let VLoc::Home(Loc::Reg64(ir)) = vlocs[iv] {
                                             if disp == 0 {
                                                 format!("({}, {}, {})", bname, pool.names64[ir], sc)
                                             } else {
-                                                format!("{}({}, {}, {})", disp, bname, pool.names64[ir], sc)
+                                                format!(
+                                                    "{}({}, {}, {})",
+                                                    disp, bname, pool.names64[ir], sc
+                                                )
                                             }
                                         } else {
                                             String::new()
@@ -954,8 +986,12 @@ pub fn emit_x86_64(
                                             crate::ir::IrTy::U8 => format!("movzbl {}, %eax", mem),
                                             crate::ir::IrTy::I16 => format!("movswl {}, %eax", mem),
                                             crate::ir::IrTy::U16 => format!("movzwl {}, %eax", mem),
-                                            crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => format!("movl {}, %eax", mem),
-                                            crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => format!("movq {}, %rax", mem),
+                                            crate::ir::IrTy::I32
+                                            | crate::ir::IrTy::U32
+                                            | crate::ir::IrTy::F32 => format!("movl {}, %eax", mem),
+                                            crate::ir::IrTy::I64
+                                            | crate::ir::IrTy::U64
+                                            | crate::ir::IrTy::F64 => format!("movq {}, %rax", mem),
                                         };
                                         out.push(ins);
                                         store_loc(&mut out, dloc, "%rax", "%eax", ty.is_64());
@@ -970,8 +1006,12 @@ pub fn emit_x86_64(
                                     crate::ir::IrTy::U8 => "movzbl (%rcx), %eax",
                                     crate::ir::IrTy::I16 => "movswl (%rcx), %eax",
                                     crate::ir::IrTy::U16 => "movzwl (%rcx), %eax",
-                                    crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => "movl (%rcx), %eax",
-                                    crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => "movq (%rcx), %rax",
+                                    crate::ir::IrTy::I32
+                                    | crate::ir::IrTy::U32
+                                    | crate::ir::IrTy::F32 => "movl (%rcx), %eax",
+                                    crate::ir::IrTy::I64
+                                    | crate::ir::IrTy::U64
+                                    | crate::ir::IrTy::F64 => "movq (%rcx), %rax",
                                 };
                                 out.push(ins.into());
                                 store_loc(&mut out, dloc, "%rax", "%eax", ty.is_64());
@@ -982,7 +1022,10 @@ pub fn emit_x86_64(
                 IrOp::StorePtr(ty, p, v) => {
                     let mut emitted_sib = false;
                     if let Some((base_v, idx_sc, disp)) = match_sib_expr(f, bi, ii, *p, &vlocs) {
-                        if let (VLoc::Home(Loc::Reg64(br)), true) = (&vlocs[base_v], (i32::MIN as i64..=i32::MAX as i64).contains(&disp)) {
+                        if let (VLoc::Home(Loc::Reg64(br)), true) = (
+                            &vlocs[base_v],
+                            (i32::MIN as i64..=i32::MAX as i64).contains(&disp),
+                        ) {
                             let bname = pool.names64[*br];
                             let mem = if let Some((iv, sc)) = idx_sc {
                                 if let VLoc::Home(Loc::Reg64(ir)) = vlocs[iv] {
@@ -1002,10 +1045,18 @@ pub fn emit_x86_64(
                             if !mem.is_empty() {
                                 load_val(&mut out, *v, "%rax", "%eax", ty.is_64());
                                 let ins = match ty {
-                                    crate::ir::IrTy::I8 | crate::ir::IrTy::U8 => format!("movb %al, {}", mem),
-                                    crate::ir::IrTy::I16 | crate::ir::IrTy::U16 => format!("movw %ax, {}", mem),
-                                    crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => format!("movl %eax, {}", mem),
-                                    crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => format!("movq %rax, {}", mem),
+                                    crate::ir::IrTy::I8 | crate::ir::IrTy::U8 => {
+                                        format!("movb %al, {}", mem)
+                                    }
+                                    crate::ir::IrTy::I16 | crate::ir::IrTy::U16 => {
+                                        format!("movw %ax, {}", mem)
+                                    }
+                                    crate::ir::IrTy::I32
+                                    | crate::ir::IrTy::U32
+                                    | crate::ir::IrTy::F32 => format!("movl %eax, {}", mem),
+                                    crate::ir::IrTy::I64
+                                    | crate::ir::IrTy::U64
+                                    | crate::ir::IrTy::F64 => format!("movq %rax, {}", mem),
                                 };
                                 out.push(ins);
                                 emitted_sib = true;
@@ -1018,8 +1069,12 @@ pub fn emit_x86_64(
                         let ins = match ty {
                             crate::ir::IrTy::I8 | crate::ir::IrTy::U8 => "movb %al, (%rcx)",
                             crate::ir::IrTy::I16 | crate::ir::IrTy::U16 => "movw %ax, (%rcx)",
-                            crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => "movl %eax, (%rcx)",
-                            crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => "movq %rax, (%rcx)",
+                            crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => {
+                                "movl %eax, (%rcx)"
+                            }
+                            crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => {
+                                "movq %rax, (%rcx)"
+                            }
                         };
                         out.push(ins.into());
                     }
@@ -1062,7 +1117,11 @@ pub fn emit_x86_64(
                                             out.push("movl %eax, %eax".into());
                                         }
                                     }
-                                    let cvt = if *to == IrTy::F64 { "cvtsi2sdq" } else { "cvtsi2ssq" };
+                                    let cvt = if *to == IrTy::F64 {
+                                        "cvtsi2sdq"
+                                    } else {
+                                        "cvtsi2ssq"
+                                    };
                                     out.push(format!("{} %rax, %xmm0", cvt));
                                     if *to == IrTy::F64 {
                                         out.push("movq %xmm0, %rax".into());
@@ -1085,39 +1144,39 @@ pub fn emit_x86_64(
                                     store_loc(&mut out, dloc, "%rax", "%eax", to64);
                                 }
                             } else {
-                            match to {
-                                crate::ir::IrTy::I8 => {
-                                    load_val(&mut out, *s, "%rax", "%eax", false);
-                                    out.push("movsbl %al, %eax".into());
-                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
-                                }
-                                crate::ir::IrTy::U8 => {
-                                    load_val(&mut out, *s, "%rax", "%eax", false);
-                                    out.push("movzbl %al, %eax".into());
-                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
-                                }
-                                crate::ir::IrTy::I16 => {
-                                    load_val(&mut out, *s, "%rax", "%eax", false);
-                                    out.push("movswl %ax, %eax".into());
-                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
-                                }
-                                crate::ir::IrTy::U16 => {
-                                    load_val(&mut out, *s, "%rax", "%eax", false);
-                                    out.push("movzwl %ax, %eax".into());
-                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
-                                }
-                                _ if to64 && !from.is_64() => {
-                                    load_val(&mut out, *s, "%rax", "%eax", false);
-                                    if from.is_signed() {
-                                        out.push("movslq %eax, %rax".into());
+                                match to {
+                                    crate::ir::IrTy::I8 => {
+                                        load_val(&mut out, *s, "%rax", "%eax", false);
+                                        out.push("movsbl %al, %eax".into());
+                                        store_loc(&mut out, dloc, "%rax", "%eax", false);
                                     }
-                                    store_loc(&mut out, dloc, "%rax", "%eax", true);
+                                    crate::ir::IrTy::U8 => {
+                                        load_val(&mut out, *s, "%rax", "%eax", false);
+                                        out.push("movzbl %al, %eax".into());
+                                        store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                    }
+                                    crate::ir::IrTy::I16 => {
+                                        load_val(&mut out, *s, "%rax", "%eax", false);
+                                        out.push("movswl %ax, %eax".into());
+                                        store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                    }
+                                    crate::ir::IrTy::U16 => {
+                                        load_val(&mut out, *s, "%rax", "%eax", false);
+                                        out.push("movzwl %ax, %eax".into());
+                                        store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                    }
+                                    _ if to64 && !from.is_64() => {
+                                        load_val(&mut out, *s, "%rax", "%eax", false);
+                                        if from.is_signed() {
+                                            out.push("movslq %eax, %rax".into());
+                                        }
+                                        store_loc(&mut out, dloc, "%rax", "%eax", true);
+                                    }
+                                    _ => {
+                                        load_val(&mut out, *s, "%rax", "%eax", to64);
+                                        store_loc(&mut out, dloc, "%rax", "%eax", to64);
+                                    }
                                 }
-                                _ => {
-                                    load_val(&mut out, *s, "%rax", "%eax", to64);
-                                    store_loc(&mut out, dloc, "%rax", "%eax", to64);
-                                }
-                            }
                             }
                         }
                     }
@@ -1141,9 +1200,23 @@ pub fn emit_x86_64(
                                     }
                                     UnOp::Plus => store_loc(&mut out, dloc, "%rax", "%eax", s64),
                                     UnOp::Not => {
-                                        out.push(if s64 { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
+                                        out.push(
+                                            if s64 {
+                                                "movq %rax, %xmm0"
+                                            } else {
+                                                "movd %eax, %xmm0"
+                                            }
+                                            .into(),
+                                        );
                                         out.push("xorpd %xmm1, %xmm1".into());
-                                        out.push(if s64 { "ucomisd %xmm1, %xmm0" } else { "ucomiss %xmm1, %xmm0" }.into());
+                                        out.push(
+                                            if s64 {
+                                                "ucomisd %xmm1, %xmm0"
+                                            } else {
+                                                "ucomiss %xmm1, %xmm0"
+                                            }
+                                            .into(),
+                                        );
                                         out.push("sete %al".into());
                                         out.push("setnp %cl".into());
                                         out.push("andb %cl, %al".into());
@@ -1153,18 +1226,27 @@ pub fn emit_x86_64(
                                     _ => {}
                                 }
                             } else {
-                            load_val(&mut out, *s, "%rax", "%eax", is64);
-                            match op {
-                                UnOp::Neg => out.push(if is64 { "negq %rax" } else { "negl %eax" }.into()),
-                                UnOp::BitNot => out.push(if is64 { "notq %rax" } else { "notl %eax" }.into()),
-                                UnOp::Not => {
-                                    out.push(if is64 { "testq %rax, %rax" } else { "testl %eax, %eax" }.into());
-                                    out.push("sete %al".into());
-                                    out.push("movzbl %al, %eax".into());
+                                load_val(&mut out, *s, "%rax", "%eax", is64);
+                                match op {
+                                    UnOp::Neg => out
+                                        .push(if is64 { "negq %rax" } else { "negl %eax" }.into()),
+                                    UnOp::BitNot => out
+                                        .push(if is64 { "notq %rax" } else { "notl %eax" }.into()),
+                                    UnOp::Not => {
+                                        out.push(
+                                            if is64 {
+                                                "testq %rax, %rax"
+                                            } else {
+                                                "testl %eax, %eax"
+                                            }
+                                            .into(),
+                                        );
+                                        out.push("sete %al".into());
+                                        out.push("movzbl %al, %eax".into());
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
-                            }
-                            store_loc(&mut out, dloc, "%rax", "%eax", is64);
+                                store_loc(&mut out, dloc, "%rax", "%eax", is64);
                             }
                         }
                     }
@@ -1183,8 +1265,22 @@ pub fn emit_x86_64(
                             if op_ty.is_float() {
                                 load_val(&mut out, *a, "%rax", "%eax", o64);
                                 load_val(&mut out, *b, "%rcx", "%ecx", o64);
-                                out.push(if o64 { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
-                                out.push(if o64 { "movq %rcx, %xmm1" } else { "movd %ecx, %xmm1" }.into());
+                                out.push(
+                                    if o64 {
+                                        "movq %rax, %xmm0"
+                                    } else {
+                                        "movd %eax, %xmm0"
+                                    }
+                                    .into(),
+                                );
+                                out.push(
+                                    if o64 {
+                                        "movq %rcx, %xmm1"
+                                    } else {
+                                        "movd %ecx, %xmm1"
+                                    }
+                                    .into(),
+                                );
                                 let suf = if o64 { "sd" } else { "ss" };
                                 if is_cmp_op(*op) {
                                     match op {
@@ -1229,7 +1325,14 @@ pub fn emit_x86_64(
                                         _ => "add",
                                     };
                                     out.push(format!("{}{} %xmm1, %xmm0", mnem, suf));
-                                    out.push(if o64 { "movq %xmm0, %rax" } else { "movd %xmm0, %eax" }.into());
+                                    out.push(
+                                        if o64 {
+                                            "movq %xmm0, %rax"
+                                        } else {
+                                            "movd %xmm0, %eax"
+                                        }
+                                        .into(),
+                                    );
                                     store_loc(&mut out, dloc, "%rax", "%eax", o64);
                                 }
                                 ii += 1;
@@ -1275,8 +1378,10 @@ pub fn emit_x86_64(
                                 out.push("movzbl %al, %eax".into());
                                 store_loc(&mut out, dloc, "%rax", "%eax", false);
                             } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                                let target64 = direct_reg.map(|r| pool.name(r, true)).unwrap_or("%rax");
-                                let target32 = direct_reg.map(|r| pool.name(r, false)).unwrap_or("%eax");
+                                let target64 =
+                                    direct_reg.map(|r| pool.name(r, true)).unwrap_or("%rax");
+                                let target32 =
+                                    direct_reg.map(|r| pool.name(r, false)).unwrap_or("%eax");
                                 let tname = if o64 { target64 } else { target32 };
                                 load_val(&mut out, *a, target64, target32, o64);
                                 let sh_mn = match (op, o64, signed) {
@@ -1343,8 +1448,10 @@ pub fn emit_x86_64(
                                     (BinOp::BitXor, false) => "xorl",
                                     _ => "addq",
                                 };
-                                let target64 = direct_reg.map(|r| pool.name(r, true)).unwrap_or("%rax");
-                                let target32 = direct_reg.map(|r| pool.name(r, false)).unwrap_or("%eax");
+                                let target64 =
+                                    direct_reg.map(|r| pool.name(r, true)).unwrap_or("%rax");
+                                let target32 =
+                                    direct_reg.map(|r| pool.name(r, false)).unwrap_or("%eax");
                                 let tname = if o64 { target64 } else { target32 };
                                 load_val(&mut out, *a, target64, target32, o64);
                                 match &vlocs[*b] {
@@ -1354,7 +1461,9 @@ pub fn emit_x86_64(
                                     VLoc::LocalAlias(bsym)
                                         if matches!(local_homes[bsym], Loc::Reg64(_)) =>
                                     {
-                                        let Loc::Reg64(br) = local_homes[bsym] else { unreachable!() };
+                                        let Loc::Reg64(br) = local_homes[bsym] else {
+                                            unreachable!()
+                                        };
                                         out.push(format!(
                                             "{} {}, {}",
                                             mn,
@@ -1417,7 +1526,7 @@ pub fn emit_x86_64(
                         && !*varargs
                         && !*ret_void
                         && matches!(blk.term, IrTerm::Return(Some(rv)) if Some(rv) == inst.dst)
-                        && inst.dst.map_or(false, |d| use_count[d] == 1);
+                        && inst.dst.is_some_and(|d| use_count[d] == 1);
                     if is_tail {
                         if spill_frame > 0 {
                             out.push(format!("addq ${}, %rsp", spill_frame));
@@ -1441,7 +1550,14 @@ pub fn emit_x86_64(
                         if let Some(d) = inst.dst {
                             if let VLoc::Home(dloc) = vlocs[d] {
                                 if inst.ty.is_float() {
-                                    out.push(if is64 { "movq %xmm0, %rax" } else { "movd %xmm0, %eax" }.into());
+                                    out.push(
+                                        if is64 {
+                                            "movq %xmm0, %rax"
+                                        } else {
+                                            "movd %xmm0, %eax"
+                                        }
+                                        .into(),
+                                    );
                                 }
                                 store_loc(&mut out, dloc, "%rax", "%eax", is64);
                             }
@@ -1487,7 +1603,11 @@ pub fn emit_x86_64(
                         lr
                     } else {
                         load_val(&mut out, a, "%rax", "%eax", o64);
-                        if o64 { "%rax" } else { "%eax" }
+                        if o64 {
+                            "%rax"
+                        } else {
+                            "%eax"
+                        }
                     };
                     match &vlocs[b] {
                         VLoc::Const(cv) if fits_i32(*cv) => {
@@ -1498,10 +1618,10 @@ pub fn emit_x86_64(
                                 lhs_name
                             ));
                         }
-                        VLoc::LocalAlias(sym)
-                            if matches!(local_homes[sym], Loc::Reg64(_)) =>
-                        {
-                            let Loc::Reg64(r) = local_homes[sym] else { unreachable!() };
+                        VLoc::LocalAlias(sym) if matches!(local_homes[sym], Loc::Reg64(_)) => {
+                            let Loc::Reg64(r) = local_homes[sym] else {
+                                unreachable!()
+                            };
                             out.push(format!(
                                 "{} {}, {}",
                                 if o64 { "cmpq" } else { "cmpl" },
@@ -1548,15 +1668,36 @@ pub fn emit_x86_64(
                     let c64 = cty.is_64();
                     load_val(&mut out, *c, "%rax", "%eax", c64);
                     if cty.is_float() {
-                        out.push(if c64 { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
+                        out.push(
+                            if c64 {
+                                "movq %rax, %xmm0"
+                            } else {
+                                "movd %eax, %xmm0"
+                            }
+                            .into(),
+                        );
                         out.push("xorpd %xmm1, %xmm1".into());
-                        out.push(if c64 { "ucomisd %xmm1, %xmm0" } else { "ucomiss %xmm1, %xmm0" }.into());
+                        out.push(
+                            if c64 {
+                                "ucomisd %xmm1, %xmm0"
+                            } else {
+                                "ucomiss %xmm1, %xmm0"
+                            }
+                            .into(),
+                        );
                         out.push("setne %al".into());
                         out.push("setp %cl".into());
                         out.push("orb %cl, %al".into());
                         out.push("testb %al, %al".into());
                     } else {
-                        out.push(if c64 { "testq %rax, %rax" } else { "testl %eax, %eax" }.into());
+                        out.push(
+                            if c64 {
+                                "testq %rax, %rax"
+                            } else {
+                                "testl %eax, %eax"
+                            }
+                            .into(),
+                        );
                     }
                     if fall_next == Some(*t) {
                         out.push(format!("je {}", lbl(&f.name, *el)));
@@ -1572,7 +1713,14 @@ pub fn emit_x86_64(
                 if let (Some(rv), Some(rt)) = (v, f.ret_ty) {
                     load_val(&mut out, *rv, "%rax", "%eax", rt.is_64());
                     if rt.is_float() {
-                        out.push(if rt.is_64() { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
+                        out.push(
+                            if rt.is_64() {
+                                "movq %rax, %xmm0"
+                            } else {
+                                "movd %eax, %xmm0"
+                            }
+                            .into(),
+                        );
                     }
                 }
                 emit_epilogue(&mut out);
@@ -1619,7 +1767,9 @@ fn inst_uses(op: &IrOp, v: VReg) -> bool {
         IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => *a == v || *b == v,
         IrOp::Call { args, .. } => args.contains(&v),
         IrOp::Select(c, t, e) => *c == v || *t == v || *e == v,
-        IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) | IrOp::Phi(_) | IrOp::Alloca(_) => false,
+        IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) | IrOp::Phi(_) | IrOp::Alloca(_) => {
+            false
+        }
     }
 }
 
@@ -1632,7 +1782,11 @@ fn match_sib_expr(
 ) -> Option<(VReg, Option<(VReg, u8)>, i64)> {
     let blk = &f.blocks[bi];
     let find_def = |v: VReg, limit: usize| -> Option<(usize, &IrInst)> {
-        blk.insts[..limit].iter().enumerate().rev().find(|(_, i)| i.dst == Some(v))
+        blk.insts[..limit]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, i)| i.dst == Some(v))
     };
     let no_clobber_reg = |start_after: usize, r: usize| -> bool {
         blk.insts[start_after + 1..cur_ii].iter().all(|inst| {
@@ -1682,7 +1836,9 @@ fn match_sib_expr(
         }
     };
     let (ptr_pos, inst) = find_def(ptr, cur_ii)?;
-    let IrOp::BinOp(BinOp::Add, a, b) = inst.op else { return None; };
+    let IrOp::BinOp(BinOp::Add, a, b) = inst.op else {
+        return None;
+    };
     if let Some(c) = get_const(b, ptr_pos) {
         if get_scaled(a, ptr_pos).is_some() {
             return None;
@@ -1749,10 +1905,8 @@ fn compute_vreg_intervals(f: &IrFunc, mat_vregs: &[VReg]) -> Vec<(VReg, usize, u
             pos += 1;
         }
         match blk.term {
-            IrTerm::Branch(c, _, _) | IrTerm::Return(Some(c)) => {
-                if mat_set.contains(&c) {
-                    last.insert(c, pos);
-                }
+            IrTerm::Branch(c, _, _) | IrTerm::Return(Some(c)) if mat_set.contains(&c) => {
+                last.insert(c, pos);
             }
             _ => {}
         }
@@ -1820,7 +1974,8 @@ fn detect_shrink_wrap(
     }
     let b0 = &f.blocks[0];
     // Block 0 must not contain calls or stores.
-    if b0.insts
+    if b0
+        .insts
         .iter()
         .any(|i| matches!(i.op, IrOp::Call { .. } | IrOp::StoreLocal(..)))
     {
@@ -2063,7 +2218,7 @@ fn try_emit_binary_add_tre(
     out.push(format!("{}:", next_lbl));
     out.push(format!("subl ${}, %ebx", loop_step));
     out.push(format!("cmpl ${}, %ebx", base_excl_k));
-    out.push(format!("{} {}", j_to_slow.replace("jge", "jge"), loop_lbl));
+    out.push(format!("{} {}", j_to_slow, loop_lbl));
 
     match sw.fast_ret {
         SwRet::Param(0) => {
@@ -2248,7 +2403,7 @@ fn detect_vec_xor_shift_loop(
         if acc == iv_sym {
             continue;
         }
-        if !f.sym_tys.get(&acc).map_or(false, |t| t.is_64()) {
+        if !f.sym_tys.get(&acc).is_some_and(|t| t.is_64()) {
             continue;
         }
         return Some(VecXorShiftLoop {
@@ -2356,16 +2511,15 @@ struct VecI32SumLoop {
     acc_sym: SymId,
 }
 
-fn detect_vec_i32_sum_loop(
-    f: &IrFunc,
-    const_vals: &HashMap<VReg, i64>,
-) -> Option<VecI32SumLoop> {
+fn detect_vec_i32_sum_loop(f: &IrFunc, const_vals: &HashMap<VReg, i64>) -> Option<VecI32SumLoop> {
     if f.loops.is_empty() {
         return None;
     }
     let resolve_copy = |mut v: VReg, copies: &HashMap<VReg, VReg>| -> VReg {
         while let Some(&n) = copies.get(&v) {
-            if n == v { break; }
+            if n == v {
+                break;
+            }
             v = n;
         }
         v
@@ -2381,10 +2535,14 @@ fn detect_vec_i32_sum_loop(
         for inst in &hdr.insts {
             match inst.op {
                 IrOp::LoadLocal(s) => {
-                    if let Some(d) = inst.dst { load_map.insert(d, s); }
+                    if let Some(d) = inst.dst {
+                        load_map.insert(d, s);
+                    }
                 }
                 IrOp::Copy(s) => {
-                    if let Some(d) = inst.dst { copies.insert(d, resolve_copy(s, &copies)); }
+                    if let Some(d) = inst.dst {
+                        copies.insert(d, resolve_copy(s, &copies));
+                    }
                 }
                 IrOp::BinOp(BinOp::Lt, a, b) if inst.dst == Some(cond_v) => {
                     let ra = resolve_copy(a, &copies);
@@ -2396,10 +2554,14 @@ fn detect_vec_i32_sum_loop(
                 _ => {}
             }
         }
-        let Some((iv_sym, limit_sym)) = cond_pair else { continue; };
+        let Some((iv_sym, limit_sym)) = cond_pair else {
+            continue;
+        };
 
         let body = &f.blocks[body_id];
-        let IrTerm::Jump(step_id) = body.term else { continue; };
+        let IrTerm::Jump(step_id) = body.term else {
+            continue;
+        };
         let step = &f.blocks[step_id];
         if !matches!(step.term, IrTerm::Jump(h) if h == hdr_id) {
             continue;
@@ -2411,8 +2573,16 @@ fn detect_vec_i32_sum_loop(
         let mut sstores = 0usize;
         for inst in &step.insts {
             match inst.op {
-                IrOp::LoadLocal(s) => { if let Some(d) = inst.dst { sload.insert(d, s); } }
-                IrOp::BinOp(op, a, b) => { if let Some(d) = inst.dst { sops.insert(d, (op, a, b)); } }
+                IrOp::LoadLocal(s) => {
+                    if let Some(d) = inst.dst {
+                        sload.insert(d, s);
+                    }
+                }
+                IrOp::BinOp(op, a, b) => {
+                    if let Some(d) = inst.dst {
+                        sops.insert(d, (op, a, b));
+                    }
+                }
                 IrOp::StoreLocal(s, v) => {
                     sstores += 1;
                     if s == iv_sym {
@@ -2424,10 +2594,14 @@ fn detect_vec_i32_sum_loop(
                     }
                 }
                 IrOp::Const(_) | IrOp::Copy(_) | IrOp::Cast(..) => {}
-                _ => { sstores = 99; }
+                _ => {
+                    sstores = 99;
+                }
             }
         }
-        if !step_ok || sstores != 1 { continue; }
+        if !step_ok || sstores != 1 {
+            continue;
+        }
 
         // Check body is `acc = acc + base[iv]` with `base[iv]` an I32/U32 LoadPtr.
         let mut bload: HashMap<VReg, SymId> = HashMap::new();
@@ -2439,35 +2613,59 @@ fn detect_vec_i32_sum_loop(
         for inst in &body.insts {
             match inst.op {
                 IrOp::Const(_) => {}
-                IrOp::LoadLocal(s) => { if let Some(d) = inst.dst { bload.insert(d, s); } }
+                IrOp::LoadLocal(s) => {
+                    if let Some(d) = inst.dst {
+                        bload.insert(d, s);
+                    }
+                }
                 IrOp::Copy(s) | IrOp::Cast(_, s) => {
                     if let Some(d) = inst.dst {
                         let r = *bcast.get(&s).unwrap_or(&s);
                         bcast.insert(d, r);
                     }
                 }
-                IrOp::BinOp(op, a, b) => { if let Some(d) = inst.dst { bops.insert(d, (op, a, b)); } }
+                IrOp::BinOp(op, a, b) => {
+                    if let Some(d) = inst.dst {
+                        bops.insert(d, (op, a, b));
+                    }
+                }
                 IrOp::LoadPtr(ty, p) => {
                     if matches!(ty, IrTy::I32 | IrTy::U32) {
-                        if let Some(d) = inst.dst { ptr_loads.insert(d, (ty, p)); }
+                        if let Some(d) = inst.dst {
+                            ptr_loads.insert(d, (ty, p));
+                        }
                     } else {
                         ok_body = false;
                     }
                 }
                 IrOp::StoreLocal(s, v) => {
-                    if acc_store.is_some() { ok_body = false; }
+                    if acc_store.is_some() {
+                        ok_body = false;
+                    }
                     acc_store = Some((s, v));
                 }
-                _ => { ok_body = false; }
+                _ => {
+                    ok_body = false;
+                }
             }
         }
-        if !ok_body { continue; }
-        let Some((acc_sym, acc_val)) = acc_store else { continue; };
-        if acc_sym == iv_sym || acc_sym == limit_sym { continue; }
-        if matches!(f.sym_tys.get(&acc_sym), Some(IrTy::I64 | IrTy::U64)) { continue; }
+        if !ok_body {
+            continue;
+        }
+        let Some((acc_sym, acc_val)) = acc_store else {
+            continue;
+        };
+        if acc_sym == iv_sym || acc_sym == limit_sym {
+            continue;
+        }
+        if matches!(f.sym_tys.get(&acc_sym), Some(IrTy::I64 | IrTy::U64)) {
+            continue;
+        }
 
         let root = |v: VReg| -> VReg { *bcast.get(&v).unwrap_or(&v) };
-        let Some(&(BinOp::Add, add_a, add_b)) = bops.get(&root(acc_val)) else { continue; };
+        let Some(&(BinOp::Add, add_a, add_b)) = bops.get(&root(acc_val)) else {
+            continue;
+        };
         let (acc_v, ld_v) = if bload.get(&root(add_a)) == Some(&acc_sym) {
             (add_a, add_b)
         } else if bload.get(&root(add_b)) == Some(&acc_sym) {
@@ -2476,13 +2674,21 @@ fn detect_vec_i32_sum_loop(
             continue;
         };
         let _ = acc_v;
-        let Some(&(_ld_ty, addr_v)) = ptr_loads.get(&root(ld_v)) else { continue; };
-        let Some(&(BinOp::Add, p_a, p_b)) = bops.get(&root(addr_v)) else { continue; };
+        let Some(&(_ld_ty, addr_v)) = ptr_loads.get(&root(ld_v)) else {
+            continue;
+        };
+        let Some(&(BinOp::Add, p_a, p_b)) = bops.get(&root(addr_v)) else {
+            continue;
+        };
         let check_scaled_iv = |v: VReg| -> bool {
             let rv = root(v);
             match bops.get(&rv) {
-                Some(&(BinOp::Mul, x, c)) => bload.get(&root(x)) == Some(&iv_sym) && const_vals.get(&c) == Some(&4),
-                Some(&(BinOp::Shl, x, c)) => bload.get(&root(x)) == Some(&iv_sym) && const_vals.get(&c) == Some(&2),
+                Some(&(BinOp::Mul, x, c)) => {
+                    bload.get(&root(x)) == Some(&iv_sym) && const_vals.get(&c) == Some(&4)
+                }
+                Some(&(BinOp::Shl, x, c)) => {
+                    bload.get(&root(x)) == Some(&iv_sym) && const_vals.get(&c) == Some(&2)
+                }
                 _ => false,
             }
         };
@@ -2493,8 +2699,12 @@ fn detect_vec_i32_sum_loop(
         } else {
             None
         };
-        let Some(base_sym) = base_sym else { continue; };
-        if base_sym == acc_sym || base_sym == iv_sym { continue; }
+        let Some(base_sym) = base_sym else {
+            continue;
+        };
+        if base_sym == acc_sym || base_sym == iv_sym {
+            continue;
+        }
 
         return Some(VecI32SumLoop {
             hdr_id,

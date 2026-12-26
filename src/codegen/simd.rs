@@ -5,9 +5,7 @@ impl<'a> CodeGen<'a> {
         if self.target != Target::X86_64 {
             panic!("x86 intrinsics are not supported on this target");
         }
-        let imm = |this: &Self, e: &Expr| -> i64 {
-            this.parser.const_eval_ice(e).unwrap_or(0)
-        };
+        let imm = |this: &Self, e: &Expr| -> i64 { this.parser.const_eval_ice(e).unwrap_or(0) };
         // Load args[b] into %xmm1, then args[a] into %xmm0 (spilling b across eval(a)).
         let binop2 = |this: &mut Self, a: &Expr, b: &Expr, ins: &str| {
             this.eval(b);
@@ -60,7 +58,11 @@ impl<'a> CodeGen<'a> {
                 self.b.emit("punpcklqdq %xmm1, %xmm0".into());
             }
             "loadh_ps" | "loadh_pd" => {
-                let ins = if canon == "loadh_ps" { "movhps" } else { "movhpd" };
+                let ins = if canon == "loadh_ps" {
+                    "movhps"
+                } else {
+                    "movhpd"
+                };
                 self.eval(&args[0]);
                 self.b.emit("subq $16, %rsp".into());
                 self.sp_off += 16;
@@ -99,8 +101,8 @@ impl<'a> CodeGen<'a> {
             "setzero_pd" => self.b.emit("xorpd %xmm0, %xmm0".into()),
             "setzero_si128" => self.b.emit("pxor %xmm0, %xmm0".into()),
             // ---- moves/casts between vector types (no-op: same reg) ----
-            "castps_si128" | "castsi128_ps" | "castpd_ps" | "castps_pd"
-            | "castsi128_pd" | "castpd_si128" | "mov_ps" | "mov_pd" => {
+            "castps_si128" | "castsi128_ps" | "castpd_ps" | "castps_pd" | "castsi128_pd"
+            | "castpd_si128" | "mov_ps" | "mov_pd" => {
                 self.eval(&args[0]);
             }
             "move_ss" => {
@@ -122,26 +124,46 @@ impl<'a> CodeGen<'a> {
                 self.eval(&args[0]);
                 self.b.emit("movq %rax, %xmm0".into());
             }
-            _ if canon.starts_with("set_") || canon.starts_with("setr_") || canon.starts_with("set1_") => {
+            _ if canon.starts_with("set_")
+                || canon.starts_with("setr_")
+                || canon.starts_with("set1_") =>
+            {
                 self.gen_ia32_set(canon, args);
             }
             // ---- float scalar/vector arithmetic ----
-            _ if ["add_ps", "sub_ps", "mul_ps", "div_ps", "min_ps", "max_ps",
-                "add_pd", "sub_pd", "mul_pd", "div_pd", "min_pd", "max_pd",
-                "add_ss", "sub_ss", "mul_ss", "div_ss", "min_ss", "max_ss",
-                "add_sd", "sub_sd", "mul_sd", "div_sd", "min_sd", "max_sd"].contains(&canon) => {
+            _ if [
+                "add_ps", "sub_ps", "mul_ps", "div_ps", "min_ps", "max_ps", "add_pd", "sub_pd",
+                "mul_pd", "div_pd", "min_pd", "max_pd", "add_ss", "sub_ss", "mul_ss", "div_ss",
+                "min_ss", "max_ss", "add_sd", "sub_sd", "mul_sd", "div_sd", "min_sd", "max_sd",
+            ]
+            .contains(&canon) =>
+            {
                 let ins = canon.replace('_', "");
                 binop2(self, &args[0], &args[1], &ins);
             }
-            _ if ["sqrt_ps", "rsqrt_ps", "rcp_ps", "sqrt_pd", "sqrt_ss", "rsqrt_ss", "rcp_ss", "sqrt_sd"].contains(&canon) => {
+            _ if [
+                "sqrt_ps", "rsqrt_ps", "rcp_ps", "sqrt_pd", "sqrt_ss", "rsqrt_ss", "rcp_ss",
+                "sqrt_sd",
+            ]
+            .contains(&canon) =>
+            {
                 let ins = canon.replace('_', "");
                 unop1(self, &args[0], &ins);
             }
-            _ if canon.starts_with("cmp") && (canon.ends_with("_ps") || canon.ends_with("_pd") || canon.ends_with("_ss") || canon.ends_with("_sd")) => {
+            _ if canon.starts_with("cmp")
+                && (canon.ends_with("_ps")
+                    || canon.ends_with("_pd")
+                    || canon.ends_with("_ss")
+                    || canon.ends_with("_sd")) =>
+            {
                 let (base, immv) = canon.split_at(canon.rfind('_').unwrap());
                 let code = match base {
-                    "cmpeq" => 0, "cmplt" => 1, "cmple" => 2,
-                    "cmpneq" => 4, "cmpgt" => 5, "cmpge" => 6,
+                    "cmpeq" => 0,
+                    "cmplt" => 1,
+                    "cmple" => 2,
+                    "cmpneq" => 4,
+                    "cmpgt" => 5,
+                    "cmpge" => 6,
                     _ => 0,
                 };
                 let ins = format!("cmp{} ${},", &canon[canon.rfind('_').unwrap() + 1..], code);
@@ -149,73 +171,191 @@ impl<'a> CodeGen<'a> {
                 binop2(self, &args[0], &args[1], &ins);
             }
             // ---- integer arithmetic/logic/minmax (binop pattern) ----
-            _ if ["add_epi8", "add_epi16", "add_epi32", "add_epi64",
-                "sub_epi8", "sub_epi16", "sub_epi32", "sub_epi64",
-                "mul_epu32", "mulhi_epu16", "mulhi_epi16", "mullo_epi32", "mullo_epi16",
-                "mulhrs_epi16", "madd_epi16", "maddubs_epi16", "avg_epu8", "avg_epu16",
-                "and_si128", "andnot_si128", "or_si128", "xor_si128",
-                "cmpeq_epi8", "cmpeq_epi16", "cmpeq_epi32", "cmpeq_epi64",
-                "cmpgt_epi8", "cmpgt_epi16", "cmpgt_epi32", "cmpgt_epi64",
-                "min_epu8", "max_epu8", "min_epi8", "max_epi8",
-                "min_epu16", "max_epu16", "min_epi16", "max_epi16",
-                "min_epi32", "max_epi32", "sad_epu8",
-                "sign_epi8", "sign_epi16", "sign_epi32",
-                "shuffle_epi8", "hadd_ps", "hadd_pd", "hsub_ps", "hsub_pd",
-                "addsub_ps", "addsub_pd",
-                "unpacklo_ps", "unpackhi_ps", "unpacklo_pd", "unpackhi_pd",
-                "unpacklo_epi8", "unpackhi_epi8", "unpacklo_epi16", "unpackhi_epi16",
-                "unpacklo_epi32", "unpackhi_epi32", "unpacklo_epi64", "unpackhi_epi64",
-                "packus_epi16", "packss_epi16", "packus_epi32", "packs_epi32", "packssdw"].contains(&canon) => {
+            _ if [
+                "add_epi8",
+                "add_epi16",
+                "add_epi32",
+                "add_epi64",
+                "sub_epi8",
+                "sub_epi16",
+                "sub_epi32",
+                "sub_epi64",
+                "mul_epu32",
+                "mulhi_epu16",
+                "mulhi_epi16",
+                "mullo_epi32",
+                "mullo_epi16",
+                "mulhrs_epi16",
+                "madd_epi16",
+                "maddubs_epi16",
+                "avg_epu8",
+                "avg_epu16",
+                "and_si128",
+                "andnot_si128",
+                "or_si128",
+                "xor_si128",
+                "cmpeq_epi8",
+                "cmpeq_epi16",
+                "cmpeq_epi32",
+                "cmpeq_epi64",
+                "cmpgt_epi8",
+                "cmpgt_epi16",
+                "cmpgt_epi32",
+                "cmpgt_epi64",
+                "min_epu8",
+                "max_epu8",
+                "min_epi8",
+                "max_epi8",
+                "min_epu16",
+                "max_epu16",
+                "min_epi16",
+                "max_epi16",
+                "min_epi32",
+                "max_epi32",
+                "sad_epu8",
+                "sign_epi8",
+                "sign_epi16",
+                "sign_epi32",
+                "shuffle_epi8",
+                "hadd_ps",
+                "hadd_pd",
+                "hsub_ps",
+                "hsub_pd",
+                "addsub_ps",
+                "addsub_pd",
+                "unpacklo_ps",
+                "unpackhi_ps",
+                "unpacklo_pd",
+                "unpackhi_pd",
+                "unpacklo_epi8",
+                "unpackhi_epi8",
+                "unpacklo_epi16",
+                "unpackhi_epi16",
+                "unpacklo_epi32",
+                "unpackhi_epi32",
+                "unpacklo_epi64",
+                "unpackhi_epi64",
+                "packus_epi16",
+                "packss_epi16",
+                "packus_epi32",
+                "packs_epi32",
+                "packssdw",
+            ]
+            .contains(&canon) =>
+            {
                 let ins: &str = match canon {
-                    "add_epi8" => "paddb", "add_epi16" => "paddw", "add_epi32" => "paddd", "add_epi64" => "paddq",
-                    "sub_epi8" => "psubb", "sub_epi16" => "psubw", "sub_epi32" => "psubd", "sub_epi64" => "psubq",
-                    "mul_epu32" => "pmuludq", "mulhi_epu16" => "pmulhuw", "mulhi_epi16" => "pmulhw",
-                    "mullo_epi32" => "pmulld", "mullo_epi16" => "pmullw", "mulhrs_epi16" => "pmulhrsw",
-                    "madd_epi16" => "pmaddwd", "maddubs_epi16" => "pmaddubsw",
-                    "avg_epu8" => "pavgb", "avg_epu16" => "pavgw",
-                    "and_si128" => "pand", "andnot_si128" => "pandn", "or_si128" => "por", "xor_si128" => "pxor",
-                    "cmpeq_epi8" => "pcmpeqb", "cmpeq_epi16" => "pcmpeqw", "cmpeq_epi32" => "pcmpeqd", "cmpeq_epi64" => "pcmpeqq",
-                    "cmpgt_epi8" => "pcmpgtb", "cmpgt_epi16" => "pcmpgtw", "cmpgt_epi32" => "pcmpgtd", "cmpgt_epi64" => "pcmpgtq",
-                    "min_epu8" => "pminub", "max_epu8" => "pmaxub", "min_epi8" => "pminsb", "max_epi8" => "pmaxsb",
-                    "min_epu16" => "pminuw", "max_epu16" => "pmaxuw", "min_epi16" => "pminsw", "max_epi16" => "pmaxsw",
-                    "min_epi32" => "pminsd", "max_epi32" => "pmaxsd", "sad_epu8" => "psadbw",
-                    "sign_epi8" => "psignb", "sign_epi16" => "psignw", "sign_epi32" => "psignd",
+                    "add_epi8" => "paddb",
+                    "add_epi16" => "paddw",
+                    "add_epi32" => "paddd",
+                    "add_epi64" => "paddq",
+                    "sub_epi8" => "psubb",
+                    "sub_epi16" => "psubw",
+                    "sub_epi32" => "psubd",
+                    "sub_epi64" => "psubq",
+                    "mul_epu32" => "pmuludq",
+                    "mulhi_epu16" => "pmulhuw",
+                    "mulhi_epi16" => "pmulhw",
+                    "mullo_epi32" => "pmulld",
+                    "mullo_epi16" => "pmullw",
+                    "mulhrs_epi16" => "pmulhrsw",
+                    "madd_epi16" => "pmaddwd",
+                    "maddubs_epi16" => "pmaddubsw",
+                    "avg_epu8" => "pavgb",
+                    "avg_epu16" => "pavgw",
+                    "and_si128" => "pand",
+                    "andnot_si128" => "pandn",
+                    "or_si128" => "por",
+                    "xor_si128" => "pxor",
+                    "cmpeq_epi8" => "pcmpeqb",
+                    "cmpeq_epi16" => "pcmpeqw",
+                    "cmpeq_epi32" => "pcmpeqd",
+                    "cmpeq_epi64" => "pcmpeqq",
+                    "cmpgt_epi8" => "pcmpgtb",
+                    "cmpgt_epi16" => "pcmpgtw",
+                    "cmpgt_epi32" => "pcmpgtd",
+                    "cmpgt_epi64" => "pcmpgtq",
+                    "min_epu8" => "pminub",
+                    "max_epu8" => "pmaxub",
+                    "min_epi8" => "pminsb",
+                    "max_epi8" => "pmaxsb",
+                    "min_epu16" => "pminuw",
+                    "max_epu16" => "pmaxuw",
+                    "min_epi16" => "pminsw",
+                    "max_epi16" => "pmaxsw",
+                    "min_epi32" => "pminsd",
+                    "max_epi32" => "pmaxsd",
+                    "sad_epu8" => "psadbw",
+                    "sign_epi8" => "psignb",
+                    "sign_epi16" => "psignw",
+                    "sign_epi32" => "psignd",
                     "shuffle_epi8" => "pshufb",
-                    "hadd_ps" => "haddps", "hadd_pd" => "haddpd", "hsub_ps" => "hsubps", "hsub_pd" => "hsubpd",
-                    "addsub_ps" => "addsubps", "addsub_pd" => "addsubpd",
-                    "unpacklo_ps" => "unpcklps", "unpackhi_ps" => "unpckhps",
-                    "unpacklo_pd" => "unpcklpd", "unpackhi_pd" => "unpckhpd",
-                    "unpacklo_epi8" => "punpcklbw", "unpackhi_epi8" => "punpckhbw",
-                    "unpacklo_epi16" => "punpcklwd", "unpackhi_epi16" => "punpckhwd",
-                    "unpacklo_epi32" => "punpckldq", "unpackhi_epi32" => "punpckhdq",
-                    "unpacklo_epi64" => "punpcklqdq", "unpackhi_epi64" => "punpckhqdq",
-                    "packus_epi16" => "packuswb", "packss_epi16" => "packsswb",
-                    "packus_epi32" => "packusdw", "packs_epi32" | "packssdw" => "packssdw",
+                    "hadd_ps" => "haddps",
+                    "hadd_pd" => "haddpd",
+                    "hsub_ps" => "hsubps",
+                    "hsub_pd" => "hsubpd",
+                    "addsub_ps" => "addsubps",
+                    "addsub_pd" => "addsubpd",
+                    "unpacklo_ps" => "unpcklps",
+                    "unpackhi_ps" => "unpckhps",
+                    "unpacklo_pd" => "unpcklpd",
+                    "unpackhi_pd" => "unpckhpd",
+                    "unpacklo_epi8" => "punpcklbw",
+                    "unpackhi_epi8" => "punpckhbw",
+                    "unpacklo_epi16" => "punpcklwd",
+                    "unpackhi_epi16" => "punpckhwd",
+                    "unpacklo_epi32" => "punpckldq",
+                    "unpackhi_epi32" => "punpckhdq",
+                    "unpacklo_epi64" => "punpcklqdq",
+                    "unpackhi_epi64" => "punpckhqdq",
+                    "packus_epi16" => "packuswb",
+                    "packss_epi16" => "packsswb",
+                    "packus_epi32" => "packusdw",
+                    "packs_epi32" | "packssdw" => "packssdw",
                     _ => unreachable!(),
                 };
                 binop2(self, &args[0], &args[1], ins);
             }
             _ if ["abs_epi8", "abs_epi16", "abs_epi32"].contains(&canon) => {
                 let ins = match canon {
-                    "abs_epi8" => "pabsb", "abs_epi16" => "pabsw", _ => "pabsd",
+                    "abs_epi8" => "pabsb",
+                    "abs_epi16" => "pabsw",
+                    _ => "pabsd",
                 };
                 unop1(self, &args[0], ins);
             }
             // ---- shifts ----
-            _ if canon.starts_with("sll") || canon.starts_with("srl") || canon.starts_with("sra") || canon.starts_with("slli") || canon.starts_with("srli") || canon.starts_with("srai") => {
-                let is_imm = canon.contains("lli") || canon.contains("rli") || canon.contains("rai");
+            _ if canon.starts_with("sll")
+                || canon.starts_with("srl")
+                || canon.starts_with("sra")
+                || canon.starts_with("slli")
+                || canon.starts_with("srli")
+                || canon.starts_with("srai") =>
+            {
+                let is_imm =
+                    canon.contains("lli") || canon.contains("rli") || canon.contains("rai");
                 let ins = match canon {
-                    "slli_epi8" => "psllw", "sll_epi8" => "psllw",
-                    "slli_epi16" => "psllw", "sll_epi16" => "psllw",
-                    "slli_epi32" => "pslld", "sll_epi32" => "pslld",
-                    "slli_epi64" => "psllq", "sll_epi64" => "psllq",
-                    "srli_epi8" => "psrlw", "srl_epi8" => "psrlw",
-                    "srli_epi16" => "psrlw", "srl_epi16" => "psrlw",
-                    "srli_epi32" => "psrld", "srl_epi32" => "psrld",
-                    "srli_epi64" => "psrlq", "srl_epi64" => "psrlq",
-                    "srai_epi16" => "psraw", "sra_epi16" => "psraw",
-                    "srai_epi32" => "psrad", "sra_epi32" => "psrad",
-                    "slli_si128" => "pslldq", "srli_si128" => "psrldq",
+                    "slli_epi8" => "psllw",
+                    "sll_epi8" => "psllw",
+                    "slli_epi16" => "psllw",
+                    "sll_epi16" => "psllw",
+                    "slli_epi32" => "pslld",
+                    "sll_epi32" => "pslld",
+                    "slli_epi64" => "psllq",
+                    "sll_epi64" => "psllq",
+                    "srli_epi8" => "psrlw",
+                    "srl_epi8" => "psrlw",
+                    "srli_epi16" => "psrlw",
+                    "srl_epi16" => "psrlw",
+                    "srli_epi32" => "psrld",
+                    "srl_epi32" => "psrld",
+                    "srli_epi64" => "psrlq",
+                    "srl_epi64" => "psrlq",
+                    "srai_epi16" => "psraw",
+                    "sra_epi16" => "psraw",
+                    "srai_epi32" => "psrad",
+                    "sra_epi32" => "psrad",
+                    "slli_si128" => "pslldq",
+                    "srli_si128" => "psrldq",
                     _ => unreachable!(),
                 };
                 if is_imm {
@@ -227,8 +367,18 @@ impl<'a> CodeGen<'a> {
                 }
             }
             // ---- shuffles/blends with immediate ----
-            _ if ["shuffle_ps", "shuffle_pd", "shuffle_epi32", "shufflehi_epi16", "shufflelo_epi16",
-                "blend_ps", "blend_pd", "alignr_epi8"].contains(&canon) => {
+            _ if [
+                "shuffle_ps",
+                "shuffle_pd",
+                "shuffle_epi32",
+                "shufflehi_epi16",
+                "shufflelo_epi16",
+                "blend_ps",
+                "blend_pd",
+                "alignr_epi8",
+            ]
+            .contains(&canon) =>
+            {
                 let (ins, unary) = match canon {
                     "shuffle_ps" => ("shufps", false),
                     "shuffle_pd" => ("shufpd", false),
@@ -279,7 +429,11 @@ impl<'a> CodeGen<'a> {
             "cvtlo_ps" => binop2(self, &args[0], &args[1], "unpcklps"),
             "cvthigh_ps" => binop2(self, &args[0], &args[1], "shufps $238,"),
             "cvtsi32_ss" | "cvtsi32_sd" => {
-                let opcode = if canon == "cvtsi32_ss" { "cvtsi2ss" } else { "cvtsi2sd" };
+                let opcode = if canon == "cvtsi32_ss" {
+                    "cvtsi2ss"
+                } else {
+                    "cvtsi2sd"
+                };
                 self.eval(&args[0]);
                 self.b.emit("subq $16, %rsp".into());
                 self.sp_off += 16;
@@ -290,13 +444,29 @@ impl<'a> CodeGen<'a> {
                 self.b.emit("movups (%rsp), %xmm0".into());
                 self.b.emit("addq $16, %rsp".into());
                 self.sp_off -= 16;
-                let merge = if canon == "cvtsi32_ss" { "movss %xmm1, %xmm0" } else { "movsd %xmm1, %xmm0" };
+                let merge = if canon == "cvtsi32_ss" {
+                    "movss %xmm1, %xmm0"
+                } else {
+                    "movsd %xmm1, %xmm0"
+                };
                 self.b.emit(merge.into());
             }
-            "cvtss_si32" => { self.eval(&args[0]); self.b.emit("cvtss2si %xmm0, %rax".into()); }
-            "cvttss_si32" => { self.eval(&args[0]); self.b.emit("cvttss2si %xmm0, %rax".into()); }
-            "cvtsd_si32" => { self.eval(&args[0]); self.b.emit("cvtsd2si %xmm0, %rax".into()); }
-            "cvttsd_si32" => { self.eval(&args[0]); self.b.emit("cvttsd2si %xmm0, %rax".into()); }
+            "cvtss_si32" => {
+                self.eval(&args[0]);
+                self.b.emit("cvtss2si %xmm0, %rax".into());
+            }
+            "cvttss_si32" => {
+                self.eval(&args[0]);
+                self.b.emit("cvttss2si %xmm0, %rax".into());
+            }
+            "cvtsd_si32" => {
+                self.eval(&args[0]);
+                self.b.emit("cvtsd2si %xmm0, %rax".into());
+            }
+            "cvttsd_si32" => {
+                self.eval(&args[0]);
+                self.b.emit("cvttsd2si %xmm0, %rax".into());
+            }
             "cvtsd_ss" => {
                 self.eval(&args[0]);
                 self.b.emit("subq $16, %rsp".into());
@@ -332,20 +502,45 @@ impl<'a> CodeGen<'a> {
                 self.eval(&args[0]);
                 self.b.emit("movq %xmm0, %rax".into());
             }
-            "cvtsi64_si128" => { self.eval(&args[0]); self.b.emit("movq %rax, %xmm0".into()); }
-            "cvtsi32_si128" => { self.eval(&args[0]); self.b.emit("movd %eax, %xmm0".into()); }
-            "cvtsi128_si64" => { self.eval(&args[0]); self.b.emit("movq %xmm0, %rax".into()); }
-            "cvtsi128_si32" => { self.eval(&args[0]); self.b.emit("movd %xmm0, %eax".into()); }
-            "movemask_ps" => { self.eval(&args[0]); self.b.emit("movmskps %xmm0, %rax".into()); }
-            "movemask_pd" => { self.eval(&args[0]); self.b.emit("movmskpd %xmm0, %rax".into()); }
-            "movemask_epi8" => { self.eval(&args[0]); self.b.emit("pmovmskb %xmm0, %rax".into()); }
+            "cvtsi64_si128" => {
+                self.eval(&args[0]);
+                self.b.emit("movq %rax, %xmm0".into());
+            }
+            "cvtsi32_si128" => {
+                self.eval(&args[0]);
+                self.b.emit("movd %eax, %xmm0".into());
+            }
+            "cvtsi128_si64" => {
+                self.eval(&args[0]);
+                self.b.emit("movq %xmm0, %rax".into());
+            }
+            "cvtsi128_si32" => {
+                self.eval(&args[0]);
+                self.b.emit("movd %xmm0, %eax".into());
+            }
+            "movemask_ps" => {
+                self.eval(&args[0]);
+                self.b.emit("movmskps %xmm0, %rax".into());
+            }
+            "movemask_pd" => {
+                self.eval(&args[0]);
+                self.b.emit("movmskpd %xmm0, %rax".into());
+            }
+            "movemask_epi8" => {
+                self.eval(&args[0]);
+                self.b.emit("pmovmskb %xmm0, %rax".into());
+            }
             "extract_ps" | "extract_epi32" => {
                 self.eval(&args[0]);
                 let iv = imm(self, &args[1]);
                 self.b.emit(format!("pextrd ${}, %xmm0, %eax", iv));
             }
             "insert_epi32" | "insert_epi16" => {
-                let ins = if canon == "insert_epi16" { "pinsrw" } else { "pinsrd" };
+                let ins = if canon == "insert_epi16" {
+                    "pinsrw"
+                } else {
+                    "pinsrd"
+                };
                 self.eval(&args[0]);
                 self.b.emit("subq $16, %rsp".into());
                 self.sp_off += 16;
@@ -365,14 +560,38 @@ impl<'a> CodeGen<'a> {
                 self.b.emit(format!("movdqa {}(%rip), %xmm1", label));
                 self.b.emit("pshufb %xmm1, %xmm0".into());
             }
-            "popcnt_u32" => { self.eval(&args[0]); self.b.emit("popcnt %eax, %eax".into()); }
-            "popcnt_u64" => { self.eval(&args[0]); self.b.emit("popcnt %rax, %rax".into()); }
-            "lzcnt_u16" => { self.eval(&args[0]); self.b.emit("lzcntw %ax, %ax".into()); }
-            "lzcnt_u32" => { self.eval(&args[0]); self.b.emit("lzcntl %eax, %eax".into()); }
-            "lzcnt_u64" => { self.eval(&args[0]); self.b.emit("lzcntq %rax, %rax".into()); }
-            "tzcnt_u16" => { self.eval(&args[0]); self.b.emit("tzcntw %ax, %ax".into()); }
-            "tzcnt_u32" => { self.eval(&args[0]); self.b.emit("tzcntl %eax, %eax".into()); }
-            "tzcnt_u64" => { self.eval(&args[0]); self.b.emit("tzcntq %rax, %rax".into()); }
+            "popcnt_u32" => {
+                self.eval(&args[0]);
+                self.b.emit("popcnt %eax, %eax".into());
+            }
+            "popcnt_u64" => {
+                self.eval(&args[0]);
+                self.b.emit("popcnt %rax, %rax".into());
+            }
+            "lzcnt_u16" => {
+                self.eval(&args[0]);
+                self.b.emit("lzcntw %ax, %ax".into());
+            }
+            "lzcnt_u32" => {
+                self.eval(&args[0]);
+                self.b.emit("lzcntl %eax, %eax".into());
+            }
+            "lzcnt_u64" => {
+                self.eval(&args[0]);
+                self.b.emit("lzcntq %rax, %rax".into());
+            }
+            "tzcnt_u16" => {
+                self.eval(&args[0]);
+                self.b.emit("tzcntw %ax, %ax".into());
+            }
+            "tzcnt_u32" => {
+                self.eval(&args[0]);
+                self.b.emit("tzcntl %eax, %eax".into());
+            }
+            "tzcnt_u64" => {
+                self.eval(&args[0]);
+                self.b.emit("tzcntq %rax, %rax".into());
+            }
             "pause" => self.b.emit("pause".into()),
             "sfence" => self.b.emit("sfence".into()),
             "mfence" => self.b.emit("mfence".into()),
@@ -478,26 +697,52 @@ impl<'a> CodeGen<'a> {
     }
 
     pub(super) fn try_tail_call(&mut self, e: &Expr, ret_ty: &Type) -> bool {
-        if self.opt_level < 2 || !self.b.supports_tail_call() || !self.vla_stack.is_empty() || self.cur_sret.is_some() {
-            return false;
-        }
-        if matches!(ret_ty, Type::Struct { .. } | Type::Complex(_) | Type::BitInt(..))
-            || is_wide_type(ret_ty) || self.is_f80(ret_ty) || is_double_ty(ret_ty)
+        if self.opt_level < 2
+            || !self.b.supports_tail_call()
+            || !self.vla_stack.is_empty()
+            || self.cur_sret.is_some()
         {
             return false;
         }
-        let Expr::Call { callee, args, ret_buf: None } = e else { return false; };
-        let Expr::Ident(csym) = callee.as_ref() else { return false; };
+        if matches!(
+            ret_ty,
+            Type::Struct { .. } | Type::Complex(_) | Type::BitInt(..)
+        ) || is_wide_type(ret_ty)
+            || self.is_f80(ret_ty)
+            || is_double_ty(ret_ty)
+        {
+            return false;
+        }
+        let Expr::Call {
+            callee,
+            args,
+            ret_buf: None,
+        } = e
+        else {
+            return false;
+        };
+        let Expr::Ident(csym) = callee.as_ref() else {
+            return false;
+        };
         let (varargs, ptypes, cret) = match self.parser.sym_ty(*csym) {
-            Type::Func { varargs, params, ret, .. } => (*varargs, params.clone(), (**ret).clone()),
+            Type::Func {
+                varargs,
+                params,
+                ret,
+                ..
+            } => (*varargs, params.clone(), (**ret).clone()),
             _ => return false,
         };
-        if matches!(cret, Type::Struct { .. } | Type::Complex(_) | Type::BitInt(..))
-            || is_wide_type(&cret)
+        if matches!(
+            cret,
+            Type::Struct { .. } | Type::Complex(_) | Type::BitInt(..)
+        ) || is_wide_type(&cret)
             || self.is_f80(&cret)
             || is_double_ty(&cret)
             || (matches!(ret_ty, Type::Bool) && !matches!(cret, Type::Bool))
-            || (is_int_ty(ret_ty) && is_int_ty(&cret) && self.type_size(ret_ty) < self.type_size(&cret))
+            || (is_int_ty(ret_ty)
+                && is_int_ty(&cret)
+                && self.type_size(ret_ty) < self.type_size(&cret))
         {
             return false;
         }
@@ -509,27 +754,42 @@ impl<'a> CodeGen<'a> {
             return false;
         }
         let direct = Some(name);
-        let targets: Vec<Type> = args.iter().enumerate()
-            .map(|(i, a)| ptypes.get(i).map(|t| (**t).clone()).unwrap_or_else(|| self.parser.expr_type(a)))
+        let targets: Vec<Type> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                ptypes
+                    .get(i)
+                    .map(|t| (**t).clone())
+                    .unwrap_or_else(|| self.parser.expr_type(a))
+            })
             .collect();
         if !self.direct_call_ok(&direct, &None, args, &targets) {
             return false;
         }
-        let name = direct.unwrap();
+        let Some(name) = direct else {
+            return false;
+        };
         for i in [0usize, 1, 4, 5, 2, 3] {
-            if i >= args.len() { continue; }
+            if i >= args.len() {
+                continue;
+            }
             let arg = &args[i];
             let from = self.parser.expr_type(arg);
             self.eval(arg);
             let to = &targets[i];
-            let numeric = |t: &Type| is_int_ty(t) || is_double_ty(t) || crate::ast::decimal_width(t).is_some();
+            let numeric = |t: &Type| {
+                is_int_ty(t) || is_double_ty(t) || crate::ast::decimal_width(t).is_some()
+            };
             if from != *to && numeric(&from) && numeric(to) {
                 self.cast_conv(&from, to);
             }
-            self.b.emit(format!("movq %rax, %{}", ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][i]));
+            self.b.emit(format!(
+                "movq %rax, %{}",
+                ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][i]
+            ));
         }
         self.b.tail_call(&name);
         true
     }
-
 }

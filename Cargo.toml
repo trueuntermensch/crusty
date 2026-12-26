@@ -41,3 +41,10 @@ i386 = []
 riscv64 = []
 loongarch64 = []
 ppc64le = []
+
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+upper_case_acronyms = "allow"
+if_same_then_else = "allow"

@@ -38,7 +38,9 @@ impl Target {
             "x86" | "i386" | "i486" | "i586" | "i686" => Some(Target::X86),
             "riscv64" => Some(Target::RiscV64),
             "loongarch64" | "loongarch" => Some(Target::LoongArch64),
-            "ppc64le" | "ppc64" | "ppc" | "powerpc64le" | "powerpc64" | "powerpc" => Some(Target::Ppc64),
+            "ppc64le" | "ppc64" | "ppc" | "powerpc64le" | "powerpc64" | "powerpc" => {
+                Some(Target::Ppc64)
+            }
             _ => None,
         }
     }
@@ -77,11 +79,17 @@ impl Target {
     }
     /// True when plain `char` is unsigned by default under the target ABI.
     pub fn char_is_unsigned(&self) -> bool {
-        matches!(self, Target::Aarch64 | Target::Arm | Target::RiscV64 | Target::Ppc64)
+        matches!(
+            self,
+            Target::Aarch64 | Target::Arm | Target::RiscV64 | Target::Ppc64
+        )
     }
     /// True when `long double` uses IEEE 754 binary128 (16 bytes) under the target ABI.
     pub fn has_ieee_f128(&self) -> bool {
-        matches!(self, Target::Aarch64 | Target::RiscV64 | Target::LoongArch64 | Target::Ppc64)
+        matches!(
+            self,
+            Target::Aarch64 | Target::RiscV64 | Target::LoongArch64 | Target::Ppc64
+        )
     }
 }
 
@@ -146,11 +154,17 @@ pub trait Backend {
     fn frame_align(&self) -> usize;
 
     /// ELF `.section` / `.type` directive prefix (`@` on most targets, `%` on ARM).
-    fn elf_type_prefix(&self) -> char { '@' }
+    fn elf_type_prefix(&self) -> char {
+        '@'
+    }
     /// Assembly pointer-sized data directive (`.quad` on 64-bit, `.long` on 32-bit).
-    fn ptr_directive(&self) -> &'static str { ".quad" }
+    fn ptr_directive(&self) -> &'static str {
+        ".quad"
+    }
     /// Pointer alignment in bytes (`8` on 64-bit, `4` on 32-bit).
-    fn ptr_align(&self) -> usize { 8 }
+    fn ptr_align(&self) -> usize {
+        8
+    }
     /// Canonicalize an inline-asm register name for conflict/clobber matching.
     fn asm_canonical_reg(&self, r: &str) -> String {
         r.trim().trim_start_matches('%').to_ascii_lowercase()
@@ -202,17 +216,24 @@ pub trait Backend {
     fn va_arg_fetch(&mut self, _ty: &Type) {}
 
     /// Emit a permanent trap instruction (`__builtin_trap`).
-    fn trap(&mut self) { self.emit("ud2".into()); }
+    fn trap(&mut self) {
+        self.emit("ud2".into());
+    }
 
     fn imm(&mut self, v: i64);
     fn imm_bits(&mut self, v: u64);
     fn str_addr(&mut self, label: &str);
     fn local_addr(&mut self, slot: usize);
     /// Address of a local aligned down to `n` bytes (x86-64 realigns; others = local_addr).
-    fn local_addr_aligned(&mut self, slot: usize, n: usize) { let _ = n; self.local_addr(slot); }
+    fn local_addr_aligned(&mut self, slot: usize, n: usize) {
+        let _ = n;
+        self.local_addr(slot);
+    }
     fn global_addr(&mut self, name: &str);
     /// Address of a function (PIE-safe: through the GOT where needed).
-    fn func_addr(&mut self, name: &str) { self.global_addr(name); }
+    fn func_addr(&mut self, name: &str) {
+        self.global_addr(name);
+    }
     fn local_load(&mut self, slot: usize);
     fn local_store(&mut self, slot: usize);
     fn global_load(&mut self, name: &str);
@@ -226,35 +247,61 @@ pub trait Backend {
     fn stack_addr(&mut self);
     /// acc = thread-local address of global `name` (TLS model is
     /// target-specific: initial-exec on x86-64, global-dynamic elsewhere).
-    fn tls_addr(&mut self, name: &str) { let _ = name; panic!("TLS access not supported on this target") }
+    fn tls_addr(&mut self, name: &str) {
+        let _ = name;
+        panic!("TLS access not supported on this target")
+    }
     // ---- scalar atomics (`__atomic_*` builtins) ----
     // Entry contract: acc = address, second register = operand value
     // (already popped by the caller). Exit: acc = result (old value for
     // exchange/fetch, address for store, 0/1 for cas). `atomic_cas`
     // additionally expects the expected-value address on top of the
     // machine stack; it is not consumed by the backend.
-    fn atomic_load(&mut self, ty: &Type) { let _ = ty; panic!("atomic load not supported on this target") }
-    fn atomic_store(&mut self, ty: &Type) { let _ = ty; panic!("atomic store not supported on this target") }
-    fn atomic_exchange(&mut self, ty: &Type) { let _ = ty; panic!("atomic exchange not supported on this target") }
-    fn atomic_fetch_op(&mut self, op: crate::ast::BinOp, ty: &Type) { let _ = (op, ty); panic!("atomic fetch-op not supported on this target") }
-    fn atomic_cas(&mut self, ty: &Type) { let _ = ty; panic!("atomic compare-exchange not supported on this target") }
+    fn atomic_load(&mut self, ty: &Type) {
+        let _ = ty;
+        panic!("atomic load not supported on this target")
+    }
+    fn atomic_store(&mut self, ty: &Type) {
+        let _ = ty;
+        panic!("atomic store not supported on this target")
+    }
+    fn atomic_exchange(&mut self, ty: &Type) {
+        let _ = ty;
+        panic!("atomic exchange not supported on this target")
+    }
+    fn atomic_fetch_op(&mut self, op: crate::ast::BinOp, ty: &Type) {
+        let _ = (op, ty);
+        panic!("atomic fetch-op not supported on this target")
+    }
+    fn atomic_cas(&mut self, ty: &Type) {
+        let _ = ty;
+        panic!("atomic compare-exchange not supported on this target")
+    }
     // ---- 128-bit integer libcalls (libgcc __*ti3) ----
     // Non-shift entry: acc = address of operand b temp, machine stack
     // top = address of operand a temp (backend consumes that slot).
     // Shift entry: acc = shift count, stack top = operand a address
     // (backend consumes that slot).
     // Exit: acc = address of a fresh 16-byte result temp.
-    fn i128_libcall(&mut self, _name: &str, _shift: bool) { panic!("128-bit libcalls not supported on this target") }
+    fn i128_libcall(&mut self, _name: &str, _shift: bool) {
+        panic!("128-bit libcalls not supported on this target")
+    }
     /// acc = double bits -> acc = 128-bit temp address.
-    fn i128_from_double(&mut self, _signed: bool) { panic!("double->i128 conversion not supported on this target") }
+    fn i128_from_double(&mut self, _signed: bool) {
+        panic!("double->i128 conversion not supported on this target")
+    }
     /// acc = 128-bit temp address -> acc = double bits.
-    fn i128_to_double(&mut self, _signed: bool) { panic!("i128->double conversion not supported on this target") }
+    fn i128_to_double(&mut self, _signed: bool) {
+        panic!("i128->double conversion not supported on this target")
+    }
 
     /// Number of callee-saved registers available for locals (0 = none).
     fn nregs(&self) -> usize {
         0
     }
-    fn supports_tail_call(&self) -> bool { false }
+    fn supports_tail_call(&self) -> bool {
+        false
+    }
     fn tail_call(&mut self, _name: &str) {}
     fn set_nregs(&mut self, _n: usize) {}
     fn reg_load(&mut self, _i: usize) {}
@@ -339,35 +386,63 @@ pub trait Backend {
     }
     /// acc = address of an 80-bit value; allocate a 16-byte temporary copy and
     /// leave its address in acc.
-    fn f80_copy_to_temp(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_copy_to_temp(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// Two addresses were pushed (left then right, each below its 16-byte
     /// temporary); consume both temporaries and leave one result temporary.
-    fn f80_binop(&mut self, _op: crate::ast::BinOp) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_binop(&mut self, _op: crate::ast::BinOp) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// Same stack layout as `f80_binop`; leaves an `int` (0/1) in acc.
-    fn f80_cmp(&mut self, _op: crate::ast::BinOp) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_cmp(&mut self, _op: crate::ast::BinOp) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = address of an 80-bit temporary; negate it in place.
-    fn f80_neg(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_neg(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = address of an 80-bit temporary; add or subtract 1.0 in place.
-    fn f80_inc(&mut self, _inc: bool) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_inc(&mut self, _inc: bool) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = integer; leave an 80-bit temporary.
-    fn f80_from_int(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_from_int(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = double bit pattern; leave an 80-bit temporary.
-    fn f80_from_double(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_from_double(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = address of an 80-bit temporary; consume it, leave an integer.
-    fn f80_to_int(&mut self, _signed: bool) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_to_int(&mut self, _signed: bool) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = address of an 80-bit temporary; consume it, leave double bits.
-    fn f80_to_double(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_to_double(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = destination address; the source temporary address is on the
     /// stack and is popped. The result stays as the expression temporary.
-    fn f80_store_ind(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_store_ind(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = address of an 80-bit temporary (top of stack); replace it with
     /// the two 8-byte argument slots (low half first).
-    fn f80_arg_push(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_arg_push(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// acc = address of a temporary; load it into st0 and free the temporary.
-    fn f80_return(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_return(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// st0 holds a return value; store it in a new temporary, address in acc.
-    fn f80_after_call(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_after_call(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
     /// Store the result temporary (top of stack) through the address slot
     /// below it (at 16(%rsp)), then drop that slot.
-    fn f80_store_below(&mut self) { panic!("80-bit long double (f80) not supported on this target") }
+    fn f80_store_below(&mut self) {
+        panic!("80-bit long double (f80) not supported on this target")
+    }
 }

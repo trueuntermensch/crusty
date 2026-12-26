@@ -41,7 +41,9 @@ pub enum Tok {
 /// `(bin_exp, mantissa64, guard, sticky)` for `num * 2^exp2`.
 fn big_round_top64(num: &Big, exp2: i32) -> (i32, u64, bool, bool) {
     let l = num.bitlen();
-    if l == 0 { return (0, 0, false, false); }
+    if l == 0 {
+        return (0, 0, false, false);
+    }
     let bin_exp = l as i32 - 1 + exp2;
     if l <= 64 {
         (bin_exp, num.low64() << (64 - l), false, false)
@@ -91,7 +93,11 @@ fn round_ieee_parts(
             return (0, 0);
         }
         let (mut sig, g, s) = if total_shift == 64 {
-            (0u64, (mant64 >> 63) != 0, (mant64 & ((1u64 << 63) - 1)) != 0 || guard || sticky)
+            (
+                0u64,
+                (mant64 >> 63) != 0,
+                (mant64 & ((1u64 << 63) - 1)) != 0 || guard || sticky,
+            )
         } else {
             let g = ((mant64 >> (total_shift - 1)) & 1) != 0;
             let rem_mask = (1u64 << (total_shift - 1)) - 1;
@@ -142,7 +148,9 @@ fn decimal_to_top64(digits: &[u8], exp10: i32) -> (i32, u64, bool, bool) {
         let mut rem = Big(vec![]);
         for i in (0..total).rev() {
             rem = rem.shl(1);
-            if shifted.bit(i) { rem.add_small(1); }
+            if shifted.bit(i) {
+                rem.add_small(1);
+            }
             if rem.cmp_big(&den) != std::cmp::Ordering::Less {
                 rem.sub_assign(&den);
                 q.set_bit(i);
@@ -157,7 +165,9 @@ fn decimal_to_top64(digits: &[u8], exp10: i32) -> (i32, u64, bool, bool) {
 /// Decimal literal (digits × 10^exp10) → x87 bytes, correctly rounded.
 fn decimal_to_f80(digits: &[u8], exp10: i32) -> [u8; 16] {
     let first_nz = digits.iter().position(|&d| d != 0);
-    let Some(pos) = first_nz else { return [0u8; 16]; };
+    let Some(pos) = first_nz else {
+        return [0u8; 16];
+    };
     let sig_digits = &digits[pos..];
     let mag10 = exp10.saturating_add(sig_digits.len() as i32);
     if mag10 > 4940 {
@@ -172,7 +182,9 @@ fn decimal_to_f80(digits: &[u8], exp10: i32) -> [u8; 16] {
 
 fn decimal_to_f32(digits: &[u8], exp10: i32) -> f32 {
     let first_nz = digits.iter().position(|&d| d != 0);
-    let Some(pos) = first_nz else { return 0.0f32; };
+    let Some(pos) = first_nz else {
+        return 0.0f32;
+    };
     let sig_digits = &digits[pos..];
     let mag10 = exp10.saturating_add(sig_digits.len() as i32);
     if mag10 > 45 {
@@ -189,7 +201,15 @@ fn decimal_to_f32(digits: &[u8], exp10: i32) -> f32 {
 /// such that value = digits × 10^exp10. Suffix letters are ignored.
 fn decimal_parts(text: &str) -> (Vec<u8>, i32) {
     let (mant, exp10) = match text.find(['e', 'E']) {
-        Some(p) => (&text[..p], text[p + 1..].trim_end_matches(|c: char| matches!(c, 'f' | 'F' | 'l' | 'L' | 'd' | 'D' | 'i' | 'I' | 'j' | 'J')).parse::<i32>().unwrap_or(0)),
+        Some(p) => (
+            &text[..p],
+            text[p + 1..]
+                .trim_end_matches(|c: char| {
+                    matches!(c, 'f' | 'F' | 'l' | 'L' | 'd' | 'D' | 'i' | 'I' | 'j' | 'J')
+                })
+                .parse::<i32>()
+                .unwrap_or(0),
+        ),
         None => (text, 0),
     };
     let mut digits: Vec<u8> = vec![];
@@ -200,7 +220,9 @@ fn decimal_parts(text: &str) -> (Vec<u8>, i32) {
             seen_dot = true;
         } else if let Some(d) = ch.to_digit(10) {
             digits.push(d as u8);
-            if seen_dot { frac += 1; }
+            if seen_dot {
+                frac += 1;
+            }
         }
     }
     (digits, exp10 - frac)
@@ -272,7 +294,10 @@ fn line_col(src: &str, pos: usize) -> (usize, usize) {
     let mut line = 1usize;
     let mut last = 0usize;
     for (idx, b) in src.bytes().enumerate().take(pos.min(src.len())) {
-        if b == b'\n' { line += 1; last = idx + 1; }
+        if b == b'\n' {
+            line += 1;
+            last = idx + 1;
+        }
     }
     (line, pos.saturating_sub(last) + 1)
 }
@@ -280,9 +305,16 @@ fn line_col(src: &str, pos: usize) -> (usize, usize) {
 fn parse_line_marker(line_bytes: &[u8]) -> Option<usize> {
     let s = std::str::from_utf8(line_bytes).ok()?.trim_start();
     let rest = s.strip_prefix('#')?.trim_start();
-    let rest = rest.strip_prefix("line").map(|r| r.trim_start()).unwrap_or(rest);
+    let rest = rest
+        .strip_prefix("line")
+        .map(|r| r.trim_start())
+        .unwrap_or(rest);
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() { None } else { digits.parse::<usize>().ok() }
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<usize>().ok()
+    }
 }
 
 fn spans_for(src: &str, starts: &[usize]) -> Vec<Span> {
@@ -317,8 +349,12 @@ fn spans_for(src: &str, starts: &[usize]) -> Vec<Span> {
     spans
 }
 
-fn is_ident_start(c: u8) -> bool { c.is_ascii_alphabetic() || c == b'_' }
-fn is_ident_char(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' }
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_'
+}
+fn is_ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
 
 fn parse_int(text: &str) -> Result<Tok, String> {
     let clean: String = text.chars().filter(|&c| c != '\'').collect();
@@ -333,9 +369,15 @@ fn parse_int(text: &str) -> Result<Tok, String> {
     };
     if let Some((signed, num_end)) = wb_suf {
         let num_str = &clean[..num_end];
-        let (digits, radix) = if let Some(h) = num_str.strip_prefix("0x").or_else(|| num_str.strip_prefix("0X")) {
+        let (digits, radix) = if let Some(h) = num_str
+            .strip_prefix("0x")
+            .or_else(|| num_str.strip_prefix("0X"))
+        {
             (h, 16u32)
-        } else if let Some(bin) = num_str.strip_prefix("0b").or_else(|| num_str.strip_prefix("0B")) {
+        } else if let Some(bin) = num_str
+            .strip_prefix("0b")
+            .or_else(|| num_str.strip_prefix("0B"))
+        {
             (bin, 2u32)
         } else if num_str.len() > 1 && num_str.starts_with('0') {
             (&num_str[1..], 8u32)
@@ -348,7 +390,11 @@ fn parse_int(text: &str) -> Result<Tok, String> {
         let v = u128::from_str_radix(digits, radix)
             .map_err(|_| format!("invalid integer literal: {}", text))?;
         let used = 128 - v.leading_zeros() as u16;
-        let bits = if signed { (used + 1).max(2) } else { used.max(1) };
+        let bits = if signed {
+            (used + 1).max(2)
+        } else {
+            used.max(1)
+        };
         if bits > 128 {
             return Err(format!("_BitInt literal exceeds 128 bits: {}", text));
         }
@@ -369,9 +415,15 @@ fn parse_int(text: &str) -> Result<Tok, String> {
         _ => return Err(format!("invalid integer suffix '{}': {}", suf, text)),
     };
     let num_str = &clean[..end];
-    let (digits, radix) = if let Some(h) = num_str.strip_prefix("0x").or_else(|| num_str.strip_prefix("0X")) {
+    let (digits, radix) = if let Some(h) = num_str
+        .strip_prefix("0x")
+        .or_else(|| num_str.strip_prefix("0X"))
+    {
         (h, 16u32)
-    } else if let Some(bin) = num_str.strip_prefix("0b").or_else(|| num_str.strip_prefix("0B")) {
+    } else if let Some(bin) = num_str
+        .strip_prefix("0b")
+        .or_else(|| num_str.strip_prefix("0B"))
+    {
         (bin, 2u32)
     } else if num_str.len() > 1 && num_str.starts_with('0') {
         (&num_str[1..], 8u32)
@@ -387,14 +439,22 @@ fn parse_int(text: &str) -> Result<Tok, String> {
     Ok(match (has_u, l_count) {
         (true, 2..) => Tok::ULLong(v),
         (false, 2) => {
-            if v <= i64::MAX as u64 { Tok::LLong(v as i64) }
-            else { Tok::ULLong(v) }
+            if v <= i64::MAX as u64 {
+                Tok::LLong(v as i64)
+            } else {
+                Tok::ULLong(v)
+            }
         }
         (true, 1) => Tok::ULong(v),
         (false, 1) => {
-            if v <= i32::MAX as u64 { Tok::Long(v as i64) }
-            else if v <= u32::MAX as u64 {
-                if decimal { Tok::Long(v as i64) } else { Tok::HexLong(v) }
+            if v <= i32::MAX as u64 {
+                Tok::Long(v as i64)
+            } else if v <= u32::MAX as u64 {
+                if decimal {
+                    Tok::Long(v as i64)
+                } else {
+                    Tok::HexLong(v)
+                }
             } else if v <= i64::MAX as u64 {
                 Tok::Long(v as i64)
             } else {
@@ -402,12 +462,21 @@ fn parse_int(text: &str) -> Result<Tok, String> {
             }
         }
         (true, 0) => {
-            if v <= u32::MAX as u64 { Tok::UInt(v) } else { Tok::ULLong(v) }
+            if v <= u32::MAX as u64 {
+                Tok::UInt(v)
+            } else {
+                Tok::ULLong(v)
+            }
         }
         (false, _) => {
-            if v <= i32::MAX as u64 { Tok::Int(v as i64) }
-            else if v <= u32::MAX as u64 {
-                if decimal { Tok::Int(v as i64) } else { Tok::UInt(v) }
+            if v <= i32::MAX as u64 {
+                Tok::Int(v as i64)
+            } else if v <= u32::MAX as u64 {
+                if decimal {
+                    Tok::Int(v as i64)
+                } else {
+                    Tok::UInt(v)
+                }
             } else if v <= i64::MAX as u64 {
                 Tok::Int(v as i64)
             } else {
@@ -453,7 +522,10 @@ fn unescape_bytes(b: &[u8]) -> Vec<u8> {
                         if i < b.len() && b[i].is_ascii_hexdigit() {
                             v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap_or(0);
                             i += 1;
-                        } else { ok = false; break; }
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     }
                     if ok {
                         if let Some(c) = char::from_u32(v) {
@@ -509,7 +581,9 @@ fn unescape_wide(b: &[u8]) -> String {
                         v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap_or(0);
                         i += 1;
                     }
-                    if let Some(c) = char::from_u32(v) { out.push(c); }
+                    if let Some(c) = char::from_u32(v) {
+                        out.push(c);
+                    }
                 }
                 b'u' | b'U' => {
                     let ndig = if e == b'u' { 4 } else { 8 };
@@ -519,10 +593,15 @@ fn unescape_wide(b: &[u8]) -> String {
                         if i < b.len() && b[i].is_ascii_hexdigit() {
                             v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).unwrap_or(0);
                             i += 1;
-                        } else { ok = false; break; }
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     }
                     if ok {
-                        if let Some(c) = char::from_u32(v) { out.push(c); }
+                        if let Some(c) = char::from_u32(v) {
+                            out.push(c);
+                        }
                     }
                 }
                 _ if (b'0'..=b'7').contains(&e) => {
@@ -534,7 +613,9 @@ fn unescape_wide(b: &[u8]) -> String {
                         i += 1;
                         cnt += 1;
                     }
-                    if let Some(c) = char::from_u32(v) { out.push(c); }
+                    if let Some(c) = char::from_u32(v) {
+                        out.push(c);
+                    }
                 }
                 other => out.push(other as char),
             }
@@ -569,7 +650,9 @@ impl Lexer {
         let src: &str = if src_in.contains("??") {
             owned = crate::cpp::replace_trigraphs(src_in);
             &owned
-        } else { src_in };
+        } else {
+            src_in
+        };
         let b = src.as_bytes();
         let n = b.len();
         let mut i = 0usize;
@@ -582,22 +665,35 @@ impl Lexer {
                 continue;
             }
             if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
-                while i < n && b[i] != b'\n' { i += 1; }
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
                 continue;
             }
             if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
                 i += 2;
                 let mut closed = false;
                 while i < n {
-                    if i + 1 < n && b[i] == b'*' && b[i + 1] == b'/' { i += 2; closed = true; break; }
+                    if i + 1 < n && b[i] == b'*' && b[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
                     i += 1;
                 }
-                if !closed { let (l, c2) = line_col(src, i); return Err(format!("unterminated comment (line {}, column {})", l, c2)); }
+                if !closed {
+                    let (l, c2) = line_col(src, i);
+                    return Err(format!("unterminated comment (line {}, column {})", l, c2));
+                }
                 continue;
             }
             // Prefixed literals: L/u/U/u8 followed immediately by ' or ".
             {
-                let plen_kind: (u8, usize) = if c == b'u' && i + 2 < n && b[i + 1] == b'8' && (b[i + 2] == b'"' || b[i + 2] == b'\'') {
+                let plen_kind: (u8, usize) = if c == b'u'
+                    && i + 2 < n
+                    && b[i + 1] == b'8'
+                    && (b[i + 2] == b'"' || b[i + 2] == b'\'')
+                {
                     (4, 2)
                 } else if c == b'u' && i + 1 < n && (b[i + 1] == b'"' || b[i + 1] == b'\'') {
                     (2, 1)
@@ -616,8 +712,17 @@ impl Lexer {
                     i += 1;
                     let mut raw: Vec<u8> = Vec::new();
                     loop {
-                        if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated literal (line {}, column {})", l, c2)); }
-                        if b[i] == quote { i += 1; break; }
+                        if i >= n {
+                            let (l, c2) = line_col(src, start);
+                            return Err(format!(
+                                "unterminated literal (line {}, column {})",
+                                l, c2
+                            ));
+                        }
+                        if b[i] == quote {
+                            i += 1;
+                            break;
+                        }
                         if b[i] == b'\\' && i + 1 < n {
                             raw.push(b[i]);
                             raw.push(b[i + 1]);
@@ -651,8 +756,17 @@ impl Lexer {
                 i += 1;
                 let mut raw: Vec<u8> = Vec::new();
                 loop {
-                    if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated string literal (line {}, column {})", l, c2)); }
-                    if b[i] == b'"' { i += 1; break; }
+                    if i >= n {
+                        let (l, c2) = line_col(src, start);
+                        return Err(format!(
+                            "unterminated string literal (line {}, column {})",
+                            l, c2
+                        ));
+                    }
+                    if b[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
                     if b[i] == b'\\' && i + 1 < n {
                         raw.push(b[i]);
                         raw.push(b[i + 1]);
@@ -671,8 +785,17 @@ impl Lexer {
                 i += 1;
                 let mut raw: Vec<u8> = Vec::new();
                 loop {
-                    if i >= n { let (l, c2) = line_col(src, start); return Err(format!("unterminated char literal (line {}, column {})", l, c2)); }
-                    if b[i] == b'\'' { i += 1; break; }
+                    if i >= n {
+                        let (l, c2) = line_col(src, start);
+                        return Err(format!(
+                            "unterminated char literal (line {}, column {})",
+                            l, c2
+                        ));
+                    }
+                    if b[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
                     if b[i] == b'\\' && i + 1 < n {
                         raw.push(b[i]);
                         raw.push(b[i + 1]);
@@ -688,13 +811,18 @@ impl Lexer {
                     (bytes[0] as i8) as i64
                 } else {
                     let mut v: i64 = 0;
-                    for &bb in bytes.iter().take(4) { v = (v << 8) | bb as i64; }
+                    for &bb in bytes.iter().take(4) {
+                        v = (v << 8) | bb as i64;
+                    }
                     v
                 };
                 out.push(Tok::Char(v));
                 continue;
             }
-            if is_ident_start(c) || c >= 0x80 || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U')) {
+            if is_ident_start(c)
+                || c >= 0x80
+                || (c == b'\\' && i + 1 < n && matches!(b[i + 1], b'u' | b'U'))
+            {
                 let start = i;
                 let mut word = String::new();
                 while i < n {
@@ -706,18 +834,31 @@ impl Lexer {
                             let pos = i + 2 + k;
                             if pos < n && b[pos].is_ascii_hexdigit() {
                                 v = v * 16 + (b[pos] as char).to_digit(16).unwrap_or(0);
-                            } else { ok = false; break; }
+                            } else {
+                                ok = false;
+                                break;
+                            }
                         }
                         if ok {
-                            if let Some(ch) = char::from_u32(v) { word.push(ch); }
+                            if let Some(ch) = char::from_u32(v) {
+                                word.push(ch);
+                            }
                             i += 2 + ndig;
                             continue;
                         }
                         break;
                     }
-                    if is_ident_char(b[i]) { word.push(b[i] as char); i += 1; continue; }
+                    if is_ident_char(b[i]) {
+                        word.push(b[i] as char);
+                        i += 1;
+                        continue;
+                    }
                     if b[i] >= 0x80 {
-                        if let Some(ch) = src[i..].chars().next() { word.push(ch); i += ch.len_utf8(); continue; }
+                        if let Some(ch) = src[i..].chars().next() {
+                            word.push(ch);
+                            i += ch.len_utf8();
+                            continue;
+                        }
                     }
                     break;
                 }
@@ -725,9 +866,7 @@ impl Lexer {
                 out.push(Tok::Ident(word));
                 continue;
             }
-            if c.is_ascii_digit()
-                || (c == b'.' && i + 1 < n && b[i + 1].is_ascii_digit())
-            {
+            if c.is_ascii_digit() || (c == b'.' && i + 1 < n && b[i + 1].is_ascii_digit()) {
                 let start = i;
                 let mut imag = false;
                 let mut dec_width: u8 = 0;
@@ -736,147 +875,268 @@ impl Lexer {
                     if matches!(b[i + 1], b'b' | b'B') {
                         // C23 binary literal: 0b1010[uuLL]
                         i += 2;
-                        while i < n && (matches!(b[i], b'0' | b'1') || (b[i] == b'\'' && i + 1 < n && matches!(b[i + 1], b'0' | b'1'))) {
-                            if b[i] == b'\'' { i += 2; } else { i += 1; }
-                        }
-                        while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') { i += 1; }
-                        hex_int = true;
-                    } else {
-                    i += 2;
-                    let int_start = i;
-                    while i < n && (b[i].is_ascii_hexdigit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_hexdigit())) {
-                        if b[i] == b'\'' { i += 2; } else { i += 1; }
-                    }
-                    let int_end = i;
-                    let mut frac_start = i;
-                    let mut frac_end = i;
-                    let mut has_dot = false;
-                    if i < n && b[i] == b'.' {
-                        has_dot = true;
-                        i += 1;
-                        frac_start = i;
-                        while i < n && (b[i].is_ascii_hexdigit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_hexdigit())) {
-                            if b[i] == b'\'' { i += 2; } else { i += 1; }
-                        }
-                        frac_end = i;
-                    }
-                    let mut has_p = false;
-                    let mut exp: i64 = 0;
-                    if i < n && (b[i] == b'p' || b[i] == b'P') {
-                        has_p = true;
-                        i += 1;
-                        let mut eneg = false;
-                        if i < n && (b[i] == b'+' || b[i] == b'-') { eneg = b[i] == b'-'; i += 1; }
-                        let es = i;
-                        let mut ev: i64 = 0;
-                        while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
-                            if b[i] == b'\'' { i += 1; continue; }
-                            ev = ev.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
-                            i += 1;
-                        }
-                        if es == i {
-                            let (l, c2) = line_col(src, start);
-                            return Err(format!("invalid floating literal: {} (line {}, column {})", &src[start..i], l, c2));
-                        }
-                        exp = if eneg { -ev } else { ev };
-                    }
-                    if has_dot || has_p {
-                        let int_digs: Vec<u8> = b[int_start..int_end].iter().copied().filter(|&x| x != b'\'').collect();
-                        let frac_digs: Vec<u8> = b[frac_start..frac_end].iter().copied().filter(|&x| x != b'\'').collect();
-                        // Hexadecimal floating constant: exponent required.
-                        if int_digs.len() + frac_digs.len() == 0 || (has_dot && !has_p) {
-                            let (l, c2) = line_col(src, start);
-                            return Err(format!("invalid floating literal: {} (line {}, column {})", &src[start..i], l, c2));
-                        }
-                        let mut hsuf: u8 = 0;
-                        let hdec: u8 = 0;
-                        if i + 1 < n && (b[i] == b'd' || b[i] == b'D') && matches!(b[i + 1], b'f' | b'F' | b'd' | b'D' | b'l' | b'L') {
-                            let (l, c2) = line_col(src, start);
-                            return Err(format!("invalid suffix '{}' with hexadecimal floating constant (line {}, column {})", &src[i..i + 2], l, c2));
-                        } else {
-                            while i < n && matches!(b[i], b'f' | b'F' | b'l' | b'L') {
-                                hsuf = match b[i] { b'f' | b'F' => 1, _ => 2 };
+                        while i < n
+                            && (matches!(b[i], b'0' | b'1')
+                                || (b[i] == b'\'' && i + 1 < n && matches!(b[i + 1], b'0' | b'1')))
+                        {
+                            if b[i] == b'\'' {
+                                i += 2;
+                            } else {
                                 i += 1;
                             }
                         }
-                        let fsuf = hsuf;
-                        let mut himag = false;
-                        if i < n && matches!(b[i], b'i' | b'I' | b'j' | b'J') {
-                            himag = true;
+                        while i < n && matches!(b[i], b'u' | b'U' | b'l' | b'L') {
                             i += 1;
-                            if i < n && (b[i] == b'f' || b[i] == b'F') { hsuf = 1; i += 1; }
                         }
-                        let digits: Vec<u8> = int_digs.iter().chain(frac_digs.iter())
-                            .map(|&bb| (bb as char).to_digit(16).unwrap_or(0) as u8)
-                            .collect();
-                        let e2 = exp.saturating_sub(4 * (frac_digs.len() as i64)).clamp(-1_000_000, 1_000_000) as i32;
-                        starts.push(start);
-                        if hdec > 0 {
-                            out.push(Tok::Decimal(hex_decimal_bits(&digits, e2, hdec), hdec));
-                        } else if hsuf == 2 {
-                            let bytes = hex_to_f80(&digits, e2);
-                            out.push(if himag { Tok::ImagF80(bytes) } else { Tok::F80(bytes) });
-                        } else {
-                            let kind = if himag { hsuf } else { fsuf };
-                            let v = if kind == 1 {
-                                hex_to_f32(&digits, e2) as f64
+                        hex_int = true;
+                    } else {
+                        i += 2;
+                        let int_start = i;
+                        while i < n
+                            && (b[i].is_ascii_hexdigit()
+                                || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_hexdigit()))
+                        {
+                            if b[i] == b'\'' {
+                                i += 2;
                             } else {
-                                hex_to_f64(&digits, e2)
-                            };
-                            out.push(if himag { Tok::Imag(v, kind) } else { Tok::Float(v, kind) });
+                                i += 1;
+                            }
                         }
-                        continue;
-                    }
-                    hex_int = true;
-                    while i < n && b[i].is_ascii_alphanumeric() { i += 1; }
+                        let int_end = i;
+                        let mut frac_start = i;
+                        let mut frac_end = i;
+                        let mut has_dot = false;
+                        if i < n && b[i] == b'.' {
+                            has_dot = true;
+                            i += 1;
+                            frac_start = i;
+                            while i < n
+                                && (b[i].is_ascii_hexdigit()
+                                    || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_hexdigit()))
+                            {
+                                if b[i] == b'\'' {
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            frac_end = i;
+                        }
+                        let mut has_p = false;
+                        let mut exp: i64 = 0;
+                        if i < n && (b[i] == b'p' || b[i] == b'P') {
+                            has_p = true;
+                            i += 1;
+                            let mut eneg = false;
+                            if i < n && (b[i] == b'+' || b[i] == b'-') {
+                                eneg = b[i] == b'-';
+                                i += 1;
+                            }
+                            let es = i;
+                            let mut ev: i64 = 0;
+                            while i < n
+                                && (b[i].is_ascii_digit()
+                                    || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit()))
+                            {
+                                if b[i] == b'\'' {
+                                    i += 1;
+                                    continue;
+                                }
+                                ev = ev.saturating_mul(10).saturating_add((b[i] - b'0') as i64);
+                                i += 1;
+                            }
+                            if es == i {
+                                let (l, c2) = line_col(src, start);
+                                return Err(format!(
+                                    "invalid floating literal: {} (line {}, column {})",
+                                    &src[start..i],
+                                    l,
+                                    c2
+                                ));
+                            }
+                            exp = if eneg { -ev } else { ev };
+                        }
+                        if has_dot || has_p {
+                            let int_digs: Vec<u8> = b[int_start..int_end]
+                                .iter()
+                                .copied()
+                                .filter(|&x| x != b'\'')
+                                .collect();
+                            let frac_digs: Vec<u8> = b[frac_start..frac_end]
+                                .iter()
+                                .copied()
+                                .filter(|&x| x != b'\'')
+                                .collect();
+                            // Hexadecimal floating constant: exponent required.
+                            if int_digs.len() + frac_digs.len() == 0 || (has_dot && !has_p) {
+                                let (l, c2) = line_col(src, start);
+                                return Err(format!(
+                                    "invalid floating literal: {} (line {}, column {})",
+                                    &src[start..i],
+                                    l,
+                                    c2
+                                ));
+                            }
+                            let mut hsuf: u8 = 0;
+                            let hdec: u8 = 0;
+                            if i + 1 < n
+                                && (b[i] == b'd' || b[i] == b'D')
+                                && matches!(b[i + 1], b'f' | b'F' | b'd' | b'D' | b'l' | b'L')
+                            {
+                                let (l, c2) = line_col(src, start);
+                                return Err(format!("invalid suffix '{}' with hexadecimal floating constant (line {}, column {})", &src[i..i + 2], l, c2));
+                            } else {
+                                while i < n && matches!(b[i], b'f' | b'F' | b'l' | b'L') {
+                                    hsuf = match b[i] {
+                                        b'f' | b'F' => 1,
+                                        _ => 2,
+                                    };
+                                    i += 1;
+                                }
+                            }
+                            let fsuf = hsuf;
+                            let mut himag = false;
+                            if i < n && matches!(b[i], b'i' | b'I' | b'j' | b'J') {
+                                himag = true;
+                                i += 1;
+                                if i < n && (b[i] == b'f' || b[i] == b'F') {
+                                    hsuf = 1;
+                                    i += 1;
+                                }
+                            }
+                            let digits: Vec<u8> = int_digs
+                                .iter()
+                                .chain(frac_digs.iter())
+                                .map(|&bb| (bb as char).to_digit(16).unwrap_or(0) as u8)
+                                .collect();
+                            let e2 = exp
+                                .saturating_sub(4 * (frac_digs.len() as i64))
+                                .clamp(-1_000_000, 1_000_000)
+                                as i32;
+                            starts.push(start);
+                            if hdec > 0 {
+                                out.push(Tok::Decimal(hex_decimal_bits(&digits, e2, hdec), hdec));
+                            } else if hsuf == 2 {
+                                let bytes = hex_to_f80(&digits, e2);
+                                out.push(if himag {
+                                    Tok::ImagF80(bytes)
+                                } else {
+                                    Tok::F80(bytes)
+                                });
+                            } else {
+                                let kind = if himag { hsuf } else { fsuf };
+                                let v = if kind == 1 {
+                                    hex_to_f32(&digits, e2) as f64
+                                } else {
+                                    hex_to_f64(&digits, e2)
+                                };
+                                out.push(if himag {
+                                    Tok::Imag(v, kind)
+                                } else {
+                                    Tok::Float(v, kind)
+                                });
+                            }
+                            continue;
+                        }
+                        hex_int = true;
+                        while i < n && b[i].is_ascii_alphanumeric() {
+                            i += 1;
+                        }
                     }
                 } else {
-                    while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
-                        if b[i] == b'\'' { i += 2; } else { i += 1; }
+                    while i < n
+                        && (b[i].is_ascii_digit()
+                            || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit()))
+                    {
+                        if b[i] == b'\'' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
                     }
                     if i < n && b[i] == b'.' {
                         i += 1;
-                        while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
-                            if b[i] == b'\'' { i += 2; } else { i += 1; }
+                        while i < n
+                            && (b[i].is_ascii_digit()
+                                || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit()))
+                        {
+                            if b[i] == b'\'' {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
                         }
                     }
                     if i < n && (b[i] == b'e' || b[i] == b'E') {
                         i += 1;
-                        if i < n && (b[i] == b'+' || b[i] == b'-') { i += 1; }
-                        while i < n && (b[i].is_ascii_digit() || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit())) {
-                            if b[i] == b'\'' { i += 2; } else { i += 1; }
+                        if i < n && (b[i] == b'+' || b[i] == b'-') {
+                            i += 1;
+                        }
+                        while i < n
+                            && (b[i].is_ascii_digit()
+                                || (b[i] == b'\'' && i + 1 < n && b[i + 1].is_ascii_digit()))
+                        {
+                            if b[i] == b'\'' {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
                         }
                     }
-                    if i + 1 < n && (b[i] == b'd' || b[i] == b'D') && matches!(b[i + 1], b'f' | b'F' | b'd' | b'D' | b'l' | b'L') {
+                    if i + 1 < n
+                        && (b[i] == b'd' || b[i] == b'D')
+                        && matches!(b[i + 1], b'f' | b'F' | b'd' | b'D' | b'l' | b'L')
+                    {
                         dec_width = dec_width_of(b[i + 1]);
                         i += 2;
                     } else if i < n && (b[i] == b'f' || b[i] == b'F') {
                         i += 1;
                     } else {
-                        while i < n && (matches!(b[i], b'u' | b'U' | b'l' | b'L' | b'w' | b'W') || (matches!(b[i], b'b' | b'B') && i > start && matches!(b[i - 1], b'w' | b'W'))) { i += 1; }
+                        while i < n
+                            && (matches!(b[i], b'u' | b'U' | b'l' | b'L' | b'w' | b'W')
+                                || (matches!(b[i], b'b' | b'B')
+                                    && i > start
+                                    && matches!(b[i - 1], b'w' | b'W')))
+                        {
+                            i += 1;
+                        }
                     }
                     // Imaginary suffix (`2.0i`, `1.0fi`, `1.0iF`): handled below.
                     if i < n && matches!(b[i], b'i' | b'I' | b'j' | b'J') {
-                        imag = true; i += 1;
-                        if i < n && matches!(b[i], b'f' | b'F') { i += 1; }
+                        imag = true;
+                        i += 1;
+                        if i < n && matches!(b[i], b'f' | b'F') {
+                            i += 1;
+                        }
                     }
                 }
                 let text = &src[start..i];
-                    let has_dot = !hex_int && text.contains('.');
-                    let has_exp = !hex_int && (text.contains('e') || text.contains('E'));
-                    starts.push(start);
-                    if dec_width > 0 && !imag {
-                        let (digits, e10) = decimal_parts(text);
-                        out.push(Tok::Decimal(crate::ast::encode_bid_digits(false, &digits, e10, dec_width), dec_width));
-                    } else if has_dot || has_exp || imag {
-                        let clean_num: String = text.chars().filter(|&c| c != '\'').collect();
-                        if imag {
+                let has_dot = !hex_int && text.contains('.');
+                let has_exp = !hex_int && (text.contains('e') || text.contains('E'));
+                starts.push(start);
+                if dec_width > 0 && !imag {
+                    let (digits, e10) = decimal_parts(text);
+                    out.push(Tok::Decimal(
+                        crate::ast::encode_bid_digits(false, &digits, e10, dec_width),
+                        dec_width,
+                    ));
+                } else if has_dot || has_exp || imag {
+                    let clean_num: String = text.chars().filter(|&c| c != '\'').collect();
+                    if imag {
                         let tb = clean_num.as_bytes();
-                        let mpos = tb.iter().position(|&c| matches!(c, b'i' | b'I' | b'j' | b'J')).unwrap_or(0);
-                        let kind: u8 = if mpos > 0 && matches!(tb[mpos - 1], b'f' | b'F') { 1 }
-                            else if mpos > 0 && matches!(tb[mpos - 1], b'l' | b'L') { 2 }
-                            else if mpos + 1 < tb.len() && matches!(tb[mpos + 1], b'f' | b'F') { 1 }
-                            else { 0 };
+                        let mpos = tb
+                            .iter()
+                            .position(|&c| matches!(c, b'i' | b'I' | b'j' | b'J'))
+                            .unwrap_or(0);
+                        let kind: u8 = if mpos > 0 && matches!(tb[mpos - 1], b'f' | b'F') {
+                            1
+                        } else if mpos > 0 && matches!(tb[mpos - 1], b'l' | b'L') {
+                            2
+                        } else if mpos + 1 < tb.len() && matches!(tb[mpos + 1], b'f' | b'F') {
+                            1
+                        } else {
+                            0
+                        };
                         if kind == 2 {
                             let (digits, e10) = decimal_parts(&clean_num);
                             out.push(Tok::ImagF80(decimal_to_f80(&digits, e10)));
@@ -884,11 +1144,24 @@ impl Lexer {
                             let (digits, e10) = decimal_parts(&clean_num);
                             out.push(Tok::Imag(decimal_to_f32(&digits, e10) as f64, 1));
                         } else {
-                            let v: f64 = clean_num.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F' | 'i' | 'I' | 'j' | 'J')).parse()
-                                .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
+                            let v: f64 = clean_num
+                                .trim_end_matches(|c: char| {
+                                    matches!(
+                                        c,
+                                        'u' | 'U' | 'l' | 'L' | 'f' | 'F' | 'i' | 'I' | 'j' | 'J'
+                                    )
+                                })
+                                .parse()
+                                .map_err(|_| {
+                                    let (l, c2) = line_col(src, start);
+                                    format!(
+                                        "invalid floating literal: {} (line {}, column {})",
+                                        text, l, c2
+                                    )
+                                })?;
                             out.push(Tok::Imag(v, kind));
                         }
-                        } else {
+                    } else {
                         let kind: u8 = match clean_num.chars().last() {
                             Some('f' | 'F') => 1,
                             Some('l' | 'L') => 2,
@@ -901,26 +1174,41 @@ impl Lexer {
                             let (digits, e10) = decimal_parts(&clean_num);
                             out.push(Tok::Float(decimal_to_f32(&digits, e10) as f64, 1));
                         } else {
-                            let v: f64 = clean_num.trim_end_matches(|c: char| matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')).parse()
-                                .map_err(|_| { let (l, c2) = line_col(src, start); format!("invalid floating literal: {} (line {}, column {})", text, l, c2) })?;
+                            let v: f64 = clean_num
+                                .trim_end_matches(|c: char| {
+                                    matches!(c, 'u' | 'U' | 'l' | 'L' | 'f' | 'F')
+                                })
+                                .parse()
+                                .map_err(|_| {
+                                    let (l, c2) = line_col(src, start);
+                                    format!(
+                                        "invalid floating literal: {} (line {}, column {})",
+                                        text, l, c2
+                                    )
+                                })?;
                             out.push(Tok::Float(v, kind));
                         }
-                        }
-                    } else {
-                    out.push(parse_int(text).map_err(|e| { let (l, c2) = line_col(src, start); format!("{} (line {}, column {})", e, l, c2) })?);
+                    }
+                } else {
+                    out.push(parse_int(text).map_err(|e| {
+                        let (l, c2) = line_col(src, start);
+                        format!("{} (line {}, column {})", e, l, c2)
+                    })?);
                 }
                 continue;
             }
             if c == b'#' {
                 // preprocessor directive: skip to end of line
-                while i < n && b[i] != b'\n' { i += 1; }
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
                 continue;
             }
             // punctuators (longest match first)
             let two: &[&str] = &[
-                "%:%:", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
-                "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "...",
-                "<:", ":>", "<%", "%>", "%:",
+                "%:%:", "<<=", ">>=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "->", "++",
+                "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "...", "<:", ":>", "<%",
+                "%>", "%:",
             ];
             let mut matched = false;
             for p in two {
@@ -942,7 +1230,9 @@ impl Lexer {
                     break;
                 }
             }
-            if matched { continue; }
+            if matched {
+                continue;
+            }
             if i < n && "+-*/%=<>!~&|^?:;,.(){}[]#".contains(c as char) {
                 starts.push(i);
                 out.push(Tok::Punct((c as char).to_string()));
@@ -950,7 +1240,10 @@ impl Lexer {
                 continue;
             }
             let (l, c2) = line_col(src, i);
-            return Err(format!("unexpected character: {} (line {}, column {})", c as char, l, c2));
+            return Err(format!(
+                "unexpected character: {} (line {}, column {})",
+                c as char, l, c2
+            ));
         }
         // C string-literal concatenation: adjacent `"..." "..."` -> one.
         let mut merged: Vec<Tok> = Vec::with_capacity(out.len());
@@ -977,7 +1270,10 @@ impl Lexer {
                 // Wide literal after a plain one: whole becomes wide.
                 if let Some(Tok::Str(prev)) = merged.last_mut() {
                     let prev_b = std::mem::take(prev);
-                    if let Some(last) = merged.last_mut() { *last = Tok::WStr(format!("{}{}", String::from_utf8_lossy(&prev_b), b), *kind); };
+                    if let Some(last) = merged.last_mut() {
+                        *last =
+                            Tok::WStr(format!("{}{}", String::from_utf8_lossy(&prev_b), b), *kind);
+                    };
                     continue;
                 }
             }
@@ -997,7 +1293,10 @@ mod tests {
         let (toks, spans) = Lexer::lex_with_spans("int x;\n  return 1;").unwrap();
         assert_eq!(toks.len(), spans.len());
         // "return" starts on line 2, column 3; "1" at column 10.
-        let ret = toks.iter().position(|t| matches!(t, Tok::Ident(s) if s == "return")).unwrap();
+        let ret = toks
+            .iter()
+            .position(|t| matches!(t, Tok::Ident(s) if s == "return"))
+            .unwrap();
         assert_eq!((spans[ret].line, spans[ret].col), (2, 3));
         let one = toks.iter().position(|t| matches!(t, Tok::Int(1))).unwrap();
         assert_eq!((spans[one].line, spans[one].col), (2, 10));
@@ -1019,9 +1318,18 @@ mod tests {
     #[test]
     fn audit_lexer_fixes() {
         assert_eq!(Lexer::lex("\"\\xff\"").unwrap(), vec![Tok::Str(vec![0xff])]);
-        assert_eq!(Lexer::lex("\"é\"").unwrap(), vec![Tok::Str(vec![0xc3, 0xa9])]);
-        assert_eq!(Lexer::lex("0x80000000UL").unwrap(), vec![Tok::ULong(0x8000_0000)]);
-        assert_eq!(Lexer::lex("1L 1LL").unwrap(), vec![Tok::Long(1), Tok::LLong(1)]);
+        assert_eq!(
+            Lexer::lex("\"é\"").unwrap(),
+            vec![Tok::Str(vec![0xc3, 0xa9])]
+        );
+        assert_eq!(
+            Lexer::lex("0x80000000UL").unwrap(),
+            vec![Tok::ULong(0x8000_0000)]
+        );
+        assert_eq!(
+            Lexer::lex("1L 1LL").unwrap(),
+            vec![Tok::Long(1), Tok::LLong(1)]
+        );
         let toks = Lexer::lex("0x1.00000000000000000000000000000001p-950").unwrap();
         assert!(matches!(toks[0], Tok::Float(v, 0) if v > 1.0e-286 && v < 1.1e-286));
     }

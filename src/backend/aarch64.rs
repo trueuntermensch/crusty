@@ -37,12 +37,20 @@ fn plan(args: &[Arg]) -> Plan {
             let mut j = i;
             let (mut ni, mut nd) = (0usize, 0usize);
             while j < n && args[j].group == g {
-                if is_sse(&args[j].ty) || matches!(args[j].ty, Type::F32 | Type::Decimal128 | Type::Vector(..)) { nd += 1; } else { ni += 1; }
+                if is_sse(&args[j].ty)
+                    || matches!(args[j].ty, Type::F32 | Type::Decimal128 | Type::Vector(..))
+                {
+                    nd += 1;
+                } else {
+                    ni += 1;
+                }
                 j += 1;
             }
             if ic + ni <= 8 && dc + nd <= 8 {
                 for k in i..j {
-                    if is_sse(&args[k].ty) || matches!(args[k].ty, Type::F32 | Type::Decimal128 | Type::Vector(..)) {
+                    if is_sse(&args[k].ty)
+                        || matches!(args[k].ty, Type::F32 | Type::Decimal128 | Type::Vector(..))
+                    {
                         p.dbl[k] = Some(dc);
                         dc += 1;
                     } else {
@@ -59,7 +67,9 @@ fn plan(args: &[Arg]) -> Plan {
             i = j;
             continue;
         }
-        if is_sse(&args[i].ty) || matches!(args[i].ty, Type::F32 | Type::Decimal128 | Type::Vector(..)) {
+        if is_sse(&args[i].ty)
+            || matches!(args[i].ty, Type::F32 | Type::Decimal128 | Type::Vector(..))
+        {
             if dc < 8 {
                 p.dbl[i] = Some(dc);
                 dc += 1;
@@ -85,7 +95,7 @@ fn plan(args: &[Arg]) -> Plan {
 fn reserved(args: &[Arg]) -> usize {
     let s = plan(args).nstack;
     let r = s * 8;
-    if r % 16 != 0 {
+    if !r.is_multiple_of(16) {
         r + 8
     } else {
         r
@@ -137,14 +147,26 @@ impl Aarch64 {
         if self.nregs > 2 {
             self.e("stp x21, x22, [x29, #-32]");
         }
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
         if self.nfregs > 0 {
             self.e(format!("stp d8, d9, [x29, #-{}]", g + 16));
             if self.nfregs > 2 {
                 self.e(format!("stp d10, d11, [x29, #-{}]", g + 32));
             }
         }
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         if self.nconst_regs > 0 {
             self.e(format!("stp d12, d13, [x29, #-{}]", g + f + 16));
             if self.nconst_regs > 2 {
@@ -153,8 +175,20 @@ impl Aarch64 {
         }
     }
     fn restore_callee_regs(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
         if self.nconst_regs > 0 {
             if self.nconst_regs > 2 {
                 self.e(format!("ldp d14, d15, [x29, #-{}]", g + f + 32));
@@ -175,9 +209,27 @@ impl Aarch64 {
         }
     }
     fn update_extra_off(&mut self) {
-        let g = if self.nregs == 0 { 0 } else if self.nregs <= 2 { 16 } else { 32 };
-        let f = if self.nfregs == 0 { 0 } else if self.nfregs <= 2 { 16 } else { 32 };
-        let c = if self.nconst_regs == 0 { 0 } else if self.nconst_regs <= 2 { 16 } else { 32 };
+        let g = if self.nregs == 0 {
+            0
+        } else if self.nregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let f = if self.nfregs == 0 {
+            0
+        } else if self.nfregs <= 2 {
+            16
+        } else {
+            32
+        };
+        let c = if self.nconst_regs == 0 {
+            0
+        } else if self.nconst_regs <= 2 {
+            16
+        } else {
+            32
+        };
         self.extra_off = g + f + c;
     }
     fn lbl(&mut self) -> String {
@@ -326,7 +378,7 @@ impl Aarch64 {
         self.e("lsl x7, x7, #1");
         self.e("orr x7, x7, x13, lsr #63");
         self.e("orr x6, x6, x11");
-        self.e("cbnz x14, " .to_string() + &sub);
+        self.e("cbnz x14, ".to_string() + &sub);
         self.e("cmp x7, x3");
         self.e(format!("b.hi {}", sub));
         self.e(format!("b.lo {}", nosub));
@@ -375,7 +427,7 @@ impl Aarch64 {
             self.e("cmp x2, #128");
             self.e(format!("b.hs {}", zero));
         }
-        self.e("cbz x2, " .to_string() + &done);
+        self.e("cbz x2, ".to_string() + &done);
         self.e("cmp x2, #64");
         self.e(format!("b.hs {}", ge64));
         self.e("mov x3, #64");
@@ -455,15 +507,15 @@ impl Aarch64 {
         self.e("mov x8, #1");
         self.e("lsl x8, x8, #52");
         self.e("orr x7, x7, x8");
-        self.e("cbz x6, " .to_string() + &zero);
+        self.e("cbz x6, ".to_string() + &zero);
         self.e("cmp x6, #2047");
         self.e(format!("b.eq {}", special));
         if !signed {
-            self.e("cbnz x5, " .to_string() + &zero);
+            self.e("cbnz x5, ".to_string() + &zero);
         }
         self.e("sub x6, x6, #1023");
         self.e("cmp x6, #0");
-        self.e("b.lt " .to_string() + &zero);
+        self.e("b.lt ".to_string() + &zero);
         self.e("cmp x6, #128");
         self.e(format!("b.ge {}", overflow));
         self.e("cmp x6, #52");
@@ -489,18 +541,18 @@ impl Aarch64 {
         self.e(format!("{}:", have));
         if signed {
             self.e("lsr x10, x1, #63");
-            self.e("cbnz x10, " .to_string() + &topbit);
-            self.e("cbz x5, " .to_string() + &done);
+            self.e("cbnz x10, ".to_string() + &topbit);
+            self.e("cbz x5, ".to_string() + &done);
             self.e("subs x0, xzr, x0");
             self.e("sbc x1, xzr, x1");
             self.e("ret");
             self.e(format!("{}:", topbit));
-            self.e("cbz x5, " .to_string() + &ovpos);
+            self.e("cbz x5, ".to_string() + &ovpos);
             self.e("mov x10, #1");
             self.e("lsl x10, x10, #63");
             self.e("cmp x1, x10");
-            self.e("b.ne " .to_string() + &ovneg);
-            self.e("cbnz x0, " .to_string() + &ovneg);
+            self.e("b.ne ".to_string() + &ovneg);
+            self.e("cbnz x0, ".to_string() + &ovneg);
             self.e("subs x0, xzr, x0");
             self.e("sbc x1, xzr, x1");
             self.e("ret");
@@ -515,7 +567,7 @@ impl Aarch64 {
         self.e("ret");
         self.e(format!("{}:", overflow));
         if signed {
-            self.e("cbz x5, " .to_string() + &ovpos);
+            self.e("cbz x5, ".to_string() + &ovpos);
             self.e(format!("{}:", ovneg));
             self.e("mov x0, #0");
             self.e("mov x1, #1");
@@ -537,14 +589,14 @@ impl Aarch64 {
         self.e("cmp x7, x10");
         if signed {
             let nan = format!("{}_nan", label);
-            self.e("b.ne " .to_string() + &nan);
-            self.e("cbz x5, " .to_string() + &ovpos);
-            self.e("b " .to_string() + &ovneg);
+            self.e("b.ne ".to_string() + &nan);
+            self.e("cbz x5, ".to_string() + &ovpos);
+            self.e("b ".to_string() + &ovneg);
             self.e(format!("{}:", nan));
             self.e(format!("b {}", zero));
         } else {
-            self.e("b.ne " .to_string() + &zero);
-            self.e("cbnz x5, " .to_string() + &zero);
+            self.e("b.ne ".to_string() + &zero);
+            self.e("cbnz x5, ".to_string() + &zero);
             self.e(format!("b {}", overflow));
         }
     }
@@ -560,7 +612,7 @@ impl Aarch64 {
         self.e(format!("{}:", label));
         if signed {
             self.e("lsr x2, x1, #63");
-            self.e("cbz x2, " .to_string() + &nosign);
+            self.e("cbz x2, ".to_string() + &nosign);
             self.e("subs x0, xzr, x0");
             self.e("sbc x1, xzr, x1");
         } else {
@@ -569,11 +621,11 @@ impl Aarch64 {
         self.e(format!("{}:", nosign));
         self.e("mov x9, x0");
         self.e("orr x9, x9, x1");
-        self.e("cbz x9, " .to_string() + &zero);
+        self.e("cbz x9, ".to_string() + &zero);
         self.e("mov x10, #0");
         self.e(format!("{}:", norm));
         self.e("lsr x9, x1, #63");
-        self.e("cbnz x9, " .to_string() + &normdone);
+        self.e("cbnz x9, ".to_string() + &normdone);
         self.e("lsr x9, x0, #63");
         self.e("lsl x0, x0, #1");
         self.e("lsl x1, x1, #1");
@@ -586,10 +638,10 @@ impl Aarch64 {
         self.e("and x4, x4, #1");
         self.e("and x5, x1, #1023");
         self.e("orr x5, x5, x0");
-        self.e("cbz x4, " .to_string() + &rdone);
-        self.e("cbnz x5, " .to_string() + &inc);
+        self.e("cbz x4, ".to_string() + &rdone);
+        self.e("cbnz x5, ".to_string() + &inc);
         self.e("and x6, x3, #1");
-        self.e("cbz x6, " .to_string() + &rdone);
+        self.e("cbz x6, ".to_string() + &rdone);
         self.e(format!("{}:", inc));
         self.e("add x3, x3, #1");
         self.e(format!("{}:", rdone));
@@ -612,6 +664,12 @@ impl Aarch64 {
     }
 }
 
+impl Default for Aarch64 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Backend for Aarch64 {
     fn emit(&mut self, s: String) {
         self.asm.push(s);
@@ -626,7 +684,12 @@ impl Backend for Aarch64 {
         16
     }
     fn asm_gp_name(&self, root: &str, ty_size: usize, modc: Option<char>) -> String {
-        let default_bits = match ty_size { 1 => 8u8, 2 => 16, 4 => 32, _ => 64 };
+        let default_bits = match ty_size {
+            1 => 8u8,
+            2 => 16,
+            4 => 32,
+            _ => 64,
+        };
         let root = root.trim_start_matches('%');
         let base = root.trim_start_matches('x').trim_start_matches('w');
         let is32 = match modc {
@@ -636,13 +699,25 @@ impl Backend for Aarch64 {
         };
         format!("%{}{}", if is32 { 'w' } else { 'x' }, base)
     }
-    fn asm_mem_text(&self, scratch: &str) -> String { format!("[{}]", scratch) }
-    fn asm_imm_text(&self, v: i128) -> String { format!("#{}", v) }
-    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mov x0, {}", reg) }
-    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
-        if reg == "x0" { None } else { Some(format!("mov {}, x0", reg)) }
+    fn asm_mem_text(&self, scratch: &str) -> String {
+        format!("[{}]", scratch)
     }
-    fn vec16_load_from_acc(&mut self) { self.emit("ldr q0, [x0]".into()); }
+    fn asm_imm_text(&self, v: i128) -> String {
+        format!("#{}", v)
+    }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String {
+        format!("mov x0, {}", reg)
+    }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "x0" {
+            None
+        } else {
+            Some(format!("mov {}, x0", reg))
+        }
+    }
+    fn vec16_load_from_acc(&mut self) {
+        self.emit("ldr q0, [x0]".into());
+    }
     fn finish(&mut self) {
         self.append_i128_helpers();
     }
@@ -721,10 +796,16 @@ impl Backend for Aarch64 {
     }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
-        if !is_static { self.e(".globl ".to_string() + name); }
+        if !is_static {
+            self.e(".globl ".to_string() + name);
+        }
         self.e(format!(".type {}, %function", name));
         self.e(format!("{}:", name));
-        self.frameless = self.no_frame && frame == 0 && self.nregs == 0 && self.nfregs == 0 && self.nconst_regs == 0;
+        self.frameless = self.no_frame
+            && frame == 0
+            && self.nregs == 0
+            && self.nfregs == 0
+            && self.nconst_regs == 0;
         if self.frameless {
             return;
         }
@@ -846,7 +927,9 @@ impl Backend for Aarch64 {
         self.load_ind(ty);
     }
 
-    fn trap(&mut self) { self.e("brk #0"); }
+    fn trap(&mut self) {
+        self.e("brk #0");
+    }
 
     fn imm(&mut self, v: i64) {
         self.load_imm_reg("x0", v as u64);
@@ -1044,7 +1127,14 @@ impl Backend for Aarch64 {
 
     fn i128_from_double(&mut self, signed: bool) {
         self.e("fmov d0, x0");
-        self.e(format!("bl {}", if signed { ".Lcrc_fixdfti" } else { ".Lcrc_fixunsdfti" }));
+        self.e(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_fixdfti"
+            } else {
+                ".Lcrc_fixunsdfti"
+            }
+        ));
         self.e("str xzr, [sp, #-16]!");
         self.e("str x0, [sp, #-16]!");
         self.e("str x1, [sp, #8]");
@@ -1054,7 +1144,14 @@ impl Backend for Aarch64 {
     fn i128_to_double(&mut self, signed: bool) {
         self.e("ldr x1, [x0, #8]");
         self.e("ldr x0, [x0]");
-        self.e(format!("bl {}", if signed { ".Lcrc_floattidf" } else { ".Lcrc_floatuntidf" }));
+        self.e(format!(
+            "bl {}",
+            if signed {
+                ".Lcrc_floattidf"
+            } else {
+                ".Lcrc_floatuntidf"
+            }
+        ));
         self.e("fmov x0, d0");
     }
 
@@ -1096,30 +1193,54 @@ impl Backend for Aarch64 {
 
     fn atomic_fetch_op(&mut self, op: BinOp, ty: &Type) {
         let (ld, st, alu) = match crate::ast::type_size(ty) {
-            8 => ("ldaxr x2, [x0]", "stlxr w3, x4, [x0]", match op {
-                BinOp::Add => "add x4, x2, x1", BinOp::Sub => "sub x4, x2, x1",
-                BinOp::BitAnd => "and x4, x2, x1", BinOp::BitOr => "orr x4, x2, x1",
-                BinOp::BitXor => "eor x4, x2, x1",
-                _ => panic!("atomic fetch-op {:?} is not supported", op),
-            }),
-            4 => ("ldaxr w2, [x0]", "stlxr w3, w4, [x0]", match op {
-                BinOp::Add => "add w4, w2, w1", BinOp::Sub => "sub w4, w2, w1",
-                BinOp::BitAnd => "and w4, w2, w1", BinOp::BitOr => "orr w4, w2, w1",
-                BinOp::BitXor => "eor w4, w2, w1",
-                _ => panic!("atomic fetch-op {:?} is not supported", op),
-            }),
-            2 => ("ldaxrh w2, [x0]", "stlxrh w3, w4, [x0]", match op {
-                BinOp::Add => "add w4, w2, w1", BinOp::Sub => "sub w4, w2, w1",
-                BinOp::BitAnd => "and w4, w2, w1", BinOp::BitOr => "orr w4, w2, w1",
-                BinOp::BitXor => "eor w4, w2, w1",
-                _ => panic!("atomic fetch-op {:?} is not supported", op),
-            }),
-            1 => ("ldaxrb w2, [x0]", "stlxrb w3, w4, [x0]", match op {
-                BinOp::Add => "add w4, w2, w1", BinOp::Sub => "sub w4, w2, w1",
-                BinOp::BitAnd => "and w4, w2, w1", BinOp::BitOr => "orr w4, w2, w1",
-                BinOp::BitXor => "eor w4, w2, w1",
-                _ => panic!("atomic fetch-op {:?} is not supported", op),
-            }),
+            8 => (
+                "ldaxr x2, [x0]",
+                "stlxr w3, x4, [x0]",
+                match op {
+                    BinOp::Add => "add x4, x2, x1",
+                    BinOp::Sub => "sub x4, x2, x1",
+                    BinOp::BitAnd => "and x4, x2, x1",
+                    BinOp::BitOr => "orr x4, x2, x1",
+                    BinOp::BitXor => "eor x4, x2, x1",
+                    _ => panic!("atomic fetch-op {:?} is not supported", op),
+                },
+            ),
+            4 => (
+                "ldaxr w2, [x0]",
+                "stlxr w3, w4, [x0]",
+                match op {
+                    BinOp::Add => "add w4, w2, w1",
+                    BinOp::Sub => "sub w4, w2, w1",
+                    BinOp::BitAnd => "and w4, w2, w1",
+                    BinOp::BitOr => "orr w4, w2, w1",
+                    BinOp::BitXor => "eor w4, w2, w1",
+                    _ => panic!("atomic fetch-op {:?} is not supported", op),
+                },
+            ),
+            2 => (
+                "ldaxrh w2, [x0]",
+                "stlxrh w3, w4, [x0]",
+                match op {
+                    BinOp::Add => "add w4, w2, w1",
+                    BinOp::Sub => "sub w4, w2, w1",
+                    BinOp::BitAnd => "and w4, w2, w1",
+                    BinOp::BitOr => "orr w4, w2, w1",
+                    BinOp::BitXor => "eor w4, w2, w1",
+                    _ => panic!("atomic fetch-op {:?} is not supported", op),
+                },
+            ),
+            1 => (
+                "ldaxrb w2, [x0]",
+                "stlxrb w3, w4, [x0]",
+                match op {
+                    BinOp::Add => "add w4, w2, w1",
+                    BinOp::Sub => "sub w4, w2, w1",
+                    BinOp::BitAnd => "and w4, w2, w1",
+                    BinOp::BitOr => "orr w4, w2, w1",
+                    BinOp::BitXor => "eor w4, w2, w1",
+                    _ => panic!("atomic fetch-op {:?} is not supported", op),
+                },
+            ),
             n => panic!("atomic fetch-op of {}-byte type is not supported", n),
         };
         self.e("1:");
@@ -1132,11 +1253,42 @@ impl Backend for Aarch64 {
 
     fn atomic_cas(&mut self, ty: &Type) {
         let (ld_exp, ld_cur, st_cur, st_exp, cur, exp) = match crate::ast::type_size(ty) {
-            8 => ("ldr x3, [x2]", "ldaxr x4, [x0]", "stlxr w5, x1, [x0]", "str x4, [x2]", "x4", "x3"),
-            4 => ("ldr w3, [x2]", "ldaxr w4, [x0]", "stlxr w5, w1, [x0]", "str w4, [x2]", "w4", "w3"),
-            2 => ("ldrh w3, [x2]", "ldaxrh w4, [x0]", "stlxrh w5, w1, [x0]", "strh w4, [x2]", "w4", "w3"),
-            1 => ("ldrb w3, [x2]", "ldaxrb w4, [x0]", "stlxrb w5, w1, [x0]", "strb w4, [x2]", "w4", "w3"),
-            n => panic!("atomic compare-exchange of {}-byte type is not supported", n),
+            8 => (
+                "ldr x3, [x2]",
+                "ldaxr x4, [x0]",
+                "stlxr w5, x1, [x0]",
+                "str x4, [x2]",
+                "x4",
+                "x3",
+            ),
+            4 => (
+                "ldr w3, [x2]",
+                "ldaxr w4, [x0]",
+                "stlxr w5, w1, [x0]",
+                "str w4, [x2]",
+                "w4",
+                "w3",
+            ),
+            2 => (
+                "ldrh w3, [x2]",
+                "ldaxrh w4, [x0]",
+                "stlxrh w5, w1, [x0]",
+                "strh w4, [x2]",
+                "w4",
+                "w3",
+            ),
+            1 => (
+                "ldrb w3, [x2]",
+                "ldaxrb w4, [x0]",
+                "stlxrb w5, w1, [x0]",
+                "strb w4, [x2]",
+                "w4",
+                "w3",
+            ),
+            n => panic!(
+                "atomic compare-exchange of {}-byte type is not supported",
+                n
+            ),
         };
         self.e("ldr x2, [sp]");
         self.e(ld_exp);
@@ -1209,10 +1361,34 @@ impl Backend for Aarch64 {
             let c = match op {
                 BinOp::Eq => "eq",
                 BinOp::Ne => "ne",
-                BinOp::Lt => if signed { "lt" } else { "lo" },
-                BinOp::Le => if signed { "le" } else { "ls" },
-                BinOp::Gt => if signed { "gt" } else { "hi" },
-                BinOp::Ge => if signed { "ge" } else { "hs" },
+                BinOp::Lt => {
+                    if signed {
+                        "lt"
+                    } else {
+                        "lo"
+                    }
+                }
+                BinOp::Le => {
+                    if signed {
+                        "le"
+                    } else {
+                        "ls"
+                    }
+                }
+                BinOp::Gt => {
+                    if signed {
+                        "gt"
+                    } else {
+                        "hi"
+                    }
+                }
+                BinOp::Ge => {
+                    if signed {
+                        "ge"
+                    } else {
+                        "hs"
+                    }
+                }
                 _ => "eq",
             };
             self.e(format!("cset x0, {}", c));
@@ -1243,7 +1419,11 @@ impl Backend for Aarch64 {
             self.e("ldr x3, [x2]");
             self.e("fmov d0, x3");
             self.e("fmov d1, #1.0");
-            self.e(if inc { "fadd d0, d0, d1" } else { "fsub d0, d0, d1" });
+            self.e(if inc {
+                "fadd d0, d0, d1"
+            } else {
+                "fsub d0, d0, d1"
+            });
             self.e("fmov x4, d0");
             self.e("str x4, [x2]");
             self.e(format!("mov x0, {}", if pre { "x4" } else { "x3" }));
@@ -1251,7 +1431,11 @@ impl Backend for Aarch64 {
         }
         self.e("ldr x3, [x2]");
         let step = pointed_size(ty);
-        self.e(format!("{} x4, x3, #{}", if inc { "add" } else { "sub" }, step));
+        self.e(format!(
+            "{} x4, x3, #{}",
+            if inc { "add" } else { "sub" },
+            step
+        ));
         self.e("str x4, [x2]");
         self.e(format!("mov x0, {}", if pre { "x4" } else { "x3" }));
     }
@@ -1287,7 +1471,10 @@ impl Backend for Aarch64 {
             AssignOp::Mul => "mul x2, x2, x1".to_string(),
             AssignOp::Div => format!("{} x2, x2, x1", if signed { "sdiv" } else { "udiv" }),
             AssignOp::Mod => {
-                self.e(format!("{} x3, x2, x1", if signed { "sdiv" } else { "udiv" }));
+                self.e(format!(
+                    "{} x3, x2, x1",
+                    if signed { "sdiv" } else { "udiv" }
+                ));
                 "msub x2, x3, x1, x2".to_string()
             }
             AssignOp::BitAnd => "and x2, x2, x1".to_string(),
@@ -1359,7 +1546,8 @@ impl Backend for Aarch64 {
         for i in 0..n {
             let src = 16 * (n - 1 - i);
             if let Some(k) = p.dbl[i] {
-                if matches!(args[i].ty, Type::Decimal128) || matches!(args[i].ty, Type::Vector(..)) {
+                if matches!(args[i].ty, Type::Decimal128) || matches!(args[i].ty, Type::Vector(..))
+                {
                     self.e(format!("ldr q{}, [sp, #{}]", k, src));
                 } else {
                     self.e(format!("ldr d{}, [sp, #{}]", k, src));
@@ -1385,7 +1573,8 @@ impl Backend for Aarch64 {
         for i in 0..n {
             let src = 16 * (n - 1 - i);
             if let Some(k) = p.dbl[i] {
-                if matches!(args[i].ty, Type::Decimal128) || matches!(args[i].ty, Type::Vector(..)) {
+                if matches!(args[i].ty, Type::Decimal128) || matches!(args[i].ty, Type::Vector(..))
+                {
                     self.e(format!("ldr q{}, [sp, #{}]", k, src));
                 } else {
                     self.e(format!("ldr d{}, [sp, #{}]", k, src));
@@ -1467,7 +1656,7 @@ impl Backend for Aarch64 {
 
     fn ret(&mut self, ret: &Type) {
         if matches!(ret, Type::Struct { .. }) {
-            let lanes = (crate::ast::type_size(ret) + 7) / 8;
+            let lanes = crate::ast::type_size(ret).div_ceil(8);
             let (mut dc, mut ic) = (0usize, 0usize);
             // Reverse order: an integer lane may load into x0 (the base).
             let mut float_lanes: Vec<bool> = vec![];

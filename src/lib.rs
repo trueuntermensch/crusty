@@ -17,18 +17,8 @@ pub mod ir;
 pub mod ir_aarch64;
 #[cfg(feature = "arm")]
 pub mod ir_arm;
-#[cfg(feature = "i386")]
-pub mod ir_i386;
-#[cfg(feature = "loongarch64")]
-pub mod ir_loongarch64;
-#[cfg(feature = "ppc64le")]
-pub mod ir_ppc64le;
-#[cfg(feature = "riscv64")]
-pub mod ir_riscv64;
 #[cfg(feature = "x86_64")]
 pub mod ir_codegen;
-#[cfg(feature = "x86_64")]
-pub mod ir_x86_emit;
 #[cfg(any(
     feature = "aarch64",
     feature = "riscv64",
@@ -38,6 +28,16 @@ pub mod ir_x86_emit;
     feature = "ppc64le"
 ))]
 pub mod ir_direct;
+#[cfg(feature = "i386")]
+pub mod ir_i386;
+#[cfg(feature = "loongarch64")]
+pub mod ir_loongarch64;
+#[cfg(feature = "ppc64le")]
+pub mod ir_ppc64le;
+#[cfg(feature = "riscv64")]
+pub mod ir_riscv64;
+#[cfg(feature = "x86_64")]
+pub mod ir_x86_emit;
 pub mod lexer;
 pub mod link;
 pub mod lto_pgo;

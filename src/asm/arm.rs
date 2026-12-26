@@ -13,8 +13,9 @@ fn reg(s: &str) -> Result<u32, String> {
         "ip" => 12,
         "sl" => 10,
         _ => {
-            if t.starts_with('r') {
-                t[1..].parse::<u32>().map_err(|_| format!("bad arm reg {}", s))?
+            if let Some(rest) = t.strip_prefix('r') {
+                rest.parse::<u32>()
+                    .map_err(|_| format!("bad arm reg {}", s))?
             } else {
                 return Err(format!("bad arm reg {}", s));
             }
@@ -87,24 +88,28 @@ fn parse_dp_mn(mn: &str) -> Option<(&'static str, u32, bool)> {
                 (rest, false)
             };
             if let Some(cond) = cond_code(cond_s) {
-                return Some((match b {
-                    "mov" => "mov",
-                    "mvn" => "mvn",
-                    "add" => "add",
-                    "adc" => "adc",
-                    "sub" => "sub",
-                    "sbc" => "sbc",
-                    "rsb" => "rsb",
-                    "rsc" => "rsc",
-                    "and" => "and",
-                    "eor" => "eor",
-                    "orr" => "orr",
-                    "bic" => "bic",
-                    "tst" => "tst",
-                    "teq" => "teq",
-                    "cmp" => "cmp",
-                    _ => "cmn",
-                }, cond, s));
+                return Some((
+                    match b {
+                        "mov" => "mov",
+                        "mvn" => "mvn",
+                        "add" => "add",
+                        "adc" => "adc",
+                        "sub" => "sub",
+                        "sbc" => "sbc",
+                        "rsb" => "rsb",
+                        "rsc" => "rsc",
+                        "and" => "and",
+                        "eor" => "eor",
+                        "orr" => "orr",
+                        "bic" => "bic",
+                        "tst" => "tst",
+                        "teq" => "teq",
+                        "cmp" => "cmp",
+                        _ => "cmn",
+                    },
+                    cond,
+                    s,
+                ));
             }
         }
     }
@@ -188,30 +193,68 @@ fn operand2(ops: &[String], start: usize) -> Result<(u32, bool), String> {
 }
 
 enum MemArm {
-    Imm { rn: u32, imm: i64, pre: bool, writeback: bool },
-    Reg { rn: u32, rm: u32, shift: u32 },
+    Imm {
+        rn: u32,
+        imm: i64,
+        pre: bool,
+        writeback: bool,
+    },
+    Reg {
+        rn: u32,
+        rm: u32,
+        shift: u32,
+    },
 }
 
-fn parse_mem_arm(ops: &[String], idx: usize, post_imm_idx: Option<usize>) -> Result<MemArm, String> {
+fn parse_mem_arm(
+    ops: &[String],
+    idx: usize,
+    post_imm_idx: Option<usize>,
+) -> Result<MemArm, String> {
     let raw = ops[idx].trim();
     let writeback = raw.ends_with('!');
-    let inside = raw.trim_end_matches('!').trim_start_matches('[').trim_end_matches(']').trim().to_string();
+    let inside = raw
+        .trim_end_matches('!')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_string();
     let parts: Vec<String> = inside.split(',').map(|x| x.trim().to_string()).collect();
     let rn = reg(&parts[0])?;
     if parts.len() == 1 {
         if let Some(pi) = post_imm_idx {
             let imm = parse_num(ops[pi].trim().trim_start_matches('#')).ok_or("bad post imm")?;
-            return Ok(MemArm::Imm { rn, imm, pre: false, writeback: false });
+            return Ok(MemArm::Imm {
+                rn,
+                imm,
+                pre: false,
+                writeback: false,
+            });
         }
-        return Ok(MemArm::Imm { rn, imm: 0, pre: true, writeback: false });
+        return Ok(MemArm::Imm {
+            rn,
+            imm: 0,
+            pre: true,
+            writeback: false,
+        });
     }
     let second = &parts[1];
     if let Some(imm_s) = second.strip_prefix('#') {
         let imm = parse_num(imm_s).ok_or("bad mem imm")?;
-        return Ok(MemArm::Imm { rn, imm, pre: true, writeback });
+        return Ok(MemArm::Imm {
+            rn,
+            imm,
+            pre: true,
+            writeback,
+        });
     }
     if let Some(v) = parse_num(second) {
-        return Ok(MemArm::Imm { rn, imm: v, pre: true, writeback });
+        return Ok(MemArm::Imm {
+            rn,
+            imm: v,
+            pre: true,
+            writeback,
+        });
     }
     // register offset, optionally shifted (parts[2] = "lsl #n")
     let neg = second.starts_with('-');
@@ -232,7 +275,11 @@ fn parse_mem_arm(ops: &[String], idx: usize, post_imm_idx: Option<usize>) -> Res
         // Instead: this form is not emitted by crusty (uses rsb); error out.
         return Err("negative register offset unsupported".into());
     }
-    Ok(MemArm::Reg { rn, rm: shift_bits, shift: 0 })
+    Ok(MemArm::Reg {
+        rn,
+        rm: shift_bits,
+        shift: 0,
+    })
 }
 
 fn branch_fix(a: &mut Asm, off: u64, kind: Kind, target: &str, aux: u64) -> Result<(), String> {
@@ -281,15 +328,39 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             a.add_fix(f);
             return Ok(());
         }
-        if let Some(sym) = target.strip_prefix("#:tls_gd_lo16:").or_else(|| target.strip_prefix("#:tprel_lo16:")) {
+        if let Some(sym) = target
+            .strip_prefix("#:tls_gd_lo16:")
+            .or_else(|| target.strip_prefix("#:tprel_lo16:"))
+        {
             let off = a.emit_u32(base | (rd << 12));
-            let f = a.fix(off, off, 0, 16, Kind::ArmTlsGd, sym.trim().to_string(), 0, 0);
+            let f = a.fix(
+                off,
+                off,
+                0,
+                16,
+                Kind::ArmTlsGd,
+                sym.trim().to_string(),
+                0,
+                0,
+            );
             a.add_fix(f);
             return Ok(());
         }
-        if let Some(sym) = target.strip_prefix("#:tls_gd_hi16:").or_else(|| target.strip_prefix("#:tprel_hi16:")) {
+        if let Some(sym) = target
+            .strip_prefix("#:tls_gd_hi16:")
+            .or_else(|| target.strip_prefix("#:tprel_hi16:"))
+        {
             let off = a.emit_u32(base | (rd << 12));
-            let f = a.fix(off, off, 0, 16, Kind::ArmTlsGd, sym.trim().to_string(), 0, 1);
+            let f = a.fix(
+                off,
+                off,
+                0,
+                16,
+                Kind::ArmTlsGd,
+                sym.trim().to_string(),
+                0,
+                1,
+            );
             a.add_fix(f);
             return Ok(());
         }
@@ -314,7 +385,17 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
     }
     if mn == "b" || mn == "bl" {
         let off = a.emit_u32(if mn == "bl" { 0xeb000000 } else { 0xea000000 });
-        return branch_fix(a, off, if mn == "bl" { Kind::ArmCall24 } else { Kind::ArmJump24 }, &ops[0], 0);
+        return branch_fix(
+            a,
+            off,
+            if mn == "bl" {
+                Kind::ArmCall24
+            } else {
+                Kind::ArmJump24
+            },
+            &ops[0],
+            0,
+        );
     }
     if mn == "blx" {
         let off = a.emit_u32(0xfa000000);
@@ -401,7 +482,13 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], _line: &str) -> Result<(), 
             };
             let rot = if ops.len() > rot_idx {
                 let t = ops[rot_idx].trim();
-                let amt = parse_num(t.split_whitespace().last().unwrap_or("#0").trim_start_matches('#')).unwrap_or(0);
+                let amt = parse_num(
+                    t.split_whitespace()
+                        .last()
+                        .unwrap_or("#0")
+                        .trim_start_matches('#'),
+                )
+                .unwrap_or(0);
                 ((amt / 8) & 3) as u32
             } else {
                 0
@@ -528,26 +615,40 @@ fn encode_word_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String>
     let byte = mn.ends_with('b');
     let rd = reg(&ops[0])?;
     let mem = parse_mem_arm(ops, 1, if ops.len() > 2 { Some(2) } else { None })?;
-    let word = |u: u32, p: u32, w: u32, off_bits: u32, is_imm: bool, rn: u32, off_is_reg: bool| -> u32 {
-        let _ = off_is_reg;
-        // LDR/STR: I bit (25) = 1 means register offset, 0 means immediate
-        (0xe4000000)
-            | (((!is_imm) as u32) << 25)
-            | (p << 24)
-            | (u << 23)
-            | ((byte as u32) << 22)
-            | (w << 21)
-            | ((load as u32) << 20)
-            | (rn << 16)
-            | (rd << 12)
-            | off_bits
-    };
+    let word =
+        |u: u32, p: u32, w: u32, off_bits: u32, is_imm: bool, rn: u32, off_is_reg: bool| -> u32 {
+            let _ = off_is_reg;
+            // LDR/STR: I bit (25) = 1 means register offset, 0 means immediate
+            (0xe4000000)
+                | (((!is_imm) as u32) << 25)
+                | (p << 24)
+                | (u << 23)
+                | ((byte as u32) << 22)
+                | (w << 21)
+                | ((load as u32) << 20)
+                | (rn << 16)
+                | (rd << 12)
+                | off_bits
+        };
     let w = match mem {
-        MemArm::Imm { rn, imm, pre, writeback } => {
+        MemArm::Imm {
+            rn,
+            imm,
+            pre,
+            writeback,
+        } => {
             let u = if imm >= 0 { 1 } else { 0 };
             let p = if pre { 1 } else { 0 };
             let wb = if pre && writeback { 1 } else { 0 };
-            word(u, p, wb, (imm.unsigned_abs() & 0xfff) as u32, true, rn, false)
+            word(
+                u,
+                p,
+                wb,
+                (imm.unsigned_abs() & 0xfff) as u32,
+                true,
+                rn,
+                false,
+            )
         }
         MemArm::Reg { rn, rm, shift } => {
             let _ = shift;
@@ -578,10 +679,23 @@ fn encode_half_ldst(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String>
     } else {
         0
     };
-    let mem = parse_mem_arm(ops, mem_idx, if ops.len() > mem_idx + 1 { Some(mem_idx + 1) } else { None })?;
+    let mem = parse_mem_arm(
+        ops,
+        mem_idx,
+        if ops.len() > mem_idx + 1 {
+            Some(mem_idx + 1)
+        } else {
+            None
+        },
+    )?;
     let base_extra: u32 = 0xe0000090;
     let w = match mem {
-        MemArm::Imm { rn, imm, pre, writeback } => {
+        MemArm::Imm {
+            rn,
+            imm,
+            pre,
+            writeback,
+        } => {
             let u = if imm >= 0 { 1 } else { 0 };
             let p = if pre { 1 } else { 0 };
             let wb = if pre && writeback { 1 } else { 0 };
@@ -672,7 +786,11 @@ fn encode_vfp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             let is_d = tys == "f64";
             let (vd, _) = parse_vreg(&ops[0])?;
             let (vm, _) = parse_vreg(&ops[1])?;
-            let mut w: u32 = if base == "vneg" { 0xeeb10a40 } else { 0xeeb00a40 };
+            let mut w: u32 = if base == "vneg" {
+                0xeeb10a40
+            } else {
+                0xeeb00a40
+            };
             if is_d {
                 w |= 0x100;
             }
@@ -705,20 +823,19 @@ fn encode_vfp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             let to_d = to == "f64";
             let from_d = from == "f64";
             let from_float = from.starts_with('f');
-            let (opc2, opc1, sz): (u32, u32, u32) =
-                if to_is_float && from_float {
-                    (7, 3, if from_d { 1 } else { 0 })
-                } else if to_is_float && from == "s32" {
-                    (8, 3, if to_d { 1 } else { 0 })
-                } else if to_is_float && from == "u32" {
-                    (8, 1, if to_d { 1 } else { 0 })
-                } else if from_float && to == "s32" {
-                    (13, 3, if from_d { 1 } else { 0 })
-                } else if from_float && to == "u32" {
-                    (12, 3, if from_d { 1 } else { 0 })
-                } else {
-                    return Err(format!("unsupported vcvt {}", mn));
-                };
+            let (opc2, opc1, sz): (u32, u32, u32) = if to_is_float && from_float {
+                (7, 3, if from_d { 1 } else { 0 })
+            } else if to_is_float && from == "s32" {
+                (8, 3, if to_d { 1 } else { 0 })
+            } else if to_is_float && from == "u32" {
+                (8, 1, if to_d { 1 } else { 0 })
+            } else if from_float && to == "s32" {
+                (13, 3, if from_d { 1 } else { 0 })
+            } else if from_float && to == "u32" {
+                (12, 3, if from_d { 1 } else { 0 })
+            } else {
+                return Err(format!("unsupported vcvt {}", mn));
+            };
             let (vd, vd_is_d) = parse_vreg(&ops[0])?;
             let (vm, vm_is_d) = parse_vreg(&ops[1])?;
             let mut w: u32 = 0xeeb00000 | (opc2 << 16) | (opc1 << 6) | (sz << 8) | 0xa00;
@@ -769,10 +886,9 @@ fn encode_vfp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
                 // vmov sX, rN | vmov rN, sX | vmov dX, dY
                 let p0 = parse_vreg(&ops[0]);
                 let p1 = parse_vreg(&ops[1]);
-                if p0.is_ok() && p1.is_ok() {
+                if let (Ok((vd, is_d)), Ok((vm, _))) = (p0.as_ref(), p1.as_ref()) {
+                    let (vd, is_d, vm) = (*vd, *is_d, *vm);
                     // vmov reg, reg (same size)
-                    let (vd, is_d) = p0.unwrap();
-                    let (vm, _) = p1.unwrap();
                     let mut w: u32 = if is_d { 0xee000b10 } else { 0xee000a10 };
                     w = vreg_field(w, vd, is_d, 12, 22);
                     w = vreg_field(w, vm, is_d, 16, 7);
@@ -814,7 +930,12 @@ fn encode_vfp(a: &mut Asm, mn: &str, ops: &[String]) -> Result<(), String> {
             let (vd, is_d) = parse_vreg(&ops[0])?;
             let mem = parse_mem_arm(ops, 1, if ops.len() > 2 { Some(2) } else { None })?;
             let (rn, imm, u, p) = match mem {
-                MemArm::Imm { rn, imm, pre, .. } => (rn, imm, if imm >= 0 { 1 } else { 0 }, if pre { 1 } else { 0 }),
+                MemArm::Imm { rn, imm, pre, .. } => (
+                    rn,
+                    imm,
+                    if imm >= 0 { 1 } else { 0 },
+                    if pre { 1 } else { 0 },
+                ),
                 _ => return Err("bad vldr mem".into()),
             };
             let mut w: u32 = 0xed000a00;

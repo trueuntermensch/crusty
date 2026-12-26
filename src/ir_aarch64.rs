@@ -70,10 +70,34 @@ fn cond_name(op: BinOp, signed: bool) -> &'static str {
     match op {
         BinOp::Eq => "eq",
         BinOp::Ne => "ne",
-        BinOp::Lt => if signed { "lt" } else { "lo" },
-        BinOp::Le => if signed { "le" } else { "ls" },
-        BinOp::Gt => if signed { "gt" } else { "hi" },
-        BinOp::Ge => if signed { "ge" } else { "hs" },
+        BinOp::Lt => {
+            if signed {
+                "lt"
+            } else {
+                "lo"
+            }
+        }
+        BinOp::Le => {
+            if signed {
+                "le"
+            } else {
+                "ls"
+            }
+        }
+        BinOp::Gt => {
+            if signed {
+                "gt"
+            } else {
+                "hi"
+            }
+        }
+        BinOp::Ge => {
+            if signed {
+                "ge"
+            } else {
+                "hs"
+            }
+        }
         _ => "ne",
     }
 }
@@ -111,14 +135,20 @@ fn try_emit_neon_loop(f: &IrFunc) -> Option<Vec<String>> {
                     load_count += 1;
                 }
                 IrOp::BinOp(BinOp::Lt, _, _) => has_lt = true,
-                IrOp::BinOp(op @ (BinOp::Add | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr), a, b) => {
+                IrOp::BinOp(
+                    op @ (BinOp::Add | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr),
+                    a,
+                    b,
+                ) => {
                     if let Some(ld) = load_dst {
                         if *a == ld || *b == ld {
                             red_op = Some(*op);
                         }
                     }
                 }
-                IrOp::BinOp(op, _, _) if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) => {
+                IrOp::BinOp(op, _, _)
+                    if !matches!(op, BinOp::Add | BinOp::Shl | BinOp::Mul | BinOp::Lt) =>
+                {
                     return None;
                 }
                 _ => {}
@@ -135,10 +165,18 @@ fn try_emit_neon_loop(f: &IrFunc) -> Option<Vec<String>> {
         return None;
     }
     let init_val = if red_op == BinOp::BitAnd { -1i64 } else { 0i64 };
-    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(v) if v == init_val))) {
+    if !f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Const(v) if v == init_val))
+    }) {
         return None;
     }
-    if !f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(1)))) {
+    if !f
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Const(1))))
+    {
         return None;
     }
 
@@ -153,13 +191,27 @@ fn try_emit_neon_loop(f: &IrFunc) -> Option<Vec<String>> {
     let l_tail = format!(".Lir_{}_ntail", f.name);
     let l_tloop = format!(".Lir_{}_ntloop", f.name);
     let l_done = format!(".Lir_{}_ndone", f.name);
-    out.push(if init_val == 0 { "mov w0, #0" } else { "mov w0, #-1" }.into());
+    out.push(
+        if init_val == 0 {
+            "mov w0, #0"
+        } else {
+            "mov w0, #-1"
+        }
+        .into(),
+    );
     out.push("cmp w1, #0".into());
     out.push(format!("b.le {}", l_done));
     out.push("mov x2, #0".into());
     out.push("and w3, w1, #-4".into());
     out.push(format!("cbz w3, {}", l_tail));
-    out.push(if init_val == 0 { "movi v0.4s, #0" } else { "movi v0.4s, #255, lsl #24" }.into());
+    out.push(
+        if init_val == 0 {
+            "movi v0.4s, #0"
+        } else {
+            "movi v0.4s, #255, lsl #24"
+        }
+        .into(),
+    );
     if init_val != 0 {
         out.push("mov w4, #-1".into());
         out.push("dup v0.4s, w4".into());
@@ -254,7 +306,7 @@ pub fn emit_aarch64(
     }
 
     let nregs_used = next_reg;
-    let reg_save_bytes = ((nregs_used + 1) / 2) * 16;
+    let reg_save_bytes = nregs_used.div_ceil(2) * 16;
     let spill_bytes = next_off;
     let frame_bytes = (reg_save_bytes + spill_bytes + 15) & !15;
 
@@ -290,7 +342,7 @@ pub fn emit_aarch64(
                 out.push("sub sp, sp, x10".into());
             }
         }
-        let pairs = (nregs_used + 1) / 2;
+        let pairs = nregs_used.div_ceil(2);
         for p in 0..pairs {
             let r0 = CALLEE_REGS[2 * p];
             let r1 = CALLEE_REGS.get(2 * p + 1).copied().unwrap_or("xzr");
@@ -306,7 +358,7 @@ pub fn emit_aarch64(
 
     let emit_epilogue = |out: &mut Vec<String>| {
         if !frameless {
-            let pairs = (nregs_used + 1) / 2;
+            let pairs = nregs_used.div_ceil(2);
             for p in (0..pairs).rev() {
                 let r0 = CALLEE_REGS[2 * p];
                 let r1 = CALLEE_REGS.get(2 * p + 1).copied().unwrap_or("xzr");
@@ -451,28 +503,59 @@ pub fn emit_aarch64(
                             BinOp::Add => out.push("add x0, x1, x0".into()),
                             BinOp::Sub => out.push("sub x0, x1, x0".into()),
                             BinOp::Mul => out.push("mul x0, x1, x0".into()),
-                            BinOp::Div => out.push(format!("{} x0, x1, x0", if signed { "sdiv" } else { "udiv" })),
+                            BinOp::Div => out.push(format!(
+                                "{} x0, x1, x0",
+                                if signed { "sdiv" } else { "udiv" }
+                            )),
                             BinOp::Mod => {
-                                out.push(format!("{} x2, x1, x0", if signed { "sdiv" } else { "udiv" }));
+                                out.push(format!(
+                                    "{} x2, x1, x0",
+                                    if signed { "sdiv" } else { "udiv" }
+                                ));
                                 out.push("msub x0, x2, x0, x1".into());
                             }
                             BinOp::BitAnd => out.push("and x0, x1, x0".into()),
                             BinOp::BitOr => out.push("orr x0, x1, x0".into()),
                             BinOp::BitXor => out.push("eor x0, x1, x0".into()),
-                            BinOp::Shl => out.push(if w64 { "lsl x0, x1, x0" } else { "lsl w0, w1, w0" }.into()),
-                            BinOp::Shr => out.push(match (w64, signed) {
-                                (true, true) => "asr x0, x1, x0",
-                                (true, false) => "lsr x0, x1, x0",
-                                (false, true) => "asr w0, w1, w0",
-                                (false, false) => "lsr w0, w1, w0",
-                            }.into()),
-                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            BinOp::Shl => out.push(
+                                if w64 {
+                                    "lsl x0, x1, x0"
+                                } else {
+                                    "lsl w0, w1, w0"
+                                }
+                                .into(),
+                            ),
+                            BinOp::Shr => out.push(
+                                match (w64, signed) {
+                                    (true, true) => "asr x0, x1, x0",
+                                    (true, false) => "lsr x0, x1, x0",
+                                    (false, true) => "asr w0, w1, w0",
+                                    (false, false) => "lsr w0, w1, w0",
+                                }
+                                .into(),
+                            ),
+                            BinOp::Eq
+                            | BinOp::Ne
+                            | BinOp::Lt
+                            | BinOp::Le
+                            | BinOp::Gt
+                            | BinOp::Ge => {
                                 out.push(if w64 { "cmp x1, x0" } else { "cmp w1, w0" }.into());
                                 out.push(format!("cset x0, {}", cond_name(*op, signed)));
                             }
                             _ => {}
                         }
-                        if !w64 && !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                        if !w64
+                            && !matches!(
+                                op,
+                                BinOp::Eq
+                                    | BinOp::Ne
+                                    | BinOp::Lt
+                                    | BinOp::Le
+                                    | BinOp::Gt
+                                    | BinOp::Ge
+                            )
+                        {
                             if signed {
                                 out.push("sxtw x0, w0".into());
                             } else {
@@ -482,7 +565,12 @@ pub fn emit_aarch64(
                         store_loc(&mut out, vloc[d], "x0");
                     }
                 }
-                IrOp::Call { name, args, ret_void, .. } => {
+                IrOp::Call {
+                    name,
+                    args,
+                    ret_void,
+                    ..
+                } => {
                     for (i, &a) in args.iter().enumerate() {
                         load_loc(&mut out, vloc[a], &format!("x{}", i));
                     }

@@ -44,23 +44,33 @@ fn gpr(s: &str) -> Option<u32> {
 fn fpr(s: &str) -> Option<u32> {
     let t = s.trim().trim_start_matches('$');
     if let Some(n) = t.strip_prefix("fa").and_then(|x| x.parse::<u32>().ok()) {
-        if n < 8 { return Some(n); }
+        if n < 8 {
+            return Some(n);
+        }
     }
     if let Some(n) = t.strip_prefix("ft").and_then(|x| x.parse::<u32>().ok()) {
-        if n < 16 { return Some(8 + n); }
+        if n < 16 {
+            return Some(8 + n);
+        }
     }
     if let Some(n) = t.strip_prefix("fs").and_then(|x| x.parse::<u32>().ok()) {
-        if n < 8 { return Some(24 + n); }
+        if n < 8 {
+            return Some(24 + n);
+        }
     }
     if let Some(n) = t.strip_prefix('f').and_then(|x| x.parse::<u32>().ok()) {
-        if n < 32 { return Some(n); }
+        if n < 32 {
+            return Some(n);
+        }
     }
     None
 }
 
 fn fcc(s: &str) -> Option<u32> {
     let t = s.trim().trim_start_matches('$');
-    t.strip_prefix("fcc").and_then(|x| x.parse::<u32>().ok()).filter(|&n| n < 8)
+    t.strip_prefix("fcc")
+        .and_then(|x| x.parse::<u32>().ok())
+        .filter(|&n| n < 8)
 }
 
 fn imm_num(s: &str) -> Result<i64, String> {
@@ -103,15 +113,21 @@ fn enc_1ri20(op: u32, rd: u32, imm: i64) -> u32 {
 
 pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), String> {
     let reg = |i: usize| -> Result<u32, String> {
-        let s = ops.get(i).ok_or_else(|| format!("missing operand {}: {}", i, line))?;
+        let s = ops
+            .get(i)
+            .ok_or_else(|| format!("missing operand {}: {}", i, line))?;
         gpr(s).ok_or_else(|| format!("bad loongarch gpr '{}'", s))
     };
     let freg = |i: usize| -> Result<u32, String> {
-        let s = ops.get(i).ok_or_else(|| format!("missing operand {}: {}", i, line))?;
+        let s = ops
+            .get(i)
+            .ok_or_else(|| format!("missing operand {}: {}", i, line))?;
         fpr(s).ok_or_else(|| format!("bad loongarch fpr '{}'", s))
     };
     let creg = |i: usize| -> Result<u32, String> {
-        let s = ops.get(i).ok_or_else(|| format!("missing operand {}: {}", i, line))?;
+        let s = ops
+            .get(i)
+            .ok_or_else(|| format!("missing operand {}: {}", i, line))?;
         fcc(s).ok_or_else(|| format!("bad loongarch fcc '{}'", s))
     };
 
@@ -119,7 +135,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
         "ret" => 0x4c00_0020,
         "move" => enc_3r(0x0015_0000, reg(0)?, reg(1)?, 0),
         "dbar" => {
-            let h = imm_num(ops.get(0).map(String::as_str).unwrap_or("0"))? as u32;
+            let h = imm_num(ops.first().map(String::as_str).unwrap_or("0"))? as u32;
             0x3872_0000 | (h & 0x7fff)
         }
         // 3R integer
@@ -190,8 +206,8 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
                 enc_2ri12(op, reg(0)?, reg(1)?, imm_num(s2)?)
             }
         }
-        "ld.b" | "ld.h" | "ld.w" | "ld.d" | "ld.bu" | "ld.hu" | "ld.wu"
-        | "st.b" | "st.h" | "st.w" | "st.d" => {
+        "ld.b" | "ld.h" | "ld.w" | "ld.d" | "ld.bu" | "ld.hu" | "ld.wu" | "st.b" | "st.h"
+        | "st.w" | "st.d" => {
             let op = match mn {
                 "ld.b" => 0x2800_0000,
                 "ld.h" => 0x2840_0000,
@@ -220,7 +236,12 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
                 "fld.d" => 0x2b80_0000,
                 _ => 0x2bc0_0000,
             };
-            enc_2ri12(op, freg(0)?, reg(1)?, imm_num(ops.get(2).ok_or("missing offset")?)?)
+            enc_2ri12(
+                op,
+                freg(0)?,
+                reg(1)?,
+                imm_num(ops.get(2).ok_or("missing offset")?)?,
+            )
         }
         "ll.w" | "sc.w" | "ll.d" | "sc.d" => {
             let op = match mn {
@@ -234,7 +255,11 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
         }
         // 1RI20
         "lu12i.w" | "lu32i.d" => {
-            let op = if mn == "lu12i.w" { 0x1400_0000 } else { 0x1600_0000 };
+            let op = if mn == "lu12i.w" {
+                0x1400_0000
+            } else {
+                0x1600_0000
+            };
             enc_1ri20(op, reg(0)?, imm_num(ops.get(1).ok_or("missing imm20")?)?)
         }
         "pcalau12i" => {
@@ -278,8 +303,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
         "movfr2gr.s" => enc_2r(0x0114_b400, reg(0)?, freg(1)?),
         "movfr2gr.d" => enc_2r(0x0114_b800, reg(0)?, freg(1)?),
         "movcf2gr" => enc_2r(0x0114_dc00, reg(0)?, creg(1)?),
-        "fcmp.ceq.s" | "fcmp.clt.s" | "fcmp.cle.s"
-        | "fcmp.ceq.d" | "fcmp.clt.d" | "fcmp.cle.d" => {
+        "fcmp.ceq.s" | "fcmp.clt.s" | "fcmp.cle.s" | "fcmp.ceq.d" | "fcmp.clt.d" | "fcmp.cle.d" => {
             let op = match mn {
                 "fcmp.ceq.s" => 0x0c12_0000,
                 "fcmp.clt.s" => 0x0c11_0000,
@@ -293,7 +317,7 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
         // Branches / jumps
         "b" | "bl" => {
             let op = if mn == "b" { 0x5000_0000 } else { 0x5400_0000 };
-            let e = parse_expr(ops.get(0).ok_or("missing branch target")?)?;
+            let e = parse_expr(ops.first().ok_or("missing branch target")?)?;
             if let Some(sym) = e.sym {
                 add_sym_fix(a, Kind::LaB26, sym, e.add);
             }
@@ -319,7 +343,11 @@ pub fn encode(a: &mut Asm, mn: &str, ops: &[String], line: &str) -> Result<(), S
             op | (reg(0)? << 5) | reg(1)?
         }
         "bceqz" | "bcnez" => {
-            let op = if mn == "bceqz" { 0x4800_0000 } else { 0x4800_0100 };
+            let op = if mn == "bceqz" {
+                0x4800_0000
+            } else {
+                0x4800_0100
+            };
             let e = parse_expr(ops.get(1).ok_or("missing branch target")?)?;
             if let Some(sym) = e.sym {
                 add_sym_fix(a, Kind::LaB21, sym, e.add);

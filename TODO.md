@@ -54,8 +54,8 @@
 
 ## 4. CI, документация и гигиена репозитория (P1)
 
-- [ ] **Усилить `.github/workflows/ci.yml`**:
-  - Добавить `cargo clippy --all-targets -- -D warnings` и `cargo fmt --check`.
+- [x] **Усилить `.github/workflows/ci.yml`**:
+  - Добавлены `cargo fmt --all -- --check` и `cargo clippy --workspace --all-targets -- -D warnings` (и `[lints.clippy]` в `Cargo.toml`).
 - [ ] **Гигиена, безопасность и документация**:
   - Ротация GitHub-токена и переход на SSH-ключи; удалить локальный `push_token.md`.
   - Почистить `tmp/` (**1.9 ГБ**), сжать `cool-logo.webp` (**999 КБ**).

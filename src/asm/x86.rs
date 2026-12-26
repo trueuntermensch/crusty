@@ -57,9 +57,7 @@ enum ImmEnc {
 
 fn gp_reg_full(name: &str) -> Option<(u32, u32, bool)> {
     // returns (code, size, hi)
-    let table64 = [
-        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-    ];
+    let table64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
     let table32 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
     let table16 = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
     let table8 = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"];
@@ -117,29 +115,41 @@ fn int_reg(name: &str) -> Option<(u32, u32, bool)> {
 
 fn is_xmm_reg(name: &str) -> Option<u32> {
     let t = name.trim().trim_start_matches('%');
-    t.strip_prefix("xmm").and_then(|n| n.parse().ok()).filter(|&n| n < 32)
+    t.strip_prefix("xmm")
+        .and_then(|n| n.parse().ok())
+        .filter(|&n| n < 32)
 }
 
 fn is_ymm_reg(name: &str) -> Option<u32> {
     let t = name.trim().trim_start_matches('%');
-    t.strip_prefix("ymm").and_then(|n| n.parse().ok()).filter(|&n| n < 32)
+    t.strip_prefix("ymm")
+        .and_then(|n| n.parse().ok())
+        .filter(|&n| n < 32)
 }
 
 fn is_zmm_reg(name: &str) -> Option<u32> {
     let t = name.trim().trim_start_matches('%');
-    t.strip_prefix("zmm").and_then(|n| n.parse().ok()).filter(|&n| n < 32)
+    t.strip_prefix("zmm")
+        .and_then(|n| n.parse().ok())
+        .filter(|&n| n < 32)
 }
 
 fn is_k_reg(name: &str) -> Option<u32> {
     let t = name.trim().trim_start_matches('%');
-    t.strip_prefix('k').and_then(|n| n.parse().ok()).filter(|&n| n < 8)
+    t.strip_prefix('k')
+        .and_then(|n| n.parse().ok())
+        .filter(|&n| n < 8)
 }
 
 fn parse_op_att(s: &str) -> Result<Op, String> {
     let s = s.trim();
     if let Some(st) = s.strip_prefix("%st") {
         let t = st.trim_start_matches('(').trim_end_matches(')');
-        let n: u32 = if t.is_empty() { 0 } else { t.parse().map_err(|_| format!("bad st reg {}", s))? };
+        let n: u32 = if t.is_empty() {
+            0
+        } else {
+            t.parse().map_err(|_| format!("bad st reg {}", s))?
+        };
         return Ok(Op::St(n));
     }
     if s.starts_with('%') {
@@ -168,7 +178,13 @@ fn parse_op_att(s: &str) -> Result<Op, String> {
                     base: None,
                     index: None,
                     scale: 1,
-                    disp: Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::TpOff32),
+                    disp: Disp::Sym(
+                        Expr {
+                            sym: Some(sym.to_string()),
+                            add: 0,
+                        },
+                        Kind::TpOff32,
+                    ),
                     rip: false,
                 }));
             }
@@ -214,28 +230,62 @@ fn parse_mem_att(s: &str) -> Result<Op, String> {
     let base = if parts[0].is_empty() || parts[0] == "%rip" {
         None
     } else {
-        Some(int_reg(parts[0]).ok_or_else(|| format!("bad base reg {}", parts[0]))?.0)
+        Some(
+            int_reg(parts[0])
+                .ok_or_else(|| format!("bad base reg {}", parts[0]))?
+                .0,
+        )
     };
     let rip = parts[0] == "%rip";
     let mut index = None;
     let mut scale = 1u32;
     if parts.len() >= 2 && !parts[1].is_empty() {
-        index = Some(int_reg(parts[1]).ok_or_else(|| format!("bad index reg {}", parts[1]))?.0);
+        index = Some(
+            int_reg(parts[1])
+                .ok_or_else(|| format!("bad index reg {}", parts[1]))?
+                .0,
+        );
     }
     if parts.len() >= 3 && !parts[2].is_empty() {
-        scale = parts[2].parse().map_err(|_| format!("bad scale {}", parts[2]))?;
+        scale = parts[2]
+            .parse()
+            .map_err(|_| format!("bad scale {}", parts[2]))?;
     }
     // displacement / symbol
     let disp = if dp.is_empty() {
         Disp::Num(0)
     } else if let Some(sym) = dp.strip_suffix("@GOTPCREL") {
-        Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::GotPcRel)
+        Disp::Sym(
+            Expr {
+                sym: Some(sym.to_string()),
+                add: 0,
+            },
+            Kind::GotPcRel,
+        )
     } else if let Some(sym) = dp.strip_suffix("@GOTTPOFF") {
-        Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::GotTpOff)
+        Disp::Sym(
+            Expr {
+                sym: Some(sym.to_string()),
+                add: 0,
+            },
+            Kind::GotTpOff,
+        )
     } else if let Some(sym) = dp.strip_suffix("@TLSGD") {
-        Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::TlsGd)
+        Disp::Sym(
+            Expr {
+                sym: Some(sym.to_string()),
+                add: 0,
+            },
+            Kind::TlsGd,
+        )
     } else if let Some(sym) = dp.strip_suffix("@TPOFF") {
-        Disp::Sym(Expr { sym: Some(sym.to_string()), add: 0 }, Kind::TpOff32)
+        Disp::Sym(
+            Expr {
+                sym: Some(sym.to_string()),
+                add: 0,
+            },
+            Kind::TpOff32,
+        )
     } else if let Some(v) = super::parse_num(&dp) {
         Disp::Num(v)
     } else {
@@ -255,14 +305,24 @@ fn parse_mem_att(s: &str) -> Result<Op, String> {
 
 fn parse_op_intel(s: &str) -> Result<Op, String> {
     let mut s = s.trim().to_string();
-    for p in ["dword ptr ", "qword ptr ", "word ptr ", "byte ptr ", "tbyte ptr "] {
+    for p in [
+        "dword ptr ",
+        "qword ptr ",
+        "word ptr ",
+        "byte ptr ",
+        "tbyte ptr ",
+    ] {
         if let Some(r) = s.strip_prefix(p) {
             s = r.trim().to_string();
             break;
         }
     }
     if s.starts_with("st(") {
-        let n: u32 = s.trim_start_matches("st(").trim_end_matches(')').parse().map_err(|_| format!("bad st {}", s))?;
+        let n: u32 = s
+            .trim_start_matches("st(")
+            .trim_end_matches(')')
+            .parse()
+            .map_err(|_| format!("bad st {}", s))?;
         return Ok(Op::St(n));
     }
     if let Some(x) = is_xmm_reg(&s) {
@@ -293,7 +353,12 @@ fn parse_op_intel(s: &str) -> Result<Op, String> {
 }
 
 fn parse_mem_intel(s: &str) -> Result<Op, String> {
-    let inside = s.trim().trim_start_matches('[').trim_end_matches(']').trim().to_string();
+    let inside = s
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .to_string();
     // split on + and - keeping signs
     let mut terms: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -325,12 +390,17 @@ fn parse_mem_intel(s: &str) -> Result<Op, String> {
         };
         if body.contains('*') {
             let pp: Vec<&str> = body.split('*').collect();
-            let rc = int_reg(pp[0]).ok_or_else(|| format!("bad index {}", pp[0]))?.0;
+            let rc = int_reg(pp[0])
+                .ok_or_else(|| format!("bad index {}", pp[0]))?
+                .0;
             if sign < 0 {
                 return Err("negated index".into());
             }
             index = Some(rc);
-            scale = pp[1].trim().parse().map_err(|_| format!("bad scale {}", pp[1]))?;
+            scale = pp[1]
+                .trim()
+                .parse()
+                .map_err(|_| format!("bad scale {}", pp[1]))?;
             continue;
         }
         if let Some((c, _, _)) = int_reg(body) {
@@ -407,7 +477,12 @@ impl Enc {
             pre.push(*p);
         }
         if self.rex_needed() {
-            pre.push(0x40 | ((self.rex_w as u8) << 3) | ((self.rex_r as u8) << 2) | ((self.rex_x as u8) << 1) | (self.rex_b as u8));
+            pre.push(
+                0x40 | ((self.rex_w as u8) << 3)
+                    | ((self.rex_r as u8) << 2)
+                    | ((self.rex_x as u8) << 1)
+                    | (self.rex_b as u8),
+            );
         }
         if let Some(o2) = self.opcode2 {
             pre.push(0x0f);
@@ -474,10 +549,10 @@ fn build_rm(enc: &mut Enc, rm: &Op) -> Result<(Vec<u8>, Option<(Disp, u32)>), St
                         if enc.mode64 {
                             out.push((((enc.reg_field & 7) as u8) << 3) | 4);
                             out.push(0x25); // SIB scale0 index4(none) base5
-                            return Ok((out, Some((mem.disp.clone(), 4))));
+                            Ok((out, Some((mem.disp.clone(), 4))))
                         } else {
                             out.push((((enc.reg_field & 7) as u8) << 3) | 5);
-                            return Ok((out, Some((mem.disp.clone(), 4))));
+                            Ok((out, Some((mem.disp.clone(), 4))))
                         }
                     }
                     Some(b) => {
@@ -546,7 +621,9 @@ fn build_rm(enc: &mut Enc, rm: &Op) -> Result<(Vec<u8>, Option<(Disp, u32)>), St
                     },
                 };
                 out.push((md << 6) | (((enc.reg_field & 7) as u8) << 3) | 4);
-                out.push((scale_bits << 6) | (((idx_code & 7) as u8) << 3) | ((base_code & 7) as u8));
+                out.push(
+                    (scale_bits << 6) | (((idx_code & 7) as u8) << 3) | ((base_code & 7) as u8),
+                );
                 if dl == 1 {
                     if let Disp::Num(v) = &mem.disp {
                         out.push(*v as i8 as u8);
@@ -569,7 +646,13 @@ fn build_rm(enc: &mut Enc, rm: &Op) -> Result<(Vec<u8>, Option<(Disp, u32)>), St
     }
 }
 
-fn finish_and_emit(a: &mut Asm, enc: &Enc, rm_bytes: &[u8], disp: Option<(Disp, u32)>, imm: &Option<ImmEnc>) -> Result<(), String> {
+fn finish_and_emit(
+    a: &mut Asm,
+    enc: &Enc,
+    rm_bytes: &[u8],
+    disp: Option<(Disp, u32)>,
+    imm: &Option<ImmEnc>,
+) -> Result<(), String> {
     // compute total prefix+opcode length to locate disp fixup
     let mut pre_len = 0usize;
     if enc.lock {
@@ -579,7 +662,11 @@ fn finish_and_emit(a: &mut Asm, enc: &Enc, rm_bytes: &[u8], disp: Option<(Disp, 
     if enc.rex_needed() {
         pre_len += 1;
     }
-    pre_len += if enc.opcode2.is_some() { 2 + enc.opcode3.is_some() as usize } else { 1 };
+    pre_len += if enc.opcode2.is_some() {
+        2 + enc.opcode3.is_some() as usize
+    } else {
+        1
+    };
     let start = a.off();
     let mut buf: Vec<u8> = Vec::new();
     if enc.lock {
@@ -587,7 +674,12 @@ fn finish_and_emit(a: &mut Asm, enc: &Enc, rm_bytes: &[u8], disp: Option<(Disp, 
     }
     buf.extend_from_slice(&enc.prefixes);
     if enc.rex_needed() {
-        buf.push(0x40 | ((enc.rex_w as u8) << 3) | ((enc.rex_r as u8) << 2) | ((enc.rex_x as u8) << 1) | (enc.rex_b as u8));
+        buf.push(
+            0x40 | ((enc.rex_w as u8) << 3)
+                | ((enc.rex_r as u8) << 2)
+                | ((enc.rex_x as u8) << 1)
+                | (enc.rex_b as u8),
+        );
     }
     if let Some(o2) = enc.opcode2 {
         buf.push(0x0f);
@@ -652,7 +744,16 @@ fn finish_and_emit(a: &mut Asm, enc: &Enc, rm_bytes: &[u8], disp: Option<(Disp, 
                     }
                 }
                 if let Some(sym) = &e.sym {
-                    let mut f = a.fix(field_off, field_off, 0, (*w) * 8, *kind, sym.clone(), e.add, 0);
+                    let mut f = a.fix(
+                        field_off,
+                        field_off,
+                        0,
+                        (*w) * 8,
+                        *kind,
+                        sym.clone(),
+                        e.add,
+                        0,
+                    );
                     f.off = field_off;
                     a.add_fix(f);
                 }
@@ -738,7 +839,9 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
     if mn == "lock" {
         lock = true;
         let rest = line[4..].trim();
-        let sp = rest.find(|c: char| c.is_whitespace()).ok_or("bad lock line")?;
+        let sp = rest
+            .find(|c: char| c.is_whitespace())
+            .ok_or("bad lock line")?;
         mn = rest[..sp].to_string();
         ops = split_ops(rest[sp..].trim());
     }
@@ -789,11 +892,15 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
         let target_clean = target.strip_suffix("@PLT").unwrap_or(target);
         let e = parse_expr(target_clean)?;
         let sym = e.sym.ok_or_else(|| format!("{} needs label", mn))?;
-        let field = enc.emit(a, &[], None) ;
+        let field = enc.emit(a, &[], None);
         let _ = field;
         let foff = a.off();
         a.emit(&[0, 0, 0, 0]);
-        let kind = if is_call || target.ends_with("@PLT") { Kind::Plt32 } else { Kind::PcRel32 };
+        let kind = if is_call || target.ends_with("@PLT") {
+            Kind::Plt32
+        } else {
+            Kind::PcRel32
+        };
         let mut f = a.fix(foff, foff, 0, 32, kind, sym, e.add, 0);
         f.off = foff;
         a.add_fix(f);
@@ -947,7 +1054,7 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
     };
     let size = explicit_size.unwrap_or(4);
     let infer_sz = |src: &Op, dst: &Op| -> u32 {
-        explicit_size.unwrap_or_else(|| match (src, dst) {
+        explicit_size.unwrap_or(match (src, dst) {
             (Op::Reg(_, s), _) | (_, Op::Reg(_, s)) => *s,
             _ => 4,
         })
@@ -973,7 +1080,15 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
             };
             let src = parse(src_s.trim().trim_start_matches('*'))?;
             let dst = parse(dst_s)?;
-            return encode_mov(a, &mut enc, infer_sz(&src, &dst), base == "movabs", &src, &dst, mode64);
+            return encode_mov(
+                a,
+                &mut enc,
+                infer_sz(&src, &dst),
+                base == "movabs",
+                &src,
+                &dst,
+                mode64,
+            );
         }
         "movzb" | "movzw" | "movsb" | "movsw" | "movsl" | "movs" | "movz" | "movsx" | "movzx" => {
             return encode_mov_extend(a, &mut enc, &mn, &ops, mode64, &parse);
@@ -1110,8 +1225,12 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
             let op = parse(&ops[0])?;
             if let Op::Reg(c, rsz) = op {
                 let sz = if size != 0 { size } else { rsz };
-                if sz == 8 { enc.rex_w = true; }
-                if c >= 8 { enc.rex_b = true; }
+                if sz == 8 {
+                    enc.rex_w = true;
+                }
+                if c >= 8 {
+                    enc.rex_b = true;
+                }
                 enc.opcode = 0x0f;
                 enc.opcode2 = Some(0xc8 + (c & 7) as u8);
                 enc.rm = None;
@@ -1126,11 +1245,15 @@ pub fn encode(a: &mut Asm, mn_in: &str, ops_in: &[String], line: &str) -> Result
                 return Err(format!("{} destination must be a register", base));
             };
             let sz = if size != 0 { size } else { rsz };
-            if sz == 2 { enc.prefixes.push(0x66); }
+            if sz == 2 {
+                enc.prefixes.push(0x66);
+            }
             if matches!(base.as_str(), "popcnt" | "lzcnt" | "tzcnt") {
                 enc.prefixes.push(0xf3);
             }
-            if sz == 8 { enc.rex_w = true; }
+            if sz == 8 {
+                enc.rex_w = true;
+            }
             enc.opcode = 0x0f;
             enc.opcode2 = Some(match base.as_str() {
                 "bsf" | "tzcnt" => 0xbc,
@@ -1169,7 +1292,10 @@ fn constrained_indirect(s: &str) -> bool {
 }
 
 fn is_alu_op(base: &str) -> bool {
-    matches!(base, "add" | "or" | "adc" | "sbb" | "and" | "sub" | "xor" | "cmp")
+    matches!(
+        base,
+        "add" | "or" | "adc" | "sbb" | "and" | "sub" | "xor" | "cmp"
+    )
 }
 
 fn encode_alu(
@@ -1228,7 +1354,11 @@ fn encode_alu(
                     ImmEnc::I32(e.add)
                 }
             } else {
-                ImmEnc::Sym(e.clone(), if mode64 { Kind::Abs32S } else { Kind::Abs32 }, if size == 2 { 2 } else { 4 })
+                ImmEnc::Sym(
+                    e.clone(),
+                    if mode64 { Kind::Abs32S } else { Kind::Abs32 },
+                    if size == 2 { 2 } else { 4 },
+                )
             };
             let (rmb, disp) = build_rm(enc, dst_op)?;
             finish_and_emit(a, enc, &rmb, disp, &Some(imm_enc))
@@ -1338,7 +1468,13 @@ fn encode_mov(
                 }
                 enc.opcode = 0xb8 + (*dc & 7) as u8;
                 let (rmb, disp) = (Vec::new(), None);
-                return finish_and_emit(a, enc, &rmb, disp, &Some(ImmEnc::Sym(e.clone(), Kind::Abs64, 8)));
+                return finish_and_emit(
+                    a,
+                    enc,
+                    &rmb,
+                    disp,
+                    &Some(ImmEnc::Sym(e.clone(), Kind::Abs64, 8)),
+                );
             }
             if *dc >= 8 {
                 enc.rex_b = true;
@@ -1372,7 +1508,11 @@ fn encode_mov(
                     _ => ImmEnc::I32(e.add),
                 }
             } else {
-                ImmEnc::Sym(e.clone(), if mode64 { Kind::Abs32S } else { Kind::Abs32 }, if size == 2 { 2 } else { 4 })
+                ImmEnc::Sym(
+                    e.clone(),
+                    if mode64 { Kind::Abs32S } else { Kind::Abs32 },
+                    if size == 2 { 2 } else { 4 },
+                )
             };
             let (rmb, disp) = build_rm(enc, dst_op)?;
             finish_and_emit(a, enc, &rmb, disp, &Some(imm_enc))
@@ -1409,14 +1549,15 @@ fn encode_mov_extend(
 ) -> Result<(), String> {
     // forms: movzbq/movsbq/movzwq/movswq/movslq (AT&T src,dst), movsx/movzx (Intel dst,src)
     let _ = mode64;
-    let (src_s, dst_s) = if mn.starts_with("movs") && mn != "movsx" || mn.starts_with("movz") && mn != "movzx" {
-        // AT&T: src first
-        (ops[0].as_str(), ops[1].as_str())
-    } else if mn == "movsx" || mn == "movzx" {
-        (ops[1].as_str(), ops[0].as_str())
-    } else {
-        (ops[0].as_str(), ops[1].as_str())
-    };
+    let (src_s, dst_s) =
+        if mn.starts_with("movs") && mn != "movsx" || mn.starts_with("movz") && mn != "movzx" {
+            // AT&T: src first
+            (ops[0].as_str(), ops[1].as_str())
+        } else if mn == "movsx" || mn == "movzx" {
+            (ops[1].as_str(), ops[0].as_str())
+        } else {
+            (ops[0].as_str(), ops[1].as_str())
+        };
     let src = parse(src_s)?;
     let dst = parse(dst_s)?;
     let (dc, dsz) = match &dst {
@@ -1682,7 +1823,13 @@ fn encode_sse(
         return None;
     }
     let mut enc = Enc::new(mode64);
-    let two = |a: &mut Asm, enc: &mut Enc, opc2: u8, prefix: u8, src: &Op, dst: &Op| -> Result<(), String> {
+    let two = |a: &mut Asm,
+               enc: &mut Enc,
+               opc2: u8,
+               prefix: u8,
+               src: &Op,
+               dst: &Op|
+     -> Result<(), String> {
         if prefix != 0 {
             enc.prefixes.push(prefix);
         }
@@ -1711,8 +1858,14 @@ fn encode_sse(
     };
     match mn {
         "movdqu" | "movdqa" => {
-            let src = match parse(&ops[0]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let dst = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let src = match parse(&ops[0]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(&ops[1]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let prefix = if mn == "movdqu" { 0xf3 } else { 0x66 };
             enc.prefixes.push(prefix);
             enc.opcode = 0x0f;
@@ -1722,9 +1875,12 @@ fn encode_sse(
                 (0x7f, &src, &dst)
             };
             enc.opcode2 = Some(op2);
-            let Op::Xmm(rc) = reg_op else { return Some(Err("bad movdq operand".into())); };
+            let Op::Xmm(rc) = reg_op else {
+                return Some(Err("bad movdq operand".into()));
+            };
             set_reg_field(&mut enc, *rc);
-            let r = build_rm(&mut enc, rm_op).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &None));
+            let r = build_rm(&mut enc, rm_op)
+                .and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &None));
             Some(r)
         }
         "pshufd" => {
@@ -1734,17 +1890,27 @@ fn encode_sse(
                 (&ops[2], &ops[1], &ops[0])
             };
             let imm = match parse(imm_op) {
-                Ok(Op::Imm(e)) if e.sym.is_none() => e.add as i64,
+                Ok(Op::Imm(e)) if e.sym.is_none() => e.add,
                 _ => return Some(Err("pshufd expects imm8".into())),
             };
-            let src = match parse(src_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let dst = match parse(dst_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Op::Xmm(dc) = dst else { return Some(Err("pshufd dst must be xmm".into())); };
+            let src = match parse(src_op) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(dst_op) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let Op::Xmm(dc) = dst else {
+                return Some(Err("pshufd dst must be xmm".into()));
+            };
             enc.prefixes.push(0x66);
             enc.opcode = 0x0f;
             enc.opcode2 = Some(0x70);
             set_reg_field(&mut enc, dc);
-            let r = build_rm(&mut enc, &src).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm))));
+            let r = build_rm(&mut enc, &src).and_then(|(rmb, disp)| {
+                finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm)))
+            });
             Some(r)
         }
         "pinsrw" | "pextrw" => {
@@ -1757,25 +1923,41 @@ fn encode_sse(
                 (&ops[2], &ops[1], &ops[0])
             };
             let imm = match parse(imm_op) {
-                Ok(Op::Imm(e)) if e.sym.is_none() => e.add as i64,
+                Ok(Op::Imm(e)) if e.sym.is_none() => e.add,
                 _ => return Some(Err(format!("{} expects imm8", mn))),
             };
-            let src = match parse(src_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let dst = match parse(dst_op) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let src = match parse(src_op) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(dst_op) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             enc.prefixes.push(0x66);
             enc.opcode = 0x0f;
             if mn == "pinsrw" {
-                let Op::Xmm(dc) = dst else { return Some(Err("pinsrw dst must be xmm".into())); };
+                let Op::Xmm(dc) = dst else {
+                    return Some(Err("pinsrw dst must be xmm".into()));
+                };
                 enc.opcode2 = Some(0xc4);
                 set_reg_field(&mut enc, dc);
-                let r = build_rm(&mut enc, &src).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm))));
+                let r = build_rm(&mut enc, &src).and_then(|(rmb, disp)| {
+                    finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm)))
+                });
                 Some(r)
             } else {
-                let Op::Xmm(sc) = src else { return Some(Err("pextrw src must be xmm".into())); };
-                let Op::Reg(dc, _) = dst else { return Some(Err("pextrw dst must be reg".into())); };
+                let Op::Xmm(sc) = src else {
+                    return Some(Err("pextrw src must be xmm".into()));
+                };
+                let Op::Reg(dc, _) = dst else {
+                    return Some(Err("pextrw dst must be reg".into()));
+                };
                 enc.opcode2 = Some(0xc5);
                 set_reg_field(&mut enc, dc);
-                let r = build_rm(&mut enc, &Op::Xmm(sc)).and_then(|(rmb, disp)| finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm))));
+                let r = build_rm(&mut enc, &Op::Xmm(sc)).and_then(|(rmb, disp)| {
+                    finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm)))
+                });
                 Some(r)
             }
         }
@@ -1791,7 +1973,9 @@ fn encode_sse(
             };
             let prefix = if mn == "movsd" { 0xf2 } else { 0xf3 };
             let r = match (&src, &dst) {
-                (Op::Xmm(_), Op::Xmm(_)) | (Op::Mem(_), Op::Xmm(_)) => two(a, &mut enc, 0x10, prefix, &src, &dst),
+                (Op::Xmm(_), Op::Xmm(_)) | (Op::Mem(_), Op::Xmm(_)) => {
+                    two(a, &mut enc, 0x10, prefix, &src, &dst)
+                }
                 (Op::Xmm(_), Op::Mem(_)) => two(a, &mut enc, 0x10, prefix, &src, &dst),
                 _ => Err("bad movs".into()),
             };
@@ -1834,21 +2018,18 @@ fn encode_sse(
         }
         // SSE/SSE2 reg-reg ops (0F escape, optional legacy prefix).
         "paddb" | "paddw" | "paddd" | "paddq" | "psubb" | "psubw" | "psubd" | "psubq"
-        | "pmullw" | "pmuludq" | "pmulhuw" | "pmulhw" | "pmaddwd" | "pavgb" | "pavgw"
-        | "pand" | "pandn" | "por" | "pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpgtb"
-        | "pcmpgtw" | "pcmpgtd" | "psadbw" | "packuswb" | "packsswb" | "packssdw" | "pminub" | "pmaxub"
+        | "pmullw" | "pmuludq" | "pmulhuw" | "pmulhw" | "pmaddwd" | "pavgb" | "pavgw" | "pand"
+        | "pandn" | "por" | "pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pcmpgtb" | "pcmpgtw"
+        | "pcmpgtd" | "psadbw" | "packuswb" | "packsswb" | "packssdw" | "pminub" | "pmaxub"
         | "pminsw" | "pmaxsw" | "punpcklbw" | "punpckhbw" | "punpcklwd" | "punpckhwd"
-        | "punpckldq" | "punpckhdq" | "punpcklqdq" | "punpckhqdq"
-        | "addps" | "subps" | "mulps" | "divps" | "minps" | "maxps"
-        | "addpd" | "subpd" | "mulpd" | "divpd" | "minpd" | "maxpd"
-        | "sqrtps" | "sqrtpd" | "rsqrtps" | "rcpps" | "sqrtss" | "rsqrtss" | "rcpss"
-        | "unpcklps" | "unpckhps" | "unpcklpd" | "unpckhpd"
-        | "movhlps" | "movlhps" | "haddps" | "hsubps" | "haddpd" | "hsubpd"
-        | "addsubps" | "addsubpd"
-        | "psllw" | "pslld" | "psllq" | "psrlw" | "psrld" | "psrlq"
-        | "psraw" | "psrad" | "pslldq" | "psrldq"
-        | "cvtps2pd" | "cvtpd2ps" | "cvttps2dq" | "cvtps2dq" | "cvtdq2ps"
-        | "cvtdq2pd" | "cvtpd2dq" | "cvttpd2dq" | "cvtss2sd" | "cvtsd2ss" => {
+        | "punpckldq" | "punpckhdq" | "punpcklqdq" | "punpckhqdq" | "addps" | "subps" | "mulps"
+        | "divps" | "minps" | "maxps" | "addpd" | "subpd" | "mulpd" | "divpd" | "minpd"
+        | "maxpd" | "sqrtps" | "sqrtpd" | "rsqrtps" | "rcpps" | "sqrtss" | "rsqrtss" | "rcpss"
+        | "unpcklps" | "unpckhps" | "unpcklpd" | "unpckhpd" | "movhlps" | "movlhps" | "haddps"
+        | "hsubps" | "haddpd" | "hsubpd" | "addsubps" | "addsubpd" | "psllw" | "pslld"
+        | "psllq" | "psrlw" | "psrld" | "psrlq" | "psraw" | "psrad" | "pslldq" | "psrldq"
+        | "cvtps2pd" | "cvtpd2ps" | "cvttps2dq" | "cvtps2dq" | "cvtdq2ps" | "cvtdq2pd"
+        | "cvtpd2dq" | "cvttpd2dq" | "cvtss2sd" | "cvtsd2ss" => {
             let src = match parse(&ops[0]) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
@@ -1888,46 +2069,95 @@ fn encode_sse(
                 }
             }
             let (opc, prefix): (u8, u8) = match mn {
-                "paddb" => (0xfc, 0x66), "paddw" => (0xfd, 0x66),
-                "paddd" => (0xfe, 0x66), "paddq" => (0xd4, 0x66),
-                "psubb" => (0xf8, 0x66), "psubw" => (0xf9, 0x66),
-                "psubd" => (0xfa, 0x66), "psubq" => (0xfb, 0x66),
-                "pmullw" => (0xd5, 0x66), "pmuludq" => (0xf4, 0x66),
-                "pmulhuw" => (0xe4, 0x66), "pmulhw" => (0xe5, 0x66),
-                "pmaddwd" => (0xf5, 0x66), "pavgb" => (0xe0, 0x66), "pavgw" => (0xe3, 0x66),
-                "pand" => (0xdb, 0x66), "pandn" => (0xdf, 0x66), "por" => (0xeb, 0x66),
-                "pcmpeqb" => (0x74, 0x66), "pcmpeqw" => (0x75, 0x66), "pcmpeqd" => (0x76, 0x66),
-                "pcmpgtb" => (0x64, 0x66), "pcmpgtw" => (0x65, 0x66), "pcmpgtd" => (0x66, 0x66),
-                "psadbw" => (0xf6, 0x66), "packuswb" => (0x67, 0x66), "packsswb" => (0x63, 0x66), "packssdw" => (0x6b, 0x66),
-                "pminub" => (0xda, 0x66), "pmaxub" => (0xde, 0x66),
-                "pminsw" => (0xea, 0x66), "pmaxsw" => (0xee, 0x66),
-                "punpcklbw" => (0x60, 0x66), "punpckhbw" => (0x68, 0x66),
-                "punpcklwd" => (0x61, 0x66), "punpckhwd" => (0x69, 0x66),
-                "punpckldq" => (0x62, 0x66), "punpckhdq" => (0x6a, 0x66),
-                "punpcklqdq" => (0x6c, 0x66), "punpckhqdq" => (0x6d, 0x66),
-                "addps" => (0x58, 0), "subps" => (0x5c, 0), "mulps" => (0x59, 0),
-                "divps" => (0x5e, 0), "minps" => (0x5d, 0), "maxps" => (0x5f, 0),
-                "addpd" => (0x58, 0x66), "subpd" => (0x5c, 0x66), "mulpd" => (0x59, 0x66),
-                "divpd" => (0x5e, 0x66), "minpd" => (0x5d, 0x66), "maxpd" => (0x5f, 0x66),
-                "sqrtps" => (0x51, 0), "sqrtpd" => (0x51, 0x66),
-                "rsqrtps" => (0x52, 0), "rcpps" => (0x53, 0),
-                "sqrtss" => (0x51, 0xf3), "rsqrtss" => (0x52, 0xf3), "rcpss" => (0x53, 0xf3),
-                "unpcklps" => (0x14, 0), "unpckhps" => (0x15, 0),
-                "unpcklpd" => (0x14, 0x66), "unpckhpd" => (0x15, 0x66),
-                "movhlps" => (0x12, 0), "movlhps" => (0x16, 0),
-                "haddps" => (0x7c, 0xf2), "hsubps" => (0x7d, 0xf2),
-                "haddpd" => (0x7c, 0x66), "hsubpd" => (0x7d, 0x66),
-                "addsubps" => (0xd0, 0xf2), "addsubpd" => (0xd0, 0x66),
-                "psllw" => (0xf1, 0x66), "pslld" => (0xf2, 0x66),
+                "paddb" => (0xfc, 0x66),
+                "paddw" => (0xfd, 0x66),
+                "paddd" => (0xfe, 0x66),
+                "paddq" => (0xd4, 0x66),
+                "psubb" => (0xf8, 0x66),
+                "psubw" => (0xf9, 0x66),
+                "psubd" => (0xfa, 0x66),
+                "psubq" => (0xfb, 0x66),
+                "pmullw" => (0xd5, 0x66),
+                "pmuludq" => (0xf4, 0x66),
+                "pmulhuw" => (0xe4, 0x66),
+                "pmulhw" => (0xe5, 0x66),
+                "pmaddwd" => (0xf5, 0x66),
+                "pavgb" => (0xe0, 0x66),
+                "pavgw" => (0xe3, 0x66),
+                "pand" => (0xdb, 0x66),
+                "pandn" => (0xdf, 0x66),
+                "por" => (0xeb, 0x66),
+                "pcmpeqb" => (0x74, 0x66),
+                "pcmpeqw" => (0x75, 0x66),
+                "pcmpeqd" => (0x76, 0x66),
+                "pcmpgtb" => (0x64, 0x66),
+                "pcmpgtw" => (0x65, 0x66),
+                "pcmpgtd" => (0x66, 0x66),
+                "psadbw" => (0xf6, 0x66),
+                "packuswb" => (0x67, 0x66),
+                "packsswb" => (0x63, 0x66),
+                "packssdw" => (0x6b, 0x66),
+                "pminub" => (0xda, 0x66),
+                "pmaxub" => (0xde, 0x66),
+                "pminsw" => (0xea, 0x66),
+                "pmaxsw" => (0xee, 0x66),
+                "punpcklbw" => (0x60, 0x66),
+                "punpckhbw" => (0x68, 0x66),
+                "punpcklwd" => (0x61, 0x66),
+                "punpckhwd" => (0x69, 0x66),
+                "punpckldq" => (0x62, 0x66),
+                "punpckhdq" => (0x6a, 0x66),
+                "punpcklqdq" => (0x6c, 0x66),
+                "punpckhqdq" => (0x6d, 0x66),
+                "addps" => (0x58, 0),
+                "subps" => (0x5c, 0),
+                "mulps" => (0x59, 0),
+                "divps" => (0x5e, 0),
+                "minps" => (0x5d, 0),
+                "maxps" => (0x5f, 0),
+                "addpd" => (0x58, 0x66),
+                "subpd" => (0x5c, 0x66),
+                "mulpd" => (0x59, 0x66),
+                "divpd" => (0x5e, 0x66),
+                "minpd" => (0x5d, 0x66),
+                "maxpd" => (0x5f, 0x66),
+                "sqrtps" => (0x51, 0),
+                "sqrtpd" => (0x51, 0x66),
+                "rsqrtps" => (0x52, 0),
+                "rcpps" => (0x53, 0),
+                "sqrtss" => (0x51, 0xf3),
+                "rsqrtss" => (0x52, 0xf3),
+                "rcpss" => (0x53, 0xf3),
+                "unpcklps" => (0x14, 0),
+                "unpckhps" => (0x15, 0),
+                "unpcklpd" => (0x14, 0x66),
+                "unpckhpd" => (0x15, 0x66),
+                "movhlps" => (0x12, 0),
+                "movlhps" => (0x16, 0),
+                "haddps" => (0x7c, 0xf2),
+                "hsubps" => (0x7d, 0xf2),
+                "haddpd" => (0x7c, 0x66),
+                "hsubpd" => (0x7d, 0x66),
+                "addsubps" => (0xd0, 0xf2),
+                "addsubpd" => (0xd0, 0x66),
+                "psllw" => (0xf1, 0x66),
+                "pslld" => (0xf2, 0x66),
                 "psllq" => (0xf3, 0x66),
-                "psrlw" => (0xd1, 0x66), "psrld" => (0xd2, 0x66),
+                "psrlw" => (0xd1, 0x66),
+                "psrld" => (0xd2, 0x66),
                 "psrlq" => (0xd3, 0x66),
-                "psraw" => (0xe1, 0x66), "psrad" => (0xe2, 0x66),
-                "cvtps2pd" => (0x5a, 0), "cvtpd2ps" => (0x5a, 0x66),
-                "cvttps2dq" => (0x5b, 0xf3), "cvtps2dq" => (0x5b, 0x66),
-                "cvtdq2ps" => (0x5b, 0), "cvtdq2pd" => (0xe6, 0xf3),
-                "cvtpd2dq" => (0xe6, 0xf2), "cvttpd2dq" => (0xe6, 0x66),
-                "cvtss2sd" => (0x5a, 0xf3), "cvtsd2ss" => (0x5a, 0xf2),
+                "psraw" => (0xe1, 0x66),
+                "psrad" => (0xe2, 0x66),
+                "cvtps2pd" => (0x5a, 0),
+                "cvtpd2ps" => (0x5a, 0x66),
+                "cvttps2dq" => (0x5b, 0xf3),
+                "cvtps2dq" => (0x5b, 0x66),
+                "cvtdq2ps" => (0x5b, 0),
+                "cvtdq2pd" => (0xe6, 0xf3),
+                "cvtpd2dq" => (0xe6, 0xf2),
+                "cvttpd2dq" => (0xe6, 0x66),
+                "cvtss2sd" => (0x5a, 0xf3),
+                "cvtsd2ss" => (0x5a, 0xf2),
                 _ => unreachable!(),
             };
             Some(two(a, &mut enc, opc, prefix, &src, &dst))
@@ -1936,16 +2166,32 @@ fn encode_sse(
             a.emit(&[0xf3, 0x90]);
             Some(Ok(()))
         }
-        "pshufb" | "pabsb" | "pabsw" | "pabsd" | "pmovsxbd" | "pmovzxbd"
-        | "pmulld" | "pminsb" | "pmaxsb" | "pminsd" | "pmaxsd"
-        | "pminuw" | "pmaxuw" | "pminud" | "pmaxud" => {
-            let src = match parse(&ops[0]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let dst = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+        "pshufb" | "pabsb" | "pabsw" | "pabsd" | "pmovsxbd" | "pmovzxbd" | "pmulld" | "pminsb"
+        | "pmaxsb" | "pminsd" | "pmaxsd" | "pminuw" | "pmaxuw" | "pminud" | "pmaxud" => {
+            let src = match parse(&ops[0]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(&ops[1]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let opc3 = match mn {
-                "pshufb" => 0x00, "pabsb" => 0x1c, "pabsw" => 0x1d, "pabsd" => 0x1e,
-                "pmovsxbd" => 0x21, "pmovzxbd" => 0x31, "pmulld" => 0x40,
-                "pminsb" => 0x38, "pmaxsb" => 0x3c, "pminsd" => 0x39, "pmaxsd" => 0x3d,
-                "pminuw" => 0x3a, "pmaxuw" => 0x3e, "pminud" => 0x3b, "pmaxud" => 0x3f,
+                "pshufb" => 0x00,
+                "pabsb" => 0x1c,
+                "pabsw" => 0x1d,
+                "pabsd" => 0x1e,
+                "pmovsxbd" => 0x21,
+                "pmovzxbd" => 0x31,
+                "pmulld" => 0x40,
+                "pminsb" => 0x38,
+                "pmaxsb" => 0x3c,
+                "pminsd" => 0x39,
+                "pmaxsd" => 0x3d,
+                "pminuw" => 0x3a,
+                "pmaxuw" => 0x3e,
+                "pminud" => 0x3b,
+                "pmaxud" => 0x3f,
                 _ => unreachable!(),
             };
             enc.prefixes.push(0x66);
@@ -1970,33 +2216,61 @@ fn encode_sse(
                 Ok(Op::Imm(e)) => e.add as u8,
                 _ => return Some(Err(format!("{} needs immediate operand", mn))),
             };
-            let src = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let dst = match parse(&ops[2]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let src = match parse(&ops[1]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(&ops[2]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let opc3 = match mn {
-                "roundps" => 0x08, "roundpd" => 0x09, "roundss" => 0x0a, "roundsd" => 0x0b,
-                "blendps" => 0x0c, "blendpd" => 0x0d, "pblendw" => 0x0e,
-                "pextrd" => 0x16, "pinsrd" => 0x22,
+                "roundps" => 0x08,
+                "roundpd" => 0x09,
+                "roundss" => 0x0a,
+                "roundsd" => 0x0b,
+                "blendps" => 0x0c,
+                "blendpd" => 0x0d,
+                "pblendw" => 0x0e,
+                "pextrd" => 0x16,
+                "pinsrd" => 0x22,
                 _ => unreachable!(),
             };
             enc.prefixes.push(0x66);
             enc.opcode2 = Some(0x3a);
             enc.opcode3 = Some(opc3);
-            let (reg_op, rm_op) = if mn == "pextrd" { (&src, &dst) } else { (&dst, &src) };
+            let (reg_op, rm_op) = if mn == "pextrd" {
+                (&src, &dst)
+            } else {
+                (&dst, &src)
+            };
             let rcode = match reg_op {
                 Op::Xmm(c) | Op::Reg(c, _) => *c,
                 _ => return Some(Err("sse4 register operand expected".into())),
             };
             set_reg_field(&mut enc, rcode);
             Some(match build_rm(&mut enc, rm_op) {
-                Ok((rmb, disp)) => finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm as i64))),
+                Ok((rmb, disp)) => {
+                    finish_and_emit(a, &enc, &rmb, disp, &Some(ImmEnc::I8(imm as i64)))
+                }
                 Err(e) => Err(e),
             })
         }
         "movntps" | "movntpd" | "movntdq" => {
-            let src = match parse(&ops[0]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let dst = match parse(&ops[1]) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Op::Xmm(sc) = src else { return Some(Err("movnt source must be xmm".into())); };
-            if mn != "movntps" { enc.prefixes.push(0x66); }
+            let src = match parse(&ops[0]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let dst = match parse(&ops[1]) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let Op::Xmm(sc) = src else {
+                return Some(Err("movnt source must be xmm".into()));
+            };
+            if mn != "movntps" {
+                enc.prefixes.push(0x66);
+            }
             enc.opcode2 = Some(if mn == "movntdq" { 0xe7 } else { 0x2b });
             set_reg_field(&mut enc, sc);
             Some(match build_rm(&mut enc, &dst) {
@@ -2034,7 +2308,11 @@ fn encode_sse(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let prefix = if mn.starts_with("cvtsi2sd") { 0xf2 } else { 0xf3 };
+            let prefix = if mn.starts_with("cvtsi2sd") {
+                0xf2
+            } else {
+                0xf3
+            };
             enc.prefixes.push(prefix);
             if matches!(src, Op::Reg(_, 8)) {
                 enc.rex_w = true;
@@ -2048,7 +2326,7 @@ fn encode_sse(
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
+                    Some(finish_and_emit(a, &enc, &rmb, disp, &None))
                 }
                 _ => Some(Err("cvtsi2sd dst xmm".into())),
             }
@@ -2075,7 +2353,7 @@ fn encode_sse(
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
+                    Some(finish_and_emit(a, &enc, &rmb, disp, &None))
                 }
                 _ => Some(Err("cvttsd2si dst reg".into())),
             }
@@ -2126,7 +2404,7 @@ fn encode_sse(
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
+                    Some(finish_and_emit(a, &enc, &rmb, disp, &None))
                 }
                 (Op::Xmm(sc), Op::Reg(_dc, sz)) => {
                     if *sz == 8 {
@@ -2139,7 +2417,7 @@ fn encode_sse(
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
+                    Some(finish_and_emit(a, &enc, &rmb, disp, &None))
                 }
                 (Op::Xmm(sc), Op::Xmm(_dc)) => {
                     enc.opcode = 0x0f;
@@ -2150,7 +2428,7 @@ fn encode_sse(
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
+                    Some(finish_and_emit(a, &enc, &rmb, disp, &None))
                 }
                 (Op::Mem(_), Op::Xmm(dc)) => {
                     // movq mem -> xmm: F3 0F 7E (prefix was set to 0x66 above; no REX.W)
@@ -2162,7 +2440,7 @@ fn encode_sse(
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
+                    Some(finish_and_emit(a, &enc, &rmb, disp, &None))
                 }
                 (Op::Xmm(sc), Op::Mem(_)) => {
                     enc.rex_w = true;
@@ -2173,7 +2451,7 @@ fn encode_sse(
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    Some(finish_and_emit(a, &mut enc, &rmb, disp, &None))
+                    Some(finish_and_emit(a, &enc, &rmb, disp, &None))
                 }
                 _ => Some(Err("bad movd/movq sse form".into())),
             }
@@ -2190,12 +2468,13 @@ fn encode_x87(
     parse: &dyn Fn(&str) -> Result<Op, String>,
 ) -> Option<Result<(), String>> {
     let mut enc = Enc::new(mode64);
-    let memop = |a: &mut Asm, enc: &mut Enc, opcode: u8, digit: u32, op: &Op| -> Result<(), String> {
-        enc.opcode = opcode;
-        enc.reg_field = digit;
-        let (rmb, disp) = build_rm(enc, op)?;
-        finish_and_emit(a, enc, &rmb, disp, &None)
-    };
+    let memop =
+        |a: &mut Asm, enc: &mut Enc, opcode: u8, digit: u32, op: &Op| -> Result<(), String> {
+            enc.opcode = opcode;
+            enc.reg_field = digit;
+            let (rmb, disp) = build_rm(enc, op)?;
+            finish_and_emit(a, enc, &rmb, disp, &None)
+        };
     match mn {
         "fld1" => {
             a.emit(&[0xd9, 0xe8]);
