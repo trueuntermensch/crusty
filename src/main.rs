@@ -937,7 +937,7 @@ fn run_driver() {
             let internal_default = matches!(target, Target::RiscV64 | Target::LoongArch64 | Target::Ppc64 | Target::Aarch64 | Target::X86_64 | Target::X86 | Target::Arm);
             let use_internal_pre = env::var_os("CRUSTY_NO_INTERNAL_AS").is_none()
                 && (internal_default || env::var_os("CRUSTY_INTERNAL_AS").is_some());
-            let direct_elf = !emit_asm && !keep_asm && !save_temps && use_internal_pre && matches!(target, Target::X86_64 | Target::Aarch64 | Target::RiscV64) && pgo_gen.is_none();
+            let direct_elf = !emit_asm && !keep_asm && !save_temps && use_internal_pre && matches!(target, Target::X86_64 | Target::Aarch64 | Target::RiscV64 | Target::X86 | Target::Arm | Target::LoongArch64 | Target::Ppc64) && pgo_gen.is_none();
             let pgo_use = pgo_use_path.as_deref().and_then(|p| crusty::lto_pgo::PgoProfile::load(Path::new(p)));
             let mut cg = codegen::CodeGen::gen_program_with_opts(
                 &parser,

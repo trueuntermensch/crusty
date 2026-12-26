@@ -354,8 +354,8 @@ pub fn emit_loongarch64(
                                 IrTy::I16 => "ld.h",
                                 IrTy::U16 => "ld.hu",
                                 IrTy::I32 => "ld.w",
-                                IrTy::U32 => "ld.wu",
-                                IrTy::I64 | IrTy::U64 => "ld.d",
+                                IrTy::U32 | IrTy::F32 => "ld.wu",
+                                IrTy::I64 | IrTy::U64 | IrTy::F64 => "ld.d",
                             };
                             out.push(format!("{} $t0, $t0, 0", mn));
                             store_loc(&mut out, dloc, "$t0", spill_base);
@@ -368,8 +368,8 @@ pub fn emit_loongarch64(
                     let mn = match ty {
                         IrTy::I8 | IrTy::U8 => "st.b",
                         IrTy::I16 | IrTy::U16 => "st.h",
-                        IrTy::I32 | IrTy::U32 => "st.w",
-                        IrTy::I64 | IrTy::U64 => "st.d",
+                        IrTy::I32 | IrTy::U32 | IrTy::F32 => "st.w",
+                        IrTy::I64 | IrTy::U64 | IrTy::F64 => "st.d",
                     };
                     out.push(format!("{} $t1, $t0, 0", mn));
                 }
@@ -384,7 +384,7 @@ pub fn emit_loongarch64(
                                 IrTy::U16 => out.push("bstrpick.d $t0, $t0, 15, 0".into()),
                                 IrTy::I32 => out.push("addi.w $t0, $t0, 0".into()),
                                 IrTy::U32 => out.push("bstrpick.d $t0, $t0, 31, 0".into()),
-                                IrTy::I64 | IrTy::U64 => {}
+                                IrTy::I64 | IrTy::U64 | IrTy::F32 | IrTy::F64 => {}
                             }
                             store_loc(&mut out, dloc, "$t0", spill_base);
                         }

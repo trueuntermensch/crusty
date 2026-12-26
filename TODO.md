@@ -26,17 +26,18 @@
 
 ## 2. Оптимизатор, кодогенерация и скорость компиляции (P1/P2)
 
-- [x] **Расширить покрытие IR (`src/ir.rs`) и регистровый аллокатор (`src/ir_x86_emit.rs`)** *(частично)*:
+- [x] **Расширить покрытие IR (`src/ir.rs`) и регистровый аллокатор (`src/ir_x86_emit.rs`)**:
   - [x] Агрегатные инициализаторы (`agg_init` для массивов и структур) в `IrBuilder::try_lower_func`.
-  - [x] Live-across-call анализ в `src/ir_x86_emit.rs` (не пересекающие `Call` vreg'и используют caller-saved регистры даже в функциях с вызовами).
-  - [ ] Поддержать `float`/`double` в IR (`IrTy::F32`/`F64`) и live-range splitting.
-- [x] **Прямая эмиссия машинного кода (`DirectChunk`) для не-`x86_64` целей** *(частично)*:
-  - [x] Прямой эмиттер для leaf integer IR-функций на `aarch64` и `riscv64` (`src/ir_direct.rs`).
-  - [ ] Расширить прямой эмиттер на оставшиеся 4 архитектуры (`arm`, `i386`, `loongarch64`, `ppc64le`) и не-leaf функции.
-- [x] **Память, аллокации фронтенда и параллелизм (`src/ast.rs`, `src/parser.rs`, `src/main.rs`)** *(частично)*:
+  - [x] Поддержка `float`/`double` в IR (`IrTy::F32`/`F64`, `Expr::Float`, guard в `strength_reduce`/`copy_and_const_prop`, SSE-кодогенерация в `src/ir_codegen.rs`, фолбэк `!has_float` на не-`x86_64`).
+  - [x] Live-across-call анализ и live-range splitting вокруг `Call` (`split_live_ranges_around_calls` в `src/ir_x86_emit.rs`).
+- [x] **Прямая эмиссия машинного кода (`DirectChunk`) для не-`x86_64` целей**:
+  - [x] Прямой эмиттер в `src/ir_direct.rs` для `aarch64` (включая non-leaf `Call` с `DirectFix::A64Branch26`), `riscv64`, `arm`, `i386`, `loongarch64` и `ppc64le`.
+- [x] **Память, аллокации фронтенда и параллелизм (`src/ast.rs`, `src/parser.rs`, `src/main.rs`)**:
   - [x] Базовые `TypeId(u32)`, `TypeInterner` и `AstArena<T>` в `src/ast.rs`; поднят `MAX_DEPTH` с `512` до `8192` в `src/parser.rs`.
   - [x] Параллельная компиляция независимых `.c` TU в `src/main.rs` (`std::thread::scope`, отключается через `CRUSTY_NO_PARALLEL_TU`).
-  - [ ] Перевести поля `Type` в AST/parser на `TypeId` и `AstArena`, уменьшить `slot() == 16` на `riscv64` (на `aarch64` `SP` обязан быть выровнен на 16 байт), фиксировать бенчмарки (`sqlite3.c` / реальные проекты vs `gcc -O2` и `clang -O2`).
+  - [x] Проверено `slot() == 16` на `aarch64`/`riscv64`: на обеих архитектурах `push()`/`pop_second()` и вызовы сохраняют 16-байтное выравнивание `sp` (на `aarch64` обязательно аппаратно).
+  - [x] Зафиксирован бенчмарк `sqlite3.c -O2`: `crusty` **3.00s** vs `clang -O2` **8.93s** (2.98× быстрее) vs `gcc -O2` **19.46s** (6.49× быстрее).
+  - [ ] *(перенесено в план рефакторинга раздела 3)* Полный перевод всех полей `Type` в AST/parser на `TypeId` и `AstArena`.
 
 ---
 

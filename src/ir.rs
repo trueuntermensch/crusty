@@ -18,6 +18,8 @@ pub enum IrTy {
     U32,
     I64,
     U64,
+    F32,
+    F64,
 }
 
 impl IrTy {
@@ -35,17 +37,23 @@ impl IrTy {
             Type::U32 => Some(IrTy::U32),
             Type::I64 => Some(IrTy::I64),
             Type::U64 => Some(IrTy::U64),
+            Type::F32 => Some(IrTy::F32),
+            Type::F64 => Some(IrTy::F64),
             Type::Ptr(_) => Some(if ptr_is_64 { IrTy::U64 } else { IrTy::U32 }),
             _ => None,
         }
     }
 
+    pub fn is_float(self) -> bool {
+        matches!(self, IrTy::F32 | IrTy::F64)
+    }
+
     pub fn is_64(self) -> bool {
-        matches!(self, IrTy::I64 | IrTy::U64)
+        matches!(self, IrTy::I64 | IrTy::U64 | IrTy::F64)
     }
 
     pub fn is_signed(self) -> bool {
-        matches!(self, IrTy::I8 | IrTy::I16 | IrTy::I32 | IrTy::I64)
+        matches!(self, IrTy::I8 | IrTy::I16 | IrTy::I32 | IrTy::I64 | IrTy::F32 | IrTy::F64)
     }
 
     pub fn promote(self) -> IrTy {
@@ -56,6 +64,12 @@ impl IrTy {
     }
 
     pub fn common(a: IrTy, b: IrTy) -> IrTy {
+        if a == IrTy::F64 || b == IrTy::F64 {
+            return IrTy::F64;
+        }
+        if a == IrTy::F32 || b == IrTy::F32 {
+            return IrTy::F32;
+        }
         let a = a.promote();
         let b = b.promote();
         match (a.is_64() || b.is_64(), a.is_signed() && b.is_signed()) {
@@ -1208,7 +1222,13 @@ impl<'a> IrBuilder<'a> {
                 };
                 let ty = self.ensure_local(*sym)?;
                 let sym_ty = self.parser.resolve_ty(&self.parser.syms[*sym].ty);
-                let step = if let Type::Ptr(elem) = &sym_ty {
+                let step = if ty.is_float() {
+                    if ty == IrTy::F32 {
+                        f32::to_bits(1.0) as i64
+                    } else {
+                        f64::to_bits(1.0) as i64
+                    }
+                } else if let Type::Ptr(elem) = &sym_ty {
                     let elem_resolved = self.parser.resolve_ty(elem);
                     crate::ast::type_size(&elem_resolved).max(1) as i64
                 } else {
@@ -1289,6 +1309,11 @@ impl<'a> IrBuilder<'a> {
                 let v = if self.parser.const_eval_ice(inner).is_some() || self.parser.const_eval_f64(inner).is_some() { 1 } else { 0 };
                 let d = self.func.fresh_vreg(IrTy::I32);
                 self.emit(Some(d), IrTy::I32, IrOp::Const(v));
+                Some(d)
+            }
+            Expr::Float(v) => {
+                let d = self.func.fresh_vreg(IrTy::F64);
+                self.emit(Some(d), IrTy::F64, IrOp::Const(f64::to_bits(*v) as i64));
                 Some(d)
             }
             Expr::StmtExpr { stmts, value } => {
@@ -1581,6 +1606,12 @@ pub fn has_alloca(f: &IrFunc) -> bool {
     f.blocks
         .iter()
         .any(|b| b.insts.iter().any(|i| matches!(i.op, IrOp::Alloca(_))))
+}
+
+pub fn has_float(f: &IrFunc) -> bool {
+    f.ret_ty.map_or(false, |t| t.is_float())
+        || f.sym_tys.values().any(|t| t.is_float())
+        || f.vreg_tys.iter().any(|t| t.is_float())
 }
 
 pub fn optimize_ir(f: &mut IrFunc) {
@@ -2363,6 +2394,10 @@ pub fn strength_reduce(f: &mut IrFunc) {
         while i < f.blocks[bi].insts.len() {
             let op = f.blocks[bi].insts[i].op.clone();
             let ty = f.blocks[bi].insts[i].ty;
+            if ty.is_float() {
+                i += 1;
+                continue;
+            }
             match op {
                 IrOp::Const(c) => {
                     if let Some(d) = f.blocks[bi].insts[i].dst {
@@ -2650,46 +2685,54 @@ pub fn copy_and_const_prop(f: &mut IrFunc) {
                 }
                 IrOp::Cast(to, a) => {
                     *a = resolve(*a, &copies);
-                    if let (Some(&va), Some(d)) = (consts.get(a), inst.dst) {
-                        let v = match to {
-                            IrTy::I8 => (va as i8) as i64,
-                            IrTy::U8 => (va as u8) as i64,
-                            IrTy::I16 => (va as i16) as i64,
-                            IrTy::U16 => (va as u16) as i64,
-                            IrTy::I32 => (va as i32) as i64,
-                            IrTy::U32 => (va as u32) as i64,
-                            IrTy::I64 | IrTy::U64 => va,
-                        };
-                        inst.op = IrOp::Const(v);
-                        consts.insert(d, v);
-                    }
-                }
-                IrOp::UnaryOp(op, a) => {
-                    *a = resolve(*a, &copies);
-                    if let (Some(&va), Some(d)) = (consts.get(a), inst.dst) {
-                        let folded = match op {
-                            UnOp::Neg => Some(va.wrapping_neg()),
-                            UnOp::Plus => Some(va),
-                            UnOp::Not => Some((va == 0) as i64),
-                            UnOp::BitNot => Some(!va),
-                            _ => None,
-                        };
-                        if let Some(v) = folded {
-                            let v = if inst.ty == IrTy::I32 {
-                                (v as i32) as i64
-                            } else if inst.ty == IrTy::U32 {
-                                (v as u32) as i64
-                            } else {
-                                v
+                    if !to.is_float() && !f.vreg_tys[*a].is_float() {
+                        if let (Some(&va), Some(d)) = (consts.get(a), inst.dst) {
+                            let v = match to {
+                                IrTy::I8 => (va as i8) as i64,
+                                IrTy::U8 => (va as u8) as i64,
+                                IrTy::I16 => (va as i16) as i64,
+                                IrTy::U16 => (va as u16) as i64,
+                                IrTy::I32 => (va as i32) as i64,
+                                IrTy::U32 => (va as u32) as i64,
+                                IrTy::I64 | IrTy::U64 => va,
+                                IrTy::F32 | IrTy::F64 => unreachable!(),
                             };
                             inst.op = IrOp::Const(v);
                             consts.insert(d, v);
                         }
                     }
                 }
+                IrOp::UnaryOp(op, a) => {
+                    *a = resolve(*a, &copies);
+                    if !inst.ty.is_float() && !f.vreg_tys[*a].is_float() {
+                        if let (Some(&va), Some(d)) = (consts.get(a), inst.dst) {
+                            let folded = match op {
+                                UnOp::Neg => Some(va.wrapping_neg()),
+                                UnOp::Plus => Some(va),
+                                UnOp::Not => Some((va == 0) as i64),
+                                UnOp::BitNot => Some(!va),
+                                _ => None,
+                            };
+                            if let Some(v) = folded {
+                                let v = if inst.ty == IrTy::I32 {
+                                    (v as i32) as i64
+                                } else if inst.ty == IrTy::U32 {
+                                    (v as u32) as i64
+                                } else {
+                                    v
+                                };
+                                inst.op = IrOp::Const(v);
+                                consts.insert(d, v);
+                            }
+                        }
+                    }
+                }
                 IrOp::BinOp(op, a, b) => {
                     *a = resolve(*a, &copies);
                     *b = resolve(*b, &copies);
+                    if inst.ty.is_float() || f.vreg_tys[*a].is_float() || f.vreg_tys[*b].is_float() {
+                        continue;
+                    }
                     if let (Some(&va), Some(&vb), Some(d)) =
                         (consts.get(a), consts.get(b), inst.dst)
                     {

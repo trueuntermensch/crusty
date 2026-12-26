@@ -336,8 +336,8 @@ pub fn emit_ppc64le(
                                 IrTy::I16 => out.push("lha 11, 0(11)".into()),
                                 IrTy::U16 => out.push("lhz 11, 0(11)".into()),
                                 IrTy::I32 => out.push("lwa 11, 0(11)".into()),
-                                IrTy::U32 => out.push("lwz 11, 0(11)".into()),
-                                IrTy::I64 | IrTy::U64 => out.push("ld 11, 0(11)".into()),
+                                IrTy::U32 | IrTy::F32 => out.push("lwz 11, 0(11)".into()),
+                                IrTy::I64 | IrTy::U64 | IrTy::F64 => out.push("ld 11, 0(11)".into()),
                             }
                             store_loc(&mut out, dloc, "11", spill_base);
                         }
@@ -349,8 +349,8 @@ pub fn emit_ppc64le(
                     let mn = match ty {
                         IrTy::I8 | IrTy::U8 => "stb",
                         IrTy::I16 | IrTy::U16 => "sth",
-                        IrTy::I32 | IrTy::U32 => "stw",
-                        IrTy::I64 | IrTy::U64 => "std",
+                        IrTy::I32 | IrTy::U32 | IrTy::F32 => "stw",
+                        IrTy::I64 | IrTy::U64 | IrTy::F64 => "std",
                     };
                     out.push(format!("{} 12, 0(11)", mn));
                 }
@@ -369,7 +369,7 @@ pub fn emit_ppc64le(
                                     out.push("sld 11, 11, 0".into());
                                     out.push("srd 11, 11, 0".into());
                                 }
-                                IrTy::I64 | IrTy::U64 => {}
+                                IrTy::I64 | IrTy::U64 | IrTy::F32 | IrTy::F64 => {}
                             }
                             store_loc(&mut out, dloc, "11", spill_base);
                         }

@@ -423,8 +423,8 @@ pub fn emit_riscv64(
                                 IrTy::I16 => "lh",
                                 IrTy::U16 => "lhu",
                                 IrTy::I32 => "lw",
-                                IrTy::U32 => "lwu",
-                                IrTy::I64 | IrTy::U64 => "ld",
+                                IrTy::U32 | IrTy::F32 => "lwu",
+                                IrTy::I64 | IrTy::U64 | IrTy::F64 => "ld",
                             };
                             out.push(format!("{} t0, 0(t0)", mn));
                             store_loc(&mut out, dloc, "t0", spill_base);
@@ -437,8 +437,8 @@ pub fn emit_riscv64(
                     let mn = match ty {
                         IrTy::I8 | IrTy::U8 => "sb",
                         IrTy::I16 | IrTy::U16 => "sh",
-                        IrTy::I32 | IrTy::U32 => "sw",
-                        IrTy::I64 | IrTy::U64 => "sd",
+                        IrTy::I32 | IrTy::U32 | IrTy::F32 => "sw",
+                        IrTy::I64 | IrTy::U64 | IrTy::F64 => "sd",
                     };
                     out.push(format!("{} t1, 0(t0)", mn));
                 }
@@ -465,7 +465,7 @@ pub fn emit_riscv64(
                                     out.push("slli t0, t0, 32".into());
                                     out.push("srli t0, t0, 32".into());
                                 }
-                                IrTy::I64 | IrTy::U64 => {}
+                                IrTy::I64 | IrTy::U64 | IrTy::F32 | IrTy::F64 => {}
                             }
                             store_loc(&mut out, dloc, "t0", spill_base);
                         }

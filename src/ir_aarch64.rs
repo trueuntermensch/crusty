@@ -383,8 +383,8 @@ pub fn emit_aarch64(
                             IrTy::I16 => "ldrsh x0, [x1]",
                             IrTy::U16 => "ldrh w0, [x1]",
                             IrTy::I32 => "ldrsw x0, [x1]",
-                            IrTy::U32 => "ldr w0, [x1]",
-                            IrTy::I64 | IrTy::U64 => "ldr x0, [x1]",
+                            IrTy::U32 | IrTy::F32 => "ldr w0, [x1]",
+                            IrTy::I64 | IrTy::U64 | IrTy::F64 => "ldr x0, [x1]",
                         };
                         out.push(ins.into());
                         store_loc(&mut out, vloc[d], "x0");
@@ -396,8 +396,8 @@ pub fn emit_aarch64(
                     let ins = match ty {
                         IrTy::I8 | IrTy::U8 => "strb w0, [x1]",
                         IrTy::I16 | IrTy::U16 => "strh w0, [x1]",
-                        IrTy::I32 | IrTy::U32 => "str w0, [x1]",
-                        IrTy::I64 | IrTy::U64 => "str x0, [x1]",
+                        IrTy::I32 | IrTy::U32 | IrTy::F32 => "str w0, [x1]",
+                        IrTy::I64 | IrTy::U64 | IrTy::F64 => "str x0, [x1]",
                     };
                     out.push(ins.into());
                 }
@@ -412,7 +412,7 @@ pub fn emit_aarch64(
                             IrTy::U16 => out.push("uxth w0, w0".into()),
                             IrTy::I32 => out.push("sxtw x0, w0".into()),
                             IrTy::U32 => out.push("mov w0, w0".into()),
-                            IrTy::I64 | IrTy::U64 => {
+                            IrTy::I64 | IrTy::U64 | IrTy::F32 | IrTy::F64 => {
                                 if !from.is_64() {
                                     if from.is_signed() {
                                         out.push("sxtw x0, w0".into());

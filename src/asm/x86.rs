@@ -2024,7 +2024,7 @@ fn encode_sse(
             };
             Some(two(a, &mut enc, opc, prefix, &src, &dst))
         }
-        "cvtsi2sd" | "cvtsi2ss" => {
+        "cvtsi2sd" | "cvtsi2sdq" | "cvtsi2sdl" | "cvtsi2ss" | "cvtsi2ssq" | "cvtsi2ssl" => {
             let src = match parse(&ops[0]) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
@@ -2033,7 +2033,7 @@ fn encode_sse(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let prefix = if mn == "cvtsi2sd" { 0xf2 } else { 0xf3 };
+            let prefix = if mn.starts_with("cvtsi2sd") { 0xf2 } else { 0xf3 };
             enc.prefixes.push(prefix);
             if matches!(src, Op::Reg(_, 8)) {
                 enc.rex_w = true;
@@ -2052,7 +2052,7 @@ fn encode_sse(
                 _ => Some(Err("cvtsi2sd dst xmm".into())),
             }
         }
-        "cvttsd2si" | "cvttss2si" => {
+        "cvttsd2si" | "cvttsd2siq" | "cvttsd2sil" | "cvttss2si" | "cvttss2siq" | "cvttss2sil" => {
             let src = match parse(&ops[0]) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),

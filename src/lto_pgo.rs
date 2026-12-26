@@ -68,6 +68,8 @@ fn enc_ty(ty: IrTy) -> u8 {
         IrTy::U32 => 5,
         IrTy::I64 => 6,
         IrTy::U64 => 7,
+        IrTy::F32 => 8,
+        IrTy::F64 => 9,
     }
 }
 
@@ -81,6 +83,8 @@ fn dec_ty(v: u8) -> Option<IrTy> {
         5 => IrTy::U32,
         6 => IrTy::I64,
         7 => IrTy::U64,
+        8 => IrTy::F32,
+        9 => IrTy::F64,
         _ => return None,
     })
 }

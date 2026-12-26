@@ -527,6 +527,107 @@ fn ty_signed(ty: IrTy) -> bool {
     ty.is_signed()
 }
 
+/// Split hot pre-call live ranges out of call-crossing vregs when register pressure
+/// exceeds the callee-saved pool, keeping pre-call uses in caller-saved scratch regs.
+fn split_live_ranges_around_calls(f: &IrFunc) -> Option<IrFunc> {
+    let mut out = f.clone();
+    let mut changed = false;
+    for bi in 0..out.blocks.len() {
+        let mut call_idxs = Vec::new();
+        for (ii, inst) in out.blocks[bi].insts.iter().enumerate() {
+            if matches!(inst.op, IrOp::Call { .. }) {
+                call_idxs.push(ii);
+            }
+        }
+        if call_idxs.is_empty() {
+            continue;
+        }
+        let first_call = call_idxs[0];
+        let mut splits: Vec<(usize, VReg, VReg)> = Vec::new();
+        for di in 0..first_call {
+            let Some(v) = out.blocks[bi].insts[di].dst else { continue };
+            if matches!(out.blocks[bi].insts[di].op, IrOp::Const(_) | IrOp::Str(_) | IrOp::Alloca(_)) {
+                continue;
+            }
+            let pre_uses = out.blocks[bi].insts[di + 1..first_call]
+                .iter()
+                .filter(|i| inst_uses_vreg(&i.op, v))
+                .count();
+            if pre_uses < 2 {
+                continue;
+            }
+            let post_uses_here = out.blocks[bi].insts[first_call..]
+                .iter()
+                .any(|i| inst_uses_vreg(&i.op, v))
+                || term_uses_vreg(&out.blocks[bi].term, v);
+            let used_other_blk = out.blocks.iter().enumerate().any(|(obi, ob)| {
+                obi != bi && (ob.insts.iter().any(|i| inst_uses_vreg(&i.op, v)) || term_uses_vreg(&ob.term, v))
+            });
+            if post_uses_here && !used_other_blk {
+                let nv = out.fresh_vreg(out.vreg_tys[v]);
+                splits.push((di, v, nv));
+            }
+        }
+        if splits.len() <= CALLEE_REGS.len() {
+            continue;
+        }
+        // Keep `v` for pre-call uses (`SCRATCH_LEAF_REGS`), copy to `nv` right before `first_call` for post-call.
+        let mut shift = 0usize;
+        for (_, v, nv) in splits {
+            let ty = out.vreg_tys[v];
+            let c_pos = first_call + shift;
+            out.blocks[bi].insts.insert(
+                c_pos,
+                crate::ir::IrInst { dst: Some(nv), ty, op: IrOp::Copy(v) },
+            );
+            shift += 1;
+            for inst in &mut out.blocks[bi].insts[c_pos + 1..] {
+                replace_vreg_in_op(&mut inst.op, v, nv);
+            }
+            replace_vreg_in_term(&mut out.blocks[bi].term, v, nv);
+            changed = true;
+        }
+    }
+    if changed { Some(out) } else { None }
+}
+
+fn inst_uses_vreg(op: &IrOp, v: VReg) -> bool {
+    match op {
+        IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) | IrOp::StoreLocal(_, s) => *s == v,
+        IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => *a == v || *b == v,
+        IrOp::Select(c, t, e) => *c == v || *t == v || *e == v,
+        IrOp::Call { args, .. } => args.contains(&v),
+        IrOp::Phi(edges) => edges.iter().any(|&(_, ev)| ev == v),
+        _ => false,
+    }
+}
+
+fn term_uses_vreg(t: &IrTerm, v: VReg) -> bool {
+    match t {
+        IrTerm::Branch(c, _, _) | IrTerm::Return(Some(c)) => *c == v,
+        _ => false,
+    }
+}
+
+fn replace_vreg_in_op(op: &mut IrOp, old: VReg, new: VReg) {
+    let rep = |x: &mut VReg| { if *x == old { *x = new; } };
+    match op {
+        IrOp::Copy(s) | IrOp::UnaryOp(_, s) | IrOp::Cast(_, s) | IrOp::LoadPtr(_, s) | IrOp::StoreLocal(_, s) => rep(s),
+        IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => { rep(a); rep(b); }
+        IrOp::Select(c, t, e) => { rep(c); rep(t); rep(e); }
+        IrOp::Call { args, .. } => { for a in args { rep(a); } }
+        IrOp::Phi(edges) => { for (_, ev) in edges { rep(ev); } }
+        _ => {}
+    }
+}
+
+fn replace_vreg_in_term(t: &mut IrTerm, old: VReg, new: VReg) {
+    match t {
+        IrTerm::Branch(c, _, _) | IrTerm::Return(Some(c)) => { if *c == old { *c = new; } }
+        _ => {}
+    }
+}
+
 /// Emit an `IrFunc` directly into x86-64 machine bytes.
 /// Returns `None` if the function uses a construct that should fall back to
 /// the text emitter (e.g. >6 call args or SSE2 auto-vectorization pattern).
@@ -535,8 +636,8 @@ pub fn emit_x86_64_direct(
     no_sse: bool,
     gen_str: &mut dyn FnMut(&[u8]) -> String,
 ) -> Option<DirectChunk> {
-    // Reject >6 call args for now (stack args handled by text emitter).
-    if f.params.len() > 6 {
+    // Reject >6 call args or float IR (handled by ir_codegen SSE emitter).
+    if f.params.len() > 6 || crate::ir::has_float(f) {
         return None;
     }
     for blk in &f.blocks {
@@ -558,6 +659,18 @@ pub fn emit_x86_64_direct(
             return Some(chunk);
         }
     }
+
+    let split_func;
+    let f = if f.has_calls {
+        if let Some(sf) = split_live_ranges_around_calls(f) {
+            split_func = sf;
+            &split_func
+        } else {
+            f
+        }
+    } else {
+        f
+    };
 
     let pool: Vec<u8> = if !f.has_calls && f.params.len() <= 4 {
         let mut v = SCRATCH_LEAF_REGS.to_vec();
@@ -1337,8 +1450,8 @@ fn emit_inst(
                         IrTy::U8 => b.movzx_b(base_r, 0, out_r),
                         IrTy::I16 => b.movsx_w(base_r, 0, out_r),
                         IrTy::U16 => b.movzx_w(base_r, 0, out_r),
-                        IrTy::I32 | IrTy::U32 => b.mov_load(false, base_r, 0, out_r),
-                        IrTy::I64 | IrTy::U64 => b.mov_load(true, base_r, 0, out_r),
+                        IrTy::I32 | IrTy::U32 | IrTy::F32 => b.mov_load(false, base_r, 0, out_r),
+                        IrTy::I64 | IrTy::U64 | IrTy::F64 => b.mov_load(true, base_r, 0, out_r),
                     }
                     store_dst(b, d, out_r);
                 }
@@ -1383,8 +1496,8 @@ fn emit_inst(
             match ty {
                 IrTy::I8 | IrTy::U8 => b.mov_store_b(val_r, base_r, 0),
                 IrTy::I16 | IrTy::U16 => b.mov_store_w(val_r, base_r, 0),
-                IrTy::I32 | IrTy::U32 => b.mov_store(false, val_r, base_r, 0),
-                IrTy::I64 | IrTy::U64 => b.mov_store(true, val_r, base_r, 0),
+                IrTy::I32 | IrTy::U32 | IrTy::F32 => b.mov_store(false, val_r, base_r, 0),
+                IrTy::I64 | IrTy::U64 | IrTy::F64 => b.mov_store(true, val_r, base_r, 0),
             }
         }
         IrOp::Cast(dst_ty, s) => {

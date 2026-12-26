@@ -260,7 +260,9 @@ pub fn emit_x86_64(
                     if let IrOp::BinOp(op, a, b) = inst.op {
                         if is_cmp_op(op) {
                             let cmp_ty = IrTy::common(f.vreg_tys[a], f.vreg_tys[b]);
-                            fused_cmp_for_term.insert(c, (op, a, b, cmp_ty));
+                            if !cmp_ty.is_float() {
+                                fused_cmp_for_term.insert(c, (op, a, b, cmp_ty));
+                            }
                         }
                     }
                 }
@@ -573,11 +575,29 @@ pub fn emit_x86_64(
     }
 
     // Move incoming params into their local homes.
-    for (pi, &sym) in f.params.iter().enumerate() {
+    let mut int_pi = 0usize;
+    let mut flt_pi = 0usize;
+    for &sym in f.params.iter() {
         let ty = f.sym_tys.get(&sym).copied().unwrap_or(IrTy::I32);
         let is64 = ty.is_64();
-        let src = if is64 { ARG_REGS_64[pi] } else { ARG_REGS_32[pi] };
         let dst_loc = local_homes[&sym];
+        if ty.is_float() {
+            let xmm = format!("%xmm{}", flt_pi);
+            flt_pi += 1;
+            match dst_loc {
+                Loc::Reg64(r) => {
+                    let mv = if ty == IrTy::F64 { "movq" } else { "movd" };
+                    out.push(format!("{} {}, {}", mv, xmm, pool.name(r, is64)));
+                }
+                Loc::Spill(off) => {
+                    let mv = if ty == IrTy::F64 { "movsd" } else { "movss" };
+                    out.push(format!("{} {}, -{}(%rbp)", mv, xmm, off));
+                }
+            }
+            continue;
+        }
+        let src = if is64 { ARG_REGS_64[int_pi] } else { ARG_REGS_32[int_pi] };
+        int_pi += 1;
         match dst_loc {
             Loc::Reg64(r) => {
                 let dst = pool.name(r, is64);
@@ -934,8 +954,8 @@ pub fn emit_x86_64(
                                             crate::ir::IrTy::U8 => format!("movzbl {}, %eax", mem),
                                             crate::ir::IrTy::I16 => format!("movswl {}, %eax", mem),
                                             crate::ir::IrTy::U16 => format!("movzwl {}, %eax", mem),
-                                            crate::ir::IrTy::I32 | crate::ir::IrTy::U32 => format!("movl {}, %eax", mem),
-                                            crate::ir::IrTy::I64 | crate::ir::IrTy::U64 => format!("movq {}, %rax", mem),
+                                            crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => format!("movl {}, %eax", mem),
+                                            crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => format!("movq {}, %rax", mem),
                                         };
                                         out.push(ins);
                                         store_loc(&mut out, dloc, "%rax", "%eax", ty.is_64());
@@ -950,8 +970,8 @@ pub fn emit_x86_64(
                                     crate::ir::IrTy::U8 => "movzbl (%rcx), %eax",
                                     crate::ir::IrTy::I16 => "movswl (%rcx), %eax",
                                     crate::ir::IrTy::U16 => "movzwl (%rcx), %eax",
-                                    crate::ir::IrTy::I32 | crate::ir::IrTy::U32 => "movl (%rcx), %eax",
-                                    crate::ir::IrTy::I64 | crate::ir::IrTy::U64 => "movq (%rcx), %rax",
+                                    crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => "movl (%rcx), %eax",
+                                    crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => "movq (%rcx), %rax",
                                 };
                                 out.push(ins.into());
                                 store_loc(&mut out, dloc, "%rax", "%eax", ty.is_64());
@@ -984,8 +1004,8 @@ pub fn emit_x86_64(
                                 let ins = match ty {
                                     crate::ir::IrTy::I8 | crate::ir::IrTy::U8 => format!("movb %al, {}", mem),
                                     crate::ir::IrTy::I16 | crate::ir::IrTy::U16 => format!("movw %ax, {}", mem),
-                                    crate::ir::IrTy::I32 | crate::ir::IrTy::U32 => format!("movl %eax, {}", mem),
-                                    crate::ir::IrTy::I64 | crate::ir::IrTy::U64 => format!("movq %rax, {}", mem),
+                                    crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => format!("movl %eax, {}", mem),
+                                    crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => format!("movq %rax, {}", mem),
                                 };
                                 out.push(ins);
                                 emitted_sib = true;
@@ -998,8 +1018,8 @@ pub fn emit_x86_64(
                         let ins = match ty {
                             crate::ir::IrTy::I8 | crate::ir::IrTy::U8 => "movb %al, (%rcx)",
                             crate::ir::IrTy::I16 | crate::ir::IrTy::U16 => "movw %ax, (%rcx)",
-                            crate::ir::IrTy::I32 | crate::ir::IrTy::U32 => "movl %eax, (%rcx)",
-                            crate::ir::IrTy::I64 | crate::ir::IrTy::U64 => "movq %rax, (%rcx)",
+                            crate::ir::IrTy::I32 | crate::ir::IrTy::U32 | crate::ir::IrTy::F32 => "movl %eax, (%rcx)",
+                            crate::ir::IrTy::I64 | crate::ir::IrTy::U64 | crate::ir::IrTy::F64 => "movq %rax, (%rcx)",
                         };
                         out.push(ins.into());
                     }
@@ -1017,6 +1037,54 @@ pub fn emit_x86_64(
                         if let VLoc::Home(dloc) = vlocs[d] {
                             let from = f.vreg_tys[*s];
                             let to64 = to.is_64();
+                            if to.is_float() || from.is_float() {
+                                if *to == from {
+                                    load_val(&mut out, *s, "%rax", "%eax", to64);
+                                    store_loc(&mut out, dloc, "%rax", "%eax", to64);
+                                } else if from == IrTy::F32 && *to == IrTy::F64 {
+                                    load_val(&mut out, *s, "%rax", "%eax", false);
+                                    out.push("movd %eax, %xmm0".into());
+                                    out.push("cvtss2sd %xmm0, %xmm0".into());
+                                    out.push("movq %xmm0, %rax".into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", true);
+                                } else if from == IrTy::F64 && *to == IrTy::F32 {
+                                    load_val(&mut out, *s, "%rax", "%eax", true);
+                                    out.push("movq %rax, %xmm0".into());
+                                    out.push("cvtsd2ss %xmm0, %xmm0".into());
+                                    out.push("movd %xmm0, %eax".into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                } else if to.is_float() {
+                                    load_val(&mut out, *s, "%rax", "%eax", from.is_64());
+                                    if !from.is_64() {
+                                        if from.is_signed() {
+                                            out.push("movslq %eax, %rax".into());
+                                        } else {
+                                            out.push("movl %eax, %eax".into());
+                                        }
+                                    }
+                                    let cvt = if *to == IrTy::F64 { "cvtsi2sdq" } else { "cvtsi2ssq" };
+                                    out.push(format!("{} %rax, %xmm0", cvt));
+                                    if *to == IrTy::F64 {
+                                        out.push("movq %xmm0, %rax".into());
+                                        store_loc(&mut out, dloc, "%rax", "%eax", true);
+                                    } else {
+                                        out.push("movd %xmm0, %eax".into());
+                                        store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                    }
+                                } else {
+                                    // F32/F64 -> integer
+                                    if from == IrTy::F64 {
+                                        load_val(&mut out, *s, "%rax", "%eax", true);
+                                        out.push("movq %rax, %xmm0".into());
+                                        out.push("cvttsd2siq %xmm0, %rax".into());
+                                    } else {
+                                        load_val(&mut out, *s, "%rax", "%eax", false);
+                                        out.push("movd %eax, %xmm0".into());
+                                        out.push("cvttss2siq %xmm0, %rax".into());
+                                    }
+                                    store_loc(&mut out, dloc, "%rax", "%eax", to64);
+                                }
+                            } else {
                             match to {
                                 crate::ir::IrTy::I8 => {
                                     load_val(&mut out, *s, "%rax", "%eax", false);
@@ -1050,12 +1118,41 @@ pub fn emit_x86_64(
                                     store_loc(&mut out, dloc, "%rax", "%eax", to64);
                                 }
                             }
+                            }
                         }
                     }
                 }
                 IrOp::UnaryOp(op, s) => {
                     if let Some(d) = inst.dst {
                         if let VLoc::Home(dloc) = vlocs[d] {
+                            let src_ty = f.vreg_tys[*s];
+                            if src_ty.is_float() {
+                                let s64 = src_ty.is_64();
+                                load_val(&mut out, *s, "%rax", "%eax", s64);
+                                match op {
+                                    UnOp::Neg => {
+                                        if s64 {
+                                            out.push("movabsq $-9223372036854775808, %rcx".into());
+                                            out.push("xorq %rcx, %rax".into());
+                                        } else {
+                                            out.push("xorl $-2147483648, %eax".into());
+                                        }
+                                        store_loc(&mut out, dloc, "%rax", "%eax", s64);
+                                    }
+                                    UnOp::Plus => store_loc(&mut out, dloc, "%rax", "%eax", s64),
+                                    UnOp::Not => {
+                                        out.push(if s64 { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
+                                        out.push("xorpd %xmm1, %xmm1".into());
+                                        out.push(if s64 { "ucomisd %xmm1, %xmm0" } else { "ucomiss %xmm1, %xmm0" }.into());
+                                        out.push("sete %al".into());
+                                        out.push("setnp %cl".into());
+                                        out.push("andb %cl, %al".into());
+                                        out.push("movzbl %al, %eax".into());
+                                        store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                    }
+                                    _ => {}
+                                }
+                            } else {
                             load_val(&mut out, *s, "%rax", "%eax", is64);
                             match op {
                                 UnOp::Neg => out.push(if is64 { "negq %rax" } else { "negl %eax" }.into()),
@@ -1068,6 +1165,7 @@ pub fn emit_x86_64(
                                 _ => {}
                             }
                             store_loc(&mut out, dloc, "%rax", "%eax", is64);
+                            }
                         }
                     }
                 }
@@ -1081,6 +1179,62 @@ pub fn emit_x86_64(
                             };
                             let o64 = op_ty.is_64();
                             let signed = op_ty.is_signed();
+
+                            if op_ty.is_float() {
+                                load_val(&mut out, *a, "%rax", "%eax", o64);
+                                load_val(&mut out, *b, "%rcx", "%ecx", o64);
+                                out.push(if o64 { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
+                                out.push(if o64 { "movq %rcx, %xmm1" } else { "movd %ecx, %xmm1" }.into());
+                                let suf = if o64 { "sd" } else { "ss" };
+                                if is_cmp_op(*op) {
+                                    match op {
+                                        BinOp::Eq => {
+                                            out.push(format!("ucomi{} %xmm1, %xmm0", suf));
+                                            out.push("sete %al".into());
+                                            out.push("setnp %cl".into());
+                                            out.push("andb %cl, %al".into());
+                                        }
+                                        BinOp::Ne => {
+                                            out.push(format!("ucomi{} %xmm1, %xmm0", suf));
+                                            out.push("setne %al".into());
+                                            out.push("setp %cl".into());
+                                            out.push("orb %cl, %al".into());
+                                        }
+                                        BinOp::Lt => {
+                                            out.push(format!("ucomi{} %xmm0, %xmm1", suf));
+                                            out.push("seta %al".into());
+                                        }
+                                        BinOp::Le => {
+                                            out.push(format!("ucomi{} %xmm0, %xmm1", suf));
+                                            out.push("setae %al".into());
+                                        }
+                                        BinOp::Gt => {
+                                            out.push(format!("ucomi{} %xmm1, %xmm0", suf));
+                                            out.push("seta %al".into());
+                                        }
+                                        BinOp::Ge => {
+                                            out.push(format!("ucomi{} %xmm1, %xmm0", suf));
+                                            out.push("setae %al".into());
+                                        }
+                                        _ => {}
+                                    }
+                                    out.push("movzbl %al, %eax".into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", false);
+                                } else {
+                                    let mnem = match op {
+                                        BinOp::Add => "add",
+                                        BinOp::Sub => "sub",
+                                        BinOp::Mul => "mul",
+                                        BinOp::Div => "div",
+                                        _ => "add",
+                                    };
+                                    out.push(format!("{}{} %xmm1, %xmm0", mnem, suf));
+                                    out.push(if o64 { "movq %xmm0, %rax" } else { "movd %xmm0, %eax" }.into());
+                                    store_loc(&mut out, dloc, "%rax", "%eax", o64);
+                                }
+                                ii += 1;
+                                continue;
+                            }
 
                             // Fast path for register destination without clobbering.
                             let direct_reg = if let Loc::Reg64(r) = dloc {
@@ -1239,10 +1393,24 @@ pub fn emit_x86_64(
                     varargs,
                     ret_void,
                 } => {
-                    for (ai, &av) in args.iter().enumerate() {
+                    let mut int_ai = 0usize;
+                    let mut flt_ai = 0usize;
+                    for &av in args.iter() {
                         let aty = f.vreg_tys[av];
                         let a64 = aty.is_64();
-                        load_val(&mut out, av, ARG_REGS_64[ai], ARG_REGS_32[ai], a64);
+                        if aty.is_float() {
+                            load_val(&mut out, av, "%rax", "%eax", a64);
+                            out.push(format!(
+                                "{} {}, %xmm{}",
+                                if a64 { "movq" } else { "movd" },
+                                if a64 { "%rax" } else { "%eax" },
+                                flt_ai
+                            ));
+                            flt_ai += 1;
+                        } else {
+                            load_val(&mut out, av, ARG_REGS_64[int_ai], ARG_REGS_32[int_ai], a64);
+                            int_ai += 1;
+                        }
                     }
                     let is_tail = alloca_offs.is_empty()
                         && ii + 1 == blk.insts.len()
@@ -1266,12 +1434,15 @@ pub fn emit_x86_64(
                         continue;
                     }
                     if *varargs {
-                        out.push("xorl %eax, %eax".into());
+                        out.push(format!("movb ${}, %al", flt_ai.min(8)));
                     }
                     out.push(format!("call {}@PLT", name));
                     if !*ret_void {
                         if let Some(d) = inst.dst {
                             if let VLoc::Home(dloc) = vlocs[d] {
+                                if inst.ty.is_float() {
+                                    out.push(if is64 { "movq %xmm0, %rax" } else { "movd %xmm0, %eax" }.into());
+                                }
                                 store_loc(&mut out, dloc, "%rax", "%eax", is64);
                             }
                         }
@@ -1389,6 +1560,9 @@ pub fn emit_x86_64(
             IrTerm::Return(v) => {
                 if let (Some(rv), Some(rt)) = (v, f.ret_ty) {
                     load_val(&mut out, *rv, "%rax", "%eax", rt.is_64());
+                    if rt.is_float() {
+                        out.push(if rt.is_64() { "movq %rax, %xmm0" } else { "movd %eax, %xmm0" }.into());
+                    }
                 }
                 emit_epilogue(&mut out);
             }
