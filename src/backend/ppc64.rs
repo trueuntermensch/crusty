@@ -232,6 +232,19 @@ impl Backend for Ppc64 {
     fn frame_align(&self) -> usize {
         16
     }
+    fn asm_gp_name(&self, root: &str, _ty_size: usize, _modc: Option<char>) -> String {
+        root.trim_start_matches('r').trim_start_matches('$').trim_start_matches('%').to_string()
+    }
+    fn asm_mem_text(&self, scratch: &str) -> String { format!("0({})", scratch) }
+    fn asm_imm_text(&self, v: i128) -> String { v.to_string() }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mr 3, {}", reg) }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "3" || reg == "r3" { None } else { Some(format!("mr {}, 3", reg)) }
+    }
+    fn vec16_load_from_acc(&mut self) {
+        self.emit("lfd 1, 0(3)".into());
+        self.emit("lfd 2, 8(3)".into());
+    }
 
     fn set_va_save(&mut self, bytes: usize) {
         self.va_save = bytes;

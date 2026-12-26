@@ -2,16 +2,15 @@
 
 <div align="center">
   <img src="cool-logo.webp" alt="crusty logo" width="240" />
-  <h1>crusty — a small C compiler in Rust</h1>
+  <h1>crusty — a compact C compiler in Rust</h1>
 </div>
 
-`crusty` is a compact C compiler written in Rust (~54k lines including
-seven backends), with a full token-stream preprocessor. It emits direct
-x86-64 ELF machine code from CFG IR (bypassing `.s` text round-trips for `-c`/linking)
+`crusty` is a compact C compiler written in Rust (with an optional C++20 frontend in `crates/crusty-cxx`), featuring a full token-stream preprocessor. It emits direct
+ELF machine code from CFG IR (bypassing `.s` text round-trips for `-c`/linking via `src/ir_x86_emit.rs` on x86-64 and `src/ir_direct.rs` across AArch64/ARM32/i386/RISC-V64/LoongArch64/PPC64LE),
 and GNU assembly for **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** and **PowerPC64 LE**, assembles
 its own output with a built-in assembler (ELF objects written directly, including x86 VEX/EVEX for AVX/AVX2/AVX-512), links
 freestanding programs with a built-in linker, and delegates hosted linking to
-the system toolchain, which keeps the compiler small and portable across
+the system toolchain, which keeps the compiler compact and portable across
 Linux/BSD.
 
 ## why?
@@ -32,7 +31,7 @@ Real-world C projects on Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 
 | **`stb_image`** (512×512 PNG encode + 10× decode) | **346 ms** / 189 ms | 366 ms / 83 ms | 2,415 ms / 24 ms | 135 ms / 83 ms | 1,305 ms / 23 ms |
 | **`chibicc`** (build + full `make test` suite) | **468 ms** / 2,151 ms | 466 ms / 2,020 ms | 1,747 ms / 1,990 ms | 251 ms / 2,204 ms | 831 ms / 2,161 ms |
 
-Highlights: **3.7×–9.2× faster compilation** than `gcc -O2` and **1.8×–4.4× faster** than `clang -O2` across real codebases (including 250K-LoC `sqlite3.c`), and `chibicc` test suite execution already matches/beats `clang -O2` (`2,151 ms` vs `2,161 ms`). Runtime on compute-heavy loops (`sqlite3`, `miniz`, `stb_image`) still trails `gcc -O2`/`clang -O2` by ~4.5–8× until `try_lower_func` covers local arrays/structs/floats.
+Highlights: **3.7×–9.2× faster compilation** than `gcc -O2` and **1.8×–4.4× faster** than `clang -O2` across real codebases (including 250K-LoC `sqlite3.c`), and `chibicc` test suite execution already matches/beats `clang -O2` (`2,151 ms` vs `2,161 ms`). In `0.12.0` (`TypeId`/`TypeInterner`, `AstArena`, `F32`/`F64` IR, parallel TUs), `sqlite3.c -O2` compiles in **3.00s** vs `clang -O2` **8.93s** and `gcc -O2` **19.46s**.
 
 ## Build
 
@@ -46,7 +45,7 @@ cargo build --release --no-default-features --features riscv64  # ~3.7 MB (-26%)
 cargo build --release --no-default-features --features "x86_64,aarch64"
 ```
 
-Available feature flags: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`.
+Available feature flags: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`, `cxx` (`default`, C++20 frontend crate `crates/crusty-cxx`), `dwarf` (`default`, DWARF v4 debug info).
 
 ## Usage
 
@@ -80,10 +79,11 @@ deleted. Parse errors carry `file:line:column` locations.
 |-------|------|-------|
 | Preprocessor | `src/cpp.rs` | token-stream macros, conditionals, includes |
 | Lexer | `src/lexer.rs` | tokenizer, string escapes/concatenation, literals |
-| Parser | `src/parser.rs` | recursive descent, symbol table, struct layout |
-| AST | `src/ast.rs` | types, expressions, statements, sizes/alignment |
-| IR & Opt | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs` | CFG IR, GVN, TBAA, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2 vectorization, direct x86-64 machine-code emitter |
-| Codegen | `src/codegen.rs` | target-independent AST walk over a stack machine + direct ELF writer (`finish_elf`) |
+| Parser | `src/parser/{mod,types,expr,stmt,decl,sema,intrinsics,inline_asm,attr}.rs` | recursive descent, symbol table, struct layout, `TypeId` interning |
+| AST | `src/ast.rs` | `TypeId`/`TypeInterner`, `AstArena<T>`, expressions, statements, sizes/alignment |
+| C++20 | `crates/crusty-cxx/` | optional C++20 frontend crate (feature `cxx`) |
+| IR & Opt | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs`, `src/ir_direct.rs` | CFG IR (`F32`/`F64` + integer SSA), GVN, TBAA, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2/AVX2 vectorization, live-range splitting, direct ELF emitters |
+| Codegen | `src/codegen/{mod,globals,inline_asm,fast_x64,stmt,expr,complex,simd}.rs` | target-independent AST walk over a stack machine + direct ELF writer (`finish_elf`) |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | instruction selection, ABI, peepholes |
 | Assembler | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | built-in ELF assembler for all 7 targets (incl. `src/asm/x86_vex.rs` for AVX/AVX2/AVX-512/FMA3/BMI1/2) |
 | Linker | `src/link.rs`, `src/dynlink.rs` | built-in static linker with `--gc-sections` (`-nostdlib`), x86-64 dynamic linking/`-shared` |
@@ -94,7 +94,7 @@ Value model: expression results live in the accumulator (`%rax`/`eax`, `x0`,
 the right, and pop the left into the second register, so `acc = right`,
 `second = left` and no operand swap is needed. Floating point uses the same
 convention (`xmm0`/`xmm1`, `fa0`/`fa1`, x87 stack). Spilled locals live in stack slots; the
-x86-64 backend adds a small register allocator (up to four callee-saved
+x86-64 backend adds a compact register allocator (up to four callee-saved
 `r12`–`r15` for integer scalars in functions containing loops, excluding
 floating-point and address-taken variables) plus a peephole pass
 (compare+branch fusion, `push`/`pop` folding, `incq` for statements,
@@ -115,7 +115,7 @@ See [docs/DETAILS.md](docs/DETAILS.md) for per-target ABI notes, preprocessor de
 
 ## Tests
 
-- `cargo test --release`: 14 unit tests (lexer, cpp, layout, IR).
+- `cargo test --workspace --release`: 15 unit tests (lexer, cpp, layout, IR, `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 regression tests, 14 negative tests, `-M`/`-MM`, `-shared`, mixed ABI, `-std=*`, 7 assembly checks, 3 freestanding link checks, `-O0`/`-O2` checks.
 - On `ppc64le`, ELF64 ELFv2 object and static executable generation is verified with `readelf` (no `qemu-ppc64le` on host).
 

@@ -236,6 +236,19 @@ impl Backend for RiscV64 {
     fn frame_align(&self) -> usize {
         16
     }
+    fn asm_gp_name(&self, root: &str, _ty_size: usize, _modc: Option<char>) -> String {
+        format!("%{}", root.trim_start_matches('%'))
+    }
+    fn asm_mem_text(&self, scratch: &str) -> String { format!("({})", scratch) }
+    fn asm_imm_text(&self, v: i128) -> String { v.to_string() }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mv a0, {}", reg) }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "a0" { None } else { Some(format!("mv {}, a0", reg)) }
+    }
+    fn vec16_load_from_acc(&mut self) {
+        self.emit("fld fa0, 0(a0)".into());
+        self.emit("fld fa1, 8(a0)".into());
+    }
 
     fn set_va_save(&mut self, bytes: usize) {
         self.va_save = bytes;

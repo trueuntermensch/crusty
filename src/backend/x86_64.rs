@@ -993,6 +993,73 @@ impl Backend for X86_64 {
     fn frame_align(&self) -> usize {
         16
     }
+    fn asm_canonical_reg(&self, r: &str) -> String {
+        let s = r.trim().trim_start_matches('%').to_ascii_lowercase();
+        match s.as_str() {
+            "eax" | "ax" | "al" | "ah" => "rax".into(),
+            "ebx" | "bx" | "bl" | "bh" => "rbx".into(),
+            "ecx" | "cx" | "cl" | "ch" => "rcx".into(),
+            "edx" | "dx" | "dl" | "dh" => "rdx".into(),
+            "esi" | "si" | "sil" => "rsi".into(),
+            "edi" | "di" | "dil" => "rdi".into(),
+            "ebp" | "bp" | "bpl" => "rbp".into(),
+            "esp" | "sp" | "spl" => "rsp".into(),
+            _ => {
+                if s.starts_with('r') && s.len() >= 3 && s.as_bytes()[1].is_ascii_digit() {
+                    let bytes = s.as_bytes();
+                    let mut end = 1;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() { end += 1; }
+                    if end < bytes.len() && matches!(bytes[end], b'd' | b'w' | b'b') {
+                        return s[..end].to_string();
+                    }
+                }
+                s
+            }
+        }
+    }
+    fn asm_gp_name(&self, root: &str, ty_size: usize, modc: Option<char>) -> String {
+        let default_bits = match ty_size { 1 => 8u8, 2 => 16, 4 => 32, _ => 64 };
+        let canon = self.asm_canonical_reg(root);
+        let names: (&str, &str, &str, &str) = match canon.as_str() {
+            "rax" => ("rax", "eax", "ax", "al"),
+            "rbx" => ("rbx", "ebx", "bx", "bl"),
+            "rcx" => ("rcx", "ecx", "cx", "cl"),
+            "rdx" => ("rdx", "edx", "dx", "dl"),
+            "rsi" => ("rsi", "esi", "si", "sil"),
+            "rdi" => ("rdi", "edi", "di", "dil"),
+            "rbp" => ("rbp", "ebp", "bp", "bpl"),
+            "rsp" => ("rsp", "esp", "sp", "spl"),
+            "r8" => ("r8", "r8d", "r8w", "r8b"),
+            "r9" => ("r9", "r9d", "r9w", "r9b"),
+            "r10" => ("r10", "r10d", "r10w", "r10b"),
+            "r11" => ("r11", "r11d", "r11w", "r11b"),
+            "r12" => ("r12", "r12d", "r12w", "r12b"),
+            "r13" => ("r13", "r13d", "r13w", "r13b"),
+            "r14" => ("r14", "r14d", "r14w", "r14b"),
+            "r15" => ("r15", "r15d", "r15w", "r15b"),
+            other => panic!("inline asm: unknown x86-64 register {}", other),
+        };
+        if modc == Some('h') {
+            let hi = match canon.as_str() {
+                "rax" => "ah", "rbx" => "bh", "rcx" => "ch", "rdx" => "dh",
+                _ => panic!("inline asm: register %{} has no high-byte part", canon),
+            };
+            return format!("%{}", hi);
+        }
+        let bits = match modc {
+            Some('b') => 8, Some('w') => 16, Some('k') => 32, Some('q') => 64,
+            _ => default_bits,
+        };
+        let nm = match bits { 64 => names.0, 32 => names.1, 16 => names.2, _ => names.3 };
+        format!("%{}", nm)
+    }
+    fn asm_mem_text(&self, scratch: &str) -> String { format!("(%{})", scratch) }
+    fn asm_imm_text(&self, v: i128) -> String { format!("${}", v) }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("movq %{}, %rax", reg) }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "rax" { None } else { Some(format!("movq %rax, %{}", reg)) }
+    }
+    fn vec16_load_from_acc(&mut self) { self.emit("movups (%rax), %xmm0".into()); }
 
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool) {
         self.frame = frame;

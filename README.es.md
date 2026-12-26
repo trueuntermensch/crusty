@@ -2,17 +2,16 @@
 
 <div align="center">
   <img src="cool-logo.webp" alt="crusty logo" width="240" />
-  <h1>crusty — un compilador de C pequeño en Rust</h1>
+  <h1>crusty — un compilador de C compacto en Rust</h1>
 </div>
 
-`crusty` es un compilador de C compacto escrito en Rust (~54k líneas
-con siete backends) y un preprocesador token-stream completo. Emite
-código máquina ELF x86-64 **directamente desde el CFG IR** (sin pasar por `.s`)
+`crusty` es un compilador de C compacto escrito en Rust (con un frontend opcional de C++20 en `crates/crusty-cxx`) y un preprocesador token-stream completo. Emite
+código máquina ELF **directamente desde el CFG IR** (sin pasar por `.s`, mediante `src/ir_x86_emit.rs` en x86-64 y `src/ir_direct.rs` en AArch64/ARM32/i386/RISC-V64/LoongArch64/PPC64LE)
 y ensamblador GNU para **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** y **PowerPC64 LE**; ensambla
 su propia salida con un ensamblador integrado (escribe objetos ELF directamente, incl. x86 VEX/EVEX para AVX/AVX2/AVX-512),
 enlaza los programas freestanding con un enlazador integrado y delega el enlazado
 hosted a la cadena de herramientas del sistema, lo que mantiene
-al compilador pequeño y portable entre Linux/BSD.
+al compilador compacto y portable entre Linux/BSD.
 
 ## ¿por qué?
 
@@ -33,7 +32,7 @@ Proyectos reales en C sobre Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crus
 | **`stb_image`** (PNG 512×512 encode + 10× decode) | **346 ms** / 189 ms | 366 ms / 83 ms | 2,415 ms / 24 ms | 135 ms / 83 ms | 1,305 ms / 23 ms |
 | **`chibicc`** (compilación + suite `make test`) | **468 ms** / 2,151 ms | 466 ms / 2,020 ms | 1,747 ms / 1,990 ms | 251 ms / 2,204 ms | 831 ms / 2,161 ms |
 
-Destacados: compilación **3.7×–9.2× más rápida** que `gcc -O2` y **1.8×–4.4× más rápida** que `clang -O2` en proyectos reales (incluido `sqlite3.c` de ~250k líneas), y ejecución en `chibicc` ya a la par/por delante de `clang -O2` (`2,151 ms` vs `2,161 ms`). En bucles intensivos (`sqlite3`, `miniz`, `stb_image`), el tiempo de ejecución aún está ~4.5–8× por detrás de `gcc -O2`/`clang -O2` hasta ampliar `try_lower_func` a arrays/structs/floats locales.
+Destacados: compilación **3.7×–9.2× más rápida** que `gcc -O2` y **1.8×–4.4× más rápida** que `clang -O2` en proyectos reales (incluido `sqlite3.c` de ~250k líneas), y ejecución en `chibicc` ya a la par/por delante de `clang -O2` (`2,151 ms` vs `2,161 ms`). En `0.12.0` (`TypeId`/`TypeInterner`, `AstArena`, IR `F32`/`F64`, TUs en paralelo), `sqlite3.c -O2` compila en **3.00s** frente a **8.93s** de `clang -O2` y **19.46s** de `gcc -O2`.
 
 ## Compilación
 
@@ -47,7 +46,7 @@ cargo build --release --no-default-features --features riscv64  # ~3.7 MB (-26%)
 cargo build --release --no-default-features --features "x86_64,aarch64"
 ```
 
-Feature flags disponibles: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`.
+Feature flags disponibles: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`, `cxx` (`default`, crate de C++20 `crates/crusty-cxx`), `dwarf` (`default`, depuración DWARF v4).
 
 ## Uso
 
@@ -74,10 +73,11 @@ siguen LP64D. Prueba rápida: `./quicktest.sh`.
 |-------|---------|-------|
 | Preprocesador | `src/cpp.rs` | macros token-stream, condicionales e includes |
 | Léxico | `src/lexer.rs` | tokenizador, escapes y concatenación de strings |
-| Parser | `src/parser.rs` | descenso recursivo, tabla de símbolos, layout de struct |
-| AST | `src/ast.rs` | tipos, expresiones, sentencias, tamaños/alineación |
-| IR y opt. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs` | CFG IR, GVN, TBAA, prop. de constantes/copias, DSE, strength reduction, CSE, DCE, LICM, vectorización SSE2, emisor directo x86-64 |
-| Codegen | `src/codegen.rs` | recorrido de AST independiente del destino + escritor ELF directo (`finish_elf`) |
+| Parser | `src/parser/{mod,types,expr,stmt,decl,sema,intrinsics,inline_asm,attr}.rs` | descenso recursivo, tabla de símbolos, layout de struct, internado `TypeId` |
+| AST | `src/ast.rs` | `TypeId`/`TypeInterner`, `AstArena<T>`, expresiones, sentencias, tamaños/alineación |
+| C++20 | `crates/crusty-cxx/` | crate opcional de frontend C++20 (feature `cxx`) |
+| IR y opt. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs`, `src/ir_direct.rs` | CFG IR (`F32`/`F64` + SSA entero), GVN, TBAA, prop. de constantes/copias, DSE, strength reduction, CSE, DCE, LICM, vectorización SSE2/AVX2, live-range splitting, emisores ELF directos |
+| Codegen | `src/codegen/{mod,globals,inline_asm,fast_x64,stmt,expr,complex,simd}.rs` | recorrido de AST independiente del destino + escritor ELF directo (`finish_elf`) |
 | Backends | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | selección de instrucciones, ABI, peepholes |
 | Ensamblador | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | ensamblador ELF integrado para los 7 destinos (incl. `src/asm/x86_vex.rs` para AVX/AVX2/AVX-512/FMA3/BMI1/2) |
 | Enlazador | `src/link.rs`, `src/dynlink.rs` | enlazador estático integrado con `--gc-sections` (`-nostdlib`), enlazado dinámico/`-shared` en x86-64 |
@@ -105,7 +105,7 @@ Consulta [docs/DETAILS.md](docs/DETAILS.md) para los detalles de ABI, preprocesa
 
 ## Pruebas
 
-- `cargo test --release`: 14 pruebas unitarias (léxico, cpp, layout, IR).
+- `cargo test --workspace --release`: 15 pruebas unitarias (léxico, cpp, layout, IR, `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 regresiones, 14 negativas, `-M`/`-MM`, `-shared`, ABI mixta, `-std=*`, 7 destinos de ensamblado, 3 enlaces freestanding y `-O0`/`-O2`.
 - En `ppc64le`, la generación de objetos y ejecutables estáticos ELF64 ELFv2 se verifica con `readelf` (no hay `qemu-ppc64le` en el host).
 

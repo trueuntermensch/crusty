@@ -980,6 +980,19 @@ impl Backend for Arm {
     fn frame_align(&self) -> usize {
         16
     }
+    fn elf_type_prefix(&self) -> char { '%' }
+    fn ptr_directive(&self) -> &'static str { ".long" }
+    fn ptr_align(&self) -> usize { 4 }
+    fn asm_gp_name(&self, root: &str, _ty_size: usize, _modc: Option<char>) -> String {
+        format!("%{}", root.trim_start_matches('%'))
+    }
+    fn asm_mem_text(&self, scratch: &str) -> String { format!("[{}]", scratch) }
+    fn asm_imm_text(&self, v: i128) -> String { format!("#{}", v) }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mov r0, {}", reg) }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "r0" { None } else { Some(format!("mov {}, r0", reg)) }
+    }
+    fn vec16_load_from_acc(&mut self) { self.emit("vld1.8 {q0}, [r0]".into()); }
 
     fn set_va_save(&mut self, bytes: usize) {
         self.va_save = bytes;

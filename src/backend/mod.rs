@@ -137,6 +137,29 @@ pub trait Backend {
     /// required stack alignment of the function frame
     fn frame_align(&self) -> usize;
 
+    /// ELF `.section` / `.type` directive prefix (`@` on most targets, `%` on ARM).
+    fn elf_type_prefix(&self) -> char { '@' }
+    /// Assembly pointer-sized data directive (`.quad` on 64-bit, `.long` on 32-bit).
+    fn ptr_directive(&self) -> &'static str { ".quad" }
+    /// Pointer alignment in bytes (`8` on 64-bit, `4` on 32-bit).
+    fn ptr_align(&self) -> usize { 8 }
+    /// Canonicalize an inline-asm register name for conflict/clobber matching.
+    fn asm_canonical_reg(&self, r: &str) -> String {
+        r.trim().trim_start_matches('%').to_ascii_lowercase()
+    }
+    /// Format a GP register name for an inline-asm operand.
+    fn asm_gp_name(&self, root: &str, ty_size: usize, modc: Option<char>) -> String;
+    /// Format a memory operand `[scratch]` / `(%scratch)` for inline asm.
+    fn asm_mem_text(&self, scratch: &str) -> String;
+    /// Format an immediate operand for inline asm.
+    fn asm_imm_text(&self, v: i128) -> String;
+    /// Emit an instruction moving `reg` into the primary accumulator.
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String;
+    /// Emit an instruction moving the primary accumulator into `reg` (if not already there).
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String>;
+    /// Load a 16-byte SIMD vector from the address in the accumulator into the ABI vector return register.
+    fn vec16_load_from_acc(&mut self);
+
     fn func_begin(&mut self, name: &str, frame: usize, is_static: bool);
     fn func_end(&mut self, name: &str);
     fn params(&mut self, params: &[(usize, Arg)], varargs: bool);

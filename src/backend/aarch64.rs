@@ -625,6 +625,24 @@ impl Backend for Aarch64 {
     fn frame_align(&self) -> usize {
         16
     }
+    fn asm_gp_name(&self, root: &str, ty_size: usize, modc: Option<char>) -> String {
+        let default_bits = match ty_size { 1 => 8u8, 2 => 16, 4 => 32, _ => 64 };
+        let root = root.trim_start_matches('%');
+        let base = root.trim_start_matches('x').trim_start_matches('w');
+        let is32 = match modc {
+            Some('w') => true,
+            Some('x') | Some('q') => false,
+            _ => default_bits <= 32,
+        };
+        format!("%{}{}", if is32 { 'w' } else { 'x' }, base)
+    }
+    fn asm_mem_text(&self, scratch: &str) -> String { format!("[{}]", scratch) }
+    fn asm_imm_text(&self, v: i128) -> String { format!("#{}", v) }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mov x0, {}", reg) }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "x0" { None } else { Some(format!("mov {}, x0", reg)) }
+    }
+    fn vec16_load_from_acc(&mut self) { self.emit("ldr q0, [x0]".into()); }
     fn finish(&mut self) {
         self.append_i128_helpers();
     }

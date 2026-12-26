@@ -2,16 +2,16 @@
 
 <div align="center">
   <img src="cool-logo.webp" alt="crusty logo" width="240" />
-  <h1>crusty — маленький C-компилятор на Rust</h1>
+  <h1>crusty — компактный C-компилятор на Rust</h1>
 </div>
 
-`crusty` — компактный C-компилятор на Rust (~54k строк вместе с семью бэкендами и ассемблером)
-с полноценным token-stream препроцессором.
-Для `x86-64` умеет генерировать машинный код ELF **напрямую из CFG IR** (в обход текстового `.s`),
+`crusty` — компактный C-компилятор на Rust (с опциональным C++20-фронтендом в `crates/crusty-cxx`)
+и полноценным token-stream препроцессором.
+Умеет генерировать машинный код ELF **напрямую из CFG IR** (в обход текстового `.s` через `src/ir_x86_emit.rs` для `x86-64` и `src/ir_direct.rs` для `aarch64`/`arm`/`i386`/`riscv64`/`loongarch64`/`ppc64le`),
 выдаёт GNU-ассемблер для **x86-64**, **AArch64**, **ARM32**, **i386**, **RISC-V64**, **LoongArch64** и **PowerPC64 LE**,
 собирает собственный вывод встроенным ассемблером (ELF-объекты пишутся напрямую, включая x86 VEX/EVEX для AVX/AVX2/AVX-512),
 линкером — freestanding-программы, а hosted-линковку делегирует системному тулчейну —
-компилятор остаётся маленьким и переносимым на Linux/BSD.
+компилятор остаётся компактным и переносимым на Linux/BSD.
 
 ## почему?
 
@@ -32,7 +32,7 @@
 | **`stb_image`** (512×512 PNG encode + 10× decode) | **346 мс** / 189 мс | 366 мс / 83 мс | 2 415 мс / 24 мс | 135 мс / 83 мс | 1 305 мс / 23 мс |
 | **`chibicc`** (сборка + полный `make test`) | **468 мс** / 2 151 мс | 466 мс / 2 020 мс | 1 747 мс / 1 990 мс | 251 мс / 2 204 мс | 831 мс / 2 161 мс |
 
-Коротко: компиляция **в 3.7×–9.2× быстрее `gcc -O2`** и **в 1.8×–4.4× быстрее `clang -O2`** на реальных кодовых базах (включая `sqlite3.c` на ~250k строк), а прогон `chibicc` (`make test`) уже на уровне/быстрее `clang -O2` (`2 151 мс` vs `2 161 мс`). На плотных циклах (`sqlite3`, `miniz`, `stb_image`) сгенерированный код пока уступает `gcc -O2`/`clang -O2` в ~4.5–8× до расширения `try_lower_func` на локальные массивы/структуры/float.
+Коротко: компиляция **в 3.7×–9.2× быстрее `gcc -O2`** и **в 1.8×–4.4× быстрее `clang -O2`** на реальных кодовых базах (включая `sqlite3.c` на ~250k строк), а прогон `chibicc` (`make test`) уже на уровне/быстрее `clang -O2` (`2 151 мс` vs `2 161 мс`). В `0.12.0` (`TypeId`/`TypeInterner`, `AstArena`, `F32`/`F64` IR, параллельная компиляция TU) `sqlite3.c -O2` компилируется за **3.00 с** против **8.93 с** у `clang -O2` и **19.46 с** у `gcc -O2`.
 
 ## Сборка
 
@@ -46,7 +46,7 @@ cargo build --release --no-default-features --features riscv64  # ~3.7 MB (-26%)
 cargo build --release --no-default-features --features "x86_64,aarch64"
 ```
 
-Доступные feature-флаги: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`.
+Доступные feature-флаги: `all-targets` (`default`), `x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`, `cxx` (`default`, крейт C++20 `crates/crusty-cxx`), `dwarf` (`default`, отладочная информация DWARF v4).
 
 ## Использование
 
@@ -73,10 +73,11 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 |-------|------|-------|
 | Препроцессор | `src/cpp.rs` | token-stream макросы, условия и include |
 | Лексер | `src/lexer.rs` | токенизатор, escapes и склейка строк |
-| Парсер | `src/parser.rs` | рекурсивный спуск, таблица символов, layout struct |
-| AST | `src/ast.rs` | типы, выражения, стейтменты, размеры/выравнивание |
-| IR и опт. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs` | CFG IR, GVN, TBAA, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2-векторизация, прямой эмиттер машинного кода x86-64 |
-| Codegen | `src/codegen.rs` | независимый от цели обход AST (стек-машина) + прямая запись ELF (`finish_elf`) |
+| Парсер | `src/parser/{mod,types,expr,stmt,decl,sema,intrinsics,inline_asm,attr}.rs` | рекурсивный спуск, таблица символов, layout struct, интернирование `TypeId` |
+| AST | `src/ast.rs` | `TypeId`/`TypeInterner`, `AstArena<T>`, выражения, стейтменты, размеры/выравнивание |
+| C++20 | `crates/crusty-cxx/` | опциональный крейт фронтенда C++20 (feature `cxx`) |
+| IR и опт. | `src/ir.rs`, `src/ir_codegen.rs`, `src/ir_aarch64.rs`, `src/ir_riscv64.rs`, `src/ir_x86_emit.rs`, `src/ir_direct.rs` | CFG IR (`F32`/`F64` + целочисленный SSA), GVN, TBAA, const/copy prop, DSE, strength reduction, CSE, DCE, LICM, SSE2/AVX2-векторизация, live-range splitting, прямые ELF-эмиттеры |
+| Codegen | `src/codegen/{mod,globals,inline_asm,fast_x64,stmt,expr,complex,simd}.rs` | независимый от цели обход AST (стек-машина) + прямая запись ELF (`finish_elf`) |
 | Бэкенды | `src/backend/{x86_64,aarch64,arm,i386,riscv64,loongarch64,ppc64}.rs` | выбор инструкций, ABI, peephole |
 | Ассемблер | `src/asm.rs`, `src/asm/*.rs`, `src/elf.rs` | встроенный ELF-ассемблер для всех 7 целей (вкл. `src/asm/x86_vex.rs` для AVX/AVX2/AVX-512/FMA3/BMI1/2) |
 | Линкер | `src/link.rs`, `src/dynlink.rs` | встроенный статический линкер с `--gc-sections` (`-nostdlib`), динамическая линковка/`-shared` на x86-64 |
@@ -103,7 +104,7 @@ cdecl-стеком аргументов и x87-FP; RISC-V64 и LoongArch64 — L
 
 ## Тесты
 
-- `cargo test --release`: 14 unit-тестов (лексер, препроцессор, layout, IR).
+- `cargo test --workspace --release`: 15 unit-тестов (лексер, препроцессор, layout, IR, `crusty-cxx`).
 - `bash tests/run_tests.sh`: 110 регрессий, 14 негативных, `-M`/`-MM`, `-shared`, mixed ABI, `-std=*`, 7 проверок ассемблирования, 3 freestanding-линковки, `-O0`/`-O2`.
 - Для `ppc64le` генерация ELF64 ELFv2 объектника и статического бинарника проверена через `readelf` (на хосте нет `qemu-ppc64le`).
 

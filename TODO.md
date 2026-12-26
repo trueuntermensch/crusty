@@ -43,8 +43,8 @@
 
 ## 3. Архитектурный рефакторинг, ISA и DWARF (P2)
 
-- [ ] **Разбить монолиты `src/parser.rs` (~12.7k LoC) и `src/codegen.rs` (~9.6k LoC)**:
-  - Выделить подмодули парсера (`types`, `expr`, `stmt`, `decl`, `sema`, `intrinsics`, `inline_asm`, `attr`) и вынести оставшиеся `Target::`-ветки кодогенерации в трейт `Backend`.
+- [x] **Разбить монолиты `src/parser.rs` (~12.7k LoC) и `src/codegen.rs` (~9.6k LoC)**:
+  - Выделены подмодули парсера (`src/parser/{mod,types,expr,stmt,decl,sema,intrinsics,inline_asm,attr}.rs`) и кодогенерации (`src/codegen/{mod,globals,inline_asm,fast_x64,stmt,expr,complex,simd}.rs`); target-зависимые inline-asm/ELF/vector16 хелперы вынесены в трейт `Backend` (`src/backend/mod.rs` + все 7 бэкендов).
 - [ ] **Редкие расширения ISA и эмуляция**:
   - Редкие AVX-512 (VNNI/BF16/FP16) в `src/asm/x86_vex.rs`, сжатые инструкции RISC-V (`RVC`), AArch64 SVE, живой прогон `loongarch64` и `ppc64le` под `qemu-*`.
 - [ ] **Расширение DWARF**:

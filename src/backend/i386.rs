@@ -347,6 +347,43 @@ impl Backend for I386 {
     fn frame_align(&self) -> usize {
         16
     }
+    fn ptr_directive(&self) -> &'static str { ".long" }
+    fn ptr_align(&self) -> usize { 4 }
+    fn asm_canonical_reg(&self, r: &str) -> String {
+        let s = r.trim().trim_start_matches('%').to_ascii_lowercase();
+        match s.as_str() {
+            "al" | "ah" | "ax" => "eax".into(),
+            "bl" | "bh" | "bx" => "ebx".into(),
+            "cl" | "ch" | "cx" => "ecx".into(),
+            "dl" | "dh" | "dx" => "edx".into(),
+            "si" | "sil" => "esi".into(),
+            "di" | "dil" => "edi".into(),
+            _ => s,
+        }
+    }
+    fn asm_gp_name(&self, root: &str, ty_size: usize, modc: Option<char>) -> String {
+        let default_bits = match ty_size { 1 => 8u8, 2 => 16, 4 => 32, _ => 64 };
+        let canon = self.asm_canonical_reg(root);
+        let bits = match modc { Some('b') => 8, Some('w') => 16, _ => default_bits.min(32) };
+        let (r32, r16, r8lo, r8hi) = match canon.as_str() {
+            "eax" => ("eax", "ax", "al", "ah"),
+            "ebx" => ("ebx", "bx", "bl", "bh"),
+            "ecx" => ("ecx", "cx", "cl", "ch"),
+            "edx" => ("edx", "dx", "dl", "dh"),
+            "esi" => ("esi", "si", "sil", "sil"),
+            "edi" => ("edi", "di", "dil", "dil"),
+            other => panic!("inline asm: unknown x86 register {}", other),
+        };
+        let nm = if modc == Some('h') { r8hi } else { match bits { 8 => r8lo, 16 => r16, _ => r32 } };
+        format!("%{}", nm)
+    }
+    fn asm_mem_text(&self, scratch: &str) -> String { format!("[{}]", scratch) }
+    fn asm_imm_text(&self, v: i128) -> String { format!("${}", v) }
+    fn asm_move_reg_to_acc(&self, reg: &str) -> String { format!("mov eax, {}", reg) }
+    fn asm_move_acc_to_reg(&self, reg: &str) -> Option<String> {
+        if reg == "eax" { None } else { Some(format!("mov {}, eax", reg)) }
+    }
+    fn vec16_load_from_acc(&mut self) { self.emit("movups xmm0, [eax]".into()); }
     fn finish(&mut self) {
         self.append_div_helpers();
     }
