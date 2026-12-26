@@ -452,10 +452,7 @@ impl Big {
             }
         }
         let rem = n % 64;
-        if rem > 0 && full < self.0.len() && self.0[full] & ((1u64 << rem) - 1) != 0 {
-            return true;
-        }
-        false
+        rem > 0 && full < self.0.len() && self.0[full] & ((1u64 << rem) - 1) != 0
     }
     pub(crate) fn low64(&self) -> u64 {
         self.0.first().copied().unwrap_or(0)
@@ -1996,119 +1993,6 @@ pub fn is_signed_ty(ty: &Type) -> bool {
     ) || matches!(ty, Type::Atomic(e) if is_signed_ty(e))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn field(name: &str, ty: Type) -> StructField {
-        StructField {
-            name: name.into(),
-            ty,
-            align: None,
-            bit_width: None,
-            bit_offset: 0,
-            quals: Quals::default(),
-            qnode: QNode::default(),
-            packed: false,
-        }
-    }
-
-    #[test]
-    fn scalar_sizes_and_aligns() {
-        assert_eq!(type_size(&Type::I8), 1);
-        assert_eq!(type_size(&Type::I32), 4);
-        assert_eq!(type_size(&Type::Ptr(Rc::new(Type::Void))), 8);
-        assert_eq!(type_align(&Type::I64), 8);
-        assert_eq!(type_size(&Type::Array(Rc::new(Type::U16), Some(3))), 6);
-        assert_eq!(type_size(&Type::F80), 16);
-    }
-
-    #[test]
-    fn struct_layout_pads_and_rounds_up() {
-        // struct { char c; int x; char d; } -> size 12, align 4, offsets 0/4/8
-        let fields = vec![
-            field("c", Type::I8),
-            field("x", Type::I32),
-            field("d", Type::I8),
-        ];
-        let ty = Type::Struct {
-            name: None,
-            fields: Some(Rc::new(fields.clone())),
-            is_union: false,
-            align: None,
-            packed: false,
-        };
-        assert_eq!(type_align(&ty), 4);
-        assert_eq!(type_size(&ty), 12);
-        let lay = compute_layout(&fields, false);
-        assert_eq!(lay[0].byte_off, 0);
-        assert_eq!(lay[1].byte_off, 4);
-        assert_eq!(lay[2].byte_off, 8);
-    }
-
-    #[test]
-    fn flexible_array_member_has_zero_size() {
-        // struct { int n; int buf[]; } -> sizeof 4, buf at offset 4.
-        let fields = vec![
-            field("n", Type::I32),
-            field("buf", Type::Array(Rc::new(Type::I32), None)),
-        ];
-        let ty = Type::Struct {
-            name: None,
-            fields: Some(Rc::new(fields.clone())),
-            is_union: false,
-            align: None,
-            packed: false,
-        };
-        assert_eq!(type_size(&ty), 4);
-        let lay = compute_layout(&fields, false);
-        assert_eq!(lay[1].byte_off, 4);
-    }
-
-    #[test]
-    fn union_size_is_largest_member() {
-        let fields = vec![
-            field("c", Type::Array(Rc::new(Type::I8), Some(5))),
-            field("x", Type::I32),
-        ];
-        let ty = Type::Struct {
-            name: None,
-            fields: Some(Rc::new(fields)),
-            is_union: true,
-            align: None,
-            packed: false,
-        };
-        // largest member is 5 bytes, rounded up to alignment 4 -> 8
-        assert_eq!(type_size(&ty), 8);
-    }
-
-    #[test]
-    fn ilp32_and_packed_layouts() {
-        let ptr = Type::Ptr(Rc::new(Type::Void));
-        assert_eq!(type_size_for(Target::X86, &ptr), 4);
-        assert_eq!(type_align_for(Target::X86, &ptr), 4);
-        assert_eq!(type_size_for(Target::Arm, &ptr), 4);
-        assert_eq!(type_align_for(Target::Arm, &ptr), 4);
-        assert_eq!(type_align_for(Target::X86, &Type::I64), 4);
-        assert_eq!(type_align_for(Target::Arm, &Type::I64), 8);
-        assert_eq!(type_size_for(Target::X86, &Type::F80), 12);
-        assert_eq!(type_align_for(Target::X86, &Type::F80), 4);
-        assert_eq!(type_size_for(Target::Arm, &Type::F80), 8);
-        assert_eq!(type_align_for(Target::Arm, &Type::F80), 8);
-
-        let pf = vec![field("a", Type::I8), field("b", Type::I32)];
-        let packed = Type::Struct {
-            name: None,
-            fields: Some(Rc::new(pf)),
-            is_union: false,
-            align: None,
-            packed: true,
-        };
-        assert_eq!(type_align(&packed), 1);
-        assert_eq!(type_size(&packed), 5);
-    }
-}
-
 /// Interned type handle (`TypeId(u32)`) for O(1) equality and compact storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeId(pub u32);
@@ -2270,5 +2154,118 @@ impl<T> AstArena<T> {
     pub fn get_mut(&mut self, idx: u32) -> &mut T {
         let i = idx as usize;
         &mut self.chunks[i >> ARENA_CHUNK_SHIFT][i & ARENA_CHUNK_MASK]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(name: &str, ty: Type) -> StructField {
+        StructField {
+            name: name.into(),
+            ty,
+            align: None,
+            bit_width: None,
+            bit_offset: 0,
+            quals: Quals::default(),
+            qnode: QNode::default(),
+            packed: false,
+        }
+    }
+
+    #[test]
+    fn scalar_sizes_and_aligns() {
+        assert_eq!(type_size(&Type::I8), 1);
+        assert_eq!(type_size(&Type::I32), 4);
+        assert_eq!(type_size(&Type::Ptr(Rc::new(Type::Void))), 8);
+        assert_eq!(type_align(&Type::I64), 8);
+        assert_eq!(type_size(&Type::Array(Rc::new(Type::U16), Some(3))), 6);
+        assert_eq!(type_size(&Type::F80), 16);
+    }
+
+    #[test]
+    fn struct_layout_pads_and_rounds_up() {
+        // struct { char c; int x; char d; } -> size 12, align 4, offsets 0/4/8
+        let fields = vec![
+            field("c", Type::I8),
+            field("x", Type::I32),
+            field("d", Type::I8),
+        ];
+        let ty = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(fields.clone())),
+            is_union: false,
+            align: None,
+            packed: false,
+        };
+        assert_eq!(type_align(&ty), 4);
+        assert_eq!(type_size(&ty), 12);
+        let lay = compute_layout(&fields, false);
+        assert_eq!(lay[0].byte_off, 0);
+        assert_eq!(lay[1].byte_off, 4);
+        assert_eq!(lay[2].byte_off, 8);
+    }
+
+    #[test]
+    fn flexible_array_member_has_zero_size() {
+        // struct { int n; int buf[]; } -> sizeof 4, buf at offset 4.
+        let fields = vec![
+            field("n", Type::I32),
+            field("buf", Type::Array(Rc::new(Type::I32), None)),
+        ];
+        let ty = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(fields.clone())),
+            is_union: false,
+            align: None,
+            packed: false,
+        };
+        assert_eq!(type_size(&ty), 4);
+        let lay = compute_layout(&fields, false);
+        assert_eq!(lay[1].byte_off, 4);
+    }
+
+    #[test]
+    fn union_size_is_largest_member() {
+        let fields = vec![
+            field("c", Type::Array(Rc::new(Type::I8), Some(5))),
+            field("x", Type::I32),
+        ];
+        let ty = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(fields)),
+            is_union: true,
+            align: None,
+            packed: false,
+        };
+        // largest member is 5 bytes, rounded up to alignment 4 -> 8
+        assert_eq!(type_size(&ty), 8);
+    }
+
+    #[test]
+    fn ilp32_and_packed_layouts() {
+        let ptr = Type::Ptr(Rc::new(Type::Void));
+        assert_eq!(type_size_for(Target::X86, &ptr), 4);
+        assert_eq!(type_align_for(Target::X86, &ptr), 4);
+        assert_eq!(type_size_for(Target::Arm, &ptr), 4);
+        assert_eq!(type_align_for(Target::Arm, &ptr), 4);
+        assert_eq!(type_align_for(Target::X86, &Type::I64), 4);
+        assert_eq!(type_align_for(Target::Arm, &Type::I64), 8);
+        assert_eq!(type_size_for(Target::X86, &Type::F80), 12);
+        assert_eq!(type_align_for(Target::X86, &Type::F80), 4);
+        assert_eq!(type_size_for(Target::Arm, &Type::F80), 8);
+        assert_eq!(type_align_for(Target::Arm, &Type::F80), 8);
+
+        let pf = vec![field("a", Type::I8), field("b", Type::I32)];
+        let packed = Type::Struct {
+            name: None,
+            fields: Some(Rc::new(pf)),
+            is_union: false,
+            align: None,
+            packed: true,
+        };
+        assert_eq!(type_align(&packed), 1);
+        assert_eq!(type_size(&packed), 5);
     }
 }
