@@ -2076,7 +2076,13 @@ impl TypeInterner {
     }
 
     pub fn intern(&mut self, ty: Type) -> TypeId {
-        let key = format!("{:?}", ty);
+        if let Some(pid) = Self::prim_id(&ty) {
+            if (pid.0 as usize) < self.types.len() {
+                return pid;
+            }
+        }
+        let mut key = String::with_capacity(32);
+        type_intern_key(&ty, &mut key);
         if let Some(&id) = self.by_key.get(&key) {
             return id;
         }
@@ -2100,6 +2106,59 @@ impl TypeInterner {
 
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
+    }
+}
+
+fn type_intern_key(ty: &Type, out: &mut String) {
+    use std::fmt::Write;
+    if let Some(pid) = TypeInterner::prim_id(ty) {
+        let _ = write!(out, "p{}", pid.0);
+        return;
+    }
+    match ty {
+        Type::Ptr(e) => {
+            out.push('*');
+            type_intern_key(e, out);
+        }
+        Type::Array(e, n) => {
+            let _ = write!(out, "[{:?};", n);
+            type_intern_key(e, out);
+            out.push(']');
+        }
+        Type::Vla(e, s) => {
+            let _ = write!(out, "v{};", s);
+            type_intern_key(e, out);
+        }
+        Type::Func {
+            ret,
+            params,
+            varargs,
+        } => {
+            out.push('(');
+            for p in params {
+                type_intern_key(p, out);
+                out.push(',');
+            }
+            let _ = write!(out, "{})->", *varargs as u8);
+            type_intern_key(ret, out);
+        }
+        Type::Struct {
+            name,
+            fields,
+            is_union,
+            align,
+            packed,
+        } => {
+            let ptr = fields.as_ref().map_or(0usize, |f| Rc::as_ptr(f) as usize);
+            let _ = write!(
+                out,
+                "S{}:{:?}:{}:{:?}:{}",
+                *is_union as u8, name, ptr, align, *packed as u8
+            );
+        }
+        other => {
+            let _ = write!(out, "{:?}", other);
+        }
     }
 }
 

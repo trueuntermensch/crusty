@@ -2056,7 +2056,30 @@ impl Backend for X86_64 {
             self.e("movq %xmm2, %rax");
             return;
         }
-        self.e("movq (%r10), %rdx");
+        match type_size(ty) {
+            1 => {
+                if is_signed_ty(ty) {
+                    self.e("movsbq (%r10), %rdx");
+                } else {
+                    self.e("movzbq (%r10), %rdx");
+                }
+            }
+            2 => {
+                if is_signed_ty(ty) {
+                    self.e("movswq (%r10), %rdx");
+                } else {
+                    self.e("movzwq (%r10), %rdx");
+                }
+            }
+            4 => {
+                if is_signed_ty(ty) {
+                    self.e("movslq (%r10), %rdx");
+                } else {
+                    self.e("movl (%r10), %edx");
+                }
+            }
+            _ => self.e("movq (%r10), %rdx"),
+        }
         match op {
             AssignOp::Add => self.e("addq %rcx, %rdx"),
             AssignOp::Sub => self.e("subq %rcx, %rdx"),
@@ -2083,6 +2106,8 @@ impl Backend for X86_64 {
                 }
                 if matches!(op, AssignOp::Mod) {
                     self.e("movq %rdx, %rax");
+                } else {
+                    self.e("movq %rax, %rdx");
                 }
                 truncate_rdx(self, ty);
                 self.e("movq %r10, %rax");

@@ -47,8 +47,8 @@
   - Выделены подмодули парсера (`src/parser/{mod,types,expr,stmt,decl,sema,intrinsics,inline_asm,attr}.rs`) и кодогенерации (`src/codegen/{mod,globals,inline_asm,fast_x64,stmt,expr,complex,simd}.rs`); target-зависимые inline-asm/ELF/vector16 хелперы вынесены в трейт `Backend` (`src/backend/mod.rs` + все 7 бэкендов).
 - [x] **Редкие расширения ISA и эмуляция**:
   - Добавлены AVX-512 VNNI/BF16/FP16 в [src/asm/x86_vex.rs](file:///home/darling/crusty/src/asm/x86_vex.rs), сжатые 16-битные инструкции RISC-V (`RVC`) в [src/asm/riscv.rs](file:///home/darling/crusty/src/asm/riscv.rs) и AArch64 SVE в [src/asm/aarch64.rs](file:///home/darling/crusty/src/asm/aarch64.rs); живой прогон `loongarch64` и `ppc64le` (`-O2`, `-nostdlib`, `fib(10) == 55`) подтверждён под `qemu-loongarch64` и `qemu-ppc64le` (исправлены `syscall`/`break` в [src/asm/loongarch64.rs](file:///home/darling/crusty/src/asm/loongarch64.rs) и `slot_off` в [src/backend/ppc64.rs](file:///home/darling/crusty/src/backend/ppc64.rs)).
-- [ ] **Расширение DWARF**:
-  - По-файловые таблицы при `#include` в теле функций, детальные поля `struct`/`union`/`enum`/`typedef`, `DW_TAG_lexical_block`, макросы (`-g3`), `.debug_ranges` и DWARF для IR-оптимизированных функций (сейчас при `-g` IR отключается).
+- [x] **Расширение DWARF**:
+  - По-файловые таблицы `.file` при `#include`, детальные DIE для `struct`/`union`/`enum`/`typedef`, `DW_TAG_lexical_block` + `.debug_ranges`, макросы (`-g3`) -> `.debug_macro` и DWARF для IR-оптимизированных функций (`src/asm.rs`, `src/codegen/mod.rs`, `src/codegen/stmt.rs`, `src/main.rs`).
 
 ---
 
@@ -64,6 +64,28 @@
 
 ## 5. Большие цели (отдельные проекты)
 
-- [ ] **Полноценный C++ фронтенд (`g++`, C++17/20/23)**: ссылки, `namespace`, перегрузка, шаблоны, классы/vtable, RAII, исключения, RTTI, Itanium ABI mangling (`-x` сейчас принимает только C).
 - [ ] **Не-Linux ОС и форматы**: Windows (PE/COFF, MSVC/MinGW ABI, SEH, `__declspec`), macOS (Mach-O, Apple ABI, dyld), `wasm32` / bare-metal `*-none-eabi`.
 - [ ] **Остальные утилиты тулчейна и Bootstrap**: встроенные аналоги `ranlib`, `strip`, `objcopy`, `nm` (`--ar` уже реализован в `src/main.rs`), а также самохостинг / Bootstrap.
+
+---
+
+## 6. Цели для полной поддержки C++ (`crates/crusty-cxx`)
+
+> Базовый C++ уже работает (`.cpp`/`.cc`/`.cxx`, `-x c++`, `-std=c++11..23`, `<c*>` заголовки, `extern "C"`, `namespace`, `using`, `class`, `new`/`delete`, `std::`, `bool`/`nullptr`/`noexcept`). Ниже — задачи до полноценного C++17/20/23.
+
+- [ ] **Пространства имён, ссылки и система типов**:
+  - Настоящие скоупы `namespace`, разрешение квалифицированных имён (`A::B::x`) и ADL.
+  - Lvalue/rvalue-ссылки (`T&`, `T&&`), `decltype`, `enum class`, `constexpr`/`consteval` функции.
+- [ ] **Перегрузка и Itanium C++ ABI mangling**:
+  - Перегрузка функций и операторов, аргументы по умолчанию, `= default` / `= delete`.
+  - Полный Itanium ABI name mangling (`_Z...`) для совместимости объектных файлов с `g++`/`clang++` и `libstdc++`.
+- [ ] **Классы, наследование, `vtable`, RTTI и RAII**:
+  - Методы с `this`, конструкторы/деструкторы, списки инициализации, семантика копирования и перемещения.
+  - Реальный контроль доступа (`public`/`private`/`protected`, `friend`), одиночное/множественное/виртуальное наследование, `vtable`, `dynamic_cast` и `typeid`.
+  - Детерминированный RAII (вызов деструкторов при выходе из скоупа/`return`/`break`/`goto`) и вызов конструкторов/деструкторов в `new`/`delete`.
+- [ ] **Шаблоны, лямбды и исключения**:
+  - Шаблоны функций/классов (частичная и полная специализация, variadic templates, SFINAE/concepts).
+  - Лямбда-выражения (`[...](...){ ... }`) и генерация типов замыканий.
+  - Исключения (`try`/`catch`/`throw`), генерация LSDA в `.eh_frame` и раскрутка стека (`_Unwind_RaiseException`).
+- [ ] **Стандартная библиотека C++**:
+  - Парсинг и компиляция системных заголовков `libstdc++`/`libc++` (`<vector>`, `<string>`, `<memory>`, `<iostream>`, `<algorithm>`) и автоподключение `-lstdc++` при линковке C++-кода.

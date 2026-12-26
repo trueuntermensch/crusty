@@ -127,12 +127,41 @@ pub struct DwarfVar {
 }
 
 #[cfg(feature = "dwarf")]
+pub struct DwarfMember {
+    pub name: String,
+    pub ty_desc: String,
+    pub byte_off: u32,
+}
+
+#[cfg(feature = "dwarf")]
+pub struct DwarfStruct {
+    pub name: String,
+    pub is_union: bool,
+    pub size: u32,
+    pub members: Vec<DwarfMember>,
+}
+
+#[cfg(feature = "dwarf")]
+pub struct DwarfEnum {
+    pub name: String,
+    pub size: u32,
+    pub items: Vec<(String, i64)>,
+}
+
+#[cfg(feature = "dwarf")]
+pub struct DwarfTypedef {
+    pub name: String,
+    pub ty_desc: String,
+}
+
+#[cfg(feature = "dwarf")]
 pub struct DwarfFn {
     pub name: String,
     pub line: u32,
     pub ret_ty: String,
     pub is_static: bool,
     pub vars: Vec<DwarfVar>,
+    pub blocks: Vec<(u64, u64)>,
 }
 
 #[cfg(feature = "dwarf")]
@@ -167,6 +196,16 @@ pub struct Asm {
     pub dwarf_fns: Vec<DwarfFn>,
     #[cfg(feature = "dwarf")]
     pub dwarf_globals: Vec<DwarfGlobal>,
+    #[cfg(feature = "dwarf")]
+    pub dwarf_structs: Vec<DwarfStruct>,
+    #[cfg(feature = "dwarf")]
+    pub dwarf_enums: Vec<DwarfEnum>,
+    #[cfg(feature = "dwarf")]
+    pub dwarf_typedefs: Vec<DwarfTypedef>,
+    #[cfg(feature = "dwarf")]
+    pub dwarf_macros: Vec<(String, String)>,
+    #[cfg(feature = "dwarf")]
+    dwarf_block_stack: Vec<(usize, u64)>,
     pub cfi_ranges: Vec<(usize, u64, u64)>,
     cfi_open: Option<(usize, u64)>,
 }
@@ -366,6 +405,16 @@ impl Asm {
             dwarf_fns: Vec::new(),
             #[cfg(feature = "dwarf")]
             dwarf_globals: Vec::new(),
+            #[cfg(feature = "dwarf")]
+            dwarf_structs: Vec::new(),
+            #[cfg(feature = "dwarf")]
+            dwarf_enums: Vec::new(),
+            #[cfg(feature = "dwarf")]
+            dwarf_typedefs: Vec::new(),
+            #[cfg(feature = "dwarf")]
+            dwarf_macros: Vec::new(),
+            #[cfg(feature = "dwarf")]
+            dwarf_block_stack: Vec::new(),
             cfi_ranges: Vec::new(),
             cfi_open: None,
         };
@@ -892,6 +941,7 @@ impl Asm {
                             ret_ty: parts[2].to_string(),
                             is_static: parts[3] == "1",
                             vars: Vec::new(),
+                            blocks: Vec::new(),
                         });
                     }
                 }
@@ -926,6 +976,109 @@ impl Asm {
                             ty_desc: parts[2].to_string(),
                             is_static: parts[3] == "1",
                         });
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_struct" => {
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 3 {
+                        self.dwarf_structs.push(DwarfStruct {
+                            name: parts[0].to_string(),
+                            is_union: parts[1] == "1",
+                            size: parts[2].parse().unwrap_or(0),
+                            members: Vec::new(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_member" => {
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 3 {
+                        if let Some(st) = self.dwarf_structs.last_mut() {
+                            st.members.push(DwarfMember {
+                                name: parts[0].to_string(),
+                                ty_desc: parts[1].to_string(),
+                                byte_off: parts[2].parse().unwrap_or(0),
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_enum" => {
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        self.dwarf_enums.push(DwarfEnum {
+                            name: parts[0].to_string(),
+                            size: parts[1].parse().unwrap_or(4),
+                            items: Vec::new(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_enumerator" => {
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        if let Some(en) = self.dwarf_enums.last_mut() {
+                            en.items
+                                .push((parts[0].to_string(), parts[1].parse().unwrap_or(0)));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_typedef" => {
+                #[cfg(feature = "dwarf")]
+                {
+                    let parts: Vec<&str> = rest.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        self.dwarf_typedefs.push(DwarfTypedef {
+                            name: parts[0].to_string(),
+                            ty_desc: parts[1].to_string(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_block_begin" => {
+                #[cfg(feature = "dwarf")]
+                if !self.dwarf_fns.is_empty() {
+                    self.dwarf_block_stack
+                        .push((self.dwarf_fns.len() - 1, self.off()));
+                }
+                Ok(())
+            }
+            "crusty_dbg_block_end" => {
+                #[cfg(feature = "dwarf")]
+                if let Some((fi, start_off)) = self.dwarf_block_stack.pop() {
+                    let end_off = self.off();
+                    if end_off > start_off {
+                        if let Some(f) = self.dwarf_fns.get_mut(fi) {
+                            f.blocks.push((start_off, end_off));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            "crusty_dbg_macro" => {
+                #[cfg(feature = "dwarf")]
+                {
+                    let mut it = rest.splitn(2, ' ');
+                    let name = it.next().unwrap_or("").trim();
+                    let val = it.next().unwrap_or("").trim();
+                    if !name.is_empty() {
+                        self.dwarf_macros.push((name.to_string(), val.to_string()));
                     }
                 }
                 Ok(())
@@ -1813,6 +1966,83 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         da.push(0);
         da.push(0);
 
+        // Abbrev 10: DW_TAG_structure_type (0x13), DW_CHILDREN_yes (1)
+        push_uleb128(&mut da, 10);
+        push_uleb128(&mut da, 0x13);
+        da.push(1);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x0b);
+        push_uleb128(&mut da, 0x06); // DW_AT_byte_size, data4
+        da.push(0);
+        da.push(0);
+
+        // Abbrev 11: DW_TAG_union_type (0x17), DW_CHILDREN_yes (1)
+        push_uleb128(&mut da, 11);
+        push_uleb128(&mut da, 0x17);
+        da.push(1);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x0b);
+        push_uleb128(&mut da, 0x06); // DW_AT_byte_size, data4
+        da.push(0);
+        da.push(0);
+
+        // Abbrev 12: DW_TAG_member (0x0d), DW_CHILDREN_no (0)
+        push_uleb128(&mut da, 12);
+        push_uleb128(&mut da, 0x0d);
+        da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x49);
+        push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        push_uleb128(&mut da, 0x38);
+        push_uleb128(&mut da, 0x06); // DW_AT_data_member_location, data4
+        da.push(0);
+        da.push(0);
+
+        // Abbrev 13: DW_TAG_enumeration_type (0x04), DW_CHILDREN_yes (1)
+        push_uleb128(&mut da, 13);
+        push_uleb128(&mut da, 0x04);
+        da.push(1);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x0b);
+        push_uleb128(&mut da, 0x06); // DW_AT_byte_size, data4
+        da.push(0);
+        da.push(0);
+
+        // Abbrev 14: DW_TAG_enumerator (0x28), DW_CHILDREN_no (0)
+        push_uleb128(&mut da, 14);
+        push_uleb128(&mut da, 0x28);
+        da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x1c);
+        push_uleb128(&mut da, 0x0d); // DW_AT_const_value, sdata
+        da.push(0);
+        da.push(0);
+
+        // Abbrev 15: DW_TAG_typedef (0x16), DW_CHILDREN_no (0)
+        push_uleb128(&mut da, 15);
+        push_uleb128(&mut da, 0x16);
+        da.push(0);
+        push_uleb128(&mut da, 0x03);
+        push_uleb128(&mut da, 0x08); // DW_AT_name, string
+        push_uleb128(&mut da, 0x49);
+        push_uleb128(&mut da, 0x13); // DW_AT_type, ref4
+        da.push(0);
+        da.push(0);
+
+        // Abbrev 16: DW_TAG_lexical_block (0x0b), DW_CHILDREN_no (0)
+        push_uleb128(&mut da, 16);
+        push_uleb128(&mut da, 0x0b);
+        da.push(0);
+        push_uleb128(&mut da, 0x55);
+        push_uleb128(&mut da, 0x17); // DW_AT_ranges, sec_offset
+        da.push(0);
+        da.push(0);
+
         da.push(0); // end of abbrev table
         a.secs[da_sec].data = da;
 
@@ -1825,7 +2055,7 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         di.extend_from_slice(&0u32.to_le_bytes()); // debug_abbrev_offset = 0
         di.push(ptr_sz); // address_size
         push_uleb128(&mut di, 1); // Abbrev 1 (DW_TAG_compile_unit)
-        di.extend_from_slice(b"crusty 0.11.5\0");
+        di.extend_from_slice(concat!("crusty ", env!("CARGO_PKG_VERSION"), "\0").as_bytes());
         di.extend_from_slice(&0x000cu16.to_le_bytes()); // DW_LANG_C99
         di.extend_from_slice(main_name.as_bytes());
         di.push(0);
@@ -1927,7 +2157,8 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
             intern_ty(&g.ty_desc, ptr_sz, &mut di, &mut ty_cache);
         }
 
-        // Emit subprograms + formal_parameters + local variables
+        let mut dr = Vec::<u8>::new();
+        // Emit subprograms + formal_parameters + local variables + lexical blocks
         for f in &fns {
             let Some(&(fsec, foff)) = a.labels.get(&f.name) else {
                 continue;
@@ -1986,7 +2217,68 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
                 push_uleb128(&mut di, expr.len() as u64);
                 di.extend_from_slice(&expr);
             }
+            for &(bs, be) in &f.blocks {
+                let rng_off = dr.len() as u32;
+                if is64 {
+                    dr.extend_from_slice(&bs.to_le_bytes());
+                    dr.extend_from_slice(&be.to_le_bytes());
+                    dr.extend_from_slice(&0u64.to_le_bytes());
+                    dr.extend_from_slice(&0u64.to_le_bytes());
+                } else {
+                    dr.extend_from_slice(&(bs as u32).to_le_bytes());
+                    dr.extend_from_slice(&(be as u32).to_le_bytes());
+                    dr.extend_from_slice(&0u32.to_le_bytes());
+                    dr.extend_from_slice(&0u32.to_le_bytes());
+                }
+                push_uleb128(&mut di, 16);
+                di.extend_from_slice(&rng_off.to_le_bytes());
+            }
             di.push(0); // end of subprogram children
+        }
+
+        // Emit struct/union, enum, and typedef DIEs
+        for st in &a.dwarf_structs {
+            let mut mtypes = Vec::with_capacity(st.members.len());
+            for m in &st.members {
+                let mty =
+                    intern_ty(&m.ty_desc, ptr_sz, &mut di, &mut ty_cache).unwrap_or_else(|| {
+                        intern_ty("i64", ptr_sz, &mut di, &mut ty_cache).unwrap_or(0)
+                    });
+                mtypes.push(mty);
+            }
+            push_uleb128(&mut di, if st.is_union { 11 } else { 10 });
+            di.extend_from_slice(st.name.as_bytes());
+            di.push(0);
+            di.extend_from_slice(&st.size.to_le_bytes());
+            for (m, mty) in st.members.iter().zip(mtypes) {
+                push_uleb128(&mut di, 12);
+                di.extend_from_slice(m.name.as_bytes());
+                di.push(0);
+                di.extend_from_slice(&mty.to_le_bytes());
+                di.extend_from_slice(&m.byte_off.to_le_bytes());
+            }
+            di.push(0);
+        }
+        for en in &a.dwarf_enums {
+            push_uleb128(&mut di, 13);
+            di.extend_from_slice(en.name.as_bytes());
+            di.push(0);
+            di.extend_from_slice(&en.size.to_le_bytes());
+            for (iname, ival) in &en.items {
+                push_uleb128(&mut di, 14);
+                di.extend_from_slice(iname.as_bytes());
+                di.push(0);
+                push_sleb128(&mut di, *ival);
+            }
+            di.push(0);
+        }
+        for td in &a.dwarf_typedefs {
+            let tty = intern_ty(&td.ty_desc, ptr_sz, &mut di, &mut ty_cache)
+                .unwrap_or_else(|| intern_ty("i64", ptr_sz, &mut di, &mut ty_cache).unwrap_or(0));
+            push_uleb128(&mut di, 15);
+            di.extend_from_slice(td.name.as_bytes());
+            di.push(0);
+            di.extend_from_slice(&tty.to_le_bytes());
         }
 
         // Emit global variables
@@ -2024,6 +2316,33 @@ fn emit_dwarf_and_eh(a: &mut Asm) {
         let di_len = (di.len() - 4) as u32;
         di[0..4].copy_from_slice(&di_len.to_le_bytes());
         a.secs[di_sec].data = di;
+
+        if !dr.is_empty() {
+            let dr_sec = a.section(".debug_ranges", Some(0), Some(elf::SHT_PROGBITS));
+            a.secs[dr_sec].align = ptr_sz as u64;
+            a.secs[dr_sec].data = dr;
+        }
+
+        if !a.dwarf_macros.is_empty() {
+            let dm_sec = a.section(".debug_macro", Some(0), Some(elf::SHT_PROGBITS));
+            a.secs[dm_sec].align = 1;
+            let mut dm = Vec::new();
+            dm.extend_from_slice(&4u16.to_le_bytes()); // version = 4
+            dm.push(0); // flags = 0
+            for (mname, mval) in &a.dwarf_macros {
+                dm.push(0x01); // DW_MACRO_define
+                push_uleb128(&mut dm, 0);
+                let line = if mval.is_empty() {
+                    mname.clone()
+                } else {
+                    format!("{} {}", mname, mval)
+                };
+                dm.extend_from_slice(line.as_bytes());
+                dm.push(0);
+            }
+            dm.push(0); // end of macro unit
+            a.secs[dm_sec].data = dm;
+        }
 
         // 4) .debug_aranges (DWARF v2)
         let ar_sec = a.section(".debug_aranges", Some(0), Some(elf::SHT_PROGBITS));

@@ -2363,6 +2363,7 @@ impl Cpp {
         put("__UINT_FAST32_TYPE__", "unsigned int");
         put("__GNUC__", "11");
         put("__GNUC_MINOR__", "4");
+        put("__GNUC_STDC_INLINE__", "1");
         put("__WINT_TYPE__", "unsigned int");
         put("__INT8_TYPE__", "signed char");
         put("__INT16_TYPE__", "short int");

@@ -61,6 +61,7 @@ pub struct CodeGenOpts {
     pub sanitize_ub: bool,
     pub coverage: bool,
     pub stack_protector: u8,
+    pub debug_macros: Vec<(String, String)>,
 }
 
 impl Default for CodeGenOpts {
@@ -85,6 +86,7 @@ impl Default for CodeGenOpts {
             sanitize_ub: false,
             coverage: false,
             stack_protector: 0,
+            debug_macros: Vec::new(),
         }
     }
 }
@@ -527,6 +529,56 @@ impl<'a> CodeGen<'a> {
         if debug_info && !parser.file_name.is_empty() {
             let esc = parser.file_name.replace('\\', "\\\\").replace('"', "\\\"");
             cg.b.emit(format!(".file 1 \"{}\"", esc));
+            for (di, (dep_path, _)) in parser.deps.iter().enumerate() {
+                let desc = dep_path
+                    .to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                cg.b.emit(format!(".file {} \"{}\"", di + 2, desc));
+            }
+            #[cfg(feature = "dwarf")]
+            if opts.emit_dwarf_meta {
+                for (tag, &tid) in &parser.struct_scopes[0] {
+                    if let Type::Struct {
+                        fields: Some(fields),
+                        is_union,
+                        ..
+                    } = parser.ty(tid)
+                    {
+                        let sz = type_size_for(target, parser.ty(tid));
+                        cg.b.emit(format!(
+                            ".crusty_dbg_struct {} {} {}",
+                            tag, *is_union as u8, sz
+                        ));
+                        let mut moff = 0usize;
+                        for sf in fields.iter() {
+                            let al = type_align_for(target, &sf.ty).max(1);
+                            if !*is_union {
+                                moff = align_up(moff, al);
+                            }
+                            if !sf.name.is_empty() {
+                                let mdesc = dwarf_type_desc(target, &parser.resolve_ty(&sf.ty));
+                                cg.b.emit(format!(
+                                    ".crusty_dbg_member {} {} {}",
+                                    sf.name, mdesc, moff
+                                ));
+                            }
+                            if !*is_union {
+                                moff += type_size_for(target, &sf.ty);
+                            }
+                        }
+                    }
+                }
+                for sym in &parser.syms {
+                    if sym.is_typedef && !sym.name.is_empty() && !sym.name.starts_with("__") {
+                        let tdesc = dwarf_type_desc(target, &parser.resolve_ty(parser.ty(sym.ty)));
+                        cg.b.emit(format!(".crusty_dbg_typedef {} {}", sym.name, tdesc));
+                    }
+                }
+                for (mname, mval) in &opts.debug_macros {
+                    cg.b.emit(format!(".crusty_dbg_macro {} {}", mname, mval));
+                }
+            }
         }
         for line in &parser.top_asm {
             cg.b.emit(line.clone());
@@ -838,7 +890,6 @@ impl<'a> CodeGen<'a> {
         #[cfg(feature = "loongarch64")]
         if self.target == Target::LoongArch64
             && self.opt_level >= 1
-            && !self.debug_info
             && !self.sanitize_ub
             && !self.coverage
             && self.stack_protector == 0
@@ -867,7 +918,11 @@ impl<'a> CodeGen<'a> {
                             }
                         });
                         let mut str_labels = Vec::new();
-                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                        if self.direct_elf
+                            && !self.emit_dwarf_meta
+                            && self.pgo_gen.is_none()
+                            && eff_vis.is_none()
+                        {
                             if let Some(chunk) = crate::ir_direct::emit_loongarch64_direct(&irf) {
                                 self.direct_chunks.push(chunk);
                                 return;
@@ -881,6 +936,23 @@ impl<'a> CodeGen<'a> {
                                 label
                             });
                         self.rodata.extend(str_labels);
+                        #[cfg(feature = "dwarf")]
+                        if self.emit_dwarf_meta {
+                            let rdesc = dwarf_type_desc(
+                                self.target,
+                                &self.parser.resolve_ty(self.parser.ty(func.ret)),
+                            );
+                            self.b.emit(format!(
+                                ".crusty_dbg_fn {} {} {} {}",
+                                func.name,
+                                func.line.max(1),
+                                rdesc,
+                                func.is_static as u8
+                            ));
+                            if !self.parser.file_name.is_empty() {
+                                self.b.emit(format!(".loc 1 {} 0", func.line.max(1)));
+                            }
+                        }
                         for line in lines {
                             self.b.emit(line);
                         }
@@ -897,7 +969,6 @@ impl<'a> CodeGen<'a> {
         #[cfg(feature = "ppc64le")]
         if self.target == Target::Ppc64
             && self.opt_level >= 1
-            && !self.debug_info
             && !self.sanitize_ub
             && !self.coverage
             && self.stack_protector == 0
@@ -926,7 +997,11 @@ impl<'a> CodeGen<'a> {
                             }
                         });
                         let mut str_labels = Vec::new();
-                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                        if self.direct_elf
+                            && !self.emit_dwarf_meta
+                            && self.pgo_gen.is_none()
+                            && eff_vis.is_none()
+                        {
                             if let Some(chunk) = crate::ir_direct::emit_ppc64le_direct(&irf) {
                                 self.direct_chunks.push(chunk);
                                 return;
@@ -939,6 +1014,23 @@ impl<'a> CodeGen<'a> {
                             label
                         });
                         self.rodata.extend(str_labels);
+                        #[cfg(feature = "dwarf")]
+                        if self.emit_dwarf_meta {
+                            let rdesc = dwarf_type_desc(
+                                self.target,
+                                &self.parser.resolve_ty(self.parser.ty(func.ret)),
+                            );
+                            self.b.emit(format!(
+                                ".crusty_dbg_fn {} {} {} {}",
+                                func.name,
+                                func.line.max(1),
+                                rdesc,
+                                func.is_static as u8
+                            ));
+                            if !self.parser.file_name.is_empty() {
+                                self.b.emit(format!(".loc 1 {} 0", func.line.max(1)));
+                            }
+                        }
                         for line in lines {
                             self.b.emit(line);
                         }
@@ -955,7 +1047,6 @@ impl<'a> CodeGen<'a> {
         #[cfg(feature = "arm")]
         if self.target == Target::Arm
             && self.opt_level >= 1
-            && !self.debug_info
             && !self.sanitize_ub
             && !self.coverage
             && self.stack_protector == 0
@@ -987,7 +1078,11 @@ impl<'a> CodeGen<'a> {
                         }
                     });
                     let mut str_labels = Vec::new();
-                    if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                    if self.direct_elf
+                        && !self.emit_dwarf_meta
+                        && self.pgo_gen.is_none()
+                        && eff_vis.is_none()
+                    {
                         if let Some(chunk) = crate::ir_direct::emit_arm_direct(&irf) {
                             self.direct_chunks.push(chunk);
                             return;
@@ -1010,7 +1105,6 @@ impl<'a> CodeGen<'a> {
         #[cfg(feature = "i386")]
         if self.target == Target::X86
             && self.opt_level >= 1
-            && !self.debug_info
             && !self.sanitize_ub
             && !self.coverage
             && self.stack_protector == 0
@@ -1042,7 +1136,11 @@ impl<'a> CodeGen<'a> {
                         }
                     });
                     let mut str_labels = Vec::new();
-                    if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                    if self.direct_elf
+                        && !self.emit_dwarf_meta
+                        && self.pgo_gen.is_none()
+                        && eff_vis.is_none()
+                    {
                         if let Some(chunk) = crate::ir_direct::emit_i386_direct(&irf) {
                             self.direct_chunks.push(chunk);
                             return;
@@ -1065,7 +1163,6 @@ impl<'a> CodeGen<'a> {
         #[cfg(feature = "riscv64")]
         if self.target == Target::RiscV64
             && self.opt_level >= 1
-            && !self.debug_info
             && !self.sanitize_ub
             && !self.coverage
             && self.stack_protector == 0
@@ -1097,7 +1194,11 @@ impl<'a> CodeGen<'a> {
                             }
                         });
                         let mut str_labels = Vec::new();
-                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                        if self.direct_elf
+                            && !self.emit_dwarf_meta
+                            && self.pgo_gen.is_none()
+                            && eff_vis.is_none()
+                        {
                             if let Some(chunk) = crate::ir_direct::emit_riscv64_direct(&irf) {
                                 self.direct_chunks.push(chunk);
                                 return;
@@ -1110,6 +1211,23 @@ impl<'a> CodeGen<'a> {
                             label
                         });
                         self.rodata.extend(str_labels);
+                        #[cfg(feature = "dwarf")]
+                        if self.emit_dwarf_meta {
+                            let rdesc = dwarf_type_desc(
+                                self.target,
+                                &self.parser.resolve_ty(self.parser.ty(func.ret)),
+                            );
+                            self.b.emit(format!(
+                                ".crusty_dbg_fn {} {} {} {}",
+                                func.name,
+                                func.line.max(1),
+                                rdesc,
+                                func.is_static as u8
+                            ));
+                            if !self.parser.file_name.is_empty() {
+                                self.b.emit(format!(".loc 1 {} 0", func.line.max(1)));
+                            }
+                        }
                         for line in lines {
                             self.b.emit(line);
                         }
@@ -1126,7 +1244,6 @@ impl<'a> CodeGen<'a> {
         #[cfg(feature = "aarch64")]
         if self.target == Target::Aarch64
             && self.opt_level >= 1
-            && !self.debug_info
             && !self.sanitize_ub
             && !self.coverage
             && self.stack_protector == 0
@@ -1158,7 +1275,11 @@ impl<'a> CodeGen<'a> {
                             }
                         });
                         let mut str_labels = Vec::new();
-                        if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                        if self.direct_elf
+                            && !self.emit_dwarf_meta
+                            && self.pgo_gen.is_none()
+                            && eff_vis.is_none()
+                        {
                             if let Some(chunk) = crate::ir_direct::emit_aarch64_direct(&irf) {
                                 self.direct_chunks.push(chunk);
                                 return;
@@ -1171,6 +1292,23 @@ impl<'a> CodeGen<'a> {
                             label
                         });
                         self.rodata.extend(str_labels);
+                        #[cfg(feature = "dwarf")]
+                        if self.emit_dwarf_meta {
+                            let rdesc = dwarf_type_desc(
+                                self.target,
+                                &self.parser.resolve_ty(self.parser.ty(func.ret)),
+                            );
+                            self.b.emit(format!(
+                                ".crusty_dbg_fn {} {} {} {}",
+                                func.name,
+                                func.line.max(1),
+                                rdesc,
+                                func.is_static as u8
+                            ));
+                            if !self.parser.file_name.is_empty() {
+                                self.b.emit(format!(".loc 1 {} 0", func.line.max(1)));
+                            }
+                        }
                         for line in lines {
                             self.b.emit(line);
                         }
@@ -1187,7 +1325,6 @@ impl<'a> CodeGen<'a> {
         #[cfg(feature = "x86_64")]
         if self.target == Target::X86_64
             && self.opt_level >= 1
-            && !self.debug_info
             && !self.sanitize_ub
             && !self.coverage
             && self.stack_protector == 0
@@ -1241,7 +1378,11 @@ impl<'a> CodeGen<'a> {
                         }
                     });
                     let mut str_labels = Vec::new();
-                    if self.direct_elf && self.pgo_gen.is_none() && eff_vis.is_none() {
+                    if self.direct_elf
+                        && !self.emit_dwarf_meta
+                        && self.pgo_gen.is_none()
+                        && eff_vis.is_none()
+                    {
                         if let Some(chunk) = crate::ir_x86_emit::emit_x86_64_direct(
                             &irf,
                             self.no_sse,

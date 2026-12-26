@@ -22,16 +22,16 @@ i'll try to reach gcc's performance with a smaller codebase, but i'm still far f
 
 ## Performance snapshot
 
-Real-world C projects on Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.11.5` (compile time / execution time, median):
+Real-world C projects on Intel i5-13400F, `gcc 16.2.1`, `clang 23.1.7`, `crusty 0.13.0` (`-O2`, compile time / execution time, median):
 
 | Project (workload) | `crusty` (compile / exec) | `gcc -O2` | `clang -O2` |
 |---|---:|---:|---:|
-| **`sqlite3` 3.46.1** (compile + 30k rows SQL) | **2,725 ms** / 208 ms | 25,026 ms / 42 ms | 12,018 ms / 46 ms |
-| **`miniz`** (4 TUs + 20×256 KB compress/decompress) | **310 ms** / 56 ms | 1,724 ms / 12 ms | 729 ms / 11 ms |
-| **`stb_image`** (512×512 PNG encode + 10× decode) | **346 ms** / 189 ms | 2,415 ms / 24 ms | 1,305 ms / 23 ms |
-| **`chibicc`** (build + full `make test` suite) | **468 ms** / 2,151 ms | 1,747 ms / 1,990 ms | 831 ms / 2,161 ms |
+| **`sqlite3` 3.46.1** (compile + 30k rows SQL) | **3,910 ms** / 167 ms | 23,436 ms / 39 ms | 11,356 ms / 42 ms |
+| **`miniz`** (4 TUs + 20×256 KB compress/decompress) | **181 ms** / 64 ms | 1,691 ms / 14 ms | 703 ms / 13 ms |
+| **`stb_image`** (512×512 PNG encode + 10× decode) | **404 ms** / 120 ms | 2,346 ms / 21 ms | 1,240 ms / 17 ms |
+| **`chibicc`** (build + full `make test` suite) | **534 ms** / 518 ms | 2,008 ms / 515 ms | 987 ms / 508 ms |
 
-Highlights: **3.7×–9.2× faster compilation** than `gcc -O2` and **1.8×–4.4× faster** than `clang -O2` across real codebases (including 250K-LoC `sqlite3.c`), and `chibicc` test suite execution already matches/beats `clang -O2` (`2,151 ms` vs `2,161 ms`). In `0.12.0` (`TypeId`/`TypeInterner`, `AstArena`, `F32`/`F64` IR, parallel TUs), `sqlite3.c -O2` compiles in **3.00s** vs `clang -O2` **8.93s** and `gcc -O2` **19.46s**.
+Highlights: **3.8×–9.3× faster compilation** than `gcc -O2` and **1.8×–3.9× faster** than `clang -O2` across real codebases (including 250K-LoC `sqlite3.c`), and `chibicc` test suite execution (`518 ms`) matches `gcc -O2` (`515 ms`) and `clang -O2` (`508 ms`).
 
 ## Build
 

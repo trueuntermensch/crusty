@@ -627,7 +627,7 @@ impl<'a> IrBuilder<'a> {
                 self.cur_block = hdr;
                 self.terminated = false;
                 let cv = self.lower_expr(cond)?;
-                self.func.blocks[hdr].term = IrTerm::Branch(cv, b_blk, exit_b);
+                self.func.blocks[self.cur_block].term = IrTerm::Branch(cv, b_blk, exit_b);
 
                 self.cur_block = b_blk;
                 self.terminated = false;
@@ -666,7 +666,7 @@ impl<'a> IrBuilder<'a> {
                 self.terminated = false;
                 if let Some(c) = cond {
                     let cv = self.lower_expr(c)?;
-                    self.func.blocks[hdr].term = IrTerm::Branch(cv, b_blk, exit_b);
+                    self.func.blocks[self.cur_block].term = IrTerm::Branch(cv, b_blk, exit_b);
                 } else {
                     self.func.blocks[hdr].term = IrTerm::Jump(b_blk);
                 }
@@ -711,7 +711,7 @@ impl<'a> IrBuilder<'a> {
                 self.cur_block = cond_b;
                 self.terminated = false;
                 let cv = self.lower_expr(cond)?;
-                self.func.blocks[cond_b].term = IrTerm::Branch(cv, b_blk, exit_b);
+                self.func.blocks[self.cur_block].term = IrTerm::Branch(cv, b_blk, exit_b);
 
                 self.cur_block = exit_b;
                 self.terminated = false;

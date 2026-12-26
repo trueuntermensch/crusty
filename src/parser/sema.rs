@@ -4203,6 +4203,120 @@ impl Parser {
             && count <= max_nodes
     }
 
+    fn collect_decl_syms_expr(e: &Expr, out: &mut Vec<SymId>) {
+        match e {
+            Expr::StmtExpr { stmts, value } => {
+                for s in stmts {
+                    Self::collect_decl_syms_rec(s, out);
+                }
+                Self::collect_decl_syms_expr(value, out);
+            }
+            Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Assign(_, a, b) => {
+                Self::collect_decl_syms_expr(a, out);
+                Self::collect_decl_syms_expr(b, out);
+            }
+            Expr::UnaryOp(_, a)
+            | Expr::Cast(_, a)
+            | Expr::Qual(_, a)
+            | Expr::Field(a, _)
+            | Expr::PtrField(a, _) => {
+                Self::collect_decl_syms_expr(a, out);
+            }
+            Expr::Cond(a, b, c) => {
+                Self::collect_decl_syms_expr(a, out);
+                Self::collect_decl_syms_expr(b, out);
+                Self::collect_decl_syms_expr(c, out);
+            }
+            Expr::Call { callee, args, .. } => {
+                Self::collect_decl_syms_expr(callee, out);
+                for a in args {
+                    Self::collect_decl_syms_expr(a, out);
+                }
+            }
+            Expr::Comma(es) => {
+                for x in es {
+                    Self::collect_decl_syms_expr(x, out);
+                }
+            }
+            Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
+                for en in es {
+                    Self::collect_decl_syms_expr(&en.value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_decl_syms_rec(s: &Stmt, out: &mut Vec<SymId>) {
+        match s {
+            Stmt::Decl(vars) => {
+                for vd in vars {
+                    out.push(vd.sym);
+                    if let Some(init) = &vd.init {
+                        Self::collect_decl_syms_expr(init, out);
+                    }
+                }
+            }
+            Stmt::Expr(e) => Self::collect_decl_syms_expr(e, out),
+            Stmt::Return(Some(e)) => Self::collect_decl_syms_expr(e, out),
+            Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                for x in v {
+                    Self::collect_decl_syms_rec(x, out);
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                Self::collect_decl_syms_expr(cond, out);
+                Self::collect_decl_syms_rec(then, out);
+                if let Some(e) = els {
+                    Self::collect_decl_syms_rec(e, out);
+                }
+            }
+            Stmt::Switch { tag, cases } => {
+                Self::collect_decl_syms_expr(tag, out);
+                for c in cases {
+                    Self::collect_decl_syms_rec(&c.body, out);
+                }
+            }
+            Stmt::While { cond, body } => {
+                Self::collect_decl_syms_expr(cond, out);
+                Self::collect_decl_syms_rec(body, out);
+            }
+            Stmt::DoWhile { body, cond } => {
+                Self::collect_decl_syms_rec(body, out);
+                Self::collect_decl_syms_expr(cond, out);
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    Self::collect_decl_syms_rec(i, out);
+                }
+                if let Some(c) = cond {
+                    Self::collect_decl_syms_expr(c, out);
+                }
+                if let Some(s) = step {
+                    Self::collect_decl_syms_expr(s, out);
+                }
+                Self::collect_decl_syms_rec(body, out);
+            }
+            Stmt::Label { body, .. } => Self::collect_decl_syms_rec(body, out),
+            Stmt::InlineAsmExt {
+                outputs, inputs, ..
+            } => {
+                for o in outputs {
+                    Self::collect_decl_syms_expr(&o.expr, out);
+                }
+                for i in inputs {
+                    Self::collect_decl_syms_expr(&i.expr, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn try_inline_general(
         &mut self,
         tidx: usize,
@@ -4253,116 +4367,9 @@ impl Parser {
                 init: Some(arg),
             }]));
         }
-        fn collect_decl_syms_expr(e: &Expr, out: &mut Vec<SymId>) {
-            match e {
-                Expr::StmtExpr { stmts, value } => {
-                    for s in stmts {
-                        collect_decl_syms_rec(s, out);
-                    }
-                    collect_decl_syms_expr(value, out);
-                }
-                Expr::BinOp(_, a, b) | Expr::Index(a, b) | Expr::Assign(_, a, b) => {
-                    collect_decl_syms_expr(a, out);
-                    collect_decl_syms_expr(b, out);
-                }
-                Expr::UnaryOp(_, a)
-                | Expr::Cast(_, a)
-                | Expr::Qual(_, a)
-                | Expr::Field(a, _)
-                | Expr::PtrField(a, _) => {
-                    collect_decl_syms_expr(a, out);
-                }
-                Expr::Cond(a, b, c) => {
-                    collect_decl_syms_expr(a, out);
-                    collect_decl_syms_expr(b, out);
-                    collect_decl_syms_expr(c, out);
-                }
-                Expr::Call { callee, args, .. } => {
-                    collect_decl_syms_expr(callee, out);
-                    for a in args {
-                        collect_decl_syms_expr(a, out);
-                    }
-                }
-                Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
-                    for en in es {
-                        collect_decl_syms_expr(&en.value, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        fn collect_decl_syms_rec(s: &Stmt, out: &mut Vec<SymId>) {
-            match s {
-                Stmt::Decl(vars) => {
-                    for vd in vars {
-                        out.push(vd.sym);
-                        if let Some(init) = &vd.init {
-                            collect_decl_syms_expr(init, out);
-                        }
-                    }
-                }
-                Stmt::Expr(e) => collect_decl_syms_expr(e, out),
-                Stmt::Return(Some(e)) => collect_decl_syms_expr(e, out),
-                Stmt::Block(v) | Stmt::Seq(v) => {
-                    for x in v {
-                        collect_decl_syms_rec(x, out);
-                    }
-                }
-                Stmt::If { cond, then, els } => {
-                    collect_decl_syms_expr(cond, out);
-                    collect_decl_syms_rec(then, out);
-                    if let Some(e) = els {
-                        collect_decl_syms_rec(e, out);
-                    }
-                }
-                Stmt::Switch { tag, cases } => {
-                    collect_decl_syms_expr(tag, out);
-                    for c in cases {
-                        collect_decl_syms_rec(&c.body, out);
-                    }
-                }
-                Stmt::While { cond, body } => {
-                    collect_decl_syms_expr(cond, out);
-                    collect_decl_syms_rec(body, out);
-                }
-                Stmt::DoWhile { body, cond } => {
-                    collect_decl_syms_rec(body, out);
-                    collect_decl_syms_expr(cond, out);
-                }
-                Stmt::For {
-                    init,
-                    cond,
-                    step,
-                    body,
-                } => {
-                    if let Some(i) = init {
-                        collect_decl_syms_rec(i, out);
-                    }
-                    if let Some(c) = cond {
-                        collect_decl_syms_expr(c, out);
-                    }
-                    if let Some(s) = step {
-                        collect_decl_syms_expr(s, out);
-                    }
-                    collect_decl_syms_rec(body, out);
-                }
-                Stmt::Label { body, .. } => collect_decl_syms_rec(body, out),
-                Stmt::InlineAsmExt {
-                    outputs, inputs, ..
-                } => {
-                    for o in outputs {
-                        collect_decl_syms_expr(&o.expr, out);
-                    }
-                    for i in inputs {
-                        collect_decl_syms_expr(&i.expr, out);
-                    }
-                }
-                _ => {}
-            }
-        }
         let mut locals = Vec::new();
         for st in &body {
-            collect_decl_syms_rec(st, &mut locals);
+            Self::collect_decl_syms_rec(st, &mut locals);
         }
         for lsym in locals {
             if !self.syms[lsym].is_global {
@@ -4732,6 +4739,21 @@ impl Parser {
                 sym: temp,
                 init: Some(arg),
             }]));
+        }
+        let mut nested_locals = Vec::new();
+        for vd_list in &decl_groups {
+            for vd in vd_list {
+                if let Some(init) = &vd.init {
+                    Self::collect_decl_syms_expr(init, &mut nested_locals);
+                }
+            }
+        }
+        Self::collect_decl_syms_expr(&ret_expr, &mut nested_locals);
+        for lsym in nested_locals {
+            if !self.syms[lsym].is_global && !map.contains_key(&lsym) {
+                let ns = self.clone_sym_in_frame(lsym, frame_next);
+                map.insert(lsym, ns);
+            }
         }
         for vd_list in decl_groups {
             let mut new_vars = Vec::new();

@@ -66,7 +66,16 @@ impl<'a> CodeGen<'a> {
             } => {
                 self.gen_inline_asm_ext(template, outputs, inputs, clobbers, labels);
             }
-            Stmt::Block(stmts) | Stmt::Seq(stmts) => self.gen_stmts(stmts),
+            Stmt::Block(stmts) => {
+                if self.debug_info && self.emit_dwarf_meta {
+                    self.b.emit(".crusty_dbg_block_begin".into());
+                }
+                self.gen_stmts(stmts);
+                if self.debug_info && self.emit_dwarf_meta {
+                    self.b.emit(".crusty_dbg_block_end".into());
+                }
+            }
+            Stmt::Seq(stmts) => self.gen_stmts(stmts),
             Stmt::VlaScope { sp_save, stmts } => {
                 self.b.stack_addr();
                 self.store_var(*sp_save, &Type::I64);

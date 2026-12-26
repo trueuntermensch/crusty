@@ -143,6 +143,7 @@ fn run_driver() {
     let mut werror = false;
     let mut warn_opts = crusty::parser::WarnOpts::default();
     let mut debug_info = false;
+    let mut debug_macro = false;
 
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.first().map(|s| s.as_str()) == Some("--ar") {
@@ -763,6 +764,9 @@ fn run_driver() {
                 }
                 if s.starts_with("-g") && s != "-g0" {
                     debug_info = true;
+                    if s == "-g3" {
+                        debug_macro = true;
+                    }
                 }
                 if s == "-ffunction-sections" {
                     function_sections = true;
@@ -1397,6 +1401,23 @@ fn run_driver() {
                 eprintln!("crusty: precompiled {} -> {}", input, gch_out);
                 return false;
             }
+            let debug_macros: Vec<(String, String)> = if debug_macro {
+                pp.dump_macros()
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("#define "))
+                    .filter_map(|rest| {
+                        let mut it = rest.splitn(2, ' ');
+                        let n = it.next()?.trim();
+                        if n.contains('(') || n.starts_with("__") {
+                            return None;
+                        }
+                        let v = it.next().unwrap_or("").trim();
+                        Some((n.to_string(), v.to_string()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let deps = pp.deps().to_vec();
             let fname = path_opt
                 .as_ref()
@@ -1527,6 +1548,7 @@ fn run_driver() {
                     sanitize_ub,
                     coverage,
                     stack_protector,
+                    debug_macros: debug_macros.clone(),
                 },
             );
             if let Some(e) = &cg.error {
@@ -1629,6 +1651,7 @@ fn run_driver() {
                             sanitize_ub,
                             coverage,
                             stack_protector,
+                            debug_macros: debug_macros.clone(),
                         },
                     );
                 }
@@ -1767,7 +1790,13 @@ fn run_driver() {
         }
         if !assembled {
             let asm_path = format!("{}.s", obj_path);
-            if fs::write(&asm_path, &asm_text).is_err() {
+            let ext_asm: String = asm_text
+                .lines()
+                .filter(|l| !l.trim_start().starts_with(".crusty_dbg_"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            if fs::write(&asm_path, &ext_asm).is_err() {
                 eprintln!("crusty: cannot write {}", asm_path);
                 exit(1);
             }

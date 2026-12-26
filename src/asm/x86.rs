@@ -572,6 +572,9 @@ fn build_rm(enc: &mut Enc, rm: &Op) -> Result<(Vec<u8>, Option<(Disp, u32)>), St
                             Disp::Sym(_, _) => (2, 0, 4),
                         };
                         out.push((md << 6) | (((enc.reg_field & 7) as u8) << 3) | ((b & 7) as u8));
+                        if (b & 7) == 4 {
+                            out.push(0x24);
+                        }
                         if dl == 1 {
                             out.push(db as i8 as u8);
                             Ok((out, None))
