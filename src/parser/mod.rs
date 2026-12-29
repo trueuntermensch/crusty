@@ -258,6 +258,30 @@ impl Parser {
         self.types.get(id)
     }
 
+    pub fn alloc_expr(&mut self, e: Expr) -> ExprId {
+        self.expr_arena.alloc(e)
+    }
+
+    pub fn expr_ref(&self, id: ExprId) -> &Expr {
+        self.expr_arena.get(id)
+    }
+
+    pub fn expr_mut(&mut self, id: ExprId) -> &mut Expr {
+        self.expr_arena.get_mut(id)
+    }
+
+    pub fn alloc_stmt(&mut self, s: Stmt) -> StmtId {
+        self.stmt_arena.alloc(s)
+    }
+
+    pub fn stmt_ref(&self, id: StmtId) -> &Stmt {
+        self.stmt_arena.get(id)
+    }
+
+    pub fn stmt_mut(&mut self, id: StmtId) -> &mut Stmt {
+        self.stmt_arena.get_mut(id)
+    }
+
     pub fn sym_ty(&self, sym: SymId) -> &Type {
         self.types.ty(self.syms[sym].ty)
     }

@@ -288,13 +288,21 @@ impl Parser {
                         } else {
                             self.pos = save;
                             let e = self.parse_expr()?;
-                            super::sema::collect_used_syms_expr(&e, &mut self.pre_opt_used_syms);
+                            super::sema::collect_used_syms_expr(
+                                &self.stmt_arena,
+                                &e,
+                                &mut self.pre_opt_used_syms,
+                            );
                             (self.expr_type(&e), self.expr_qnode(&e))
                         }
                     } else {
                         self.pos = save;
                         let e = self.parse_expr()?;
-                        super::sema::collect_used_syms_expr(&e, &mut self.pre_opt_used_syms);
+                        super::sema::collect_used_syms_expr(
+                            &self.stmt_arena,
+                            &e,
+                            &mut self.pre_opt_used_syms,
+                        );
                         (self.expr_type(&e), self.expr_qnode(&e))
                     };
                     self.expect_punct(")")?;

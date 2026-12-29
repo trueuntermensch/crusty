@@ -1,6 +1,6 @@
 # crusty — открытые задачи
 
-> Версия `0.13.2` (`Cargo.toml`), **~86k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
+> Версия `0.13.3` (`Cargo.toml`), **~86k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
 > Выполненные пункты (в т.ч. `libgcc`-независимость, DWARF v4 с `.debug_ranges`/`.debug_macro` для всех 7 целей, SSA+SROA+GVN+TBAA+LICM+`Select`/`cmov`+SIB, IR-бэкенды и `DirectChunk` для всех 7 целей, `F32`/`F64` IR, AVX2/AVX-512/NEON/RVV/RVC/SVE, LTO/PGO, `-Os`/`-Oz`, `-W*`, `-fsanitize=*`, PCH, `TypeId`/`AstArena`, разбиение модулей, собственный `dynlink`/`crt1` и EVEX/TLS) убраны; ниже только реально открытые задачи без дублей.
 
 Легенда: **[P1]** важное для корректности, тулчейна и производительности, **[P2]** желательно / редкие расширения.
@@ -24,8 +24,9 @@
   - В `IrBuilder` ([src/ir.rs](file:///home/darling/crusty/src/ir.rs)) добавлены `sret`, малые `struct`-аргументы/возвраты/присваивания, `CompoundLit`, чтение/запись битовых полей, локальные скаляры со взятием адреса `&x`, составные присваивания на `*p`/`arr[i]`/`s.f`/`p->f`, нормализация `_Bool`, varargs `float -> double`, константные `__builtin_alloca`/`Vla`, барьеры `asm` и фикс пересечения диапазонов в `sroa_pass`/TBAA *(динамический `va_arg`/`alloca` и операндный `inline asm` остаются для дальнейшего расширения)*.
 - [x] **Графовый распределитель регистров с приоритетом циклов**:
   - Линейный скан в [src/ir_x86_emit.rs](file:///home/darling/crusty/src/ir_x86_emit.rs) заменён на графовую раскраску Chaitin-Briggs (`graph_color_vregs`) с backward-анализом живости по CFG, консервативным коалесцингом Бриггса для `Copy`, приоритетом спиллинга по глубине циклов (`compute_loop_depths`) и переиспользованием spill-слотов.
-- [ ] **Кросс-TU и агрессивный инлайнинг**:
-  - Расширение `inline_ir_calls_with_budget` ([src/ir.rs](file:///home/darling/crusty/src/ir.rs)) за пределы одной единицы трансляции (`miniz`, `sqlite3`) и специализация константных аргументов.
+- [x] **Кросс-TU и агрессивный инлайнинг**:
+  - `inline_ir_calls_with_budget` ([src/ir.rs](file:///home/darling/crusty/src/ir.rs)) расширен: более высокий бюджет для LTO (`64` инструкции callee, до `24` инлайнов / `1200` инструкций), приоритет вызовов в циклах (`2x` до `128`), бонус за константные аргументы (`+12` за аргумент) и прямая специализация read-only константных параметров (подстановка `LoadLocal -> Copy(Const)`).
+  - Кросс-TU LTO в [src/main.rs](file:///home/darling/crusty/src/main.rs) переведён на многопроходный fixed-point (до `3` проходов) с обновлением `lto_pool` после каждого инлайнинга и `optimize_ir`.
 - [ ] **Общие цикловые оптимизации и широкая векторизация**:
   - Развёртка циклов (loop unrolling), индукционный анализ (IV strength reduction / SCEV), jump threading, tail duplication и векторизация байтовых/строковых циклов (`memcpy`-паттерны, помимо узких `i32`/`u32` редукций и 4-wide SLP).
 - [ ] **Instruction selection и peephole на уровне `gcc`**:
@@ -36,7 +37,8 @@
 ## 3. Архитектурный рефакторинг (P2)
 
 - [ ] **Перевод AST на индексные арены (`ExprId` / `StmtId`)**:
-  - Заменить ~2.4k `Box<Expr>`/`Box<Stmt>` на индексы в `expr_arena`/`stmt_arena` (`Parser` уже содержит заготовки в [src/ast.rs](file:///home/darling/crusty/src/ast.rs)).
+  - **Выполнено:** весь `Stmt` (`7` полей `Box<Stmt>` в [src/ast.rs](file:///home/darling/crusty/src/ast.rs)) полностью переведён на `StmtId` (`u32`) и `Parser::stmt_arena` (`AstArena<Stmt>`) во всех модулях (`parser/{stmt,cxx,intrinsics,types,expr,sema}.rs`, `codegen/{mod,stmt,complex}.rs`, `ir.rs`). Также добавлены `ExprId`/`StmtId`, `AstArena::get_cloned` и хелперы `alloc_expr`/`expr_ref`/`expr_mut`/`alloc_stmt`/`stmt_ref`/`stmt_mut` на `Parser`.
+  - **Осталось:** заменить `27` полей `Box<Expr>` (`~1.26k` `Box::new`, из них `827` в `src/parser/intrinsics.rs`) на `ExprId` в `Parser::expr_arena`.
 
 ---
 

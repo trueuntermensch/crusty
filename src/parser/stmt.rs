@@ -257,10 +257,12 @@ impl Parser {
             self.expect_punct("(")?;
             let cond = self.parse_expr()?;
             self.expect_punct(")")?;
-            let then = Box::new(self.parse_stmt()?);
+            let then = self.parse_stmt()?;
+            let then = self.alloc_stmt(then);
             let els = if self.is_kw("else") {
                 self.advance();
-                Some(Box::new(self.parse_stmt()?))
+                let e = self.parse_stmt()?;
+                Some(self.alloc_stmt(e))
             } else {
                 None
             };
@@ -274,7 +276,8 @@ impl Parser {
             let d = self.cleanup_scopes.len();
             self.break_depths.push(d);
             self.continue_depths.push(d);
-            let body = Box::new(self.parse_stmt()?);
+            let body = self.parse_stmt()?;
+            let body = self.alloc_stmt(body);
             self.break_depths.pop();
             self.continue_depths.pop();
             return Ok(Stmt::While { cond, body });
@@ -284,7 +287,8 @@ impl Parser {
             let d = self.cleanup_scopes.len();
             self.break_depths.push(d);
             self.continue_depths.push(d);
-            let body = Box::new(self.parse_stmt()?);
+            let body = self.parse_stmt()?;
+            let body = self.alloc_stmt(body);
             self.break_depths.pop();
             self.continue_depths.pop();
             self.expect_kw("while")?;
@@ -305,7 +309,8 @@ impl Parser {
                 self.advance();
                 None
             } else {
-                Some(Box::new(self.parse_for_init()?))
+                let s = self.parse_for_init()?;
+                Some(self.alloc_stmt(s))
             };
             let cond = if self.is_punct(";") {
                 None
@@ -322,7 +327,8 @@ impl Parser {
             let d = self.cleanup_scopes.len();
             self.break_depths.push(d);
             self.continue_depths.push(d);
-            let body = Box::new(self.parse_stmt()?);
+            let body = self.parse_stmt()?;
+            let body = self.alloc_stmt(body);
             self.break_depths.pop();
             self.continue_depths.pop();
             let for_cleanups = self.cleanup_scopes.pop().unwrap_or_default();
@@ -410,10 +416,8 @@ impl Parser {
             let name = self.resolve_label(&raw);
             self.advance(); // ':'
             let body = self.parse_stmt()?;
-            return Ok(Stmt::Label {
-                name,
-                body: Box::new(body),
-            });
+            let body = self.alloc_stmt(body);
+            return Ok(Stmt::Label { name, body });
         }
         if self.is_kw("break") {
             self.advance();
@@ -1010,14 +1014,14 @@ impl Parser {
         let mut cur_exprs: Option<Vec<Expr>> = None;
         let mut cur_is_default = false;
         let mut cur_stmts: Vec<Stmt> = vec![];
-        fn stmt_has_case_label(s: &Stmt) -> bool {
+        fn stmt_has_case_label(p: &Parser, s: &Stmt) -> bool {
             match s {
                 Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                    v.iter().any(stmt_has_case_label)
+                    v.iter().any(|x| stmt_has_case_label(p, x))
                 }
                 Stmt::If { then, els, .. } => {
-                    stmt_has_case_label(then)
-                        || els.as_ref().is_some_and(|e| stmt_has_case_label(e))
+                    stmt_has_case_label(p, p.stmt_ref(*then))
+                        || els.is_some_and(|e| stmt_has_case_label(p, p.stmt_ref(e)))
                 }
                 Stmt::CaseLabel(_) => true,
                 _ => false,
@@ -1031,38 +1035,44 @@ impl Parser {
                     }
                 }
                 Stmt::If { cond, then, els }
-                    if stmt_has_case_label(&then)
-                        || els.as_ref().is_some_and(|e| stmt_has_case_label(e)) =>
+                    if stmt_has_case_label(p, p.stmt_ref(then))
+                        || els.is_some_and(|e| stmt_has_case_label(p, p.stmt_ref(e))) =>
                 {
                     p.static_counter += 1;
                     let skip_lbl = format!("__sw_if_skip_{}", p.static_counter);
+                    let goto_s = p.alloc_stmt(Stmt::Goto {
+                        label: skip_lbl.clone(),
+                    });
                     out.push(Stmt::If {
                         cond: Expr::UnaryOp(UnOp::Not, Box::new(cond)),
-                        then: Box::new(Stmt::Goto {
-                            label: skip_lbl.clone(),
-                        }),
+                        then: goto_s,
                         els: None,
                     });
-                    flatten_block_labels(p, *then, out);
+                    let then_s = p.stmt_ref(then).clone();
+                    flatten_block_labels(p, then_s, out);
                     if let Some(e) = els {
                         p.static_counter += 1;
                         let end_lbl = format!("__sw_if_end_{}", p.static_counter);
                         out.push(Stmt::Goto {
                             label: end_lbl.clone(),
                         });
+                        let empty1 = p.alloc_stmt(Stmt::Block(vec![]));
                         out.push(Stmt::Label {
                             name: skip_lbl,
-                            body: Box::new(Stmt::Block(vec![])),
+                            body: empty1,
                         });
-                        flatten_block_labels(p, *e, out);
+                        let els_s = p.stmt_ref(e).clone();
+                        flatten_block_labels(p, els_s, out);
+                        let empty2 = p.alloc_stmt(Stmt::Block(vec![]));
                         out.push(Stmt::Label {
                             name: end_lbl,
-                            body: Box::new(Stmt::Block(vec![])),
+                            body: empty2,
                         });
                     } else {
+                        let empty1 = p.alloc_stmt(Stmt::Block(vec![]));
                         out.push(Stmt::Label {
                             name: skip_lbl,
-                            body: Box::new(Stmt::Block(vec![])),
+                            body: empty1,
                         });
                     }
                 }
@@ -1128,7 +1138,7 @@ impl Parser {
                 }
             } else {
                 let stmt = self.parse_stmt()?;
-                if stmt_has_case_label(&stmt) {
+                if stmt_has_case_label(self, &stmt) {
                     let mut flat = vec![];
                     flatten_block_labels(self, stmt, &mut flat);
                     for s in flat {

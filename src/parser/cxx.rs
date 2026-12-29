@@ -566,16 +566,16 @@ impl Parser {
                 }
                 Stmt::If { cond, then, els } => {
                     if eval_expr(p, cond, env, depth)? != 0 {
-                        eval_stmt(p, then, env, depth, steps)
+                        eval_stmt(p, p.stmt_ref(*then), env, depth, steps)
                     } else if let Some(e) = els {
-                        eval_stmt(p, e, env, depth, steps)
+                        eval_stmt(p, p.stmt_ref(*e), env, depth, steps)
                     } else {
                         Some(Flow::Next)
                     }
                 }
                 Stmt::While { cond, body } => {
                     while eval_expr(p, cond, env, depth)? != 0 {
-                        match eval_stmt(p, body, env, depth, steps)? {
+                        match eval_stmt(p, p.stmt_ref(*body), env, depth, steps)? {
                             Flow::Next | Flow::Continue => {}
                             Flow::Break => break,
                             Flow::Return(v) => return Some(Flow::Return(v)),
@@ -590,7 +590,7 @@ impl Parser {
                     body,
                 } => {
                     if let Some(i) = init {
-                        eval_stmt(p, i, env, depth, steps)?;
+                        eval_stmt(p, p.stmt_ref(*i), env, depth, steps)?;
                     }
                     loop {
                         if let Some(c) = cond {
@@ -598,7 +598,7 @@ impl Parser {
                                 break;
                             }
                         }
-                        match eval_stmt(p, body, env, depth, steps)? {
+                        match eval_stmt(p, p.stmt_ref(*body), env, depth, steps)? {
                             Flow::Next | Flow::Continue => {}
                             Flow::Break => break,
                             Flow::Return(v) => return Some(Flow::Return(v)),

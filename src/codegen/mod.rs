@@ -604,7 +604,7 @@ impl<'a> CodeGen<'a> {
                     || parser.syms[g.sym].section.is_some())
             {
                 if let Some(ref init) = g.init {
-                    collect_expr_syms(init, &mut used_syms);
+                    collect_expr_syms(&parser.stmt_arena, init, &mut used_syms);
                 }
             }
         }
@@ -657,7 +657,7 @@ impl<'a> CodeGen<'a> {
             while let Some(idx) = queue.pop() {
                 let mut body_syms: HashSet<SymId> = HashSet::new();
                 for st in &parser.funcs[idx].body {
-                    collect_stmt_syms(st, &mut body_syms);
+                    collect_stmt_syms(&parser.stmt_arena, st, &mut body_syms);
                 }
                 for sym in body_syms {
                     if used_syms.insert(sym) {
@@ -680,7 +680,7 @@ impl<'a> CodeGen<'a> {
             for g in &parser.globals {
                 if used_syms.contains(&g.sym) {
                     if let Some(ref init) = g.init {
-                        collect_expr_syms(init, &mut g_syms);
+                        collect_expr_syms(&parser.stmt_arena, init, &mut g_syms);
                     }
                 }
             }
@@ -1504,7 +1504,7 @@ impl<'a> CodeGen<'a> {
         self.fp_syms = Vec::new();
         self.addr_taken = HashSet::new();
         for st in &func.body {
-            addr_taken_stmt(st, &mut self.addr_taken);
+            addr_taken_stmt(&self.parser.stmt_arena, st, &mut self.addr_taken);
         }
         let mut nregs = 0;
         // Functions with loops get registers; at -O2 call-containing
@@ -1512,22 +1512,28 @@ impl<'a> CodeGen<'a> {
         // calls). The save/restore cost is not worth it otherwise for
         // small leaf functions.
         if self.b.nregs() > 0
-            && (stmts_have_loop(&func.body) || (self.opt_level >= 2 && stmts_have_call(&func.body)))
+            && (stmts_have_loop(&self.parser.stmt_arena, &func.body)
+                || (self.opt_level >= 2 && stmts_have_call(&self.parser.stmt_arena, &func.body)))
         {
             let mut taken = HashSet::new();
             for s in &func.body {
-                addr_taken_stmt(s, &mut taken);
+                addr_taken_stmt(&self.parser.stmt_arena, s, &mut taken);
             }
             let mut cands: Vec<SymId> = func.params.clone();
             for s in &func.body {
-                collect_decls(s, &mut cands);
+                collect_decls(&self.parser.stmt_arena, s, &mut cands);
             }
             let cap = self.b.nregs();
             let cands: Vec<SymId> = cands
                 .into_iter()
                 .filter(|&s| self.reg_candidate(s, &taken))
                 .collect();
-            let intervals = compute_liveness_intervals(&func.body, &func.params, &cands);
+            let intervals = compute_liveness_intervals(
+                &self.parser.stmt_arena,
+                &func.body,
+                &func.params,
+                &cands,
+            );
             let mut active: Vec<(usize, usize)> = Vec::new(); // (last_idx, reg)
             let mut used_regs = 0usize;
             for (sym, first, last) in intervals {
@@ -1545,14 +1551,17 @@ impl<'a> CodeGen<'a> {
         }
         // XMM-allocated `double` locals (x86-64); spilled around calls.
         let mut nfregs = 0;
-        if !self.no_sse && self.b.nfregs() > 0 && stmts_have_loop(&func.body) {
+        if !self.no_sse
+            && self.b.nfregs() > 0
+            && stmts_have_loop(&self.parser.stmt_arena, &func.body)
+        {
             let mut taken = HashSet::new();
             for s in &func.body {
-                addr_taken_stmt(s, &mut taken);
+                addr_taken_stmt(&self.parser.stmt_arena, s, &mut taken);
             }
             let mut cands: Vec<SymId> = func.params.clone();
             for s in &func.body {
-                collect_decls(s, &mut cands);
+                collect_decls(&self.parser.stmt_arena, s, &mut cands);
             }
             let cap = self.b.nfregs();
             for sym in cands {
@@ -1571,10 +1580,13 @@ impl<'a> CodeGen<'a> {
         // Loop-invariant FP constants get callee-saved xmm12+ registers
         // (loaded once in the prologue instead of per iteration).
         self.fp_const_regs.clear();
-        if !self.no_sse && self.target == Target::X86_64 && stmts_have_loop(&func.body) {
+        if !self.no_sse
+            && self.target == Target::X86_64
+            && stmts_have_loop(&self.parser.stmt_arena, &func.body)
+        {
             let mut seen: Vec<u64> = Vec::new();
             for s in &func.body {
-                collect_fp_consts_stmt(s, &mut seen);
+                collect_fp_consts_stmt(&self.parser.stmt_arena, s, &mut seen);
             }
             for (idx, bits) in seen.into_iter().enumerate().take(4) {
                 self.fp_const_regs.insert(bits, 12 + idx as u32);
@@ -1600,13 +1612,17 @@ impl<'a> CodeGen<'a> {
             && {
                 let mut d = Vec::new();
                 for s in &func.body {
-                    collect_decls(s, &mut d);
+                    collect_decls(&self.parser.stmt_arena, s, &mut d);
                 }
                 d.is_empty()
             }
             && func.frame_size == 0
-            && !stmts_have_call(&func.body)
-            && !stmt_has_frameless_blocker_stmts(&func.body, &self.parser.syms);
+            && !stmts_have_call(&self.parser.stmt_arena, &func.body)
+            && !stmt_has_frameless_blocker_stmts(
+                &self.parser.stmt_arena,
+                &func.body,
+                &self.parser.syms,
+            );
         self.b.set_no_frame(frameless);
         self.align_base = if self.target == Target::X86_64 {
             (8 * nregs + if frameless { 8 } else { 0 }) % 16
@@ -1694,7 +1710,7 @@ impl<'a> CodeGen<'a> {
                 }
                 let mut local_syms = Vec::new();
                 for st in &func.body {
-                    collect_decls(st, &mut local_syms);
+                    collect_decls(&self.parser.stmt_arena, st, &mut local_syms);
                 }
                 for lsym in local_syms {
                     let s = &self.parser.syms[lsym];
@@ -2760,55 +2776,61 @@ impl<'a> CodeGen<'a> {
     }
 }
 
-pub(super) fn stmts_have_loop(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(stmt_has_loop)
+pub(super) fn stmts_have_loop(sa: &crate::ast::AstArena<Stmt>, stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|x| stmt_has_loop(sa, x))
 }
 
-fn expr_has_break_continue(e: &Expr) -> bool {
+fn expr_has_break_continue(sa: &crate::ast::AstArena<Stmt>, e: &Expr) -> bool {
     match e {
         Expr::StmtExpr { stmts, value } => {
-            stmts.iter().any(stmt_has_break_continue) || expr_has_break_continue(value)
+            stmts.iter().any(|x| stmt_has_break_continue(sa, x))
+                || expr_has_break_continue(sa, value)
         }
         Expr::Cond(c, t, f) => {
-            expr_has_break_continue(c) || expr_has_break_continue(t) || expr_has_break_continue(f)
+            expr_has_break_continue(sa, c)
+                || expr_has_break_continue(sa, t)
+                || expr_has_break_continue(sa, f)
         }
         Expr::BinOp(_, l, r) | Expr::Assign(_, l, r) | Expr::Index(l, r) => {
-            expr_has_break_continue(l) || expr_has_break_continue(r)
+            expr_has_break_continue(sa, l) || expr_has_break_continue(sa, r)
         }
         Expr::UnaryOp(_, x)
         | Expr::Cast(_, x)
         | Expr::Qual(_, x)
         | Expr::Field(x, _)
-        | Expr::PtrField(x, _) => expr_has_break_continue(x),
-        Expr::IncDec { e, .. } => expr_has_break_continue(e),
+        | Expr::PtrField(x, _) => expr_has_break_continue(sa, x),
+        Expr::IncDec { e, .. } => expr_has_break_continue(sa, e),
         Expr::Call { callee, args, .. } => {
-            expr_has_break_continue(callee) || args.iter().any(expr_has_break_continue)
+            expr_has_break_continue(sa, callee)
+                || args.iter().any(|x| expr_has_break_continue(sa, x))
         }
-        Expr::Comma(v) => v.iter().any(expr_has_break_continue),
-        Expr::InitList(items) | Expr::CompoundLit { entries: items, .. } => {
-            items.iter().any(|en| expr_has_break_continue(&en.value))
-        }
+        Expr::Comma(v) => v.iter().any(|x| expr_has_break_continue(sa, x)),
+        Expr::InitList(items) | Expr::CompoundLit { entries: items, .. } => items
+            .iter()
+            .any(|en| expr_has_break_continue(sa, &en.value)),
         _ => false,
     }
 }
 
-pub(super) fn stmt_has_break_continue(s: &Stmt) -> bool {
+pub(super) fn stmt_has_break_continue(sa: &crate::ast::AstArena<Stmt>, s: &Stmt) -> bool {
     match s {
         Stmt::Break | Stmt::Continue | Stmt::Goto { .. } | Stmt::GotoExpr(_) => true,
-        Stmt::Expr(e) => expr_has_break_continue(e),
-        Stmt::Decl(vars) => vars
-            .iter()
-            .any(|vd| vd.init.as_ref().is_some_and(expr_has_break_continue)),
+        Stmt::Expr(e) => expr_has_break_continue(sa, e),
+        Stmt::Decl(vars) => vars.iter().any(|vd| {
+            vd.init
+                .as_ref()
+                .is_some_and(|x| expr_has_break_continue(sa, x))
+        }),
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            v.iter().any(stmt_has_break_continue)
+            v.iter().any(|x| stmt_has_break_continue(sa, x))
         }
         Stmt::If { cond, then, els } => {
-            expr_has_break_continue(cond)
-                || stmt_has_break_continue(then)
-                || els.as_ref().is_some_and(|e| stmt_has_break_continue(e))
+            expr_has_break_continue(sa, cond)
+                || stmt_has_break_continue(sa, sa.get(*then))
+                || els.is_some_and(|e| stmt_has_break_continue(sa, sa.get(e)))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { cond, body } => {
-            expr_has_break_continue(cond) || stmt_has_break_continue(body)
+            expr_has_break_continue(sa, cond) || stmt_has_break_continue(sa, sa.get(*body))
         }
         Stmt::For {
             init,
@@ -2816,13 +2838,18 @@ pub(super) fn stmt_has_break_continue(s: &Stmt) -> bool {
             step,
             body,
         } => {
-            init.as_ref().is_some_and(|i| stmt_has_break_continue(i))
-                || cond.as_ref().is_some_and(expr_has_break_continue)
-                || step.as_ref().is_some_and(expr_has_break_continue)
-                || stmt_has_break_continue(body)
+            init.is_some_and(|i| stmt_has_break_continue(sa, sa.get(i)))
+                || cond
+                    .as_ref()
+                    .is_some_and(|x| expr_has_break_continue(sa, x))
+                || step
+                    .as_ref()
+                    .is_some_and(|x| expr_has_break_continue(sa, x))
+                || stmt_has_break_continue(sa, sa.get(*body))
         }
         Stmt::Switch { tag, cases } => {
-            expr_has_break_continue(tag) || cases.iter().any(|c| stmt_has_break_continue(&c.body))
+            expr_has_break_continue(sa, tag)
+                || cases.iter().any(|c| stmt_has_break_continue(sa, &c.body))
         }
         Stmt::Label { .. } => true,
         Stmt::InlineAsmExt { labels, .. } => !labels.is_empty(),
@@ -2830,122 +2857,143 @@ pub(super) fn stmt_has_break_continue(s: &Stmt) -> bool {
     }
 }
 
-pub(super) fn stmt_assigns_sym(s: &Stmt, iv: SymId) -> bool {
+pub(super) fn stmt_assigns_sym(sa: &crate::ast::AstArena<Stmt>, s: &Stmt, iv: SymId) -> bool {
     match s {
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            v.iter().any(|x| stmt_assigns_sym(x, iv))
+            v.iter().any(|x| stmt_assigns_sym(sa, x, iv))
         }
         Stmt::Decl(vars) => vars
             .iter()
-            .any(|v| v.init.as_ref().is_some_and(|e| expr_assigns_sym(e, iv))),
-        Stmt::Expr(e) => expr_assigns_sym(e, iv),
+            .any(|v| v.init.as_ref().is_some_and(|e| expr_assigns_sym(sa, e, iv))),
+        Stmt::Expr(e) => expr_assigns_sym(sa, e, iv),
         Stmt::If { cond, then, els } => {
-            expr_assigns_sym(cond, iv)
-                || stmt_assigns_sym(then, iv)
-                || els.as_ref().is_some_and(|e| stmt_assigns_sym(e, iv))
+            expr_assigns_sym(sa, cond, iv)
+                || stmt_assigns_sym(sa, sa.get(*then), iv)
+                || els.is_some_and(|e| stmt_assigns_sym(sa, sa.get(e), iv))
         }
-        Stmt::While { cond, body } => expr_assigns_sym(cond, iv) || stmt_assigns_sym(body, iv),
-        Stmt::DoWhile { body, cond } => stmt_assigns_sym(body, iv) || expr_assigns_sym(cond, iv),
+        Stmt::While { cond, body } => {
+            expr_assigns_sym(sa, cond, iv) || stmt_assigns_sym(sa, sa.get(*body), iv)
+        }
+        Stmt::DoWhile { body, cond } => {
+            stmt_assigns_sym(sa, sa.get(*body), iv) || expr_assigns_sym(sa, cond, iv)
+        }
         Stmt::For {
             init,
             cond,
             step,
             body,
         } => {
-            init.as_ref().is_some_and(|i| stmt_assigns_sym(i, iv))
-                || cond.as_ref().is_some_and(|c| expr_assigns_sym(c, iv))
-                || step.as_ref().is_some_and(|s| expr_assigns_sym(s, iv))
-                || stmt_assigns_sym(body, iv)
+            init.is_some_and(|i| stmt_assigns_sym(sa, sa.get(i), iv))
+                || cond.as_ref().is_some_and(|c| expr_assigns_sym(sa, c, iv))
+                || step.as_ref().is_some_and(|s| expr_assigns_sym(sa, s, iv))
+                || stmt_assigns_sym(sa, sa.get(*body), iv)
         }
         Stmt::Switch { tag, cases } => {
-            expr_assigns_sym(tag, iv)
+            expr_assigns_sym(sa, tag, iv)
                 || cases.iter().any(|c| {
-                    c.exprs.iter().any(|e| expr_assigns_sym(e, iv)) || stmt_assigns_sym(&c.body, iv)
+                    c.exprs.iter().any(|e| expr_assigns_sym(sa, e, iv))
+                        || stmt_assigns_sym(sa, &c.body, iv)
                 })
         }
-        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_assigns_sym(x, iv)),
-        Stmt::Label { body, .. } => stmt_assigns_sym(body, iv),
-        Stmt::Vla { size, .. } => expr_assigns_sym(size, iv),
+        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_assigns_sym(sa, x, iv)),
+        Stmt::Label { body, .. } => stmt_assigns_sym(sa, sa.get(*body), iv),
+        Stmt::Vla { size, .. } => expr_assigns_sym(sa, size, iv),
         _ => false,
     }
 }
 
-pub(super) fn expr_assigns_sym(e: &Expr, iv: SymId) -> bool {
+pub(super) fn expr_assigns_sym(sa: &crate::ast::AstArena<Stmt>, e: &Expr, iv: SymId) -> bool {
     match e {
         Expr::Assign(_, lhs, rhs) => {
             matches!(&**lhs, Expr::Ident(s) if *s == iv)
-                || expr_assigns_sym(lhs, iv)
-                || expr_assigns_sym(rhs, iv)
+                || expr_assigns_sym(sa, lhs, iv)
+                || expr_assigns_sym(sa, rhs, iv)
         }
         Expr::IncDec { e, .. } => {
-            matches!(&**e, Expr::Ident(s) if *s == iv) || expr_assigns_sym(e, iv)
+            matches!(&**e, Expr::Ident(s) if *s == iv) || expr_assigns_sym(sa, e, iv)
         }
         Expr::UnaryOp(UnOp::Addr, inner) => {
-            matches!(&**inner, Expr::Ident(s) if *s == iv) || expr_assigns_sym(inner, iv)
+            matches!(&**inner, Expr::Ident(s) if *s == iv) || expr_assigns_sym(sa, inner, iv)
         }
-        Expr::BinOp(_, a, b) => expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv),
-        Expr::UnaryOp(_, a) => expr_assigns_sym(a, iv),
-        Expr::Cast(_, a) | Expr::Qual(_, a) => expr_assigns_sym(a, iv),
+        Expr::BinOp(_, a, b) => expr_assigns_sym(sa, a, iv) || expr_assigns_sym(sa, b, iv),
+        Expr::UnaryOp(_, a) => expr_assigns_sym(sa, a, iv),
+        Expr::Cast(_, a) | Expr::Qual(_, a) => expr_assigns_sym(sa, a, iv),
         Expr::Cond(a, b, c) => {
-            expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv) || expr_assigns_sym(c, iv)
+            expr_assigns_sym(sa, a, iv)
+                || expr_assigns_sym(sa, b, iv)
+                || expr_assigns_sym(sa, c, iv)
         }
         Expr::Call { callee, args, .. } => {
-            expr_assigns_sym(callee, iv) || args.iter().any(|a| expr_assigns_sym(a, iv))
+            expr_assigns_sym(sa, callee, iv) || args.iter().any(|a| expr_assigns_sym(sa, a, iv))
         }
-        Expr::Index(a, b) => expr_assigns_sym(a, iv) || expr_assigns_sym(b, iv),
-        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_assigns_sym(a, iv),
-        Expr::Comma(v) => v.iter().any(|x| expr_assigns_sym(x, iv)),
-        Expr::InitList(es) => es.iter().any(|en| expr_assigns_sym(&en.value, iv)),
+        Expr::Index(a, b) => expr_assigns_sym(sa, a, iv) || expr_assigns_sym(sa, b, iv),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_assigns_sym(sa, a, iv),
+        Expr::Comma(v) => v.iter().any(|x| expr_assigns_sym(sa, x, iv)),
+        Expr::InitList(es) => es.iter().any(|en| expr_assigns_sym(sa, &en.value, iv)),
         Expr::CompoundLit { entries, .. } => {
-            entries.iter().any(|en| expr_assigns_sym(&en.value, iv))
+            entries.iter().any(|en| expr_assigns_sym(sa, &en.value, iv))
         }
-        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_assigns_sym(x, iv)),
+        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_assigns_sym(sa, x, iv)),
         Expr::StmtExpr { stmts, value } => {
-            stmts.iter().any(|s| stmt_assigns_sym(s, iv)) || expr_assigns_sym(value, iv)
+            stmts.iter().any(|s| stmt_assigns_sym(sa, s, iv)) || expr_assigns_sym(sa, value, iv)
         }
-        Expr::ComplexLit { re, im, .. } => expr_assigns_sym(re, iv) || expr_assigns_sym(im, iv),
-        Expr::ComplexPart { e, .. } => expr_assigns_sym(e, iv),
+        Expr::ComplexLit { re, im, .. } => {
+            expr_assigns_sym(sa, re, iv) || expr_assigns_sym(sa, im, iv)
+        }
+        Expr::ComplexPart { e, .. } => expr_assigns_sym(sa, e, iv),
         Expr::AtomicOp {
             ptr, val, expected, ..
         } => {
-            expr_assigns_sym(ptr, iv)
-                || val.as_ref().is_some_and(|x| expr_assigns_sym(x, iv))
-                || expected.as_ref().is_some_and(|x| expr_assigns_sym(x, iv))
+            expr_assigns_sym(sa, ptr, iv)
+                || val.as_ref().is_some_and(|x| expr_assigns_sym(sa, x, iv))
+                || expected
+                    .as_ref()
+                    .is_some_and(|x| expr_assigns_sym(sa, x, iv))
         }
-        Expr::VaArg(ap, _) => expr_assigns_sym(ap, iv),
+        Expr::VaArg(ap, _) => expr_assigns_sym(sa, ap, iv),
         _ => false,
     }
 }
 
-pub(super) fn stmt_has_frameless_blocker_stmts(stmts: &[Stmt], syms: &[crate::ast::Sym]) -> bool {
-    stmts.iter().any(|s| stmt_has_frameless_blocker(s, syms))
+pub(super) fn stmt_has_frameless_blocker_stmts(
+    sa: &crate::ast::AstArena<Stmt>,
+    stmts: &[Stmt],
+    syms: &[crate::ast::Sym],
+) -> bool {
+    stmts
+        .iter()
+        .any(|s| stmt_has_frameless_blocker(sa, s, syms))
 }
 
-pub(super) fn stmt_has_frameless_blocker(s: &Stmt, syms: &[crate::ast::Sym]) -> bool {
+pub(super) fn stmt_has_frameless_blocker(
+    sa: &crate::ast::AstArena<Stmt>,
+    s: &Stmt,
+    syms: &[crate::ast::Sym],
+) -> bool {
     match s {
         Stmt::InlineAsm(_)
         | Stmt::InlineAsmExt { .. }
         | Stmt::Vla { .. }
         | Stmt::VlaScope { .. } => true,
-        Stmt::Block(v) | Stmt::Seq(v) => stmt_has_frameless_blocker_stmts(v, syms),
+        Stmt::Block(v) | Stmt::Seq(v) => stmt_has_frameless_blocker_stmts(sa, v, syms),
         Stmt::Decl(vars) => vars.iter().any(|v| {
             v.init
                 .as_ref()
-                .is_some_and(|e| expr_has_alloca_call(e, syms))
+                .is_some_and(|e| expr_has_alloca_call(sa, e, syms))
         }),
-        Stmt::Expr(e) => expr_has_alloca_call(e, syms),
+        Stmt::Expr(e) => expr_has_alloca_call(sa, e, syms),
         Stmt::If { cond, then, els } => {
-            expr_has_alloca_call(cond, syms)
-                || stmt_has_frameless_blocker(then, syms)
-                || els
-                    .as_ref()
-                    .is_some_and(|e| stmt_has_frameless_blocker(e, syms))
+            expr_has_alloca_call(sa, cond, syms)
+                || stmt_has_frameless_blocker(sa, sa.get(*then), syms)
+                || els.is_some_and(|e| stmt_has_frameless_blocker(sa, sa.get(e), syms))
         }
         Stmt::While { cond, body } => {
-            expr_has_alloca_call(cond, syms) || stmt_has_frameless_blocker(body, syms)
+            expr_has_alloca_call(sa, cond, syms)
+                || stmt_has_frameless_blocker(sa, sa.get(*body), syms)
         }
         Stmt::DoWhile { body, cond } => {
-            stmt_has_frameless_blocker(body, syms) || expr_has_alloca_call(cond, syms)
+            stmt_has_frameless_blocker(sa, sa.get(*body), syms)
+                || expr_has_alloca_call(sa, cond, syms)
         }
         Stmt::For {
             init,
@@ -2953,114 +3001,138 @@ pub(super) fn stmt_has_frameless_blocker(s: &Stmt, syms: &[crate::ast::Sym]) -> 
             step,
             body,
         } => {
-            init.as_ref()
-                .is_some_and(|i| stmt_has_frameless_blocker(i, syms))
-                || cond.as_ref().is_some_and(|c| expr_has_alloca_call(c, syms))
-                || step.as_ref().is_some_and(|s| expr_has_alloca_call(s, syms))
-                || stmt_has_frameless_blocker(body, syms)
+            init.is_some_and(|i| stmt_has_frameless_blocker(sa, sa.get(i), syms))
+                || cond
+                    .as_ref()
+                    .is_some_and(|c| expr_has_alloca_call(sa, c, syms))
+                || step
+                    .as_ref()
+                    .is_some_and(|s| expr_has_alloca_call(sa, s, syms))
+                || stmt_has_frameless_blocker(sa, sa.get(*body), syms)
         }
         Stmt::Switch { tag, cases } => {
-            expr_has_alloca_call(tag, syms)
+            expr_has_alloca_call(sa, tag, syms)
                 || cases.iter().any(|c| {
-                    c.exprs.iter().any(|e| expr_has_alloca_call(e, syms))
-                        || stmt_has_frameless_blocker(&c.body, syms)
+                    c.exprs.iter().any(|e| expr_has_alloca_call(sa, e, syms))
+                        || stmt_has_frameless_blocker(sa, &c.body, syms)
                 })
         }
-        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_has_alloca_call(x, syms)),
-        Stmt::Label { body, .. } => stmt_has_frameless_blocker(body, syms),
+        Stmt::Return(e) => e
+            .as_ref()
+            .is_some_and(|x| expr_has_alloca_call(sa, x, syms)),
+        Stmt::Label { body, .. } => stmt_has_frameless_blocker(sa, sa.get(*body), syms),
         _ => false,
     }
 }
 
-pub(super) fn expr_has_alloca_call(e: &Expr, syms: &[crate::ast::Sym]) -> bool {
+pub(super) fn expr_has_alloca_call(
+    sa: &crate::ast::AstArena<Stmt>,
+    e: &Expr,
+    syms: &[crate::ast::Sym],
+) -> bool {
     match e {
         Expr::Call { callee, args, .. } => {
             matches!(callee.as_ref(), Expr::Ident(s) if matches!(syms[*s].name.as_str(), "alloca" | "__builtin_alloca" | "__builtin_alloca_with_align"))
-                || expr_has_alloca_call(callee, syms)
-                || args.iter().any(|a| expr_has_alloca_call(a, syms))
+                || expr_has_alloca_call(sa, callee, syms)
+                || args.iter().any(|a| expr_has_alloca_call(sa, a, syms))
         }
-        Expr::BinOp(_, a, b) => expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms),
-        Expr::UnaryOp(_, a) => expr_has_alloca_call(a, syms),
-        Expr::Cast(_, a) | Expr::Qual(_, a) => expr_has_alloca_call(a, syms),
+        Expr::BinOp(_, a, b) => {
+            expr_has_alloca_call(sa, a, syms) || expr_has_alloca_call(sa, b, syms)
+        }
+        Expr::UnaryOp(_, a) => expr_has_alloca_call(sa, a, syms),
+        Expr::Cast(_, a) | Expr::Qual(_, a) => expr_has_alloca_call(sa, a, syms),
         Expr::Cond(a, b, c) => {
-            expr_has_alloca_call(a, syms)
-                || expr_has_alloca_call(b, syms)
-                || expr_has_alloca_call(c, syms)
+            expr_has_alloca_call(sa, a, syms)
+                || expr_has_alloca_call(sa, b, syms)
+                || expr_has_alloca_call(sa, c, syms)
         }
-        Expr::Assign(_, a, b) => expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms),
-        Expr::IncDec { e, .. } => expr_has_alloca_call(e, syms),
-        Expr::Index(a, b) => expr_has_alloca_call(a, syms) || expr_has_alloca_call(b, syms),
-        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has_alloca_call(a, syms),
-        Expr::Comma(v) => v.iter().any(|x| expr_has_alloca_call(x, syms)),
-        Expr::InitList(es) => es.iter().any(|en| expr_has_alloca_call(&en.value, syms)),
+        Expr::Assign(_, a, b) => {
+            expr_has_alloca_call(sa, a, syms) || expr_has_alloca_call(sa, b, syms)
+        }
+        Expr::IncDec { e, .. } => expr_has_alloca_call(sa, e, syms),
+        Expr::Index(a, b) => expr_has_alloca_call(sa, a, syms) || expr_has_alloca_call(sa, b, syms),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has_alloca_call(sa, a, syms),
+        Expr::Comma(v) => v.iter().any(|x| expr_has_alloca_call(sa, x, syms)),
+        Expr::InitList(es) => es
+            .iter()
+            .any(|en| expr_has_alloca_call(sa, &en.value, syms)),
         Expr::CompoundLit { entries, .. } => entries
             .iter()
-            .any(|en| expr_has_alloca_call(&en.value, syms)),
-        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_has_alloca_call(x, syms)),
+            .any(|en| expr_has_alloca_call(sa, &en.value, syms)),
+        Expr::Sizeof { e, .. } => e
+            .as_ref()
+            .is_some_and(|x| expr_has_alloca_call(sa, x, syms)),
         Expr::StmtExpr { stmts, value } => {
-            stmt_has_frameless_blocker_stmts(stmts, syms) || expr_has_alloca_call(value, syms)
+            stmt_has_frameless_blocker_stmts(sa, stmts, syms)
+                || expr_has_alloca_call(sa, value, syms)
         }
         Expr::ComplexLit { re, im, .. } => {
-            expr_has_alloca_call(re, syms) || expr_has_alloca_call(im, syms)
+            expr_has_alloca_call(sa, re, syms) || expr_has_alloca_call(sa, im, syms)
         }
-        Expr::ComplexPart { e, .. } => expr_has_alloca_call(e, syms),
+        Expr::ComplexPart { e, .. } => expr_has_alloca_call(sa, e, syms),
         Expr::AtomicOp {
             ptr, val, expected, ..
         } => {
-            expr_has_alloca_call(ptr, syms)
-                || val.as_ref().is_some_and(|x| expr_has_alloca_call(x, syms))
+            expr_has_alloca_call(sa, ptr, syms)
+                || val
+                    .as_ref()
+                    .is_some_and(|x| expr_has_alloca_call(sa, x, syms))
                 || expected
                     .as_ref()
-                    .is_some_and(|x| expr_has_alloca_call(x, syms))
+                    .is_some_and(|x| expr_has_alloca_call(sa, x, syms))
         }
-        Expr::VaArg(ap, _) => expr_has_alloca_call(ap, syms),
+        Expr::VaArg(ap, _) => expr_has_alloca_call(sa, ap, syms),
         _ => false,
     }
 }
 
-pub(super) fn stmt_has_label(s: &Stmt) -> bool {
+pub(super) fn stmt_has_label(sa: &crate::ast::AstArena<Stmt>, s: &Stmt) -> bool {
     match s {
         Stmt::Label { .. } => true,
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            v.iter().any(stmt_has_label)
+            v.iter().any(|x| stmt_has_label(sa, x))
         }
         Stmt::If { then, els, .. } => {
-            stmt_has_label(then) || els.as_ref().is_some_and(|e| stmt_has_label(e))
+            stmt_has_label(sa, sa.get(*then)) || els.is_some_and(|e| stmt_has_label(sa, sa.get(e)))
         }
-        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_label(body),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => stmt_has_label(sa, sa.get(*body)),
         Stmt::For { init, body, .. } => {
-            init.as_ref().is_some_and(|i| stmt_has_label(i)) || stmt_has_label(body)
+            init.is_some_and(|i| stmt_has_label(sa, sa.get(i))) || stmt_has_label(sa, sa.get(*body))
         }
-        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(&c.body)),
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_label(sa, &c.body)),
         _ => false,
     }
 }
 
-pub(super) fn collect_fp_consts_stmt(s: &Stmt, out: &mut Vec<u64>) {
+pub(super) fn collect_fp_consts_stmt(
+    sa: &crate::ast::AstArena<Stmt>,
+    s: &Stmt,
+    out: &mut Vec<u64>,
+) {
     match s {
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            v.iter().for_each(|x| collect_fp_consts_stmt(x, out))
+            v.iter().for_each(|x| collect_fp_consts_stmt(sa, x, out))
         }
         Stmt::Decl(vars) => vars.iter().for_each(|v| {
             if let Some(i) = &v.init {
-                collect_fp_consts_expr(i, out);
+                collect_fp_consts_expr(sa, i, out);
             }
         }),
-        Stmt::Expr(e) => collect_fp_consts_expr(e, out),
+        Stmt::Expr(e) => collect_fp_consts_expr(sa, e, out),
         Stmt::If { cond, then, els } => {
-            collect_fp_consts_expr(cond, out);
-            collect_fp_consts_stmt(then, out);
+            collect_fp_consts_expr(sa, cond, out);
+            collect_fp_consts_stmt(sa, sa.get(*then), out);
             if let Some(e) = els {
-                collect_fp_consts_stmt(e, out);
+                collect_fp_consts_stmt(sa, sa.get(*e), out);
             }
         }
         Stmt::While { cond, body } => {
-            collect_fp_consts_expr(cond, out);
-            collect_fp_consts_stmt(body, out);
+            collect_fp_consts_expr(sa, cond, out);
+            collect_fp_consts_stmt(sa, sa.get(*body), out);
         }
         Stmt::DoWhile { body, cond } => {
-            collect_fp_consts_stmt(body, out);
-            collect_fp_consts_expr(cond, out);
+            collect_fp_consts_stmt(sa, sa.get(*body), out);
+            collect_fp_consts_expr(sa, cond, out);
         }
         Stmt::For {
             init,
@@ -3069,33 +3141,39 @@ pub(super) fn collect_fp_consts_stmt(s: &Stmt, out: &mut Vec<u64>) {
             body,
         } => {
             if let Some(i) = init {
-                collect_fp_consts_stmt(i, out);
+                collect_fp_consts_stmt(sa, sa.get(*i), out);
             }
             if let Some(c) = cond {
-                collect_fp_consts_expr(c, out);
+                collect_fp_consts_expr(sa, c, out);
             }
             if let Some(st) = step {
-                collect_fp_consts_expr(st, out);
+                collect_fp_consts_expr(sa, st, out);
             }
-            collect_fp_consts_stmt(body, out);
+            collect_fp_consts_stmt(sa, sa.get(*body), out);
         }
         Stmt::Switch { tag, cases } => {
-            collect_fp_consts_expr(tag, out);
+            collect_fp_consts_expr(sa, tag, out);
             for c in cases {
-                c.exprs.iter().for_each(|e| collect_fp_consts_expr(e, out));
-                collect_fp_consts_stmt(&c.body, out);
+                c.exprs
+                    .iter()
+                    .for_each(|e| collect_fp_consts_expr(sa, e, out));
+                collect_fp_consts_stmt(sa, &c.body, out);
             }
         }
         Stmt::Return(Some(x)) => {
-            collect_fp_consts_expr(x, out);
+            collect_fp_consts_expr(sa, x, out);
         }
-        Stmt::Label { body, .. } => collect_fp_consts_stmt(body, out),
-        Stmt::Vla { size, .. } => collect_fp_consts_expr(size, out),
+        Stmt::Label { body, .. } => collect_fp_consts_stmt(sa, sa.get(*body), out),
+        Stmt::Vla { size, .. } => collect_fp_consts_expr(sa, size, out),
         _ => {}
     }
 }
 
-pub(super) fn collect_fp_consts_expr(e: &Expr, out: &mut Vec<u64>) {
+pub(super) fn collect_fp_consts_expr(
+    sa: &crate::ast::AstArena<Stmt>,
+    e: &Expr,
+    out: &mut Vec<u64>,
+) {
     match e {
         Expr::Float(f) => {
             let b = f.to_bits();
@@ -3104,179 +3182,183 @@ pub(super) fn collect_fp_consts_expr(e: &Expr, out: &mut Vec<u64>) {
             }
         }
         Expr::BinOp(_, a, b) => {
-            collect_fp_consts_expr(a, out);
-            collect_fp_consts_expr(b, out);
+            collect_fp_consts_expr(sa, a, out);
+            collect_fp_consts_expr(sa, b, out);
         }
-        Expr::UnaryOp(_, a) => collect_fp_consts_expr(a, out),
-        Expr::Cast(_, a) | Expr::Qual(_, a) => collect_fp_consts_expr(a, out),
+        Expr::UnaryOp(_, a) => collect_fp_consts_expr(sa, a, out),
+        Expr::Cast(_, a) | Expr::Qual(_, a) => collect_fp_consts_expr(sa, a, out),
         Expr::Cond(a, b, c) => {
-            collect_fp_consts_expr(a, out);
-            collect_fp_consts_expr(b, out);
-            collect_fp_consts_expr(c, out);
+            collect_fp_consts_expr(sa, a, out);
+            collect_fp_consts_expr(sa, b, out);
+            collect_fp_consts_expr(sa, c, out);
         }
         Expr::Call { callee, args, .. } => {
-            collect_fp_consts_expr(callee, out);
-            args.iter().for_each(|a| collect_fp_consts_expr(a, out));
+            collect_fp_consts_expr(sa, callee, out);
+            args.iter().for_each(|a| collect_fp_consts_expr(sa, a, out));
         }
         Expr::Assign(_, a, b) => {
-            collect_fp_consts_expr(a, out);
-            collect_fp_consts_expr(b, out);
+            collect_fp_consts_expr(sa, a, out);
+            collect_fp_consts_expr(sa, b, out);
         }
-        Expr::IncDec { e, .. } => collect_fp_consts_expr(e, out),
+        Expr::IncDec { e, .. } => collect_fp_consts_expr(sa, e, out),
         Expr::Index(a, b) => {
-            collect_fp_consts_expr(a, out);
-            collect_fp_consts_expr(b, out);
+            collect_fp_consts_expr(sa, a, out);
+            collect_fp_consts_expr(sa, b, out);
         }
-        Expr::Field(a, _) | Expr::PtrField(a, _) => collect_fp_consts_expr(a, out),
-        Expr::Comma(v) => v.iter().for_each(|x| collect_fp_consts_expr(x, out)),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => collect_fp_consts_expr(sa, a, out),
+        Expr::Comma(v) => v.iter().for_each(|x| collect_fp_consts_expr(sa, x, out)),
         Expr::InitList(es) => es
             .iter()
-            .for_each(|en| collect_fp_consts_expr(&en.value, out)),
+            .for_each(|en| collect_fp_consts_expr(sa, &en.value, out)),
         Expr::CompoundLit { entries, .. } => entries
             .iter()
-            .for_each(|en| collect_fp_consts_expr(&en.value, out)),
+            .for_each(|en| collect_fp_consts_expr(sa, &en.value, out)),
         Expr::Sizeof { e: Some(x), .. } => {
-            collect_fp_consts_expr(x, out);
+            collect_fp_consts_expr(sa, x, out);
         }
         Expr::StmtExpr { stmts, value } => {
-            stmts.iter().for_each(|s| collect_fp_consts_stmt(s, out));
-            collect_fp_consts_expr(value, out);
+            stmts
+                .iter()
+                .for_each(|s| collect_fp_consts_stmt(sa, s, out));
+            collect_fp_consts_expr(sa, value, out);
         }
         Expr::ComplexLit { re, im, .. } => {
-            collect_fp_consts_expr(re, out);
-            collect_fp_consts_expr(im, out);
+            collect_fp_consts_expr(sa, re, out);
+            collect_fp_consts_expr(sa, im, out);
         }
-        Expr::ComplexPart { e, .. } => collect_fp_consts_expr(e, out),
+        Expr::ComplexPart { e, .. } => collect_fp_consts_expr(sa, e, out),
         Expr::AtomicOp {
             ptr, val, expected, ..
         } => {
-            collect_fp_consts_expr(ptr, out);
+            collect_fp_consts_expr(sa, ptr, out);
             if let Some(v) = val {
-                collect_fp_consts_expr(v, out);
+                collect_fp_consts_expr(sa, v, out);
             }
             if let Some(v) = expected {
-                collect_fp_consts_expr(v, out);
+                collect_fp_consts_expr(sa, v, out);
             }
         }
-        Expr::VaArg(ap, _) => collect_fp_consts_expr(ap, out),
+        Expr::VaArg(ap, _) => collect_fp_consts_expr(sa, ap, out),
         _ => {}
     }
 }
 
-pub(super) fn stmts_have_call(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(stmt_has_call)
+pub(super) fn stmts_have_call(sa: &crate::ast::AstArena<Stmt>, stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|x| stmt_has_call(sa, x))
 }
 
-pub(super) fn stmt_has_call(s: &Stmt) -> bool {
+pub(super) fn stmt_has_call(sa: &crate::ast::AstArena<Stmt>, s: &Stmt) -> bool {
     match s {
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_call(v),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_call(sa, v),
         Stmt::Decl(vars) => vars
             .iter()
-            .any(|v| v.init.as_ref().is_some_and(expr_has_call)),
-        Stmt::Expr(e) => expr_has_call(e),
+            .any(|v| v.init.as_ref().is_some_and(|x| expr_has_call(sa, x))),
+        Stmt::Expr(e) => expr_has_call(sa, e),
         Stmt::If { cond, then, els } => {
-            expr_has_call(cond)
-                || stmt_has_call(then)
-                || els.as_ref().is_some_and(|e| stmt_has_call(e))
+            expr_has_call(sa, cond)
+                || stmt_has_call(sa, sa.get(*then))
+                || els.is_some_and(|e| stmt_has_call(sa, sa.get(e)))
         }
-        Stmt::While { cond, body } => expr_has_call(cond) || stmt_has_call(body),
-        Stmt::DoWhile { body, cond } => stmt_has_call(body) || expr_has_call(cond),
+        Stmt::While { cond, body } => expr_has_call(sa, cond) || stmt_has_call(sa, sa.get(*body)),
+        Stmt::DoWhile { body, cond } => stmt_has_call(sa, sa.get(*body)) || expr_has_call(sa, cond),
         Stmt::For {
             init,
             cond,
             step,
             body,
         } => {
-            init.as_ref().is_some_and(|i| stmt_has_call(i))
-                || cond.as_ref().is_some_and(expr_has_call)
-                || step.as_ref().is_some_and(expr_has_call)
-                || stmt_has_call(body)
+            init.is_some_and(|i| stmt_has_call(sa, sa.get(i)))
+                || cond.as_ref().is_some_and(|x| expr_has_call(sa, x))
+                || step.as_ref().is_some_and(|x| expr_has_call(sa, x))
+                || stmt_has_call(sa, sa.get(*body))
         }
         Stmt::Switch { tag, cases } => {
-            expr_has_call(tag)
-                || cases
-                    .iter()
-                    .any(|c| c.exprs.iter().any(expr_has_call) || stmt_has_call(&c.body))
+            expr_has_call(sa, tag)
+                || cases.iter().any(|c| {
+                    c.exprs.iter().any(|x| expr_has_call(sa, x)) || stmt_has_call(sa, &c.body)
+                })
         }
-        Stmt::Return(e) => e.as_ref().is_some_and(expr_has_call),
-        Stmt::Label { body, .. } => stmt_has_call(body),
-        Stmt::Vla { size, .. } => expr_has_call(size),
+        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_has_call(sa, x)),
+        Stmt::Label { body, .. } => stmt_has_call(sa, sa.get(*body)),
+        Stmt::Vla { size, .. } => expr_has_call(sa, size),
         _ => false,
     }
 }
 
-pub(super) fn expr_has_call(e: &Expr) -> bool {
+pub(super) fn expr_has_call(sa: &crate::ast::AstArena<Stmt>, e: &Expr) -> bool {
     match e {
         Expr::Call { .. } => true,
-        Expr::BinOp(_, a, b) => expr_has_call(a) || expr_has_call(b),
-        Expr::UnaryOp(_, a) => expr_has_call(a),
-        Expr::Cast(_, a) | Expr::Qual(_, a) => expr_has_call(a),
-        Expr::Cond(a, b, c) => expr_has_call(a) || expr_has_call(b) || expr_has_call(c),
-        Expr::Assign(_, a, b) => expr_has_call(a) || expr_has_call(b),
-        Expr::IncDec { e, .. } => expr_has_call(e),
-        Expr::Index(a, b) => expr_has_call(a) || expr_has_call(b),
-        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has_call(a),
-        Expr::Comma(v) => v.iter().any(expr_has_call),
-        Expr::InitList(es) => es.iter().any(|en| expr_has_call(&en.value)),
-        Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_has_call(&en.value)),
-        Expr::StmtExpr { stmts, value } => stmts_have_call(stmts) || expr_has_call(value),
-        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_has_call(x)),
-        Expr::ComplexLit { re, im, .. } => expr_has_call(re) || expr_has_call(im),
-        Expr::ComplexPart { e, .. } => expr_has_call(e),
+        Expr::BinOp(_, a, b) => expr_has_call(sa, a) || expr_has_call(sa, b),
+        Expr::UnaryOp(_, a) => expr_has_call(sa, a),
+        Expr::Cast(_, a) | Expr::Qual(_, a) => expr_has_call(sa, a),
+        Expr::Cond(a, b, c) => expr_has_call(sa, a) || expr_has_call(sa, b) || expr_has_call(sa, c),
+        Expr::Assign(_, a, b) => expr_has_call(sa, a) || expr_has_call(sa, b),
+        Expr::IncDec { e, .. } => expr_has_call(sa, e),
+        Expr::Index(a, b) => expr_has_call(sa, a) || expr_has_call(sa, b),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => expr_has_call(sa, a),
+        Expr::Comma(v) => v.iter().any(|x| expr_has_call(sa, x)),
+        Expr::InitList(es) => es.iter().any(|en| expr_has_call(sa, &en.value)),
+        Expr::CompoundLit { entries, .. } => entries.iter().any(|en| expr_has_call(sa, &en.value)),
+        Expr::StmtExpr { stmts, value } => stmts_have_call(sa, stmts) || expr_has_call(sa, value),
+        Expr::Sizeof { e, .. } => e.as_ref().is_some_and(|x| expr_has_call(sa, x)),
+        Expr::ComplexLit { re, im, .. } => expr_has_call(sa, re) || expr_has_call(sa, im),
+        Expr::ComplexPart { e, .. } => expr_has_call(sa, e),
         _ => false,
     }
 }
 
-pub(super) fn stmt_has_loop(s: &Stmt) -> bool {
+pub(super) fn stmt_has_loop(sa: &crate::ast::AstArena<Stmt>, s: &Stmt) -> bool {
     match s {
         Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => true,
-        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_loop(v),
+        Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => stmts_have_loop(sa, v),
         Stmt::If { then, els, .. } => {
-            stmt_has_loop(then) || els.as_ref().is_some_and(|e| stmt_has_loop(e))
+            stmt_has_loop(sa, sa.get(*then)) || els.is_some_and(|e| stmt_has_loop(sa, sa.get(e)))
         }
-        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_loop(&c.body)),
+        Stmt::Switch { cases, .. } => cases.iter().any(|c| stmt_has_loop(sa, &c.body)),
         _ => false,
     }
 }
 
-pub(super) fn collect_decls(s: &Stmt, out: &mut Vec<SymId>) {
+pub(super) fn collect_decls(sa: &crate::ast::AstArena<Stmt>, s: &Stmt, out: &mut Vec<SymId>) {
     match s {
         Stmt::Decl(vars) => out.extend(vars.iter().map(|v| v.sym)),
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
             for s in v {
-                collect_decls(s, out);
+                collect_decls(sa, s, out);
             }
         }
         Stmt::If { then, els, .. } => {
-            collect_decls(then, out);
+            collect_decls(sa, sa.get(*then), out);
             if let Some(e) = els {
-                collect_decls(e, out);
+                collect_decls(sa, sa.get(*e), out);
             }
         }
-        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => collect_decls(body, out),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            collect_decls(sa, sa.get(*body), out)
+        }
         Stmt::For { init, body, .. } => {
             if let Some(i) = init {
-                collect_decls(i, out);
+                collect_decls(sa, sa.get(*i), out);
             }
-            collect_decls(body, out);
+            collect_decls(sa, sa.get(*body), out);
         }
         Stmt::Switch { cases, .. } => {
             for c in cases {
-                collect_decls(&c.body, out);
+                collect_decls(sa, &c.body, out);
             }
         }
-        Stmt::Label { body, .. } => collect_decls(body, out),
+        Stmt::Label { body, .. } => collect_decls(sa, sa.get(*body), out),
         _ => {}
     }
 }
 
-pub(super) fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
+pub(super) fn addr_taken_stmt(sa: &crate::ast::AstArena<Stmt>, s: &Stmt, out: &mut HashSet<SymId>) {
     match s {
         Stmt::InlineAsmExt {
             outputs, inputs, ..
         } => {
             for op in outputs.iter() {
-                addr_taken_expr(&op.expr, out);
+                addr_taken_expr(sa, &op.expr, out);
                 if op.constraint.contains('m')
                     || op.constraint.contains('o')
                     || op.constraint.contains('V')
@@ -3285,7 +3367,7 @@ pub(super) fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
                 }
             }
             for op in inputs.iter() {
-                addr_taken_expr(&op.expr, out);
+                addr_taken_expr(sa, &op.expr, out);
                 if op.constraint.contains('m')
                     || op.constraint.contains('o')
                     || op.constraint.contains('V')
@@ -3294,29 +3376,29 @@ pub(super) fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
                 }
             }
         }
-        Stmt::Vla { size, .. } => addr_taken_expr(size, out),
-        Stmt::Expr(e) => addr_taken_expr(e, out),
+        Stmt::Vla { size, .. } => addr_taken_expr(sa, size, out),
+        Stmt::Expr(e) => addr_taken_expr(sa, e, out),
         Stmt::Decl(vars) => {
             for v in vars {
                 if let Some(i) = &v.init {
-                    addr_taken_expr(i, out);
+                    addr_taken_expr(sa, i, out);
                 }
             }
         }
         Stmt::If { cond, then, els } => {
-            addr_taken_expr(cond, out);
-            addr_taken_stmt(then, out);
+            addr_taken_expr(sa, cond, out);
+            addr_taken_stmt(sa, sa.get(*then), out);
             if let Some(e) = els {
-                addr_taken_stmt(e, out);
+                addr_taken_stmt(sa, sa.get(*e), out);
             }
         }
         Stmt::While { cond, body } => {
-            addr_taken_expr(cond, out);
-            addr_taken_stmt(body, out);
+            addr_taken_expr(sa, cond, out);
+            addr_taken_stmt(sa, sa.get(*body), out);
         }
         Stmt::DoWhile { body, cond } => {
-            addr_taken_stmt(body, out);
-            addr_taken_expr(cond, out);
+            addr_taken_stmt(sa, sa.get(*body), out);
+            addr_taken_expr(sa, cond, out);
         }
         Stmt::For {
             init,
@@ -3325,34 +3407,34 @@ pub(super) fn addr_taken_stmt(s: &Stmt, out: &mut HashSet<SymId>) {
             body,
         } => {
             if let Some(i) = init {
-                addr_taken_stmt(i, out);
+                addr_taken_stmt(sa, sa.get(*i), out);
             }
             if let Some(c) = cond {
-                addr_taken_expr(c, out);
+                addr_taken_expr(sa, c, out);
             }
             if let Some(st) = step {
-                addr_taken_expr(st, out);
+                addr_taken_expr(sa, st, out);
             }
-            addr_taken_stmt(body, out);
+            addr_taken_stmt(sa, sa.get(*body), out);
         }
         Stmt::Switch { tag, cases } => {
-            addr_taken_expr(tag, out);
+            addr_taken_expr(sa, tag, out);
             for c in cases {
                 for e in &c.exprs {
-                    addr_taken_expr(e, out);
+                    addr_taken_expr(sa, e, out);
                 }
-                addr_taken_stmt(&c.body, out);
+                addr_taken_stmt(sa, &c.body, out);
             }
         }
-        Stmt::Return(Some(e)) => addr_taken_expr(e, out),
+        Stmt::Return(Some(e)) => addr_taken_expr(sa, e, out),
         // A `fail:` label wraps the statements that follow it; without this
         // arm an address taken only inside such a block is missed and the
         // variable stays in a register while `&var` reads an uninitialised
         // stack slot.
-        Stmt::Label { body, .. } => addr_taken_stmt(body, out),
+        Stmt::Label { body, .. } => addr_taken_stmt(sa, sa.get(*body), out),
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
             for s in v {
-                addr_taken_stmt(s, out);
+                addr_taken_stmt(sa, s, out);
             }
         }
         _ => {}
@@ -3400,91 +3482,91 @@ pub(super) fn mark_mem_idents(e: &Expr, out: &mut HashSet<SymId>) {
     }
 }
 
-pub(super) fn addr_taken_expr(e: &Expr, out: &mut HashSet<SymId>) {
+pub(super) fn addr_taken_expr(sa: &crate::ast::AstArena<Stmt>, e: &Expr, out: &mut HashSet<SymId>) {
     match e {
         Expr::Call { callee, args, .. } => {
-            addr_taken_expr(callee, out);
+            addr_taken_expr(sa, callee, out);
             for a in args {
-                addr_taken_expr(a, out);
+                addr_taken_expr(sa, a, out);
             }
         }
         Expr::BinOp(_, a, b) => {
-            addr_taken_expr(a, out);
-            addr_taken_expr(b, out);
+            addr_taken_expr(sa, a, out);
+            addr_taken_expr(sa, b, out);
         }
         Expr::UnaryOp(UnOp::Addr, inner) => {
             if let Expr::Ident(sym) = &**inner {
                 out.insert(*sym);
             }
-            addr_taken_expr(inner, out);
+            addr_taken_expr(sa, inner, out);
         }
-        Expr::UnaryOp(_, a) => addr_taken_expr(a, out),
-        Expr::IncDec { e, .. } => addr_taken_expr(e, out),
+        Expr::UnaryOp(_, a) => addr_taken_expr(sa, a, out),
+        Expr::IncDec { e, .. } => addr_taken_expr(sa, e, out),
         Expr::Assign(_, a, b) => {
-            addr_taken_expr(a, out);
-            addr_taken_expr(b, out);
+            addr_taken_expr(sa, a, out);
+            addr_taken_expr(sa, b, out);
         }
-        Expr::Cast(_, a) | Expr::Qual(_, a) => addr_taken_expr(a, out),
+        Expr::Cast(_, a) | Expr::Qual(_, a) => addr_taken_expr(sa, a, out),
         Expr::Cond(a, b, c) => {
-            addr_taken_expr(a, out);
-            addr_taken_expr(b, out);
-            addr_taken_expr(c, out);
+            addr_taken_expr(sa, a, out);
+            addr_taken_expr(sa, b, out);
+            addr_taken_expr(sa, c, out);
         }
-        Expr::Sizeof { e: Some(e), .. } => addr_taken_expr(e, out),
+        Expr::Sizeof { e: Some(e), .. } => addr_taken_expr(sa, e, out),
         Expr::Index(a, b) => {
-            addr_taken_expr(a, out);
-            addr_taken_expr(b, out);
+            addr_taken_expr(sa, a, out);
+            addr_taken_expr(sa, b, out);
         }
-        Expr::Field(a, _) | Expr::PtrField(a, _) => addr_taken_expr(a, out),
+        Expr::Field(a, _) | Expr::PtrField(a, _) => addr_taken_expr(sa, a, out),
         Expr::Comma(v) => {
             for e in v {
-                addr_taken_expr(e, out);
+                addr_taken_expr(sa, e, out);
             }
         }
         Expr::VaStart { ap, .. } | Expr::VaEnd(ap) => {
             if let Expr::Ident(sym) = &**ap {
                 out.insert(*sym);
             }
-            addr_taken_expr(ap, out);
+            addr_taken_expr(sa, ap, out);
         }
-        Expr::VaArg(ap, _) => addr_taken_expr(ap, out),
+        Expr::VaArg(ap, _) => addr_taken_expr(sa, ap, out),
         Expr::VaCopy { dst, src, .. } => {
             if let Expr::Ident(sym) = &**dst {
                 out.insert(*sym);
             }
-            addr_taken_expr(dst, out);
-            addr_taken_expr(src, out);
+            addr_taken_expr(sa, dst, out);
+            addr_taken_expr(sa, src, out);
         }
         Expr::StmtExpr { stmts, value } => {
             for s in stmts {
-                addr_taken_stmt(s, out);
+                addr_taken_stmt(sa, s, out);
             }
-            addr_taken_expr(value, out);
+            addr_taken_expr(sa, value, out);
         }
         Expr::InitList(es) => {
             for en in es {
-                addr_taken_expr(&en.value, out);
+                addr_taken_expr(sa, &en.value, out);
             }
         }
         Expr::CompoundLit { entries, .. } => {
             for en in entries {
-                addr_taken_expr(&en.value, out);
+                addr_taken_expr(sa, &en.value, out);
             }
         }
         Expr::ComplexLit { re, im, .. } => {
-            addr_taken_expr(re, out);
-            addr_taken_expr(im, out);
+            addr_taken_expr(sa, re, out);
+            addr_taken_expr(sa, im, out);
         }
-        Expr::ComplexPart { e, .. } => addr_taken_expr(e, out),
+        Expr::ComplexPart { e, .. } => addr_taken_expr(sa, e, out),
         Expr::AtomicOp {
             ptr, val, expected, ..
         } => {
-            addr_taken_expr(ptr, out);
+            addr_taken_expr(sa, ptr, out);
             if let Some(v) = val {
-                addr_taken_expr(v, out);
+                addr_taken_expr(sa, v, out);
             }
             if let Some(v) = expected {
-                addr_taken_expr(v, out);
+                addr_taken_expr(sa, v, out);
             }
         }
         _ => {}
@@ -3688,91 +3770,101 @@ pub fn is_wide_type(ty: &Type) -> bool {
     }
 }
 
-pub(super) fn collect_expr_syms(e: &Expr, out: &mut HashSet<SymId>) {
+pub(super) fn collect_expr_syms(
+    sa: &crate::ast::AstArena<Stmt>,
+    e: &Expr,
+    out: &mut HashSet<SymId>,
+) {
     match e {
         Expr::Ident(s) => {
             out.insert(*s);
         }
         Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
-            collect_expr_syms(a, out);
-            collect_expr_syms(b, out);
+            collect_expr_syms(sa, a, out);
+            collect_expr_syms(sa, b, out);
         }
         Expr::UnaryOp(_, a)
         | Expr::Cast(_, a)
         | Expr::Qual(_, a)
         | Expr::Field(a, _)
         | Expr::PtrField(a, _) => {
-            collect_expr_syms(a, out);
+            collect_expr_syms(sa, a, out);
         }
         Expr::IncDec { e, .. }
         | Expr::VaStart { ap: e, .. }
         | Expr::VaArg(e, _)
         | Expr::VaEnd(e)
         | Expr::ComplexPart { e, .. } => {
-            collect_expr_syms(e, out);
+            collect_expr_syms(sa, e, out);
         }
         Expr::Cond(c, a, b) => {
-            collect_expr_syms(c, out);
-            collect_expr_syms(a, out);
-            collect_expr_syms(b, out);
+            collect_expr_syms(sa, c, out);
+            collect_expr_syms(sa, a, out);
+            collect_expr_syms(sa, b, out);
         }
         Expr::Call { callee, args, .. } => {
-            collect_expr_syms(callee, out);
+            collect_expr_syms(sa, callee, out);
             for a in args {
-                collect_expr_syms(a, out);
+                collect_expr_syms(sa, a, out);
             }
         }
         Expr::Comma(v) => {
             for x in v {
-                collect_expr_syms(x, out);
+                collect_expr_syms(sa, x, out);
             }
         }
         Expr::InitList(es) => {
             for en in es {
-                collect_expr_syms(&en.value, out);
+                collect_expr_syms(sa, &en.value, out);
             }
         }
         Expr::CompoundLit { sym, entries: es } => {
             out.insert(*sym);
             for en in es {
-                collect_expr_syms(&en.value, out);
+                collect_expr_syms(sa, &en.value, out);
             }
         }
         Expr::StmtExpr { stmts, value } => {
             for st in stmts {
-                collect_stmt_syms(st, out);
+                collect_stmt_syms(sa, st, out);
             }
-            collect_expr_syms(value, out);
+            collect_expr_syms(sa, value, out);
         }
         Expr::ComplexLit { re, im, .. } => {
-            collect_expr_syms(re, out);
-            collect_expr_syms(im, out);
+            collect_expr_syms(sa, re, out);
+            collect_expr_syms(sa, im, out);
         }
         _ => {}
     }
 }
 
-pub(super) fn collect_stmt_syms(s: &Stmt, out: &mut HashSet<SymId>) {
+pub(super) fn collect_stmt_syms(
+    sa: &crate::ast::AstArena<Stmt>,
+    s: &Stmt,
+    out: &mut HashSet<SymId>,
+) {
     match s {
         Stmt::Decl(vs) => {
             for v in vs {
                 if let Some(ref e) = v.init {
-                    collect_expr_syms(e, out);
+                    collect_expr_syms(sa, e, out);
                 }
             }
         }
-        Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) | Stmt::GotoExpr(e) => collect_expr_syms(e, out),
-        Stmt::Return(Some(e)) => collect_expr_syms(e, out),
+        Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) | Stmt::GotoExpr(e) => {
+            collect_expr_syms(sa, e, out)
+        }
+        Stmt::Return(Some(e)) => collect_expr_syms(sa, e, out),
         Stmt::If { cond, then, els } => {
-            collect_expr_syms(cond, out);
-            collect_stmt_syms(then, out);
+            collect_expr_syms(sa, cond, out);
+            collect_stmt_syms(sa, sa.get(*then), out);
             if let Some(e) = els {
-                collect_stmt_syms(e, out);
+                collect_stmt_syms(sa, sa.get(*e), out);
             }
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            collect_expr_syms(cond, out);
-            collect_stmt_syms(body, out);
+            collect_expr_syms(sa, cond, out);
+            collect_stmt_syms(sa, sa.get(*body), out);
         }
         Stmt::For {
             init,
@@ -3781,88 +3873,90 @@ pub(super) fn collect_stmt_syms(s: &Stmt, out: &mut HashSet<SymId>) {
             body,
         } => {
             if let Some(i) = init {
-                collect_stmt_syms(i, out);
+                collect_stmt_syms(sa, sa.get(*i), out);
             }
             if let Some(c) = cond {
-                collect_expr_syms(c, out);
+                collect_expr_syms(sa, c, out);
             }
             if let Some(st) = step {
-                collect_expr_syms(st, out);
+                collect_expr_syms(sa, st, out);
             }
-            collect_stmt_syms(body, out);
+            collect_stmt_syms(sa, sa.get(*body), out);
         }
         Stmt::Switch { tag, cases } => {
-            collect_expr_syms(tag, out);
+            collect_expr_syms(sa, tag, out);
             for c in cases {
-                collect_stmt_syms(&c.body, out);
+                collect_stmt_syms(sa, &c.body, out);
             }
         }
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
             for st in v {
-                collect_stmt_syms(st, out);
+                collect_stmt_syms(sa, st, out);
             }
         }
-        Stmt::Label { body, .. } => collect_stmt_syms(body, out),
+        Stmt::Label { body, .. } => collect_stmt_syms(sa, sa.get(*body), out),
         Stmt::InlineAsmExt {
             outputs, inputs, ..
         } => {
             for o in outputs {
-                collect_expr_syms(&o.expr, out);
+                collect_expr_syms(sa, &o.expr, out);
             }
             for i in inputs {
-                collect_expr_syms(&i.expr, out);
+                collect_expr_syms(sa, &i.expr, out);
             }
         }
-        Stmt::Vla { size, .. } => collect_expr_syms(size, out),
+        Stmt::Vla { size, .. } => collect_expr_syms(sa, size, out),
         _ => {}
     }
 }
 
-pub(super) fn stmt_mentions_sym(s: &Stmt, sym: SymId) -> bool {
-    pub(super) fn expr_has(e: &Expr, sym: SymId) -> bool {
+pub(super) fn stmt_mentions_sym(sa: &crate::ast::AstArena<Stmt>, s: &Stmt, sym: SymId) -> bool {
+    fn expr_has(sa: &crate::ast::AstArena<Stmt>, e: &Expr, sym: SymId) -> bool {
         match e {
             Expr::Ident(s) => *s == sym,
             Expr::BinOp(_, a, b) | Expr::Assign(_, a, b) | Expr::Index(a, b) => {
-                expr_has(a, sym) || expr_has(b, sym)
+                expr_has(sa, a, sym) || expr_has(sa, b, sym)
             }
             Expr::UnaryOp(_, a)
             | Expr::Cast(_, a)
             | Expr::Qual(_, a)
             | Expr::Field(a, _)
-            | Expr::PtrField(a, _) => expr_has(a, sym),
+            | Expr::PtrField(a, _) => expr_has(sa, a, sym),
             Expr::IncDec { e, .. }
             | Expr::VaStart { ap: e, .. }
             | Expr::VaArg(e, _)
             | Expr::VaEnd(e)
-            | Expr::ComplexPart { e, .. } => expr_has(e, sym),
-            Expr::Cond(c, a, b) => expr_has(c, sym) || expr_has(a, sym) || expr_has(b, sym),
-            Expr::Call { callee, args, .. } => {
-                expr_has(callee, sym) || args.iter().any(|a| expr_has(a, sym))
+            | Expr::ComplexPart { e, .. } => expr_has(sa, e, sym),
+            Expr::Cond(c, a, b) => {
+                expr_has(sa, c, sym) || expr_has(sa, a, sym) || expr_has(sa, b, sym)
             }
-            Expr::Comma(v) => v.iter().any(|x| expr_has(x, sym)),
+            Expr::Call { callee, args, .. } => {
+                expr_has(sa, callee, sym) || args.iter().any(|a| expr_has(sa, a, sym))
+            }
+            Expr::Comma(v) => v.iter().any(|x| expr_has(sa, x, sym)),
             Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
-                es.iter().any(|en| expr_has(&en.value, sym))
+                es.iter().any(|en| expr_has(sa, &en.value, sym))
             }
             Expr::StmtExpr { stmts, value } => {
-                stmts.iter().any(|st| stmt_mentions_sym(st, sym)) || expr_has(value, sym)
+                stmts.iter().any(|st| stmt_mentions_sym(sa, st, sym)) || expr_has(sa, value, sym)
             }
-            Expr::ComplexLit { re, im, .. } => expr_has(re, sym) || expr_has(im, sym),
+            Expr::ComplexLit { re, im, .. } => expr_has(sa, re, sym) || expr_has(sa, im, sym),
             _ => false,
         }
     }
     match s {
         Stmt::Decl(vs) => vs
             .iter()
-            .any(|v| v.sym == sym || v.init.as_ref().is_some_and(|e| expr_has(e, sym))),
-        Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) => expr_has(e, sym),
-        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_has(x, sym)),
+            .any(|v| v.sym == sym || v.init.as_ref().is_some_and(|e| expr_has(sa, e, sym))),
+        Stmt::Expr(e) | Stmt::CaseLabel(Some(e)) => expr_has(sa, e, sym),
+        Stmt::Return(e) => e.as_ref().is_some_and(|x| expr_has(sa, x, sym)),
         Stmt::If { cond, then, els } => {
-            expr_has(cond, sym)
-                || stmt_mentions_sym(then, sym)
-                || els.as_ref().is_some_and(|e| stmt_mentions_sym(e, sym))
+            expr_has(sa, cond, sym)
+                || stmt_mentions_sym(sa, sa.get(*then), sym)
+                || els.is_some_and(|e| stmt_mentions_sym(sa, sa.get(e), sym))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            expr_has(cond, sym) || stmt_mentions_sym(body, sym)
+            expr_has(sa, cond, sym) || stmt_mentions_sym(sa, sa.get(*body), sym)
         }
         Stmt::For {
             init,
@@ -3870,58 +3964,63 @@ pub(super) fn stmt_mentions_sym(s: &Stmt, sym: SymId) -> bool {
             step,
             body,
         } => {
-            init.as_ref().is_some_and(|i| stmt_mentions_sym(i, sym))
-                || cond.as_ref().is_some_and(|c| expr_has(c, sym))
-                || step.as_ref().is_some_and(|st| expr_has(st, sym))
-                || stmt_mentions_sym(body, sym)
+            init.is_some_and(|i| stmt_mentions_sym(sa, sa.get(i), sym))
+                || cond.as_ref().is_some_and(|c| expr_has(sa, c, sym))
+                || step.as_ref().is_some_and(|st| expr_has(sa, st, sym))
+                || stmt_mentions_sym(sa, sa.get(*body), sym)
         }
         Stmt::Switch { tag, cases } => {
-            expr_has(tag, sym) || cases.iter().any(|c| stmt_mentions_sym(&c.body, sym))
+            expr_has(sa, tag, sym) || cases.iter().any(|c| stmt_mentions_sym(sa, &c.body, sym))
         }
         Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-            v.iter().any(|st| stmt_mentions_sym(st, sym))
+            v.iter().any(|st| stmt_mentions_sym(sa, st, sym))
         }
-        Stmt::Label { body, .. } => stmt_mentions_sym(body, sym),
+        Stmt::Label { body, .. } => stmt_mentions_sym(sa, sa.get(*body), sym),
         Stmt::InlineAsmExt {
             outputs, inputs, ..
         } => {
-            outputs.iter().any(|o| expr_has(&o.expr, sym))
-                || inputs.iter().any(|i| expr_has(&i.expr, sym))
+            outputs.iter().any(|o| expr_has(sa, &o.expr, sym))
+                || inputs.iter().any(|i| expr_has(sa, &i.expr, sym))
         }
-        Stmt::Vla { sym: vs, size, .. } => *vs == sym || expr_has(size, sym),
+        Stmt::Vla { sym: vs, size, .. } => *vs == sym || expr_has(sa, size, sym),
         _ => false,
     }
 }
 
-pub(super) fn stmts_have_goto(stmts: &[Stmt]) -> bool {
-    pub(super) fn has(s: &Stmt) -> bool {
+pub(super) fn stmts_have_goto(sa: &crate::ast::AstArena<Stmt>, stmts: &[Stmt]) -> bool {
+    fn has(sa: &crate::ast::AstArena<Stmt>, s: &Stmt) -> bool {
         match s {
             Stmt::Goto { .. } | Stmt::GotoExpr(_) => true,
-            Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => v.iter().any(has),
-            Stmt::If { then, els, .. } => has(then) || els.as_ref().is_some_and(|e| has(e)),
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
-                has(body)
+            Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                v.iter().any(|x| has(sa, x))
             }
-            Stmt::Label { body, .. } => has(body),
+            Stmt::If { then, els, .. } => {
+                has(sa, sa.get(*then)) || els.is_some_and(|e| has(sa, sa.get(e)))
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+                has(sa, sa.get(*body))
+            }
+            Stmt::Label { body, .. } => has(sa, sa.get(*body)),
             _ => false,
         }
     }
-    stmts.iter().any(has)
+    stmts.iter().any(|x| has(sa, x))
 }
 
 pub(super) fn compute_liveness_intervals(
+    sa: &crate::ast::AstArena<Stmt>,
     body: &[Stmt],
     params: &[SymId],
     cands: &[SymId],
 ) -> Vec<(SymId, usize, usize)> {
-    let has_goto = stmts_have_goto(body);
+    let has_goto = stmts_have_goto(sa, body);
     let end_all = body.len();
     let mut out = Vec::with_capacity(cands.len());
     for &sym in cands {
         let mut first = if params.contains(&sym) { Some(0) } else { None };
         let mut last = if params.contains(&sym) { 0 } else { 0 };
         for (idx, st) in body.iter().enumerate() {
-            if stmt_mentions_sym(st, sym) {
+            if stmt_mentions_sym(sa, st, sym) {
                 if first.is_none() {
                     first = Some(idx);
                 }

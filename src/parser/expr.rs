@@ -1156,7 +1156,11 @@ impl Parser {
             let align = if align == 0 {
                 // fall back to expression form
                 let e = self.parse_unary()?;
-                super::sema::collect_used_syms_expr(&e, &mut self.pre_opt_used_syms);
+                super::sema::collect_used_syms_expr(
+                    &self.stmt_arena,
+                    &e,
+                    &mut self.pre_opt_used_syms,
+                );
                 let mut al = self.type_align(&self.expr_type(&e));
                 // _Alignof(x) reflects an _Alignas on x's declaration.
                 if let Expr::Ident(sym) = &e {
@@ -1188,7 +1192,11 @@ impl Parser {
                     self.advance();
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
-                    super::sema::collect_used_syms_expr(&e, &mut self.pre_opt_used_syms);
+                    super::sema::collect_used_syms_expr(
+                        &self.stmt_arena,
+                        &e,
+                        &mut self.pre_opt_used_syms,
+                    );
                     if default.is_none() {
                         default = Some(e);
                     }
@@ -1196,7 +1204,11 @@ impl Parser {
                     let (ty, q, _) = self.parse_type_name_q()?;
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
-                    super::sema::collect_used_syms_expr(&e, &mut self.pre_opt_used_syms);
+                    super::sema::collect_used_syms_expr(
+                        &self.stmt_arena,
+                        &e,
+                        &mut self.pre_opt_used_syms,
+                    );
                     if chosen.is_none() && match_q_assoc(&ty, &q) == ctrl_key {
                         chosen = Some(e);
                     }

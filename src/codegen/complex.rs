@@ -1378,7 +1378,7 @@ impl<'a> CodeGen<'a> {
 
     pub(super) fn try_unroll_for(
         &mut self,
-        init: &Option<Box<Stmt>>,
+        init: Option<&Stmt>,
         cond: &Option<Expr>,
         step: &Option<Expr>,
         body: &Stmt,
@@ -1393,7 +1393,7 @@ impl<'a> CodeGen<'a> {
             _ => None,
         };
         let (iv, a) = match init {
-            Some(s) => match &**s {
+            Some(s) => match s {
                 Stmt::Decl(vars) if vars.len() == 1 => {
                     let v = &vars[0];
                     match &v.init {
@@ -1484,9 +1484,9 @@ impl<'a> CodeGen<'a> {
             _ => false,
         };
         if !step_ok
-            || stmt_has_break_continue(body)
-            || stmt_has_label(body)
-            || stmt_assigns_sym(body, iv)
+            || stmt_has_break_continue(&self.parser.stmt_arena, body)
+            || stmt_has_label(&self.parser.stmt_arena, body)
+            || stmt_assigns_sym(&self.parser.stmt_arena, body, iv)
             || self.addr_taken.contains(&iv)
         {
             return false;
@@ -1586,7 +1586,7 @@ impl<'a> CodeGen<'a> {
             if is_wide_type(to) || self.is_f80(to) || is_wide_type(&from) || self.is_f80(&from) {
                 return false;
             }
-            if matches!(a, Expr::StmtExpr { .. }) || expr_has_call(a) {
+            if matches!(a, Expr::StmtExpr { .. }) || expr_has_call(&self.parser.stmt_arena, a) {
                 return false;
             }
         }

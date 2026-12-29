@@ -212,6 +212,10 @@ impl PartialEq for Type {
 }
 
 pub type SymId = usize;
+/// Index into `Parser::expr_arena` (`AstArena<Expr>`).
+pub type ExprId = u32;
+/// Index into `Parser::stmt_arena` (`AstArena<Stmt>`).
+pub type StmtId = u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {
@@ -954,22 +958,22 @@ pub enum Stmt {
     Decl(Vec<VarDef>),
     If {
         cond: Expr,
-        then: Box<Stmt>,
-        els: Option<Box<Stmt>>,
+        then: StmtId,
+        els: Option<StmtId>,
     },
     While {
         cond: Expr,
-        body: Box<Stmt>,
+        body: StmtId,
     },
     DoWhile {
-        body: Box<Stmt>,
+        body: StmtId,
         cond: Expr,
     },
     For {
-        init: Option<Box<Stmt>>,
+        init: Option<StmtId>,
         cond: Option<Expr>,
         step: Option<Expr>,
-        body: Box<Stmt>,
+        body: StmtId,
     },
     Switch {
         tag: Expr,
@@ -984,7 +988,7 @@ pub enum Stmt {
     GotoExpr(Expr),
     Label {
         name: String,
-        body: Box<Stmt>,
+        body: StmtId,
     },
     /// Nested `case`/`default` label inside a block in a case body (Duff
     /// device); `None` is `default`. Split into CaseDefs by
@@ -2356,6 +2360,13 @@ impl<T> AstArena<T> {
         let i = idx as usize;
         &mut self.chunks[i >> ARENA_CHUNK_SHIFT][i & ARENA_CHUNK_MASK]
     }
+
+    pub fn get_cloned(&self, idx: u32) -> T
+    where
+        T: Clone,
+    {
+        self.get(idx).clone()
+    }
 }
 
 #[cfg(test)]
@@ -2468,5 +2479,21 @@ mod tests {
         };
         assert_eq!(type_align(&packed), 1);
         assert_eq!(type_size(&packed), 5);
+    }
+
+    #[test]
+    fn ast_arena_alloc_across_chunk_boundary() {
+        let mut arena: AstArena<Expr> = AstArena::default();
+        assert!(arena.is_empty());
+        let mut ids = Vec::with_capacity(600);
+        for i in 0..600i64 {
+            ids.push(arena.alloc(Expr::Int(i)));
+        }
+        assert_eq!(arena.len(), 600);
+        for (i, &id) in ids.iter().enumerate() {
+            assert!(matches!(arena.get(id), Expr::Int(v) if *v == i as i64));
+        }
+        *arena.get_mut(ids[300]) = Expr::Int(42_000);
+        assert!(matches!(arena.get_cloned(ids[300]), Expr::Int(42_000)));
     }
 }

@@ -1957,30 +1957,45 @@ fn run_driver() {
             }
         }
         if !lto_pool.is_empty() {
-            for (oi, mut funcs, can_replace) in parsed_objs {
-                if !can_replace {
-                    continue;
-                }
-                let mut changed = false;
-                for irf in &mut funcs {
-                    if crusty::ir::inline_ir_calls(irf, &lto_pool) {
-                        crusty::ir::optimize_ir(irf);
-                        changed = true;
+            // Fixed-point cross-TU inlining: up to 3 passes so chains A -> B -> C
+            // across translation units inline and constant-fold with updated pool entries.
+            let mut obj_changed = vec![false; parsed_objs.len()];
+            for _pass in 0..3 {
+                let mut pass_changed = false;
+                for (pi, (_oi, funcs, can_replace)) in parsed_objs.iter_mut().enumerate() {
+                    if !*can_replace {
+                        continue;
+                    }
+                    for irf in funcs.iter_mut() {
+                        if crusty::ir::inline_ir_calls(irf, &lto_pool) {
+                            crusty::ir::optimize_ir(irf);
+                            obj_changed[pi] = true;
+                            pass_changed = true;
+                            if !irf.is_static {
+                                lto_pool.insert(irf.name.clone(), irf.clone());
+                            }
+                        }
                     }
                 }
-                if changed {
-                    if let Ok(new_obj) =
-                        codegen::CodeGen::emit_lto_object(target, &funcs, shared || pic, no_sse)
-                    {
-                        let dir = obj_dir.get_or_insert_with(make_temp_dir);
-                        let lto_path = dir
-                            .join(format!("lto_{}.o", oi))
-                            .to_string_lossy()
-                            .to_string();
-                        if fs::write(&lto_path, &new_obj).is_ok() {
-                            temp_objects.push(lto_path.clone());
-                            objects[oi] = lto_path;
-                        }
+                if !pass_changed {
+                    break;
+                }
+            }
+            for (pi, (oi, funcs, can_replace)) in parsed_objs.into_iter().enumerate() {
+                if !can_replace || !obj_changed[pi] {
+                    continue;
+                }
+                if let Ok(new_obj) =
+                    codegen::CodeGen::emit_lto_object(target, &funcs, shared || pic, no_sse)
+                {
+                    let dir = obj_dir.get_or_insert_with(make_temp_dir);
+                    let lto_path = dir
+                        .join(format!("lto_{}.o", oi))
+                        .to_string_lossy()
+                        .to_string();
+                    if fs::write(&lto_path, &new_obj).is_ok() {
+                        temp_objects.push(lto_path.clone());
+                        objects[oi] = lto_path;
                     }
                 }
             }

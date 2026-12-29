@@ -254,7 +254,7 @@ impl<'a> IrBuilder<'a> {
             }
         }
         let mut addr_taken_set = HashSet::new();
-        collect_addr_taken_stmts(&f.body, &mut addr_taken_set);
+        collect_addr_taken_stmts(&f.body, &parser.stmt_arena, &mut addr_taken_set);
         let mut b = IrBuilder {
             parser,
             func: IrFunc {
@@ -814,7 +814,7 @@ impl<'a> IrBuilder<'a> {
             }
             self.cur_block = lbl_b;
             self.terminated = false;
-            return self.lower_stmt(body);
+            return self.lower_stmt(self.parser.stmt_ref(*body));
         }
         if self.terminated {
             if let Stmt::Block(v) | Stmt::Seq(v) = s {
@@ -999,7 +999,7 @@ impl<'a> IrBuilder<'a> {
 
                 self.cur_block = then_b;
                 self.terminated = false;
-                self.lower_stmt(then)?;
+                self.lower_stmt(self.parser.stmt_ref(*then))?;
                 let then_term = self.terminated;
                 if !then_term {
                     self.func.blocks[self.cur_block].term = IrTerm::Jump(join_b);
@@ -1008,7 +1008,7 @@ impl<'a> IrBuilder<'a> {
                 self.cur_block = else_b;
                 self.terminated = false;
                 if let Some(el) = els {
-                    self.lower_stmt(el)?;
+                    self.lower_stmt(self.parser.stmt_ref(*el))?;
                 }
                 let else_term = self.terminated;
                 if !else_term {
@@ -1039,7 +1039,7 @@ impl<'a> IrBuilder<'a> {
                 self.cur_block = b_blk;
                 self.terminated = false;
                 self.loop_stack.push((exit_b, hdr));
-                self.lower_stmt(body)?;
+                self.lower_stmt(self.parser.stmt_ref(*body))?;
                 self.loop_stack.pop();
                 if !self.terminated {
                     self.func.blocks[self.cur_block].term = IrTerm::Jump(hdr);
@@ -1056,7 +1056,7 @@ impl<'a> IrBuilder<'a> {
                 body,
             } => {
                 if let Some(i) = init {
-                    self.lower_stmt(i)?;
+                    self.lower_stmt(self.parser.stmt_ref(*i))?;
                     if self.terminated {
                         return Some(());
                     }
@@ -1081,7 +1081,7 @@ impl<'a> IrBuilder<'a> {
                 self.cur_block = b_blk;
                 self.terminated = false;
                 self.loop_stack.push((exit_b, step_b));
-                self.lower_stmt(body)?;
+                self.lower_stmt(self.parser.stmt_ref(*body))?;
                 self.loop_stack.pop();
                 if !self.terminated {
                     self.func.blocks[self.cur_block].term = IrTerm::Jump(step_b);
@@ -1109,7 +1109,7 @@ impl<'a> IrBuilder<'a> {
                 self.cur_block = b_blk;
                 self.terminated = false;
                 self.loop_stack.push((exit_b, cond_b));
-                self.lower_stmt(body)?;
+                self.lower_stmt(self.parser.stmt_ref(*body))?;
                 self.loop_stack.pop();
                 if !self.terminated {
                     self.func.blocks[self.cur_block].term = IrTerm::Jump(cond_b);
@@ -2204,10 +2204,54 @@ impl<'a> IrBuilder<'a> {
     }
 }
 
+fn cast_int_const(va: i64, to: IrTy) -> i64 {
+    match to {
+        IrTy::I8 => (va as i8) as i64,
+        IrTy::U8 => (va as u8) as i64,
+        IrTy::I16 => (va as i16) as i64,
+        IrTy::U16 => (va as u16) as i64,
+        IrTy::I32 => (va as i32) as i64,
+        IrTy::U32 => (va as u32) as i64,
+        IrTy::I64 | IrTy::U64 => va,
+        IrTy::F32 | IrTy::F64 => va,
+    }
+}
+
+fn find_vreg_int_const(f: &IrFunc, target: VReg) -> Option<i64> {
+    if f.vreg_tys.get(target).is_some_and(|t| t.is_float()) {
+        return None;
+    }
+    let mut cur = target;
+    for _ in 0..4 {
+        let mut found: Option<&IrOp> = None;
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if inst.dst == Some(cur) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(&inst.op);
+                }
+            }
+        }
+        match found? {
+            IrOp::Const(c) => return Some(*c),
+            IrOp::Copy(src) => cur = *src,
+            IrOp::Cast(to, src) if !to.is_float() && !f.vreg_tys[*src].is_float() => {
+                let va = find_vreg_int_const(f, *src)?;
+                return Some(cast_int_const(va, *to));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Inline small IR functions from `pool` at direct `IrOp::Call` sites.
+/// Uses an aggressive budget suitable for cross-TU LTO inlining.
 /// Returns `true` if at least one call site was inlined.
 pub fn inline_ir_calls(f: &mut IrFunc, pool: &HashMap<String, IrFunc>) -> bool {
-    inline_ir_calls_with_budget(f, pool, usize::MAX)
+    inline_ir_calls_with_budget(f, pool, 64)
 }
 
 pub fn inline_ir_calls_with_budget(
@@ -2219,6 +2263,8 @@ pub fn inline_ir_calls_with_budget(
         return false;
     }
     let mut total_insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+    let max_inlines = if max_callee_insts >= 64 { 24 } else { 16 };
+    let max_total_insts = if max_callee_insts >= 64 { 1200 } else { 900 };
     let mut next_sym: SymId = f
         .locals
         .iter()
@@ -2232,7 +2278,13 @@ pub fn inline_ir_calls_with_budget(
     let mut inlined_count = 0usize;
 
     let mut bi = 0usize;
-    while bi < f.blocks.len() && inlined_count < 8 && total_insts <= 500 {
+    while bi < f.blocks.len() && inlined_count < max_inlines && total_insts <= max_total_insts {
+        let in_loop = f.loops.iter().any(|&(pre, hdr)| bi >= hdr && bi <= pre)
+            || match f.blocks[bi].term {
+                IrTerm::Jump(t) => t <= bi,
+                IrTerm::Branch(_, t, e) => t <= bi || e <= bi,
+                _ => false,
+            };
         let mut call_idx: Option<usize> = None;
         for (idx, inst) in f.blocks[bi].insts.iter().enumerate() {
             if let IrOp::Call {
@@ -2246,7 +2298,18 @@ pub fn inline_ir_calls_with_budget(
                     if let Some(callee) = pool.get(name) {
                         let callee_insts: usize =
                             callee.blocks.iter().map(|cb| cb.insts.len()).sum();
-                        if callee_insts <= max_callee_insts
+                        let const_args = args
+                            .iter()
+                            .filter(|&&a| find_vreg_int_const(f, a).is_some())
+                            .count();
+                        let const_bonus = const_args.saturating_mul(12);
+                        let base_budget = max_callee_insts.saturating_add(const_bonus);
+                        let effective_budget = if in_loop {
+                            base_budget.saturating_mul(2).min(128)
+                        } else {
+                            base_budget.min(96)
+                        };
+                        if callee_insts <= effective_budget
                             && args.len() == callee.params.len()
                             && !callee.blocks.is_empty()
                             && callee.blocks.iter().all(|cb| {
@@ -2274,6 +2337,33 @@ pub fn inline_ir_calls_with_budget(
         let callee = &pool[&name];
         let call_dst = call_inst.dst;
 
+        // Precompute integer constant arguments for read-only parameter specialization.
+        let mut const_param_vregs: HashMap<SymId, VReg> = HashMap::new();
+        let mut const_param_inits: Vec<(VReg, IrTy, i64)> = Vec::new();
+        for (pi, &param_sym) in callee.params.iter().enumerate() {
+            let p_ty = callee
+                .sym_tys
+                .get(&param_sym)
+                .copied()
+                .unwrap_or(f.vreg_tys[args[pi]]);
+            if p_ty.is_float() {
+                continue;
+            }
+            let mutated = callee.blocks.iter().any(|cb| {
+                cb.insts
+                    .iter()
+                    .any(|ci| matches!(ci.op, IrOp::StoreLocal(s, _) if s == param_sym))
+            });
+            if !mutated {
+                if let Some(cval) = find_vreg_int_const(f, args[pi]) {
+                    let cv = f.fresh_vreg(p_ty);
+                    let casted = cast_int_const(cval, p_ty);
+                    const_param_vregs.insert(param_sym, cv);
+                    const_param_inits.push((cv, p_ty, casted));
+                }
+            }
+        }
+
         let post_insts = f.blocks[bi].insts.split_off(idx + 1);
         f.blocks[bi].insts.pop(); // remove Call itself
         let post_term = std::mem::replace(&mut f.blocks[bi].term, IrTerm::Unreachable);
@@ -2282,6 +2372,9 @@ pub fn inline_ir_calls_with_budget(
         f.vreg_tys.extend(callee.vreg_tys.iter().copied());
         let mut sym_map: HashMap<SymId, SymId> = HashMap::new();
         for (&old_sym, &ty) in &callee.sym_tys {
+            if const_param_vregs.contains_key(&old_sym) {
+                continue;
+            }
             let ns = next_sym;
             next_sym += 1;
             sym_map.insert(old_sym, ns);
@@ -2293,9 +2386,19 @@ pub fn inline_ir_calls_with_budget(
         let cont_id = block_base + callee.blocks.len();
         f.blocks[bi].term = IrTerm::Jump(block_base);
 
-        // Emit parameter stores at start of cloned entry block.
-        let mut entry_prefix = Vec::with_capacity(args.len());
+        // Emit specialized constant defs + remaining parameter stores at start of entry block.
+        let mut entry_prefix = Vec::with_capacity(args.len() + const_param_inits.len());
+        for (cv, p_ty, cval) in const_param_inits {
+            entry_prefix.push(IrInst {
+                dst: Some(cv),
+                ty: p_ty,
+                op: IrOp::Const(cval),
+            });
+        }
         for (pi, &param_sym) in callee.params.iter().enumerate() {
+            if const_param_vregs.contains_key(&param_sym) {
+                continue;
+            }
             if let Some(&new_sym) = sym_map.get(&param_sym) {
                 let p_ty = callee
                     .sym_tys
@@ -2328,7 +2431,13 @@ pub fn inline_ir_calls_with_budget(
                 IrOp::BinOp(o, a, b) => IrOp::BinOp(*o, a + vreg_base, b + vreg_base),
                 IrOp::UnaryOp(o, a) => IrOp::UnaryOp(*o, a + vreg_base),
                 IrOp::Cast(t, a) => IrOp::Cast(*t, a + vreg_base),
-                IrOp::LoadLocal(s) => IrOp::LoadLocal(sym_map.get(s).copied().unwrap_or(*s)),
+                IrOp::LoadLocal(s) => {
+                    if let Some(&cv) = const_param_vregs.get(s) {
+                        IrOp::Copy(cv)
+                    } else {
+                        IrOp::LoadLocal(sym_map.get(s).copied().unwrap_or(*s))
+                    }
+                }
                 IrOp::StoreLocal(s, v) => {
                     IrOp::StoreLocal(sym_map.get(s).copied().unwrap_or(*s), v + vreg_base)
                 }
@@ -4382,81 +4491,85 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
     }
 }
 
-fn collect_addr_taken_expr(e: &Expr, out: &mut HashSet<SymId>) {
+fn collect_addr_taken_expr(e: &Expr, sa: &crate::ast::AstArena<Stmt>, out: &mut HashSet<SymId>) {
     match e {
         Expr::UnaryOp(UnOp::Addr, inner) => {
             if let Expr::Ident(sym) = inner.as_ref() {
                 out.insert(*sym);
             }
-            collect_addr_taken_expr(inner, out);
+            collect_addr_taken_expr(inner, sa, out);
         }
         Expr::UnaryOp(_, inner)
         | Expr::Cast(_, inner)
         | Expr::Qual(_, inner)
         | Expr::Field(inner, _)
         | Expr::PtrField(inner, _)
-        | Expr::IncDec { e: inner, .. } => collect_addr_taken_expr(inner, out),
+        | Expr::IncDec { e: inner, .. } => collect_addr_taken_expr(inner, sa, out),
         Expr::BinOp(_, l, r) | Expr::Index(l, r) | Expr::Assign(_, l, r) => {
-            collect_addr_taken_expr(l, out);
-            collect_addr_taken_expr(r, out);
+            collect_addr_taken_expr(l, sa, out);
+            collect_addr_taken_expr(r, sa, out);
         }
         Expr::Cond(c, t, f) => {
-            collect_addr_taken_expr(c, out);
-            collect_addr_taken_expr(t, out);
-            collect_addr_taken_expr(f, out);
+            collect_addr_taken_expr(c, sa, out);
+            collect_addr_taken_expr(t, sa, out);
+            collect_addr_taken_expr(f, sa, out);
         }
         Expr::Call { callee, args, .. } => {
-            collect_addr_taken_expr(callee, out);
+            collect_addr_taken_expr(callee, sa, out);
             for a in args {
-                collect_addr_taken_expr(a, out);
+                collect_addr_taken_expr(a, sa, out);
             }
         }
         Expr::Comma(es) => {
             for x in es {
-                collect_addr_taken_expr(x, out);
+                collect_addr_taken_expr(x, sa, out);
             }
         }
         Expr::StmtExpr { stmts, value } => {
-            collect_addr_taken_stmts(stmts, out);
-            collect_addr_taken_expr(value, out);
+            collect_addr_taken_stmts(stmts, sa, out);
+            collect_addr_taken_expr(value, sa, out);
         }
         Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
             for en in es {
-                collect_addr_taken_expr(&en.value, out);
+                collect_addr_taken_expr(&en.value, sa, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_addr_taken_stmts(stmts: &[Stmt], out: &mut HashSet<SymId>) {
+fn collect_addr_taken_stmts(
+    stmts: &[Stmt],
+    sa: &crate::ast::AstArena<Stmt>,
+    out: &mut HashSet<SymId>,
+) {
     for s in stmts {
         match s {
             Stmt::Decl(vars) => {
                 for vd in vars {
                     if let Some(init) = &vd.init {
-                        collect_addr_taken_expr(init, out);
+                        collect_addr_taken_expr(init, sa, out);
                     }
                 }
             }
-            Stmt::Expr(e) | Stmt::Return(Some(e)) => collect_addr_taken_expr(e, out),
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => collect_addr_taken_expr(e, sa, out),
             Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                collect_addr_taken_stmts(v, out);
+                collect_addr_taken_stmts(v, sa, out);
             }
             Stmt::If { cond, then, els } => {
-                collect_addr_taken_expr(cond, out);
-                collect_addr_taken_stmts(std::slice::from_ref(then), out);
+                collect_addr_taken_expr(cond, sa, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*then)), sa, out);
                 if let Some(e) = els {
-                    collect_addr_taken_stmts(std::slice::from_ref(e), out);
+                    collect_addr_taken_stmts(std::slice::from_ref(sa.get(*e)), sa, out);
                 }
             }
             Stmt::While { cond, body } => {
-                collect_addr_taken_expr(cond, out);
-                collect_addr_taken_stmts(std::slice::from_ref(body), out);
+                collect_addr_taken_expr(cond, sa, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
             }
             Stmt::DoWhile { body, cond } => {
-                collect_addr_taken_stmts(std::slice::from_ref(body), out);
-                collect_addr_taken_expr(cond, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
+                collect_addr_taken_expr(cond, sa, out);
             }
             Stmt::For {
                 init,
@@ -4465,24 +4578,24 @@ fn collect_addr_taken_stmts(stmts: &[Stmt], out: &mut HashSet<SymId>) {
                 body,
             } => {
                 if let Some(i) = init {
-                    collect_addr_taken_stmts(std::slice::from_ref(i), out);
+                    collect_addr_taken_stmts(std::slice::from_ref(sa.get(*i)), sa, out);
                 }
                 if let Some(c) = cond {
-                    collect_addr_taken_expr(c, out);
+                    collect_addr_taken_expr(c, sa, out);
                 }
                 if let Some(st) = step {
-                    collect_addr_taken_expr(st, out);
+                    collect_addr_taken_expr(st, sa, out);
                 }
-                collect_addr_taken_stmts(std::slice::from_ref(body), out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
             }
             Stmt::Switch { tag, cases } => {
-                collect_addr_taken_expr(tag, out);
+                collect_addr_taken_expr(tag, sa, out);
                 for c in cases {
-                    collect_addr_taken_stmts(std::slice::from_ref(&c.body), out);
+                    collect_addr_taken_stmts(std::slice::from_ref(&c.body), sa, out);
                 }
             }
             Stmt::Label { body, .. } => {
-                collect_addr_taken_stmts(std::slice::from_ref(body), out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
             }
             _ => {}
         }
@@ -4666,6 +4779,237 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i.op, IrOp::StoreLocal(..) | IrOp::LoadLocal(..))));
             assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::Phi(_))));
+        }
+    }
+
+    #[test]
+    fn inline_specializes_const_args_and_folds_branches() {
+        let mut sym_tys_callee = HashMap::new();
+        sym_tys_callee.insert(1, IrTy::I32); // flag
+        sym_tys_callee.insert(2, IrTy::I32); // x
+        let callee = IrFunc {
+            name: "helper".to_string(),
+            params: vec![1, 2],
+            locals: vec![],
+            sym_tys: sym_tys_callee,
+            ret_ty: Some(IrTy::I32),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![IrInst {
+                        dst: Some(0),
+                        ty: IrTy::I32,
+                        op: IrOp::LoadLocal(1),
+                    }],
+                    term: IrTerm::Branch(0, 1, 2),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst {
+                            dst: Some(1),
+                            ty: IrTy::I32,
+                            op: IrOp::LoadLocal(2),
+                        },
+                        IrInst {
+                            dst: Some(2),
+                            ty: IrTy::I32,
+                            op: IrOp::Const(10),
+                        },
+                        IrInst {
+                            dst: Some(3),
+                            ty: IrTy::I32,
+                            op: IrOp::BinOp(BinOp::Add, 1, 2),
+                        },
+                    ],
+                    term: IrTerm::Return(Some(3)),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst {
+                        dst: Some(4),
+                        ty: IrTy::I32,
+                        op: IrOp::Const(99),
+                    }],
+                    term: IrTerm::Return(Some(4)),
+                },
+            ],
+            vreg_tys: vec![IrTy::I32; 5],
+            loops: vec![],
+            has_calls: false,
+            is_static: false,
+            ptr_is_64: true,
+        };
+
+        let mut sym_tys_caller = HashMap::new();
+        sym_tys_caller.insert(10, IrTy::I32);
+        let mut caller = IrFunc {
+            name: "caller".to_string(),
+            params: vec![10],
+            locals: vec![],
+            sym_tys: sym_tys_caller,
+            ret_ty: Some(IrTy::I32),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst {
+                        dst: Some(0),
+                        ty: IrTy::I32,
+                        op: IrOp::Const(1),
+                    },
+                    IrInst {
+                        dst: Some(1),
+                        ty: IrTy::I32,
+                        op: IrOp::LoadLocal(10),
+                    },
+                    IrInst {
+                        dst: Some(2),
+                        ty: IrTy::I32,
+                        op: IrOp::Call {
+                            name: "helper".to_string(),
+                            args: vec![0, 1],
+                            varargs: false,
+                            ret_void: false,
+                        },
+                    },
+                ],
+                term: IrTerm::Return(Some(2)),
+            }],
+            vreg_tys: vec![IrTy::I32; 3],
+            loops: vec![],
+            has_calls: true,
+            is_static: false,
+            ptr_is_64: true,
+        };
+
+        let mut pool = HashMap::new();
+        pool.insert("helper".to_string(), callee);
+        assert!(inline_ir_calls(&mut caller, &pool));
+        optimize_ir(&mut caller);
+
+        // No call remains, and the dead else-branch constant (99) is folded away.
+        for blk in &caller.blocks {
+            assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::Call { .. })));
+            assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::Const(99))));
+        }
+    }
+
+    #[test]
+    fn inline_multi_level_chain() {
+        let mut sym_c = HashMap::new();
+        sym_c.insert(1, IrTy::I32);
+        let func_c = IrFunc {
+            name: "c".to_string(),
+            params: vec![1],
+            locals: vec![],
+            sym_tys: sym_c,
+            ret_ty: Some(IrTy::I32),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst {
+                        dst: Some(0),
+                        ty: IrTy::I32,
+                        op: IrOp::LoadLocal(1),
+                    },
+                    IrInst {
+                        dst: Some(1),
+                        ty: IrTy::I32,
+                        op: IrOp::Const(1),
+                    },
+                    IrInst {
+                        dst: Some(2),
+                        ty: IrTy::I32,
+                        op: IrOp::BinOp(BinOp::Add, 0, 1),
+                    },
+                ],
+                term: IrTerm::Return(Some(2)),
+            }],
+            vreg_tys: vec![IrTy::I32; 3],
+            loops: vec![],
+            has_calls: false,
+            is_static: false,
+            ptr_is_64: true,
+        };
+
+        let mut sym_b = HashMap::new();
+        sym_b.insert(1, IrTy::I32);
+        let func_b = IrFunc {
+            name: "b".to_string(),
+            params: vec![1],
+            locals: vec![],
+            sym_tys: sym_b,
+            ret_ty: Some(IrTy::I32),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst {
+                        dst: Some(0),
+                        ty: IrTy::I32,
+                        op: IrOp::LoadLocal(1),
+                    },
+                    IrInst {
+                        dst: Some(1),
+                        ty: IrTy::I32,
+                        op: IrOp::Call {
+                            name: "c".to_string(),
+                            args: vec![0],
+                            varargs: false,
+                            ret_void: false,
+                        },
+                    },
+                ],
+                term: IrTerm::Return(Some(1)),
+            }],
+            vreg_tys: vec![IrTy::I32; 2],
+            loops: vec![],
+            has_calls: true,
+            is_static: false,
+            ptr_is_64: true,
+        };
+
+        let mut sym_a = HashMap::new();
+        sym_a.insert(1, IrTy::I32);
+        let mut func_a = IrFunc {
+            name: "a".to_string(),
+            params: vec![1],
+            locals: vec![],
+            sym_tys: sym_a,
+            ret_ty: Some(IrTy::I32),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst {
+                        dst: Some(0),
+                        ty: IrTy::I32,
+                        op: IrOp::LoadLocal(1),
+                    },
+                    IrInst {
+                        dst: Some(1),
+                        ty: IrTy::I32,
+                        op: IrOp::Call {
+                            name: "b".to_string(),
+                            args: vec![0],
+                            varargs: false,
+                            ret_void: false,
+                        },
+                    },
+                ],
+                term: IrTerm::Return(Some(1)),
+            }],
+            vreg_tys: vec![IrTy::I32; 2],
+            loops: vec![],
+            has_calls: true,
+            is_static: false,
+            ptr_is_64: true,
+        };
+
+        let mut pool = HashMap::new();
+        pool.insert("b".to_string(), func_b);
+        pool.insert("c".to_string(), func_c);
+        assert!(inline_ir_calls(&mut func_a, &pool));
+        for blk in &func_a.blocks {
+            assert!(!blk.insts.iter().any(|i| matches!(i.op, IrOp::Call { .. })));
         }
     }
 }

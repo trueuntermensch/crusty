@@ -3209,13 +3209,14 @@ impl Parser {
                             Box::new(Expr::Int(i as i64)),
                         )),
                     );
+                    let assign_s = self.alloc_stmt(Stmt::Expr(Expr::Assign(
+                        AssignOp::Set,
+                        Box::new(lhs),
+                        Box::new(rhs),
+                    )));
                     stmts.push(Stmt::If {
                         cond,
-                        then: Box::new(Stmt::Expr(Expr::Assign(
-                            AssignOp::Set,
-                            Box::new(lhs),
-                            Box::new(rhs),
-                        ))),
+                        then: assign_s,
                         els: None,
                     });
                 }
@@ -4287,6 +4288,7 @@ impl Parser {
                     )
                 };
                 let tt_id = self.intern_ty(tt);
+                let body_id = self.alloc_stmt(Stmt::Block(body));
                 let stmts = vec![
                     Stmt::Decl(vec![VarDef {
                         sym: t,
@@ -4298,7 +4300,7 @@ impl Parser {
                     }]),
                     Stmt::While {
                         cond,
-                        body: Box::new(Stmt::Block(body)),
+                        body: body_id,
                     },
                 ];
                 Ok(Some(Expr::StmtExpr {
@@ -4612,6 +4614,8 @@ impl Parser {
                         )),
                         Box::new(Expr::Int(0)),
                     );
+                    let body_id =
+                        self.alloc_stmt(Stmt::Block(vec![Stmt::Expr(shift1), Stmt::Expr(incn)]));
                     Expr::StmtExpr {
                         stmts: vec![
                             Stmt::Decl(vec![VarDef {
@@ -4620,10 +4624,7 @@ impl Parser {
                             }]),
                             Stmt::While {
                                 cond,
-                                body: Box::new(Stmt::Block(vec![
-                                    Stmt::Expr(shift1),
-                                    Stmt::Expr(incn),
-                                ])),
+                                body: body_id,
                             },
                         ],
                         value: Box::new(Expr::Ident(n)),
@@ -4707,6 +4708,7 @@ impl Parser {
                         )),
                         Stmt::Expr(shift1),
                     ];
+                    let body_id = self.alloc_stmt(Stmt::Block(body));
                     Expr::StmtExpr {
                         stmts: vec![
                             Stmt::Decl(vec![VarDef {
@@ -4719,7 +4721,7 @@ impl Parser {
                             }]),
                             Stmt::While {
                                 cond,
-                                body: Box::new(Stmt::Block(body)),
+                                body: body_id,
                             },
                         ],
                         value: Box::new(Expr::Ident(n)),
@@ -4815,6 +4817,8 @@ impl Parser {
                     };
                     let cond =
                         Expr::BinOp(BinOp::Ne, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
+                    let body_id =
+                        self.alloc_stmt(Stmt::Block(vec![Stmt::Expr(shift1), Stmt::Expr(incn)]));
                     Expr::StmtExpr {
                         stmts: vec![
                             Stmt::Decl(vec![VarDef {
@@ -4827,10 +4831,7 @@ impl Parser {
                             }]),
                             Stmt::While {
                                 cond,
-                                body: Box::new(Stmt::Block(vec![
-                                    Stmt::Expr(shift1),
-                                    Stmt::Expr(incn),
-                                ])),
+                                body: body_id,
                             },
                         ],
                         value: Box::new(Expr::BinOp(

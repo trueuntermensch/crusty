@@ -149,13 +149,17 @@ impl<'a> CodeGen<'a> {
                 if let Some(v) = self.parser.const_truthy(cond).map(|t| t as i64) {
                     // Never drop a branch containing labelled statements:
                     // `if (0) { fail: ... }` is a common "goto target" idiom.
-                    if stmt_has_label(then) || els.as_ref().is_some_and(|e| stmt_has_label(e)) {
+                    if stmt_has_label(&self.parser.stmt_arena, self.parser.stmt_ref(*then))
+                        || els.is_some_and(|e| {
+                            stmt_has_label(&self.parser.stmt_arena, self.parser.stmt_ref(e))
+                        })
+                    {
                         // fall through to normal codegen
                     } else {
                         if v != 0 {
-                            self.gen_stmt(then);
+                            self.gen_stmt(self.parser.stmt_ref(*then));
                         } else if let Some(e) = els {
-                            self.gen_stmt(e);
+                            self.gen_stmt(self.parser.stmt_ref(*e));
                         }
                         return;
                     }
@@ -164,13 +168,13 @@ impl<'a> CodeGen<'a> {
                 let end_label = self.new_label("endif");
                 self.eval_cond(cond);
                 self.b.jump_if_zero(&else_label);
-                self.gen_stmt(then);
+                self.gen_stmt(self.parser.stmt_ref(*then));
                 if els.is_some() {
                     self.b.jmp(&end_label);
                 }
                 self.b.label(&else_label);
                 if let Some(e) = els {
-                    self.gen_stmt(e);
+                    self.gen_stmt(self.parser.stmt_ref(*e));
                 }
                 self.b.label(&end_label);
             }
@@ -185,7 +189,7 @@ impl<'a> CodeGen<'a> {
                 self.break_stack.push((end.clone(), self.vla_stack.len()));
                 self.cont_stack
                     .push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
-                self.gen_stmt(body);
+                self.gen_stmt(self.parser.stmt_ref(*body));
                 self.break_stack.pop();
                 self.cont_stack.pop();
                 self.b.label(&cond_label);
@@ -201,7 +205,7 @@ impl<'a> CodeGen<'a> {
                 self.break_stack.push((end.clone(), self.vla_stack.len()));
                 self.cont_stack
                     .push((cond_label.clone(), self.sw_depth, self.vla_stack.len()));
-                self.gen_stmt(body);
+                self.gen_stmt(self.parser.stmt_ref(*body));
                 self.break_stack.pop();
                 self.cont_stack.pop();
                 self.b.label(&cond_label);
@@ -215,12 +219,14 @@ impl<'a> CodeGen<'a> {
                 step,
                 body,
             } => {
+                let init_ref = init.map(|id| self.parser.stmt_ref(id));
+                let body_ref = self.parser.stmt_ref(*body);
                 let unrolled = self.opt_level >= 2
                     && self.opt_level < 4
-                    && self.try_unroll_for(init, cond, step, body);
+                    && self.try_unroll_for(init_ref, cond, step, body_ref);
                 if !unrolled {
                     if let Some(init) = init {
-                        self.gen_stmt(init);
+                        self.gen_stmt(self.parser.stmt_ref(*init));
                     }
                     let end = self.new_label("forend");
                     let step_label = self.new_label("forstep");
@@ -236,7 +242,7 @@ impl<'a> CodeGen<'a> {
                             self.sw_depth,
                             self.vla_stack.len(),
                         ));
-                        self.gen_stmt(body);
+                        self.gen_stmt(body_ref);
                         self.break_stack.pop();
                         self.cont_stack.pop();
                         self.b.label(&step_label);
@@ -255,7 +261,7 @@ impl<'a> CodeGen<'a> {
                             self.sw_depth,
                             self.vla_stack.len(),
                         ));
-                        self.gen_stmt(body);
+                        self.gen_stmt(body_ref);
                         self.break_stack.pop();
                         self.cont_stack.pop();
                         if let Some(step) = step {
@@ -403,7 +409,7 @@ impl<'a> CodeGen<'a> {
             Stmt::CaseLabel(_) => {}
             Stmt::Label { name, body } => {
                 self.b.label(&self.lgt_name(name));
-                self.gen_stmt(body);
+                self.gen_stmt(self.parser.stmt_ref(*body));
             }
             Stmt::Break => {
                 if let Some((l, vd)) = self.break_stack.last().cloned() {
