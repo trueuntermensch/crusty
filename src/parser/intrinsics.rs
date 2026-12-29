@@ -3962,11 +3962,10 @@ impl Parser {
                     None => Expr::Int(0),
                 };
                 Ok(Some(Expr::StmtExpr {
-                    stmts: vec![Stmt::Expr(Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(t)),
-                        Box::new(arg),
-                    ))],
+                    stmts: vec![Stmt::Decl(vec![VarDef {
+                        sym: t,
+                        init: Some(arg),
+                    }])],
                     value: Box::new(value),
                 }))
             }

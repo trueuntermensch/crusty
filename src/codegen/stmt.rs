@@ -268,35 +268,48 @@ impl<'a> CodeGen<'a> {
             }
             Stmt::Switch { tag, cases } => {
                 self.eval(tag);
-                // two copies keep the stack aligned for calls inside case bodies
+                // two copies keep the stack aligned during dispatch
                 self.push();
                 self.push();
-                self.sw_depth += 2;
                 let ty = self.parser.expr_type(tag);
                 let end_label = self.new_label("swend");
+                let no_match_label = self.new_label("swnone");
                 self.break_stack
                     .push((end_label.clone(), self.vla_stack.len()));
-                let mut labels: Vec<String> = vec![];
+                let mut labels: Vec<String> = Vec::with_capacity(cases.len());
+                let mut disp_labels: Vec<String> = Vec::with_capacity(cases.len());
                 for _ in cases.iter() {
                     labels.push(self.new_label("case"));
+                    disp_labels.push(self.new_label("swdisp"));
                 }
-                for (case, label) in cases.iter().zip(labels.iter()) {
+                for (case, dlabel) in cases.iter().zip(disp_labels.iter()) {
                     for e in &case.exprs {
                         self.b.peek();
                         self.push();
                         self.eval(e);
                         self.pop_second();
                         self.b.compare(BinOp::Eq, false, &ty);
-                        self.b.jump_if_nonzero(label);
+                        self.b.jump_if_nonzero(dlabel);
                     }
                 }
-                // Without a matching case, jump to `default:` if present;
-                // otherwise skip all case bodies instead of falling into
-                // the first one. (Non-default empty-exprs CaseDefs, e.g.
-                // statements before the first label, are not dispatch targets.)
-                match cases.iter().zip(labels.iter()).find(|(c, _)| c.is_default) {
-                    Some((_, label)) => self.b.jmp(label),
-                    None => self.b.jmp(&end_label),
+                match cases
+                    .iter()
+                    .zip(disp_labels.iter())
+                    .find(|(c, _)| c.is_default)
+                {
+                    Some((_, dlabel)) => self.b.jmp(dlabel),
+                    None => self.b.jmp(&no_match_label),
+                }
+                // Drop switch tag slots before entering any case body so
+                // break/continue/goto/return inside cases never leak stack slots.
+                self.sp_off -= 2 * self.b.slot();
+                self.b.label(&no_match_label);
+                self.b.drop_slots(2);
+                self.b.jmp(&end_label);
+                for (dlabel, label) in disp_labels.iter().zip(labels.iter()) {
+                    self.b.label(dlabel);
+                    self.b.drop_slots(2);
+                    self.b.jmp(label);
                 }
                 for (case, label) in cases.iter().zip(labels.iter()) {
                     self.b.label(label);
@@ -304,8 +317,6 @@ impl<'a> CodeGen<'a> {
                     // No implicit break: C falls through to the next case.
                 }
                 self.b.label(&end_label);
-                self.drop_slots(2);
-                self.sw_depth -= 2;
                 self.break_stack.pop();
             }
             Stmt::Return(e) => {

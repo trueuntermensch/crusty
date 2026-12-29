@@ -654,9 +654,47 @@ fn stmt_ends_with_break_or_ret(s: &Stmt) -> bool {
 }
 
 fn expr_has_label(e: &Expr) -> bool {
+    fn stmt_has_non_inl_label(s: &Stmt) -> bool {
+        match s {
+            Stmt::Label { name, body } => {
+                !name.starts_with("__inl_ret_") || stmt_has_non_inl_label(body)
+            }
+            Stmt::CaseLabel(_) => true,
+            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::GotoExpr(e) => expr_has_label(e),
+            Stmt::Decl(vars) => vars
+                .iter()
+                .any(|vd| vd.init.as_ref().is_some_and(expr_has_label)),
+            Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
+                v.iter().any(stmt_has_non_inl_label)
+            }
+            Stmt::If { cond, then, els } => {
+                expr_has_label(cond)
+                    || stmt_has_non_inl_label(then)
+                    || els.as_ref().is_some_and(|e| stmt_has_non_inl_label(e))
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                expr_has_label(cond) || stmt_has_non_inl_label(body)
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                init.as_ref().is_some_and(|i| stmt_has_non_inl_label(i))
+                    || cond.as_ref().is_some_and(expr_has_label)
+                    || step.as_ref().is_some_and(expr_has_label)
+                    || stmt_has_non_inl_label(body)
+            }
+            Stmt::Switch { tag, cases } => {
+                expr_has_label(tag) || cases.iter().any(|c| stmt_has_non_inl_label(&c.body))
+            }
+            _ => false,
+        }
+    }
     match e {
         Expr::StmtExpr { stmts, value } => {
-            stmts.iter().any(stmt_has_label) || expr_has_label(value)
+            stmts.iter().any(stmt_has_non_inl_label) || expr_has_label(value)
         }
         Expr::Cond(c, t, f) => expr_has_label(c) || expr_has_label(t) || expr_has_label(f),
         Expr::BinOp(_, l, r) | Expr::Assign(_, l, r) | Expr::Index(l, r) => {
@@ -681,8 +719,7 @@ fn expr_has_label(e: &Expr) -> bool {
 
 fn stmt_has_label(s: &Stmt) -> bool {
     match s {
-        Stmt::Label { name, body } => !name.starts_with("__inl_ret_") || stmt_has_label(body),
-        Stmt::CaseLabel(_) => true,
+        Stmt::Label { .. } | Stmt::CaseLabel(_) => true,
         Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::GotoExpr(e) => expr_has_label(e),
         Stmt::Decl(vars) => vars
             .iter()
@@ -3235,13 +3272,18 @@ impl Parser {
                 continue;
             }
             if stmt_has_label(&x) {
-                let mut mutated_later = HashSet::new();
-                collect_mutated_syms_stmt(&x, &mut mutated_later);
-                for later in &work {
-                    collect_mutated_syms_stmt(later, &mut mutated_later);
+                if stmt_has_target_label(&x, &all_gotos, outer_gotos) {
+                    active_consts.clear();
+                    active_bounds.clear();
+                } else {
+                    let mut mutated_later = HashSet::new();
+                    collect_mutated_syms_stmt(&x, &mut mutated_later);
+                    for later in &work {
+                        collect_mutated_syms_stmt(later, &mut mutated_later);
+                    }
+                    active_consts.retain(|sym, _| !mutated_later.contains(sym));
+                    active_bounds.retain(|sym, _| !mutated_later.contains(sym));
                 }
-                active_consts.retain(|sym, _| !mutated_later.contains(sym));
-                active_bounds.retain(|sym, _| !mutated_later.contains(sym));
             }
             if !active_consts.is_empty() || !active_bounds.is_empty() {
                 let mut mutated_in_x = HashSet::new();
@@ -3300,6 +3342,14 @@ impl Parser {
                                     if_joined.push((m, (lo0.min(lo1), hi0.max(hi1))));
                                 }
                             }
+                        }
+                    }
+                    if matches!(
+                        x,
+                        Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. }
+                    ) {
+                        for m in &mutated_in_x {
+                            active_bounds.remove(m);
                         }
                     }
                     if !active_bounds.is_empty() {
