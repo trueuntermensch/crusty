@@ -1452,6 +1452,17 @@ impl Backend for Arm {
         }
     }
 
+    fn store_ind_addr_top(&mut self, ty: &Type) {
+        self.pop_second();
+        self.e("mov r12, r0");
+        self.e("mov r0, r2");
+        self.e("mov r2, r12");
+        self.e("mov r12, r1");
+        self.e("mov r1, r3");
+        self.e("mov r3, r12");
+        self.store_ind(ty);
+    }
+
     fn stack_addr(&mut self) {
         self.e("mov r0, sp");
     }

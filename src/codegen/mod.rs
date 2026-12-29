@@ -831,15 +831,42 @@ impl<'a> CodeGen<'a> {
         a.finish()
     }
 
+    fn needs_resolve(ty: &Type) -> bool {
+        match ty {
+            Type::Struct {
+                name: Some(_),
+                fields: None,
+                ..
+            } => true,
+            Type::Array(e, _) | Type::Vla(e, _) => Self::needs_resolve(e),
+            _ => false,
+        }
+    }
+
     pub(super) fn type_size(&self, ty: &Type) -> usize {
-        type_size_for(self.target, ty)
+        if Self::needs_resolve(ty) {
+            type_size_for(self.target, &self.parser.resolve_ty(ty))
+        } else {
+            type_size_for(self.target, ty)
+        }
     }
 
     pub(super) fn type_align(&self, ty: &Type) -> usize {
-        type_align_for(self.target, ty)
+        if Self::needs_resolve(ty) {
+            type_align_for(self.target, &self.parser.resolve_ty(ty))
+        } else {
+            type_align_for(self.target, ty)
+        }
     }
 
     pub(super) fn pointed_size(&self, ty: &Type) -> usize {
+        if let Type::Ptr(e) = ty {
+            if Self::needs_resolve(e) {
+                return type_size_for(self.target, &self.parser.resolve_ty(e));
+            }
+        } else if Self::needs_resolve(ty) {
+            return pointed_size_for(self.target, &self.parser.resolve_ty(ty));
+        }
         pointed_size_for(self.target, ty)
     }
 
@@ -853,11 +880,19 @@ impl<'a> CodeGen<'a> {
     }
 
     pub(super) fn is_big_struct(&self, ty: &Type) -> bool {
-        is_big_struct_for(self.target, ty)
+        if Self::needs_resolve(ty) {
+            is_big_struct_for(self.target, &self.parser.resolve_ty(ty))
+        } else {
+            is_big_struct_for(self.target, ty)
+        }
     }
 
     pub(super) fn struct_return_mem(&self, ty: &Type) -> bool {
-        struct_return_mem_for(self.target, ty)
+        if Self::needs_resolve(ty) {
+            struct_return_mem_for(self.target, &self.parser.resolve_ty(ty))
+        } else {
+            struct_return_mem_for(self.target, ty)
+        }
     }
 
     pub(super) fn struct_lanes(&self, ty: &Type) -> usize {

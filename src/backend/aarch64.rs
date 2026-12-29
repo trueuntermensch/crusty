@@ -1085,6 +1085,14 @@ impl Backend for Aarch64 {
         }
     }
 
+    fn store_ind_addr_top(&mut self, ty: &Type) {
+        self.pop_second();
+        self.e("mov x2, x0");
+        self.e("mov x0, x1");
+        self.e("mov x1, x2");
+        self.store_ind(ty);
+    }
+
     fn stack_addr(&mut self) {
         self.e("mov x0, sp");
     }

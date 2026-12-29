@@ -296,6 +296,10 @@ impl<'a> CodeGen<'a> {
                 self.eval_index_base(base);
                 self.push();
                 self.eval(idx);
+                let idx_ty = self.parser.resolve_ty(&self.parser.expr_type(idx));
+                if matches!(idx_ty, Type::I8 | Type::I16 | Type::I32) {
+                    self.cast_conv(&idx_ty, &Type::I64);
+                }
                 let elem = match self.parser.expr_type(base) {
                     Type::Array(e, _) | Type::Vla(e, _) => e.as_ref().clone(),
                     Type::Vector(e, _) => e.as_ref().clone(),
@@ -476,18 +480,18 @@ impl<'a> CodeGen<'a> {
                         (Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _), _)
                             if is_int_ty(&rty) =>
                         {
-                            (None, Some(self.type_size(e)))
+                            (None, Some(self.type_size(e).max(1)))
                         }
                         (_, Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _))
                             if is_int_ty(&lty) =>
                         {
-                            (Some(self.type_size(e)), None)
+                            (Some(self.type_size(e).max(1)), None)
                         }
                         _ => (None, None),
                     },
                     BinOp::Sub => match &lty {
                         Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _) if is_int_ty(&rty) => {
-                            (None, Some(self.type_size(e)))
+                            (None, Some(self.type_size(e).max(1)))
                         }
                         _ => (None, None),
                     },
@@ -501,7 +505,7 @@ impl<'a> CodeGen<'a> {
                         | (Type::Ptr(e), Type::Array(_, _))
                         | (Type::Array(e, _), Type::Array(_, _))
                         | (Type::Vla(e, _), _)
-                        | (_, Type::Vla(e, _)) => Some(self.type_size(e)),
+                        | (_, Type::Vla(e, _)) => Some(self.type_size(e).max(1)),
                         _ => None,
                     },
                     _ => None,
@@ -744,14 +748,15 @@ impl<'a> CodeGen<'a> {
             (1u64 << width) - 1
         };
         let shifted_mask = mask << bit_off;
-        // 1. cur & ~mask  -> push cleared
+        // 1. Evaluate address once -> push [addr], load cur, push [addr, cleared]
         self.emit_member_addr(base, is_ptr, byte_off);
+        self.b.push(); // stack: [addr]
         self.b.load_ind(&mty);
         self.b.push();
         self.b.imm(!shifted_mask as i64);
         self.b.pop_second();
         self.b.binop(BinOp::BitAnd, false, &Type::I64);
-        self.b.push(); // stack:[cleared]
+        self.b.push(); // stack: [addr, cleared]
                        // 2. (val & mask) << bit_off
         self.eval(value);
         self.b.push();
@@ -764,10 +769,61 @@ impl<'a> CodeGen<'a> {
             self.b.pop_second();
             self.b.binop(BinOp::Shl, false, &Type::I64);
         }
-        // 3. combine
-        self.b.pop_second(); // second=cleared
+        // 3. combine & store back using [addr]
+        self.b.pop_second(); // second=cleared, stack: [addr]
         self.b.binop(BinOp::BitOr, false, &Type::I64);
-        // 4. store back
+        self.b.store_ind_addr_top(&mty);
+    }
+
+    /// Read-modify-write compound assignment (`op=`) into a bitfield member.
+    pub(super) fn bitfield_assign_op(
+        &mut self,
+        base: &Expr,
+        is_ptr: bool,
+        bit: (usize, usize, usize, Type),
+        bop: BinOp,
+        value: &Expr,
+    ) {
+        let (byte_off, bit_off, width, mty) = bit.clone();
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        let shifted_mask = mask << bit_off;
+        // 1. cur & ~mask -> push cleared
+        self.emit_member_addr(base, is_ptr, byte_off);
+        self.b.load_ind(&mty);
+        self.b.push();
+        self.b.imm(!shifted_mask as i64);
+        self.b.pop_second();
+        self.b.binop(BinOp::BitAnd, false, &Type::I64);
+        self.b.push(); // stack: [cleared]
+                       // 2. old_val op rhs
+        self.bitfield_read(base, is_ptr, bit);
+        self.b.push(); // stack: [cleared, old_val]
+        self.eval(value);
+        self.b.pop_second(); // second = old_val, acc = rhs, stack: [cleared]
+        let op_ty = if is_signed_ty(&mty) {
+            Type::I64
+        } else {
+            Type::U64
+        };
+        self.b.binop(bop, false, &op_ty);
+        // 3. (new_val & mask) << bit_off
+        self.b.push();
+        self.b.imm(mask as i64);
+        self.b.pop_second();
+        self.b.binop(BinOp::BitAnd, false, &Type::I64);
+        if bit_off > 0 {
+            self.b.push();
+            self.b.imm(bit_off as i64);
+            self.b.pop_second();
+            self.b.binop(BinOp::Shl, false, &Type::I64);
+        }
+        // 4. combine & store back
+        self.b.pop_second(); // second = cleared, stack: []
+        self.b.binop(BinOp::BitOr, false, &Type::I64);
         self.b.push();
         self.emit_member_addr(base, is_ptr, byte_off);
         self.b.pop_second();
@@ -1535,6 +1591,10 @@ impl<'a> CodeGen<'a> {
                 self.eval_index_base(base);
                 self.push();
                 self.eval(idx);
+                let idx_ty = self.parser.resolve_ty(&self.parser.expr_type(idx));
+                if matches!(idx_ty, Type::I8 | Type::I16 | Type::I32) {
+                    self.cast_conv(&idx_ty, &Type::I64);
+                }
                 let elem = match self.parser.expr_type(base) {
                     Type::Array(e, _) | Type::Vla(e, _) => e.as_ref().clone(),
                     Type::Vector(e, _) => e.as_ref().clone(),

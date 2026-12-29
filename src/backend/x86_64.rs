@@ -1468,6 +1468,12 @@ impl Backend for X86_64 {
         }
     }
 
+    fn store_ind_addr_top(&mut self, ty: &Type) {
+        self.pop_second();
+        self.e("xchgq %rax, %rcx");
+        self.store_ind(ty);
+    }
+
     fn stack_addr(&mut self) {
         self.e("leaq (%rsp), %rax");
     }

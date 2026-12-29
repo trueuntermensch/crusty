@@ -1147,8 +1147,8 @@ fn match_sib_direct(
             _ => None,
         }
     };
-    let no_clobber_reg = |start_after: usize, r: u8| -> bool {
-        blk.insts[start_after + 1..cur_ii].iter().all(|inst| {
+    let no_clobber_reg = |start_at: usize, r: u8| -> bool {
+        blk.insts[start_at..cur_ii].iter().all(|inst| {
             if matches!(inst.op, IrOp::Call { .. }) {
                 return false;
             }
@@ -1615,9 +1615,34 @@ fn emit_inst(
             varargs,
             ..
         } => {
-            for (ai, &arg) in args.iter().enumerate() {
-                let is64 = ty_is64(f.vreg_tys[arg]);
-                load_v(b, arg, ARG_REGS[ai], is64);
+            let src_reg_of = |v: VReg| -> Option<u8> {
+                match &vlocs[v] {
+                    VLoc::Home(Loc::Reg(r)) => Some(*r),
+                    VLoc::LocalAlias(sym) => match local_locs.get(sym) {
+                        Some(Loc::Reg(r)) => Some(*r),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let has_conflict = (0..args.len()).any(|ai| {
+                let dst = ARG_REGS[ai];
+                (ai + 1..args.len()).any(|aj| src_reg_of(args[aj]) == Some(dst))
+            });
+            if !has_conflict {
+                for (ai, &arg) in args.iter().enumerate() {
+                    let is64 = ty_is64(f.vreg_tys[arg]);
+                    load_v(b, arg, ARG_REGS[ai], is64);
+                }
+            } else {
+                for &arg in args.iter().rev() {
+                    let is64 = ty_is64(f.vreg_tys[arg]);
+                    load_v(b, arg, R10, is64);
+                    b.push_r(R10);
+                }
+                for ai in 0..args.len() {
+                    b.pop_r(ARG_REGS[ai]);
+                }
             }
             if *varargs {
                 b.mov_imm(false, 0, RAX);

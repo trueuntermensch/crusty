@@ -866,6 +866,10 @@ impl Backend for LoongArch64 {
         self.store_typed_at("$t2", 0, ty);
     }
 
+    fn store_ind_addr_top(&mut self, ty: &Type) {
+        self.store_ind(ty);
+    }
+
     fn stack_addr(&mut self) {
         self.emit("move $a0, $sp".into());
     }

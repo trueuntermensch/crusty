@@ -33,6 +33,7 @@ pub struct Parser {
     pub struct_scopes: Vec<HashMap<String, TypeId>>,
     /// C23 fixed-underlying-type enums: tag -> repr type.
     pub enum_scopes: HashMap<String, TypeId>,
+    pub incomplete_enums: HashSet<String>,
     pub funcs: Vec<FuncDef>,
     pub globals: Vec<GlobalVar>,
     pub frame_size: usize,
@@ -336,6 +337,7 @@ impl Parser {
             stmt_arena: AstArena::default(),
             struct_scopes: vec![HashMap::new()],
             enum_scopes: HashMap::new(),
+            incomplete_enums: HashSet::new(),
             funcs: vec![],
             globals: vec![],
             frame_size: 0,

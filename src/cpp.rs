@@ -137,6 +137,8 @@ pub struct Cpp {
     deps_set: std::collections::HashSet<PathBuf>,
     depth: usize,
     counter: u64,
+    continue_on_error: bool,
+    pub had_error: bool,
 }
 
 fn is_id_start(c: u8) -> bool {
@@ -2577,7 +2579,13 @@ impl Cpp {
             deps_set: std::collections::HashSet::new(),
             depth: 0,
             counter: 0,
+            continue_on_error: false,
+            had_error: false,
         }
+    }
+
+    pub fn set_continue_on_error(&mut self, v: bool) {
+        self.continue_on_error = v;
     }
 
     pub fn set_no_stdinc(&mut self, v: bool) {
@@ -2861,7 +2869,15 @@ impl Cpp {
                         let toks = self.read_embed(arg, this_file)?;
                         out.extend(toks);
                     }
-                    "error" if act => return Err(format!("#error {}", toks_to_string(arg))),
+                    "error" if act => {
+                        let msg = format!("#error {}", toks_to_string(arg));
+                        if self.continue_on_error {
+                            eprintln!("crusty: preprocessor error: {}", msg);
+                            self.had_error = true;
+                        } else {
+                            return Err(msg);
+                        }
+                    }
                     "warning" if act => {
                         eprintln!("#warning {}", toks_to_string(arg));
                     }

@@ -633,6 +633,14 @@ impl Backend for RiscV64 {
         }
     }
 
+    fn store_ind_addr_top(&mut self, ty: &Type) {
+        self.pop_second();
+        self.e("mv t0, a0");
+        self.e("mv a0, a1");
+        self.e("mv a1, t0");
+        self.store_ind(ty);
+    }
+
     fn stack_addr(&mut self) {
         self.e("mv a0, sp");
     }

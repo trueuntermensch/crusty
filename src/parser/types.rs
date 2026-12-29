@@ -881,10 +881,15 @@ impl Parser {
             fixed = Some(self.parse_type_spec()?);
         }
         let mut repr = fixed.clone().unwrap_or_else(|| {
-            tag.as_ref()
-                .and_then(|t| self.enum_scopes.get(t))
-                .map(|&id| self.ty(id).clone())
-                .unwrap_or(Type::I32)
+            if let Some(t) = tag.as_ref() {
+                if let Some(&id) = self.enum_scopes.get(t) {
+                    return self.ty(id).clone();
+                }
+                if !self.is_punct("{") {
+                    self.incomplete_enums.insert(t.clone());
+                }
+            }
+            Type::I32
         });
         if self.is_punct("{") {
             self.expect_punct("{")?;
@@ -966,8 +971,13 @@ impl Parser {
                     Type::I64
                 };
             } else if fixed.is_none() && saw_any {
+                let was_incomplete = tag
+                    .as_ref()
+                    .is_some_and(|t| self.incomplete_enums.remove(t));
                 repr = if min_val >= 0 {
-                    if max_val <= u32::MAX as i64 {
+                    if was_incomplete && max_val <= i32::MAX as i64 {
+                        Type::I32
+                    } else if max_val <= u32::MAX as i64 {
                         Type::U32
                     } else {
                         Type::U64

@@ -912,8 +912,8 @@ impl<'a> CodeGen<'a> {
     }
 
     pub(super) fn eval_assign(&mut self, op: AssignOp, l: &Expr, r: &Expr) {
-        let ty = self.parser.expr_type(l);
-        let rty = self.parser.expr_type(r);
+        let ty = self.parser.resolve_ty(&self.parser.expr_type(l));
+        let rty = self.parser.resolve_ty(&self.parser.expr_type(r));
         if matches!(ty, Type::Complex(_)) {
             if !matches!(op, AssignOp::Set) {
                 panic!("internal error: complex compound assignment reached codegen (parser desugaring missed it)");
@@ -1127,7 +1127,7 @@ impl<'a> CodeGen<'a> {
             return;
         }
         // Bitfield assignment: read-modify-write.
-        if matches!(op, AssignOp::Set) {
+        {
             let (st, name, base_expr, is_ptr) = match l {
                 Expr::Field(b, n) => (self.parser.expr_type(b), n, b.as_ref(), false),
                 Expr::PtrField(b, n) => (self.parser.expr_type(b), n, b.as_ref(), true),
@@ -1135,8 +1135,13 @@ impl<'a> CodeGen<'a> {
             };
             if let Some(bit) = self.parser.field_bit(&st, name) {
                 if matches!(l, Expr::Field(..) | Expr::PtrField(..)) {
-                    self.bitfield_write(base_expr, is_ptr, bit, r);
-                    return;
+                    if matches!(op, AssignOp::Set) {
+                        self.bitfield_write(base_expr, is_ptr, bit, r);
+                        return;
+                    } else if let Some(bop) = assign_binop(op) {
+                        self.bitfield_assign_op(base_expr, is_ptr, bit, bop, r);
+                        return;
+                    }
                 }
             }
         }

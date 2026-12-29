@@ -390,9 +390,10 @@ fn run_driver() {
                 link_args.push(format!("--sysroot={}", p));
             }
             s if s.starts_with("-Wl,") => {
+                link_args.push(s.to_string());
                 for part in s[4..].split(',') {
-                    if !part.is_empty() {
-                        link_args.push(part.to_string());
+                    if matches!(part, "-r" | "-relocatable") {
+                        compile_only = false;
                     }
                 }
             }
@@ -1072,6 +1073,7 @@ fn run_driver() {
             };
             let src = read_input_source(input);
             let mut pp = make_pp();
+            pp.set_continue_on_error(true);
             if matches!(lang_override.as_deref(), Some("c++" | "c++-header"))
                 || crusty_cxx_is_file(input)
             {
@@ -1096,6 +1098,9 @@ fn run_driver() {
                     exit(1);
                 }
             };
+            if pp.had_error {
+                exit(1);
+            }
             let _ = text;
             let mut line = if input == "-" {
                 format!("{}:", tgt)
@@ -1128,6 +1133,7 @@ fn run_driver() {
     // `-E`: preprocess to stdout (or to `-o FILE`).
     if emit_cpp {
         let mut out_text = String::new();
+        let mut had_pp_err = false;
         for input in &inputs {
             let ext = Path::new(input)
                 .extension()
@@ -1138,6 +1144,7 @@ fn run_driver() {
             }
             let src = read_input_source(input);
             let mut pp = make_pp();
+            pp.set_continue_on_error(true);
             if matches!(lang_override.as_deref(), Some("c++" | "c++-header"))
                 || crusty_cxx_is_file(input)
             {
@@ -1162,6 +1169,9 @@ fn run_driver() {
                     exit(1);
                 }
             };
+            if pp.had_error {
+                had_pp_err = true;
+            }
             if dump_macros == Some('M') {
                 out_text.push_str(&pp.dump_macros());
             } else if matches!(dump_macros, Some('D' | 'N')) {
@@ -1186,6 +1196,9 @@ fn run_driver() {
             }
             _ => print!("{}", out_text),
         }
+        if had_pp_err {
+            exit(1);
+        }
         if dep_write {
             let dpath = dep_file.clone().or_else(|| {
                 out.as_ref().map(|o| {
@@ -1208,6 +1221,7 @@ fn run_driver() {
                     format!("{}: {}", tgt, first_in)
                 };
                 let mut pp = make_pp();
+                pp.set_continue_on_error(true);
                 if let Some(inp) = inputs.first() {
                     let src = read_input_source(inp);
                     let path_opt = if inp == "-" {
@@ -1322,6 +1336,7 @@ fn run_driver() {
         };
         if save_temps && !is_asm {
             let mut pp = make_pp();
+            pp.set_continue_on_error(true);
             if let Ok(t) = pp.run(&src, path_opt.as_deref()) {
                 let _ = fs::write(format!("{}.i", stem), t);
             }
@@ -1330,6 +1345,7 @@ fn run_driver() {
         let (asm_text, dep_list): (String, Vec<(std::path::PathBuf, bool)>) = if is_asm {
             if is_asm_cpp {
                 let mut pp = make_pp();
+                pp.set_continue_on_error(true);
                 pp.define("__ASSEMBLER__", "1");
                 let text = match pp.run(&src, path_opt.as_deref()) {
                     Ok(t) => t,
@@ -1344,6 +1360,7 @@ fn run_driver() {
             }
         } else {
             let mut pp = make_pp();
+            pp.set_continue_on_error(true);
             if is_cxx {
                 #[cfg(feature = "cxx")]
                 {
@@ -2464,31 +2481,43 @@ fn run_internal_dynamic_link(
     let mut rpaths: Vec<String> = Vec::new();
     let mut soname: Option<String> = None;
 
+    let mut flat_args: Vec<String> = Vec::with_capacity(link_args.len());
+    for a in link_args {
+        if let Some(rest) = a.strip_prefix("-Wl,") {
+            for p in rest.split(',') {
+                if !p.is_empty() {
+                    flat_args.push(p.to_string());
+                }
+            }
+        } else {
+            flat_args.push(a.clone());
+        }
+    }
     let mut i = 0;
-    while i < link_args.len() {
-        let a = &link_args[i];
-        if a == "-L" && i + 1 < link_args.len() {
+    while i < flat_args.len() {
+        let a = &flat_args[i];
+        if a == "-L" && i + 1 < flat_args.len() {
             i += 1;
-            lib_dirs.push(std::path::PathBuf::from(&link_args[i]));
+            lib_dirs.push(std::path::PathBuf::from(&flat_args[i]));
         } else if let Some(d) = a.strip_prefix("-L") {
             lib_dirs.push(std::path::PathBuf::from(d));
-        } else if a == "-l" && i + 1 < link_args.len() {
+        } else if a == "-l" && i + 1 < flat_args.len() {
             i += 1;
-            libs.push((link_args[i].clone(), as_needed));
+            libs.push((flat_args[i].clone(), as_needed));
         } else if let Some(l) = a.strip_prefix("-l") {
             libs.push((l.to_string(), as_needed));
         } else if a == "--as-needed" {
             as_needed = true;
         } else if a == "--no-as-needed" {
             as_needed = false;
-        } else if a == "-soname" && i + 1 < link_args.len() {
+        } else if a == "-soname" && i + 1 < flat_args.len() {
             i += 1;
-            soname = Some(link_args[i].clone());
+            soname = Some(flat_args[i].clone());
         } else if let Some(s) = a.strip_prefix("-soname=") {
             soname = Some(s.to_string());
-        } else if a == "-rpath" && i + 1 < link_args.len() {
+        } else if a == "-rpath" && i + 1 < flat_args.len() {
             i += 1;
-            rpaths.push(link_args[i].clone());
+            rpaths.push(flat_args[i].clone());
         } else if let Some(rp) = a.strip_prefix("-rpath=") {
             rpaths.push(rp.to_string());
         } else if a == "-pthread" {

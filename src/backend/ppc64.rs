@@ -660,6 +660,14 @@ impl Backend for Ppc64 {
         self.store_typed_at("12", 0, ty);
     }
 
+    fn store_ind_addr_top(&mut self, ty: &Type) {
+        self.pop_second();
+        self.emit("mr 12, 3".into());
+        self.emit("mr 3, 11".into());
+        self.emit("mr 11, 12".into());
+        self.store_ind(ty);
+    }
+
     fn stack_addr(&mut self) {
         self.emit("mr 3, 1".into());
     }

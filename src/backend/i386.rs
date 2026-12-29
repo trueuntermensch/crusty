@@ -739,6 +739,13 @@ impl Backend for I386 {
         self.e("pop edi");
     }
 
+    fn store_ind_addr_top(&mut self, ty: &Type) {
+        self.pop_second();
+        self.e("xchg eax, ecx");
+        self.e("xchg edx, ebx");
+        self.store_ind(ty);
+    }
+
     fn stack_addr(&mut self) {
         self.e("mov eax, esp");
         self.e("mov edx, 0");

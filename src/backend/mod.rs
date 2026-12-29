@@ -243,6 +243,8 @@ pub trait Backend {
     fn add_scaled(&mut self, scale: usize);
     fn load_ind(&mut self, ty: &Type);
     fn store_ind(&mut self, ty: &Type);
+    /// Pop address from stack top and store `acc` into `*addr`.
+    fn store_ind_addr_top(&mut self, ty: &Type);
     /// acc = current stack pointer.
     fn stack_addr(&mut self);
     /// acc = thread-local address of global `name` (TLS model is

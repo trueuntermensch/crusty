@@ -1281,6 +1281,42 @@ impl<'a> IrBuilder<'a> {
         d
     }
 
+    fn resolved_type_size(&self, ty: &Type) -> usize {
+        fn needs_resolve(ty: &Type) -> bool {
+            match ty {
+                Type::Struct {
+                    name: Some(_),
+                    fields: None,
+                    ..
+                } => true,
+                Type::Array(e, _) | Type::Vla(e, _) => needs_resolve(e),
+                _ => false,
+            }
+        }
+        if needs_resolve(ty) {
+            crate::ast::type_size_for(self.parser.target, &self.parser.resolve_ty(ty))
+        } else {
+            crate::ast::type_size_for(self.parser.target, ty)
+        }
+    }
+
+    fn is_int_ast_ty(ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::I8
+                | Type::U8
+                | Type::I16
+                | Type::U16
+                | Type::I32
+                | Type::U32
+                | Type::I64
+                | Type::U64
+                | Type::I128
+                | Type::U128
+                | Type::Bool
+        )
+    }
+
     fn lower_expr(&mut self, e: &Expr) -> Option<VReg> {
         match e {
             Expr::Int(v) => {
@@ -1348,7 +1384,7 @@ impl<'a> IrBuilder<'a> {
                 let ir_elem = IrTy::from_type(elem)
                     .ok_or_else(|| self.reject_v("index_ty"))
                     .ok()?;
-                let esz = crate::ast::type_size_for(crate::backend::Target::X86_64, elem) as i64;
+                let esz = self.resolved_type_size(elem).max(1) as i64;
                 let bv = self.lower_expr(base)?;
                 let iv = self.lower_expr(idx)?;
                 let iv64 = self.maybe_cast(iv, IrTy::I64);
@@ -1482,8 +1518,87 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::BinOp(op, a, b) => {
+                let aty_ast = self.parser.resolve_ty(&self.parser.expr_type(a));
+                let bty_ast = self.parser.resolve_ty(&self.parser.expr_type(b));
                 let av = self.lower_expr(a)?;
                 let bv = self.lower_expr(b)?;
+                let ptr_ty = if self.func.ptr_is_64 {
+                    IrTy::U64
+                } else {
+                    IrTy::U32
+                };
+                let sptr_ty = if self.func.ptr_is_64 {
+                    IrTy::I64
+                } else {
+                    IrTy::I32
+                };
+                let scale_idx = |ctx: &mut Self, idx_v: VReg, elem: &Type| -> VReg {
+                    let esz = ctx.resolved_type_size(elem).max(1) as i64;
+                    let iv = ctx.maybe_cast(idx_v, sptr_ty);
+                    if esz == 1 {
+                        ctx.maybe_cast(iv, ptr_ty)
+                    } else {
+                        let sc = ctx.func.fresh_vreg(sptr_ty);
+                        ctx.emit(Some(sc), sptr_ty, IrOp::Const(esz));
+                        let m = ctx.func.fresh_vreg(sptr_ty);
+                        ctx.emit(Some(m), sptr_ty, IrOp::BinOp(BinOp::Mul, iv, sc));
+                        ctx.maybe_cast(m, ptr_ty)
+                    }
+                };
+                match op {
+                    BinOp::Add => match (&aty_ast, &bty_ast) {
+                        (Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _), _)
+                            if Self::is_int_ast_ty(&bty_ast) =>
+                        {
+                            let avp = self.maybe_cast(av, ptr_ty);
+                            let bvs = scale_idx(self, bv, e);
+                            let d = self.func.fresh_vreg(ptr_ty);
+                            self.emit(Some(d), ptr_ty, IrOp::BinOp(BinOp::Add, avp, bvs));
+                            return Some(d);
+                        }
+                        (_, Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _))
+                            if Self::is_int_ast_ty(&aty_ast) =>
+                        {
+                            let avs = scale_idx(self, av, e);
+                            let bvp = self.maybe_cast(bv, ptr_ty);
+                            let d = self.func.fresh_vreg(ptr_ty);
+                            self.emit(Some(d), ptr_ty, IrOp::BinOp(BinOp::Add, avs, bvp));
+                            return Some(d);
+                        }
+                        _ => {}
+                    },
+                    BinOp::Sub => match (&aty_ast, &bty_ast) {
+                        (Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _), _)
+                            if Self::is_int_ast_ty(&bty_ast) =>
+                        {
+                            let avp = self.maybe_cast(av, ptr_ty);
+                            let bvs = scale_idx(self, bv, e);
+                            let d = self.func.fresh_vreg(ptr_ty);
+                            self.emit(Some(d), ptr_ty, IrOp::BinOp(BinOp::Sub, avp, bvs));
+                            return Some(d);
+                        }
+                        (
+                            Type::Ptr(e) | Type::Array(e, _) | Type::Vla(e, _),
+                            Type::Ptr(_) | Type::Array(_, _) | Type::Vla(_, _),
+                        ) => {
+                            let avs = self.maybe_cast(av, sptr_ty);
+                            let bvs = self.maybe_cast(bv, sptr_ty);
+                            let diff = self.func.fresh_vreg(sptr_ty);
+                            self.emit(Some(diff), sptr_ty, IrOp::BinOp(BinOp::Sub, avs, bvs));
+                            let esz = self.resolved_type_size(e).max(1) as i64;
+                            if esz == 1 {
+                                return Some(diff);
+                            }
+                            let sc = self.func.fresh_vreg(sptr_ty);
+                            self.emit(Some(sc), sptr_ty, IrOp::Const(esz));
+                            let q = self.func.fresh_vreg(sptr_ty);
+                            self.emit(Some(q), sptr_ty, IrOp::BinOp(BinOp::Div, diff, sc));
+                            return Some(q);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
                 let aty = self.func.vreg_tys[av];
                 let bty = self.func.vreg_tys[bv];
                 let common = IrTy::common(aty, bty);
@@ -1584,7 +1699,7 @@ impl<'a> IrBuilder<'a> {
                         let ir_elem = IrTy::from_type_ptr(elem, self.func.ptr_is_64)
                             .ok_or_else(|| self.reject_v("index_store_ty"))
                             .ok()?;
-                        let esz = crate::ast::type_size_for(self.parser.target, elem) as i64;
+                        let esz = self.resolved_type_size(elem).max(1) as i64;
                         let bv = self.lower_expr(base)?;
                         let iv = self.lower_expr(idx)?;
                         let iv64 = self.maybe_cast(iv, IrTy::I64);
@@ -1749,7 +1864,7 @@ impl<'a> IrBuilder<'a> {
                     }
                     let lty = self.parser.resolve_ty(&self.parser.expr_type(l));
                     if *op == AssignOp::Set && matches!(lty, Type::Struct { .. }) {
-                        let sz = crate::ast::type_size_for(self.parser.target, &lty);
+                        let sz = self.resolved_type_size(&lty);
                         let dst = self
                             .lower_lvalue_addr(l)
                             .ok_or_else(|| self.reject_v("struct_assign"))
