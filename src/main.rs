@@ -807,6 +807,7 @@ fn run_driver() {
                     && s != "-fdata-sections"
                     && s != "-fms-anonymous-structs"
                     && !s.starts_with("-fstack-protector")
+                    && s != "-fno-stack-protector"
                     && !s.starts_with("-march=")
                     && !s.starts_with("-mtune=")
                     && !s.starts_with("-fdiagnostics-color")
