@@ -97,12 +97,14 @@ pub(super) fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Optio
             }
         }
         Expr::Field(base, fname) => {
+            let base = parser.expr_ref(*base);
             let (name, off) = asm_sym_lvalue(target, parser, base)?;
             let bty = parser.expr_type(base);
             let foff = parser.field_offset(&bty, fname) as i64;
             Some((name, off + foff))
         }
         Expr::PtrField(base, fname) => {
+            let base = parser.expr_ref(*base);
             let (name, off) = asm_sym_imm_pair(target, parser, base)?;
             let bty = match parser.expr_type(base) {
                 Type::Ptr(inner) => (*inner).clone(),
@@ -112,6 +114,8 @@ pub(super) fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Optio
             Some((name, off + foff))
         }
         Expr::Index(arr, idx) => {
+            let arr = parser.expr_ref(*arr);
+            let idx = parser.expr_ref(*idx);
             let (name, off) = asm_sym_lvalue(target, parser, arr)?;
             let i = parser.const_eval_ice(idx)?;
             let aty = parser.expr_type(arr);
@@ -123,10 +127,12 @@ pub(super) fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Optio
             };
             Some((name, off + i * esz))
         }
-        Expr::UnaryOp(UnOp::Deref, inner) => asm_sym_imm_pair(target, parser, inner),
-        Expr::Qual(_, inner) => asm_sym_lvalue(target, parser, inner),
+        Expr::UnaryOp(UnOp::Deref, inner) => {
+            asm_sym_imm_pair(target, parser, parser.expr_ref(*inner))
+        }
+        Expr::Qual(_, inner) => asm_sym_lvalue(target, parser, parser.expr_ref(*inner)),
         Expr::Cast(to, inner) if matches!(parser.ty(*to), Type::Ptr(_)) => {
-            asm_sym_lvalue(target, parser, inner)
+            asm_sym_lvalue(target, parser, parser.expr_ref(*inner))
         }
         _ => None,
     }
@@ -134,8 +140,10 @@ pub(super) fn asm_sym_lvalue(target: Target, parser: &Parser, e: &Expr) -> Optio
 
 pub(super) fn asm_sym_imm_pair(target: Target, parser: &Parser, e: &Expr) -> Option<(String, i64)> {
     match e {
-        Expr::Cast(_, inner) | Expr::Qual(_, inner) => asm_sym_imm_pair(target, parser, inner),
-        Expr::UnaryOp(UnOp::Addr, inner) => asm_sym_lvalue(target, parser, inner),
+        Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+            asm_sym_imm_pair(target, parser, parser.expr_ref(*inner))
+        }
+        Expr::UnaryOp(UnOp::Addr, inner) => asm_sym_lvalue(target, parser, parser.expr_ref(*inner)),
         Expr::Ident(sym) => {
             let s = &parser.syms[*sym];
             if (s.is_global || s.is_func)
@@ -148,6 +156,7 @@ pub(super) fn asm_sym_imm_pair(target: Target, parser: &Parser, e: &Expr) -> Opt
             }
         }
         Expr::Field(base, fname) => {
+            let base = parser.expr_ref(*base);
             if matches!(parser.expr_type(e), Type::Array(..)) {
                 let (name, off) = asm_sym_lvalue(target, parser, base)?;
                 let bty = parser.expr_type(base);
@@ -158,6 +167,8 @@ pub(super) fn asm_sym_imm_pair(target: Target, parser: &Parser, e: &Expr) -> Opt
             }
         }
         Expr::BinOp(BinOp::Add, l, r) => {
+            let l = parser.expr_ref(*l);
+            let r = parser.expr_ref(*r);
             if let Some((n, off)) = asm_sym_imm_pair(target, parser, l) {
                 if let Some(d) = parser.const_eval_ice(r) {
                     return Some((n, off + d));
@@ -185,13 +196,13 @@ pub(super) fn asm_sym_imm(target: Target, parser: &Parser, e: &Expr) -> Option<S
     }
 }
 
-fn unwrap_asm_str_lit(mut e: &Expr) -> Option<Vec<u8>> {
-    loop {
-        match e {
-            Expr::Str(s) => return Some(s.clone()),
-            Expr::Cast(_, inner) | Expr::Qual(_, inner) => e = inner,
-            _ => return None,
+fn unwrap_asm_str_lit(parser: &Parser, e: &Expr) -> Option<Vec<u8>> {
+    match e {
+        Expr::Str(s) => Some(s.clone()),
+        Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+            unwrap_asm_str_lit(parser, parser.expr_ref(*inner))
         }
+        _ => None,
     }
 }
 
@@ -209,12 +220,14 @@ impl<'a> CodeGen<'a> {
         let target = self.target;
         let parser = self.parser;
         let b = self.b.as_ref();
-        let ty = parser.expr_type(&op.expr);
+        let ty = parser.expr_type(parser.expr_ref(op.expr));
         let ty_size = crate::ast::type_size_for(target, &ty);
         let imm_val = if is_output {
             None
         } else {
-            parser.const_eval_ice(&op.expr).map(|v| v as i128)
+            parser
+                .const_eval_ice(parser.expr_ref(op.expr))
+                .map(|v| v as i128)
         };
         if c.cc.is_some() {
             let reg = if target == Target::X86 { "eax" } else { "rax" }.to_string();
@@ -234,7 +247,7 @@ impl<'a> CodeGen<'a> {
         if c.matching.is_some() {
             return Err("inline asm: matching constraint cannot be used for this operand".into());
         }
-        if let Expr::Ident(sym) = op.expr.as_ref() {
+        if let Expr::Ident(sym) = parser.expr_ref(op.expr) {
             if let Some(reg_name) = parser.syms[*sym].asm_name.as_deref() {
                 if c.letters
                     .iter()
@@ -408,7 +421,9 @@ impl<'a> CodeGen<'a> {
                             });
                         }
                         None => {
-                            if let Some(sym_text) = asm_sym_imm(target, parser, &op.expr) {
+                            if let Some(sym_text) =
+                                asm_sym_imm(target, parser, parser.expr_ref(op.expr))
+                            {
                                 return Ok(AsmOpnd {
                                     kind: AsmKind::Imm,
                                     reg: None,
@@ -421,7 +436,9 @@ impl<'a> CodeGen<'a> {
                                     matching: None,
                                 });
                             }
-                            if let Some(bytes) = unwrap_asm_str_lit(&op.expr) {
+                            if let Some(bytes) =
+                                unwrap_asm_str_lit(parser, parser.expr_ref(op.expr))
+                            {
                                 let label = self.gen_str(&bytes);
                                 return Ok(AsmOpnd {
                                     kind: AsmKind::Imm,
@@ -461,7 +478,7 @@ impl<'a> CodeGen<'a> {
                             }) {
                                 continue;
                             }
-                            let extra = match &*op.expr {
+                            let extra = match parser.expr_ref(op.expr) {
                                 Expr::Ident(id) => format!("sym={}", parser.syms[*id].name),
                                 other => format!("{:?}", other),
                             };
@@ -654,11 +671,11 @@ impl<'a> CodeGen<'a> {
 
     /// Store the value in acc to an inline-asm output lvalue.
     pub(super) fn gen_asm_store_output(&mut self, op: &AsmOperand, ety: &Type) {
-        if let Expr::Ident(sym) = op.expr.as_ref() {
+        if let Expr::Ident(sym) = self.parser.expr_ref(op.expr) {
             self.store_var(*sym, ety);
         } else {
             self.push();
-            self.eval_lvalue(&op.expr);
+            self.eval_lvalue(self.parser.expr_ref(op.expr));
             self.pop_second();
             self.b.store_ind(ety);
         }
@@ -792,7 +809,7 @@ impl<'a> CodeGen<'a> {
                     }
                 };
                 let mut o = t.clone();
-                o.ty = self.parser.expr_type(&op.expr);
+                o.ty = self.parser.expr_type(self.parser.expr_ref(op.expr));
                 o.ty_size = self.type_size(&o.ty);
                 o.early = c.early;
                 o.inout = c.inout;
@@ -818,18 +835,18 @@ impl<'a> CodeGen<'a> {
         let mut out_temps: Vec<Option<usize>> = vec![None; outputs.len()];
         let mut in_temps: Vec<Option<usize>> = vec![None; inputs.len()];
         for (i, (op, o)) in outputs.iter().zip(out_opnds.iter()).enumerate() {
-            let is_reg_var = matches!(op.expr.as_ref(), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some());
+            let is_reg_var = matches!(self.parser.expr_ref(op.expr), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some());
             if (o.inout || o.kind == AsmKind::Mem) && !is_reg_var {
                 let k = if o.kind == AsmKind::X87 {
                     AsmKind::Reg
                 } else {
                     o.kind
                 };
-                out_temps[i] = Some(self.gen_asm_temp(k, &op.expr, &o.ty));
+                out_temps[i] = Some(self.gen_asm_temp(k, self.parser.expr_ref(op.expr), &o.ty));
             }
         }
         for (j, (op, o)) in inputs.iter().zip(in_opnds.iter()).enumerate() {
-            let is_reg_var = matches!(op.expr.as_ref(), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some());
+            let is_reg_var = matches!(self.parser.expr_ref(op.expr), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some());
             if o.kind == AsmKind::Imm || is_reg_var {
                 continue;
             }
@@ -841,7 +858,7 @@ impl<'a> CodeGen<'a> {
             } else {
                 o.kind
             };
-            in_temps[j] = Some(self.gen_asm_temp(k, &op.expr, &o.ty));
+            in_temps[j] = Some(self.gen_asm_temp(k, self.parser.expr_ref(op.expr), &o.ty));
         }
 
         // Save ABI callee-saved registers that the asm may clobber or use
@@ -1201,7 +1218,7 @@ impl<'a> CodeGen<'a> {
             if o.kind != AsmKind::Reg {
                 continue;
             }
-            if matches!(outputs[i].expr.as_ref(), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some())
+            if matches!(self.parser.expr_ref(outputs[i].expr), Expr::Ident(sym) if self.parser.syms[*sym].is_register && self.parser.syms[*sym].asm_name.is_some())
             {
                 continue;
             }
@@ -1303,16 +1320,16 @@ impl<'a> CodeGen<'a> {
 
         // Store register outputs back through their saved temps.
         for (i, (op, o)) in outputs.iter().zip(out_opnds.iter()).enumerate() {
-            let ety = self.parser.expr_type(&op.expr);
+            let ety = self.parser.expr_type(self.parser.expr_ref(op.expr));
             if o.kind == AsmKind::RegPair {
                 let mark = out_save[i].expect("register pair output temp");
                 if self.target == Target::X86_64 && is_wide_type(&ety) {
                     self.cx_temp_addr(mark);
-                    if let Expr::Ident(sym) = op.expr.as_ref() {
+                    if let Expr::Ident(sym) = self.parser.expr_ref(op.expr) {
                         self.store_var(*sym, &ety);
                     } else {
                         self.push();
-                        self.eval_lvalue(&op.expr);
+                        self.eval_lvalue(self.parser.expr_ref(op.expr));
                         self.pop_second();
                         self.b.copy_ind(&ety);
                     }
@@ -1330,7 +1347,7 @@ impl<'a> CodeGen<'a> {
                 if out_save_vec[i] {
                     self.cx_temp_addr(mark);
                     self.b.emit("movups (%rax), %xmm0".into());
-                    if let Expr::Ident(sym) = op.expr.as_ref() {
+                    if let Expr::Ident(sym) = self.parser.expr_ref(op.expr) {
                         self.store_var(*sym, &ety);
                     } else {
                         panic!("inline asm: vector output must be a simple variable");
@@ -1348,11 +1365,11 @@ impl<'a> CodeGen<'a> {
                 let mark = out_save[i].expect("x87 output temp");
                 if self.is_f80(&ety) {
                     self.cx_temp_addr(mark);
-                    if let Expr::Ident(sym) = op.expr.as_ref() {
+                    if let Expr::Ident(sym) = self.parser.expr_ref(op.expr) {
                         self.store_var(*sym, &ety);
                     } else {
                         self.push();
-                        self.eval_lvalue(&op.expr);
+                        self.eval_lvalue(self.parser.expr_ref(op.expr));
                         self.pop_second();
                         self.b.f80_store_ind();
                     }

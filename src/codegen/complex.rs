@@ -196,7 +196,10 @@ impl<'a> CodeGen<'a> {
         match e {
             Expr::ComplexLit { re, im, .. } => {
                 let mark = self.cx_new_temp(&elem);
-                for (part, off) in [(re.as_ref(), 0usize), (im.as_ref(), self.type_size(&elem))] {
+                for (part, off) in [
+                    (self.parser.expr_ref(*re), 0usize),
+                    (self.parser.expr_ref(*im), self.type_size(&elem)),
+                ] {
                     let pty = self.parser.expr_type(part);
                     self.eval(part);
                     if pty != elem {
@@ -228,13 +231,24 @@ impl<'a> CodeGen<'a> {
                 args,
                 ret_buf,
             } => {
-                self.gen_call(callee, args, *ret_buf);
+                let parser = self.parser;
+                self.gen_call(parser.expr_ref(*callee), args, *ret_buf);
                 // The return temp is topmost after the call.
                 self.sp_off.saturating_sub(self.cx_temp_size(&elem))
             }
-            Expr::Cast(to, inner) => self.eval_cx_typed(inner, self.parser.ty(*to)),
-            Expr::Qual(_, inner) => self.eval_cx_typed(inner, &ty),
+            Expr::Cast(to, inner) => {
+                let parser = self.parser;
+                self.eval_cx_typed(parser.expr_ref(*inner), self.parser.ty(*to))
+            }
+            Expr::Qual(_, inner) => {
+                let parser = self.parser;
+                self.eval_cx_typed(parser.expr_ref(*inner), &ty)
+            }
             Expr::Cond(c, a, b) => {
+                let parser = self.parser;
+                let c = parser.expr_ref(*c);
+                let a = parser.expr_ref(*a);
+                let b = parser.expr_ref(*b);
                 let els = self.new_label("els");
                 let end = self.new_label("cxend");
                 self.eval_cond(c);
@@ -290,15 +304,17 @@ impl<'a> CodeGen<'a> {
                 for s in stmts {
                     self.gen_stmt(s);
                 }
-                self.eval_cx_typed(value, &ty)
+                self.eval_cx_typed(self.parser.expr_ref(*value), &ty)
             }
             Expr::Assign(op, l, r) => {
-                self.eval_assign(*op, l, r);
+                let parser = self.parser;
+                self.eval_assign(*op, parser.expr_ref(*l), parser.expr_ref(*r));
                 self.sp_off
             }
             Expr::ComplexPart { imag, e: inner } => {
                 // Scalar result: routed here only from eval_cx_typed
                 // contexts; compute the part directly.
+                let inner = self.parser.expr_ref(*inner);
                 let inner_ty = self.parser.expr_type(inner);
                 let part_elem = self.cx_elem(&inner_ty);
                 if matches!(inner_ty, Type::Complex(_)) {
@@ -319,7 +335,8 @@ impl<'a> CodeGen<'a> {
                 // Conjugate (GCC's `~` on complex): negate the imaginary part
                 // in place. Defensive: the parser desugars this already, but
                 // falling to the `_` arm here would recurse forever.
-                let m = self.eval_cx_typed(inner, &ty);
+                let parser = self.parser;
+                let m = self.eval_cx_typed(parser.expr_ref(*inner), &ty);
                 let esz = self.type_size(&elem);
                 self.cx_load_part(m, esz, &elem);
                 if self.is_f80(&elem) {
@@ -712,13 +729,27 @@ impl<'a> CodeGen<'a> {
                 args,
                 ret_buf,
             } => {
-                self.gen_call(callee, args, *ret_buf);
+                let parser = self.parser;
+                self.gen_call(parser.expr_ref(*callee), args, *ret_buf);
                 self.sp_off
             }
-            Expr::Cast(to, inner) => self.eval_wide_typed_m(inner, self.parser.ty(*to)),
-            Expr::Qual(_, inner) => self.eval_wide_typed_m(inner, &ty),
-            Expr::BinOp(op, l, r) => self.eval_wide_binop_m(*op, l, r, &ty),
+            Expr::Cast(to, inner) => {
+                let parser = self.parser;
+                self.eval_wide_typed_m(parser.expr_ref(*inner), self.parser.ty(*to))
+            }
+            Expr::Qual(_, inner) => {
+                let parser = self.parser;
+                self.eval_wide_typed_m(parser.expr_ref(*inner), &ty)
+            }
+            Expr::BinOp(op, l, r) => {
+                let parser = self.parser;
+                self.eval_wide_binop_m(*op, parser.expr_ref(*l), parser.expr_ref(*r), &ty)
+            }
             Expr::Cond(c, a, b) => {
+                let parser = self.parser;
+                let c = parser.expr_ref(*c);
+                let a = parser.expr_ref(*a);
+                let b = parser.expr_ref(*b);
                 let els = self.new_label("welse");
                 let end = self.new_label("wend");
                 self.eval_cond(c);
@@ -749,21 +780,24 @@ impl<'a> CodeGen<'a> {
                 for s in stmts {
                     self.gen_stmt(s);
                 }
-                self.eval_wide_typed_m(value, &ty)
+                self.eval_wide_typed_m(self.parser.expr_ref(*value), &ty)
             }
             Expr::Assign(op, l, r) => {
-                self.eval_assign(*op, l, r);
+                let parser = self.parser;
+                self.eval_assign(*op, parser.expr_ref(*l), parser.expr_ref(*r));
                 self.sp_off
             }
             Expr::UnaryOp(UnOp::Neg, inner) => {
-                let mark = self.eval_wide_m(inner);
+                let parser = self.parser;
+                let mark = self.eval_wide_m(parser.expr_ref(*inner));
                 let zero = self.cx_new_temp(&i64t);
                 self.wide_binop_marks(BinOp::Sub, zero, mark, mark);
                 self.cx_temp_addr(mark);
                 mark
             }
             Expr::UnaryOp(UnOp::BitNot, inner) => {
-                let mark = self.eval_wide_m(inner);
+                let parser = self.parser;
+                let mark = self.eval_wide_m(parser.expr_ref(*inner));
                 for off in [0usize, 8] {
                     self.cx_load_part(mark, off, &i64t);
                     self.b.bit_not();
@@ -772,7 +806,10 @@ impl<'a> CodeGen<'a> {
                 self.cx_temp_addr(mark);
                 mark
             }
-            Expr::UnaryOp(_, inner) => self.eval_wide_m(inner),
+            Expr::UnaryOp(_, inner) => {
+                let parser = self.parser;
+                self.eval_wide_m(parser.expr_ref(*inner))
+            }
             Expr::DecimalLit { bits, width: 128 } => {
                 let mark = self.cx_new_temp(&i64t);
                 self.b.imm(*bits as i64);
@@ -793,7 +830,12 @@ impl<'a> CodeGen<'a> {
                 ptr,
                 val,
                 expected,
-            } => (*kind, ptr, val, expected),
+            } => (
+                *kind,
+                self.parser.expr_ref(*ptr),
+                val.map(|id| self.parser.expr_ref(id)),
+                expected.map(|id| self.parser.expr_ref(id)),
+            ),
             _ => unreachable!(),
         };
         let pty = match self.parser.expr_type(ptr) {
@@ -1129,8 +1171,14 @@ impl<'a> CodeGen<'a> {
         // Bitfield assignment: read-modify-write.
         {
             let (st, name, base_expr, is_ptr) = match l {
-                Expr::Field(b, n) => (self.parser.expr_type(b), n, b.as_ref(), false),
-                Expr::PtrField(b, n) => (self.parser.expr_type(b), n, b.as_ref(), true),
+                Expr::Field(b, n) => {
+                    let b = self.parser.expr_ref(*b);
+                    (self.parser.expr_type(b), n, b, false)
+                }
+                Expr::PtrField(b, n) => {
+                    let b = self.parser.expr_ref(*b);
+                    (self.parser.expr_type(b), n, b, true)
+                }
                 _ => (Type::Void, &String::new(), l, false),
             };
             if let Some(bit) = self.parser.field_bit(&st, name) {
@@ -1274,10 +1322,13 @@ impl<'a> CodeGen<'a> {
         let Some(expr) = unwrap_expr(body) else {
             return false;
         };
+        let parser = self.parser;
         let Expr::Assign(AssignOp::Add, lhs, rhs) = expr else {
             return false;
         };
-        let Expr::Ident(acc) = lhs.as_ref() else {
+        let lhs = parser.expr_ref(*lhs);
+        let rhs = parser.expr_ref(*rhs);
+        let Expr::Ident(acc) = lhs else {
             return false;
         };
         if *acc == iv || self.addr_taken.contains(acc) {
@@ -1286,16 +1337,20 @@ impl<'a> CodeGen<'a> {
         if !matches!(self.parser.sym_ty(*acc), Type::F64) {
             return false;
         }
-        let Expr::BinOp(BinOp::Div, num, den) = rhs.as_ref() else {
+        let Expr::BinOp(BinOp::Div, num, den) = rhs else {
             return false;
         };
-        let num_val = match num.as_ref() {
+        let num = parser.expr_ref(*num);
+        let den = parser.expr_ref(*den);
+        let num_val = match num {
             Expr::Float(v) => *v,
             _ => return false,
         };
-        let den_is_iv = match den.as_ref() {
+        let den_is_iv = match den {
             Expr::Ident(s) => *s == iv,
-            Expr::Cast(_, inner) => matches!(inner.as_ref(), Expr::Ident(s) if *s == iv),
+            Expr::Cast(_, inner) => {
+                matches!(parser.expr_ref(*inner), Expr::Ident(s) if *s == iv)
+            }
             _ => false,
         };
         if !den_is_iv {
@@ -1405,11 +1460,12 @@ impl<'a> CodeGen<'a> {
                     }
                 }
                 Stmt::Expr(Expr::Assign(AssignOp::Set, lhs, rhs)) => {
-                    let iv = match ident(lhs) {
+                    let parser = self.parser;
+                    let iv = match ident(parser.expr_ref(*lhs)) {
                         Some(s) => s,
                         None => return false,
                     };
-                    match lit(rhs) {
+                    match lit(parser.expr_ref(*rhs)) {
                         Some(x) => (iv, x),
                         None => return false,
                     }
@@ -1428,8 +1484,9 @@ impl<'a> CodeGen<'a> {
         };
         // (trip count, increasing?)
         let parsed: Option<(i64, bool)> = (|| {
+            let parser = self.parser;
             let (op, l, r) = match cond {
-                Expr::BinOp(op, l, r) => (*op, l, r),
+                Expr::BinOp(op, l, r) => (*op, parser.expr_ref(*l), parser.expr_ref(*r)),
                 _ => return None,
             };
             if ident(l) == Some(iv) {
@@ -1470,23 +1527,24 @@ impl<'a> CodeGen<'a> {
             Some(x) => x,
             None => return false,
         };
+        let parser = self.parser;
         let step_ok = match step {
             Expr::IncDec {
                 inc: i,
                 pre: false,
                 e,
-            } => ident(e) == Some(iv) && *i == inc,
+            } => ident(parser.expr_ref(*e)) == Some(iv) && *i == inc,
             Expr::Assign(op2, lhs, rhs) => {
-                ident(lhs) == Some(iv)
-                    && lit(rhs) == Some(1)
+                ident(parser.expr_ref(*lhs)) == Some(iv)
+                    && lit(parser.expr_ref(*rhs)) == Some(1)
                     && matches!((op2, inc), (AssignOp::Add, true) | (AssignOp::Sub, false))
             }
             _ => false,
         };
         if !step_ok
-            || stmt_has_break_continue(&self.parser.stmt_arena, body)
-            || stmt_has_label(&self.parser.stmt_arena, body)
-            || stmt_assigns_sym(&self.parser.stmt_arena, body, iv)
+            || stmt_has_break_continue(&self.parser.expr_arena, &self.parser.stmt_arena, body)
+            || stmt_has_label(&self.parser.expr_arena, &self.parser.stmt_arena, body)
+            || stmt_assigns_sym(&self.parser.expr_arena, &self.parser.stmt_arena, body, iv)
             || self.addr_taken.contains(&iv)
         {
             return false;
@@ -1506,18 +1564,12 @@ impl<'a> CodeGen<'a> {
         if let Some(init) = init {
             self.gen_stmt(init);
         }
-        self.eval_cond(&Expr::BinOp(
-            BinOp::Gt,
-            Box::new(Expr::Int(diff)),
-            Box::new(Expr::Int(0)),
-        ));
-        self.b.jump_if_zero(&end);
-        self.eval_cond(&Expr::BinOp(
-            BinOp::BitAnd,
-            Box::new(Expr::Int(diff)),
-            Box::new(Expr::Int(1)),
-        ));
-        self.b.jump_if_nonzero(&peel_label);
+        if diff <= 0 {
+            self.b.jmp(&end);
+        }
+        if diff & 1 != 0 {
+            self.b.jmp(&peel_label);
+        }
         self.b.jmp(&cond_label);
         self.b.label(&peel_label);
         self.gen_stmt(body);
@@ -1549,10 +1601,12 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Cast(to, inner) => {
                 let to_ty = self.parser.ty(*to);
-                is_int_ty(to_ty) && !is_wide_type(to_ty) && self.arg_is_trivial(inner)
+                is_int_ty(to_ty)
+                    && !is_wide_type(to_ty)
+                    && self.arg_is_trivial(self.parser.expr_ref(*inner))
             }
-            Expr::Qual(_, inner) => self.arg_is_trivial(inner),
-            Expr::UnaryOp(UnOp::Plus, inner) => self.arg_is_trivial(inner),
+            Expr::Qual(_, inner) => self.arg_is_trivial(self.parser.expr_ref(*inner)),
+            Expr::UnaryOp(UnOp::Plus, inner) => self.arg_is_trivial(self.parser.expr_ref(*inner)),
             _ => false,
         }
     }
@@ -1586,7 +1640,9 @@ impl<'a> CodeGen<'a> {
             if is_wide_type(to) || self.is_f80(to) || is_wide_type(&from) || self.is_f80(&from) {
                 return false;
             }
-            if matches!(a, Expr::StmtExpr { .. }) || expr_has_call(&self.parser.stmt_arena, a) {
+            if matches!(a, Expr::StmtExpr { .. })
+                || expr_has_call(&self.parser.expr_arena, &self.parser.stmt_arena, a)
+            {
                 return false;
             }
         }

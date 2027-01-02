@@ -289,6 +289,7 @@ impl Parser {
                             self.pos = save;
                             let e = self.parse_expr()?;
                             super::sema::collect_used_syms_expr(
+                                &self.expr_arena,
                                 &self.stmt_arena,
                                 &e,
                                 &mut self.pre_opt_used_syms,
@@ -299,6 +300,7 @@ impl Parser {
                         self.pos = save;
                         let e = self.parse_expr()?;
                         super::sema::collect_used_syms_expr(
+                            &self.expr_arena,
                             &self.stmt_arena,
                             &e,
                             &mut self.pre_opt_used_syms,
@@ -1045,9 +1047,9 @@ impl Parser {
             Expr::Char(_) => Type::I32,
             Expr::Str(s) => Type::Array(Rc::new(Type::I8), Some(s.len() + 1)),
             Expr::LabelAddr { .. } => Type::Ptr(Rc::new(Type::Void)),
-            Expr::Qual(_, inner) => self.expr_type(inner),
+            Expr::Qual(_, inner) => self.expr_type(self.expr_ref(*inner)),
             Expr::Ident(sym) => self.sym_ty(*sym).clone(),
-            Expr::Call { callee, .. } => match &self.expr_type(callee) {
+            Expr::Call { callee, .. } => match &self.expr_type(self.expr_ref(*callee)) {
                 Type::Func { ret, .. } => ret.as_ref().clone(),
                 Type::Ptr(inner) => match inner.as_ref() {
                     Type::Func { ret, .. } => ret.as_ref().clone(),
@@ -1056,8 +1058,8 @@ impl Parser {
                 _ => Type::I64,
             },
             Expr::BinOp(op, l, r) => {
-                let a = self.expr_type(l);
-                let b = self.expr_type(r);
+                let a = self.expr_type(self.expr_ref(*l));
+                let b = self.expr_type(self.expr_ref(*r));
                 // Pointer arithmetic preserves the pointer type.
                 if matches!(op, BinOp::Add | BinOp::Sub) {
                     if matches!(a, Type::Ptr(_) | Type::Array(..) | Type::Vla(..)) && is_int_ty(&b)
@@ -1200,24 +1202,24 @@ impl Parser {
                 }
             }
             Expr::UnaryOp(op, e) => match op {
-                UnOp::Deref => match self.expr_type(e) {
+                UnOp::Deref => match self.expr_type(self.expr_ref(*e)) {
                     Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => self.resolve_ty(&t),
                     other => other,
                 },
-                UnOp::Addr => Type::Ptr(Rc::new(self.expr_type(e))),
+                UnOp::Addr => Type::Ptr(Rc::new(self.expr_type(self.expr_ref(*e)))),
                 UnOp::Not => Type::I32,
-                _ => self.expr_type(e),
+                _ => self.expr_type(self.expr_ref(*e)),
             },
-            Expr::IncDec { e, .. } => self.expr_type(e),
-            Expr::Assign(_, l, _) => self.expr_type(l),
+            Expr::IncDec { e, .. } => self.expr_type(self.expr_ref(*e)),
+            Expr::Assign(_, l, _) => self.expr_type(self.expr_ref(*l)),
             Expr::Cast(ty, _) => self.ty(*ty).clone(),
             Expr::Cond(_, a, b) => {
                 let decay = |t: Type| match t {
                     Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e),
                     other => other,
                 };
-                let x = decay(self.expr_type(a));
-                let y = decay(self.expr_type(b));
+                let x = decay(self.expr_type(self.expr_ref(*a)));
+                let y = decay(self.expr_type(self.expr_ref(*b)));
                 // Complex arms: result is complex with the wider element
                 // type (a scalar arm contributes its own float type).
                 let cx_elem = |t: &Type| -> Option<Type> {
@@ -1267,10 +1269,10 @@ impl Parser {
                         let mut cur = e;
                         loop {
                             match cur {
-                                Expr::Qual(_, inner) => cur = inner,
+                                Expr::Qual(_, inner) => cur = self.expr_ref(*inner),
                                 Expr::Cast(tid, inner) if matches!(self.ty(*tid), Type::Ptr(el) if matches!(**el, Type::Void)) =>
                                 {
-                                    return self.const_eval_ice(inner) == Some(0);
+                                    return self.const_eval_ice(self.expr_ref(*inner)) == Some(0);
                                 }
                                 _ => {
                                     let t = self.expr_type(cur);
@@ -1283,8 +1285,8 @@ impl Parser {
                     let rx = self.resolve_ty(&x);
                     let ry = self.resolve_ty(&y);
                     match (&rx, &ry) {
-                        (Type::Ptr(_), _) if is_npc(b) => rx,
-                        (_, Type::Ptr(_)) if is_npc(a) => ry,
+                        (Type::Ptr(_), _) if is_npc(self.expr_ref(*b)) => rx,
+                        (_, Type::Ptr(_)) if is_npc(self.expr_ref(*a)) => ry,
                         (Type::Ptr(px), Type::Ptr(py)) => {
                             if matches!(**px, Type::Void) || matches!(**py, Type::Void) {
                                 Type::Ptr(Rc::new(Type::Void))
@@ -1317,7 +1319,7 @@ impl Parser {
                 }
             }
             Expr::Index(base, _) => {
-                let t = self.expr_type(base);
+                let t = self.expr_type(self.expr_ref(*base));
                 match t {
                     Type::Array(elem, _) | Type::Vla(elem, _) => elem.as_ref().clone(),
                     Type::Vector(elem, _) => elem.as_ref().clone(),
@@ -1325,21 +1327,21 @@ impl Parser {
                     other => other,
                 }
             }
-            Expr::Field(base, name) => self.field_type(base, name),
-            Expr::PtrField(base, name) => self.field_type(base, name),
+            Expr::Field(base, name) => self.field_type(self.expr_ref(*base), name),
+            Expr::PtrField(base, name) => self.field_type(self.expr_ref(*base), name),
             Expr::Comma(v) => v.last().map(|e| self.expr_type(e)).unwrap_or(Type::Void),
             Expr::InitList(_) => Type::Void,
             Expr::CompoundLit { sym, .. } => self.sym_ty(*sym).clone(),
             Expr::VaStart { .. } | Expr::VaEnd(_) | Expr::VaCopy { .. } => Type::Void,
             Expr::VaArg(_, ty) => self.ty(*ty).clone(),
-            Expr::StmtExpr { value, .. } => self.expr_type(value),
+            Expr::StmtExpr { value, .. } => self.expr_type(self.expr_ref(*value)),
             Expr::ComplexLit { ty, .. } => self.ty(*ty).clone(),
-            Expr::ComplexPart { e, .. } => match self.expr_type(e) {
+            Expr::ComplexPart { e, .. } => match self.expr_type(self.expr_ref(*e)) {
                 Type::Complex(el) => el.as_ref().clone(),
                 _ => Type::F64,
             },
             Expr::AtomicOp { kind, ptr, .. } => {
-                let pointee = match self.expr_type(ptr) {
+                let pointee = match self.expr_type(self.expr_ref(*ptr)) {
                     Type::Ptr(el) => el.as_ref().clone(),
                     _ => Type::I64,
                 };
@@ -1482,14 +1484,14 @@ impl Parser {
             Expr::Qual(q, _) => q.clone(),
             Expr::Ident(sym) => self.syms[*sym].qnode.clone(),
             Expr::CompoundLit { sym, .. } => self.syms[*sym].qnode.clone(),
-            Expr::UnaryOp(UnOp::Deref, inner) => self.expr_qnode(inner).child(),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.expr_qnode(self.expr_ref(*inner)).child(),
             Expr::UnaryOp(UnOp::Addr, inner) => {
-                QNode::wrap(Quals::default(), self.expr_qnode(inner))
+                QNode::wrap(Quals::default(), self.expr_qnode(self.expr_ref(*inner)))
             }
-            Expr::Index(base, _) => self.expr_qnode(base).child(),
+            Expr::Index(base, _) => self.expr_qnode(self.expr_ref(*base)).child(),
             Expr::Field(base, name) => {
-                let bq = self.expr_qnode(base);
-                let bt = self.expr_type(base);
+                let bq = self.expr_qnode(self.expr_ref(*base));
+                let bt = self.expr_type(self.expr_ref(*base));
                 let mut fq = self
                     .find_field_meta(&bt, name)
                     .map(|(_, q)| q)
@@ -1498,8 +1500,8 @@ impl Parser {
                 fq
             }
             Expr::PtrField(base, name) => {
-                let pq = self.expr_qnode(base).child();
-                let bt = self.expr_type(base);
+                let pq = self.expr_qnode(self.expr_ref(*base)).child();
+                let bt = self.expr_type(self.expr_ref(*base));
                 let mut fq = self
                     .find_field_meta(&bt, name)
                     .map(|(_, q)| q)
@@ -1508,10 +1510,10 @@ impl Parser {
                 fq
             }
             Expr::Comma(v) => v.last().map(|x| self.expr_qnode(x)).unwrap_or_default(),
-            Expr::StmtExpr { value, .. } => self.expr_qnode(value),
+            Expr::StmtExpr { value, .. } => self.expr_qnode(self.expr_ref(*value)),
             Expr::Cond(_, a, b) => {
-                let mut qa = self.expr_qnode(a);
-                let qb = self.expr_qnode(b);
+                let mut qa = self.expr_qnode(self.expr_ref(*a));
+                let qb = self.expr_qnode(self.expr_ref(*b));
                 qa.quals.merge(qb.quals);
                 if let (Some(ia), Some(ib)) = (qa.inner.as_mut(), qb.inner.as_ref()) {
                     ia.quals.merge(ib.quals);

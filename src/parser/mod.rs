@@ -710,18 +710,21 @@ impl Parser {
             Target::RiscV64 | Target::LoongArch64 | Target::Ppc64 | Target::Arm | Target::X86 => 1,
         }
     }
-    pub(super) fn type_size_expr(&self, ty: &Type) -> Expr {
+    pub(super) fn type_size_expr(&mut self, ty: &Type) -> Expr {
         match ty {
-            Type::Vla(elem, dim) => Expr::BinOp(
-                BinOp::Mul,
-                Box::new(Expr::Cast(TID_I64, Box::new(Expr::Ident(*dim)))),
-                Box::new(self.type_size_expr(elem)),
-            ),
-            Type::Array(elem, Some(n)) if crate::ast::type_has_vla(elem) => Expr::BinOp(
-                BinOp::Mul,
-                Box::new(Expr::Int(*n as i64)),
-                Box::new(self.type_size_expr(elem)),
-            ),
+            Type::Vla(elem, dim) => {
+                let __e1 = self.alloc_expr(Expr::Ident(*dim));
+                let __e2 = self.alloc_expr(Expr::Cast(TID_I64, __e1));
+                let __e3_e = self.type_size_expr(elem);
+                let __e3 = self.alloc_expr(__e3_e);
+                Expr::BinOp(BinOp::Mul, __e2, __e3)
+            }
+            Type::Array(elem, Some(n)) if crate::ast::type_has_vla(elem) => {
+                let __e4 = self.alloc_expr(Expr::Int(*n as i64));
+                let __e5_e = self.type_size_expr(elem);
+                let __e5 = self.alloc_expr(__e5_e);
+                Expr::BinOp(BinOp::Mul, __e4, __e5)
+            }
             other => Expr::Int(self.type_size(&self.resolve_ty(other)) as i64),
         }
     }

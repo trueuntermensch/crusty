@@ -527,7 +527,9 @@ fn run_driver() {
                 || s.starts_with("-f")
                 || s == "-w" =>
             {
+                let mut handled = false;
                 if let Some(stdv) = s.strip_prefix("-std=") {
+                    handled = true;
                     #[cfg(feature = "cxx")]
                     let matched_cxx = if let Some(cm) = crusty_cxx::CxxMode::from_std_name(stdv) {
                         cxx_std_mode = cm;
@@ -553,6 +555,7 @@ fn run_driver() {
                     }
                 }
                 if let Some(v) = s.strip_prefix("-O") {
+                    handled = true;
                     opt_explicit = true;
                     opt_level = match v {
                         "0" => 0,
@@ -569,6 +572,7 @@ fn run_driver() {
                     };
                 }
                 if s == "-m32" || s == "-m16" {
+                    handled = true;
                     if target_explicit && !matches!(target, Target::X86 | Target::X86_64) {
                         eprintln!("crusty: {} conflicts with --target={}", s, target.name());
                         exit(2);
@@ -577,6 +581,7 @@ fn run_driver() {
                     target_explicit = true;
                 }
                 if s == "-m64" {
+                    handled = true;
                     if target_explicit && target != Target::X86_64 {
                         eprintln!("crusty: -m64 conflicts with --target={}", target.name());
                         exit(2);
@@ -585,9 +590,11 @@ fn run_driver() {
                     target_explicit = true;
                 }
                 if s == "-Werror" {
+                    handled = true;
                     werror = true;
                 }
                 if s == "-w" || s.starts_with("-W") {
+                    handled = true;
                     warn_opts.apply_flag(s);
                 }
                 // Kernel / freestanding machine & codegen flags
@@ -605,6 +612,7 @@ fn run_driver() {
                     | "-mno-3dnow"
                     | "-mno-fp-ret-in-387"
                     | "-mgeneral-regs-only" => {
+                        handled = true;
                         no_sse = true;
                         for m in [
                             "__SSE__",
@@ -624,15 +632,23 @@ fn run_driver() {
                             }
                         }
                     }
-                    "-mno-red-zone" => no_red_zone = true,
-                    "-mred-zone" => no_red_zone = false,
+                    "-mno-red-zone" => {
+                        handled = true;
+                        no_red_zone = true;
+                    }
+                    "-mred-zone" => {
+                        handled = true;
+                        no_red_zone = false;
+                    }
                     "-mcmodel=kernel" => {
+                        handled = true;
                         mcmodel_kernel = true;
                         add_define(&mut defines, "__code_model_kernel__=1");
                     }
                     _ => {}
                 }
                 if let Some(pfe) = s.strip_prefix("-fpatchable-function-entry=") {
+                    handled = true;
                     let mut parts = pfe.split(',');
                     if let Some(Ok(n)) = parts.next().map(|x| x.parse::<u32>()) {
                         let m = parts
@@ -642,20 +658,124 @@ fn run_driver() {
                         patchable_fn_entry = Some((n, m));
                     }
                 }
-                let is_known_kernel_flag = s.starts_with("-mno-sse")
+                if s == "-flto" || s.starts_with("-flto=") {
+                    handled = true;
+                    lto = true;
+                } else if s == "-fno-lto" {
+                    handled = true;
+                    lto = false;
+                } else if s == "-fprofile-generate" {
+                    handled = true;
+                    pgo_gen = Some("crusty_pgo.profraw".to_string());
+                } else if let Some(p) = s.strip_prefix("-fprofile-generate=") {
+                    handled = true;
+                    let p = if Path::new(p).is_dir() || p.ends_with('/') {
+                        format!("{}/crusty_pgo.profraw", p.trim_end_matches('/'))
+                    } else {
+                        p.to_string()
+                    };
+                    pgo_gen = Some(p);
+                } else if s == "-fprofile-use" {
+                    handled = true;
+                    pgo_use_path = Some("crusty_pgo.profraw".to_string());
+                } else if let Some(p) = s.strip_prefix("-fprofile-use=") {
+                    handled = true;
+                    let p = if Path::new(p).is_dir() {
+                        format!("{}/crusty_pgo.profraw", p.trim_end_matches('/'))
+                    } else {
+                        p.to_string()
+                    };
+                    pgo_use_path = Some(p);
+                } else if let Some(v) = s.strip_prefix("-fvisibility=") {
+                    handled = true;
+                    default_visibility = match v {
+                        "default" => None,
+                        "hidden" | "protected" | "internal" => Some(v.to_string()),
+                        _ => default_visibility,
+                    };
+                } else if s == "-mavx2" || s == "-march=native" {
+                    handled = true;
+                    no_sse = false;
+                }
+                if let Some(cm) = s.strip_prefix("-fdiagnostics-color") {
+                    handled = true;
+                    diag_color = match cm {
+                        "" | "=always" | "=auto" => true,
+                        "=never" => false,
+                        _ => diag_color,
+                    };
+                }
+                if s.starts_with("-g") {
+                    handled = true;
+                    if s != "-g0" {
+                        debug_info = true;
+                        if s == "-g3" {
+                            debug_macro = true;
+                        }
+                    }
+                }
+                if s == "-ffunction-sections" {
+                    handled = true;
+                    function_sections = true;
+                } else if s == "-fno-function-sections" {
+                    handled = true;
+                    function_sections = false;
+                } else if s == "-fdata-sections" {
+                    handled = true;
+                    data_sections = true;
+                } else if s == "-fno-data-sections" {
+                    handled = true;
+                    data_sections = false;
+                } else if s == "-fms-anonymous-structs" {
+                    handled = true;
+                    ms_anonymous_structs = true;
+                } else if s == "-fno-ms-anonymous-structs" {
+                    handled = true;
+                    ms_anonymous_structs = false;
+                } else if s == "-fstack-protector" || s == "-fstack-protector-strong" {
+                    handled = true;
+                    stack_protector = stack_protector.max(1);
+                } else if s == "-fstack-protector-all" {
+                    handled = true;
+                    stack_protector = 2;
+                } else if s.starts_with("-fno-stack-protector") {
+                    handled = true;
+                    stack_protector = 0;
+                } else if s == "--coverage" || s == "-fprofile-arcs" || s == "-ftest-coverage" {
+                    handled = true;
+                    coverage = true;
+                } else if s == "-fno-profile-arcs" || s == "-fno-test-coverage" {
+                    handled = true;
+                    coverage = false;
+                } else if let Some(san) = s.strip_prefix("-fsanitize=") {
+                    handled = true;
+                    for part in san.split(',') {
+                        match part {
+                            "undefined"
+                            | "signed-integer-overflow"
+                            | "shift"
+                            | "null"
+                            | "integer-divide-by-zero" => sanitize_ub = true,
+                            "address" => {
+                                sanitize_ub = true;
+                                link_args.push("-fsanitize=address".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if s == "-pipe" || s.starts_with("-march=") || s.starts_with("-mtune=") {
+                    handled = true;
+                }
+                // Known no-op kernel / Makefile flags that do not affect our codegen.
+                let is_known_noop_flag = s.starts_with("-pedantic")
+                    || s.starts_with("-mno-sse")
                     || s.starts_with("-mno-ssse")
                     || s.starts_with("-mno-mmx")
                     || s.starts_with("-mno-avx")
-                    || s == "-mno-3dnow"
-                    || s == "-mno-fp-ret-in-387"
-                    || s == "-mgeneral-regs-only"
                     || s == "-msse"
                     || s == "-msse2"
                     || s == "-mmmx"
                     || s == "-mavx"
-                    || s == "-mavx2"
-                    || s == "-mno-red-zone"
-                    || s == "-mred-zone"
                     || s.starts_with("-mcmodel=")
                     || s.starts_with("-mpreferred-stack-boundary=")
                     || s.starts_with("-mstack-alignment=")
@@ -673,10 +793,9 @@ fn run_driver() {
                     || s.starts_with("-mharden-sls=")
                     || s == "-mmitigate-rop"
                     || s == "-mtls-direct-seg-refs"
-                    || s == "-m32"
-                    || s == "-m16"
-                    || s == "-m64"
-                    || s.starts_with("-fpatchable-function-entry=")
+                    || s == "-ffreestanding"
+                    || s == "-fhosted"
+                    || s == "-fno-hosted"
                     || s == "-fno-delete-null-pointer-checks"
                     || s == "-fconserve-stack"
                     || s == "-fno-strict-overflow"
@@ -720,107 +839,8 @@ fn run_driver() {
                     || s.starts_with("-fmin-function-alignment=")
                     || s.starts_with("-fstrict-flex-arrays=")
                     || s == "-fno-stack-check"
-                    || s == "-fverbose-asm"
-                    || s == "-flto"
-                    || s.starts_with("-flto=")
-                    || s == "-fprofile-generate"
-                    || s.starts_with("-fprofile-generate=")
-                    || s == "-fprofile-use"
-                    || s.starts_with("-fprofile-use=");
-                if s == "-flto" || s.starts_with("-flto=") {
-                    lto = true;
-                } else if s == "-fprofile-generate" {
-                    pgo_gen = Some("crusty_pgo.profraw".to_string());
-                } else if let Some(p) = s.strip_prefix("-fprofile-generate=") {
-                    let p = if Path::new(p).is_dir() || p.ends_with('/') {
-                        format!("{}/crusty_pgo.profraw", p.trim_end_matches('/'))
-                    } else {
-                        p.to_string()
-                    };
-                    pgo_gen = Some(p);
-                } else if s == "-fprofile-use" {
-                    pgo_use_path = Some("crusty_pgo.profraw".to_string());
-                } else if let Some(p) = s.strip_prefix("-fprofile-use=") {
-                    let p = if Path::new(p).is_dir() {
-                        format!("{}/crusty_pgo.profraw", p.trim_end_matches('/'))
-                    } else {
-                        p.to_string()
-                    };
-                    pgo_use_path = Some(p);
-                } else if let Some(v) = s.strip_prefix("-fvisibility=") {
-                    default_visibility = match v {
-                        "default" => None,
-                        "hidden" | "protected" | "internal" => Some(v.to_string()),
-                        _ => default_visibility,
-                    };
-                } else if s == "-mavx2" || s == "-march=native" {
-                    no_sse = false;
-                }
-                if let Some(cm) = s.strip_prefix("-fdiagnostics-color") {
-                    diag_color = match cm {
-                        "" | "=always" | "=auto" => true,
-                        "=never" => false,
-                        _ => diag_color,
-                    };
-                }
-                if s.starts_with("-g") && s != "-g0" {
-                    debug_info = true;
-                    if s == "-g3" {
-                        debug_macro = true;
-                    }
-                }
-                if s == "-ffunction-sections" {
-                    function_sections = true;
-                } else if s == "-fdata-sections" {
-                    data_sections = true;
-                } else if s == "-fms-anonymous-structs" {
-                    ms_anonymous_structs = true;
-                } else if s == "-fstack-protector" || s == "-fstack-protector-strong" {
-                    stack_protector = stack_protector.max(1);
-                } else if s == "-fstack-protector-all" {
-                    stack_protector = 2;
-                } else if s == "-fno-stack-protector" {
-                    stack_protector = 0;
-                } else if s == "--coverage" || s == "-fprofile-arcs" || s == "-ftest-coverage" {
-                    coverage = true;
-                } else if let Some(san) = s.strip_prefix("-fsanitize=") {
-                    for part in san.split(',') {
-                        match part {
-                            "undefined"
-                            | "signed-integer-overflow"
-                            | "shift"
-                            | "null"
-                            | "integer-divide-by-zero" => sanitize_ub = true,
-                            "address" => {
-                                sanitize_ub = true;
-                                link_args.push("-fsanitize=address".into());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !s.starts_with("-std=")
-                    && !s.starts_with("-O")
-                    && !is_known_kernel_flag
-                    && !s.starts_with("-fvisibility=")
-                    && s != "-ffunction-sections"
-                    && s != "-fdata-sections"
-                    && s != "-fms-anonymous-structs"
-                    && !s.starts_with("-fstack-protector")
-                    && s != "-fno-stack-protector"
-                    && !s.starts_with("-march=")
-                    && !s.starts_with("-mtune=")
-                    && !s.starts_with("-fdiagnostics-color")
-                    && !s.starts_with("-fsanitize=")
-                    && s != "--coverage"
-                    && s != "-fprofile-arcs"
-                    && s != "-ftest-coverage"
-                    && !s.starts_with("-W")
-                    && s != "-w"
-                    && !s.starts_with("-g")
-                    && s != "-pipe"
-                    && !warned_ignored
-                {
+                    || s == "-fverbose-asm";
+                if !handled && !is_known_noop_flag && !warned_ignored {
                     eprintln!(
                         "crusty: warning: ignoring unsupported compiler option (first: {})",
                         s

@@ -110,10 +110,11 @@ impl Parser {
                     self.expect_punct("(")?;
                     let e = self.parse_assign()?;
                     self.expect_punct(")")?;
+                    let expr = self.alloc_expr(e);
                     list.push(AsmOperand {
                         constraint,
                         name,
-                        expr: Box::new(e),
+                        expr,
                     });
                     if self.is_punct(",") {
                         self.advance();

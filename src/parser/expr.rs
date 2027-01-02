@@ -66,7 +66,9 @@ impl Parser {
                 let lt = self.expr_type(&l);
                 let rt = self.expr_type(&r);
                 let v = self.vec_desugar_binop(bop, l.clone(), r, &lt, &rt)?;
-                return Ok(Expr::Assign(AssignOp::Set, Box::new(l), Box::new(v)));
+                let __e1 = self.alloc_expr(l);
+                let __e2 = self.alloc_expr(v);
+                return Ok(Expr::Assign(AssignOp::Set, __e1, __e2));
             }
             // Wide integer compound assignment (`__int128`, `_BitInt>64`):
             // `w -= 7` -> `w = w - 7` so codegen sees a plain wide binop.
@@ -89,11 +91,11 @@ impl Parser {
                         ))
                     }
                 };
-                return Ok(Expr::Assign(
-                    AssignOp::Set,
-                    Box::new(l.clone()),
-                    Box::new(Expr::BinOp(bop, Box::new(l), Box::new(r))),
-                ));
+                let __e3 = self.alloc_expr(l.clone());
+                let __e4 = self.alloc_expr(l);
+                let __e5 = self.alloc_expr(r);
+                let __e6 = self.alloc_expr(Expr::BinOp(bop, __e4, __e5));
+                return Ok(Expr::Assign(AssignOp::Set, __e3, __e6));
             }
             // Decimal compound assignment: `d += w` -> `d = d + w`.
             if *op != "=" && crate::ast::decimal_width(&self.expr_type(&l)).is_some() {
@@ -112,7 +114,9 @@ impl Parser {
                 let lt = self.expr_type(&l);
                 let rt = self.expr_type(&r);
                 let v = self.dec_desugar_binop(bop, l.clone(), r, &lt, &rt)?;
-                return Ok(Expr::Assign(AssignOp::Set, Box::new(l), Box::new(v)));
+                let __e7 = self.alloc_expr(l);
+                let __e8 = self.alloc_expr(v);
+                return Ok(Expr::Assign(AssignOp::Set, __e7, __e8));
             }
             // Complex compound assignment: rewrite `z += w` as
             // `z = z + w` through the complex binop desugaring.
@@ -132,7 +136,9 @@ impl Parser {
                 let lt = self.expr_type(&l);
                 let rt = self.expr_type(&r);
                 let v = self.cx_desugar_binop(bop, l.clone(), r, &lt, &rt)?;
-                return Ok(Expr::Assign(AssignOp::Set, Box::new(l), Box::new(v)));
+                let __e9 = self.alloc_expr(l);
+                let __e10 = self.alloc_expr(v);
+                return Ok(Expr::Assign(AssignOp::Set, __e9, __e10));
             }
             // Atomic compound assignment via an atomic fetch-op:
             // the fetch itself performs the update atomically.
@@ -149,31 +155,26 @@ impl Parser {
                     if !matches!(kind, AtomicKind::Load) {
                         let tr = self.alloc_local("", self.expr_type(&r));
                         let told = self.alloc_local("", inner.as_ref().clone());
-                        let stmts = vec![
-                            Stmt::Expr(Expr::Assign(
-                                AssignOp::Set,
-                                Box::new(Expr::Ident(tr)),
-                                Box::new(r),
-                            )),
-                            Stmt::Expr(Expr::Assign(
-                                AssignOp::Set,
-                                Box::new(Expr::Ident(told)),
-                                Box::new(Expr::AtomicOp {
-                                    kind,
-                                    ptr: Box::new(Expr::UnaryOp(UnOp::Addr, Box::new(l.clone()))),
-                                    val: Some(Box::new(Expr::Ident(tr))),
-                                    expected: None,
-                                }),
-                            )),
-                        ];
-                        return Ok(Expr::StmtExpr {
-                            stmts,
-                            value: Box::new(Expr::BinOp(
-                                bop,
-                                Box::new(Expr::Ident(told)),
-                                Box::new(Expr::Ident(tr)),
-                            )),
+                        let __e11 = self.alloc_expr(Expr::Ident(tr));
+                        let __e12 = self.alloc_expr(r);
+                        let __e13 = self.alloc_expr(Expr::Ident(told));
+                        let __e14 = self.alloc_expr(l.clone());
+                        let __e14_addr = self.alloc_expr(Expr::UnaryOp(UnOp::Addr, __e14));
+                        let __e15_val = self.alloc_expr(Expr::Ident(tr));
+                        let __e15 = self.alloc_expr(Expr::AtomicOp {
+                            kind,
+                            ptr: __e14_addr,
+                            val: Some(__e15_val),
+                            expected: None,
                         });
+                        let stmts = vec![
+                            Stmt::Expr(Expr::Assign(AssignOp::Set, __e11, __e12)),
+                            Stmt::Expr(Expr::Assign(AssignOp::Set, __e13, __e15)),
+                        ];
+                        let __e16 = self.alloc_expr(Expr::Ident(told));
+                        let __e17 = self.alloc_expr(Expr::Ident(tr));
+                        let value = self.alloc_expr(Expr::BinOp(bop, __e16, __e17));
+                        return Ok(Expr::StmtExpr { stmts, value });
                     }
                 }
             }
@@ -190,7 +191,9 @@ impl Parser {
                 "<<=" => AssignOp::Shl,
                 _ => AssignOp::Shr,
             };
-            return Ok(Expr::Assign(aop, Box::new(l), Box::new(r)));
+            let __e18 = self.alloc_expr(l);
+            let __e19 = self.alloc_expr(r);
+            return Ok(Expr::Assign(aop, __e18, __e19));
         }
         Ok(l)
     }
@@ -215,22 +218,25 @@ impl Parser {
                 let els = self.parse_cond()?;
                 let cty = self.expr_type(&cond);
                 let tmp = self.alloc_local("", cty);
+                let __e20 = self.alloc_expr(Expr::Ident(tmp));
+                let __e21 = self.alloc_expr(Expr::Ident(tmp));
+                let __e22 = self.alloc_expr(els);
+                let value = self.alloc_expr(Expr::Cond(__e20, __e21, __e22));
                 return Ok(Expr::StmtExpr {
                     stmts: vec![Stmt::Decl(vec![VarDef {
                         sym: tmp,
                         init: Some(cond),
                     }])],
-                    value: Box::new(Expr::Cond(
-                        Box::new(Expr::Ident(tmp)),
-                        Box::new(Expr::Ident(tmp)),
-                        Box::new(els),
-                    )),
+                    value,
                 });
             }
             let then = self.parse_expr()?;
             self.expect_punct(":")?;
             let els = self.parse_cond()?;
-            return Ok(Expr::Cond(Box::new(cond), Box::new(then), Box::new(els)));
+            let __e23 = self.alloc_expr(cond);
+            let __e24 = self.alloc_expr(then);
+            let __e25 = self.alloc_expr(els);
+            return Ok(Expr::Cond(__e23, __e24, __e25));
         }
         Ok(cond)
     }
@@ -278,23 +284,33 @@ impl Parser {
             return true;
         }
         match e {
-            Expr::BinOp(_, l, r) => self.expr_contains_leaky(l) || self.expr_contains_leaky(r),
-            Expr::UnaryOp(_, a) | Expr::Cast(_, a) => self.expr_contains_leaky(a),
-            Expr::IncDec { e: a, .. } => self.expr_contains_leaky(a),
+            Expr::BinOp(_, l, r) => {
+                self.expr_contains_leaky(self.expr_ref(*l))
+                    || self.expr_contains_leaky(self.expr_ref(*r))
+            }
+            Expr::UnaryOp(_, a) | Expr::Cast(_, a) => self.expr_contains_leaky(self.expr_ref(*a)),
+            Expr::IncDec { e: a, .. } => self.expr_contains_leaky(self.expr_ref(*a)),
             Expr::Cond(a, b, c) => {
-                self.expr_contains_leaky(a)
-                    || self.expr_contains_leaky(b)
-                    || self.expr_contains_leaky(c)
+                self.expr_contains_leaky(self.expr_ref(*a))
+                    || self.expr_contains_leaky(self.expr_ref(*b))
+                    || self.expr_contains_leaky(self.expr_ref(*c))
             }
             Expr::Comma(v) => v.iter().any(|x| self.expr_contains_leaky(x)),
-            Expr::Assign(_, l, r) => self.expr_contains_leaky(l) || self.expr_contains_leaky(r),
-            Expr::Index(a, b) => self.expr_contains_leaky(a) || self.expr_contains_leaky(b),
-            Expr::Field(a, _) | Expr::PtrField(a, _) => self.expr_contains_leaky(a),
-            Expr::Call { callee, args, .. } => {
-                self.expr_contains_leaky(callee) || args.iter().any(|a| self.expr_contains_leaky(a))
+            Expr::Assign(_, l, r) => {
+                self.expr_contains_leaky(self.expr_ref(*l))
+                    || self.expr_contains_leaky(self.expr_ref(*r))
             }
-            Expr::StmtExpr { value, .. } => self.expr_contains_leaky(value),
-            Expr::ComplexPart { e: a, .. } => self.expr_contains_leaky(a),
+            Expr::Index(a, b) => {
+                self.expr_contains_leaky(self.expr_ref(*a))
+                    || self.expr_contains_leaky(self.expr_ref(*b))
+            }
+            Expr::Field(a, _) | Expr::PtrField(a, _) => self.expr_contains_leaky(self.expr_ref(*a)),
+            Expr::Call { callee, args, .. } => {
+                self.expr_contains_leaky(self.expr_ref(*callee))
+                    || args.iter().any(|a| self.expr_contains_leaky(a))
+            }
+            Expr::StmtExpr { value, .. } => self.expr_contains_leaky(self.expr_ref(*value)),
+            Expr::ComplexPart { e: a, .. } => self.expr_contains_leaky(self.expr_ref(*a)),
             _ => false,
         }
     }
@@ -303,17 +319,15 @@ impl Parser {
         let t = self.alloc_local("", ty);
         let stmt = Stmt::Expr(Expr::Assign(
             AssignOp::Set,
-            Box::new(Expr::Ident(t)),
-            Box::new(e),
+            self.alloc_expr(Expr::Ident(t)),
+            self.alloc_expr(e),
         ));
         (t, stmt)
     }
 
-    pub(super) fn cx_part_ident(sym: SymId, imag: bool) -> Expr {
-        Expr::ComplexPart {
-            imag,
-            e: Box::new(Expr::Ident(sym)),
-        }
+    pub(super) fn cx_part_ident(&mut self, sym: SymId, imag: bool) -> Expr {
+        let e = self.alloc_expr(Expr::Ident(sym));
+        Expr::ComplexPart { imag, e }
     }
 
     /// `__real__ e` / `__imag__ e`, materializing non-variable operands
@@ -322,7 +336,7 @@ impl Parser {
         if matches!(e, Expr::Ident(_)) {
             return Expr::ComplexPart {
                 imag,
-                e: Box::new(e),
+                e: self.alloc_expr(e),
             };
         }
         let elem = match self.expr_type(&e) {
@@ -330,9 +344,11 @@ impl Parser {
             _ => Type::F64,
         };
         let (t, stmt) = self.cx_materialize(e, &elem);
+        let val = self.cx_part_ident(t, imag);
+        let value = self.alloc_expr(val);
         Expr::StmtExpr {
             stmts: vec![stmt],
-            value: Box::new(Self::cx_part_ident(t, imag)),
+            value,
         }
     }
 
@@ -354,22 +370,24 @@ impl Parser {
             _ => Type::F64,
         };
         let (t, stmt) = self.cx_materialize(e, &elem);
-        let part = |imag: bool, neg: bool| {
-            let p = Self::cx_part_ident(t, imag);
+        let part = |p_self: &mut Parser, imag: bool, neg: bool| {
+            let p = p_self.cx_part_ident(t, imag);
             if neg {
-                Expr::UnaryOp(UnOp::Neg, Box::new(p))
+                let __e28 = p_self.alloc_expr(p);
+                Expr::UnaryOp(UnOp::Neg, __e28)
             } else {
                 p
             }
         };
         let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
+        let re_e = part(self, false, neg_re);
+        let im_e = part(self, true, neg_im);
+        let re = self.alloc_expr(re_e);
+        let im = self.alloc_expr(im_e);
+        let value = self.alloc_expr(Expr::ComplexLit { ty: cx_tid, re, im });
         Ok(Expr::StmtExpr {
             stmts: vec![stmt],
-            value: Box::new(Expr::ComplexLit {
-                ty: cx_tid,
-                re: Box::new(part(false, neg_re)),
-                im: Box::new(part(true, neg_im)),
-            }),
+            value,
         })
     }
 
@@ -411,14 +429,14 @@ impl Parser {
         let (tl, sl) = self.cx_materialize_ty(l, res_ty.clone());
         let (tr, sr) = self.cx_materialize_ty(r, res_ty.clone());
         let mut stmts = vec![sl, sr];
-        let call = |p: &mut Self, name: String, ret: Type| Expr::Call {
-            callee: Box::new(Expr::Ident(p.dec_libcall(
-                &name,
-                ret,
-                vec![res_ty.clone(), res_ty.clone()],
-            ))),
-            args: vec![Expr::Ident(tl), Expr::Ident(tr)],
-            ret_buf: None,
+        let call = |p: &mut Self, name: String, ret: Type| {
+            let sym = p.dec_libcall(&name, ret, vec![res_ty.clone(), res_ty.clone()]);
+            let __e29 = p.alloc_expr(Expr::Ident(sym));
+            Expr::Call {
+                callee: __e29,
+                args: vec![Expr::Ident(tl), Expr::Ident(tr)],
+                ret_buf: None,
+            }
         };
         let value = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
@@ -434,11 +452,9 @@ impl Parser {
                     format!("__crusty_bid_{}{}3", opn, code),
                     res_ty.clone(),
                 );
-                stmts.push(Stmt::Expr(Expr::Assign(
-                    AssignOp::Set,
-                    Box::new(Expr::Ident(tres)),
-                    Box::new(c),
-                )));
+                let __e30 = self.alloc_expr(Expr::Ident(tres));
+                let __e31 = self.alloc_expr(c);
+                stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, __e30, __e31)));
                 Expr::Ident(tres)
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -453,7 +469,9 @@ impl Parser {
                     _ => "ge",
                 };
                 let c = call(self, format!("__crusty_bid_{}{}2", opn, code), Type::I32);
-                Expr::BinOp(op, Box::new(c), Box::new(Expr::Int(0)))
+                let __e32 = self.alloc_expr(c);
+                let __e33 = self.alloc_expr(Expr::Int(0));
+                Expr::BinOp(op, __e32, __e33)
             }
             _ => {
                 return Err(format!(
@@ -462,10 +480,8 @@ impl Parser {
                 ))
             }
         };
-        Ok(Expr::StmtExpr {
-            stmts,
-            value: Box::new(value),
-        })
+        let value = self.alloc_expr(value);
+        Ok(Expr::StmtExpr { stmts, value })
     }
 
     /// Desugar a vector binary operation elementwise over materialized
@@ -510,11 +526,11 @@ impl Parser {
             } else {
                 rt.clone()
             });
-            let fake = Expr::BinOp(
-                BinOp::Add,
-                Box::new(Expr::Cast(le2, Box::new(Expr::Int(0)))),
-                Box::new(Expr::Cast(re2, Box::new(Expr::Int(0)))),
-            );
+            let __e34 = self.alloc_expr(Expr::Int(0));
+            let __e35 = self.alloc_expr(Expr::Cast(le2, __e34));
+            let __e36 = self.alloc_expr(Expr::Int(0));
+            let __e37 = self.alloc_expr(Expr::Cast(re2, __e36));
+            let fake = Expr::BinOp(BinOp::Add, __e35, __e37);
             self.expr_type(&fake)
         };
         let is_cmp = matches!(
@@ -551,13 +567,15 @@ impl Parser {
             let (tl, sl) = self.vec_materialize(l, lt, &vt);
             let (tr, sr) = self.vec_materialize(r, rt, &vt);
             let f = self.vec_libcall(nm, vt.clone(), vec![vt.clone(), vt]);
+            let __e38 = self.alloc_expr(Expr::Ident(f));
+            let value = self.alloc_expr(Expr::Call {
+                callee: __e38,
+                args: vec![Expr::Ident(tl), Expr::Ident(tr)],
+                ret_buf: None,
+            });
             return Ok(Expr::StmtExpr {
                 stmts: vec![sl, sr],
-                value: Box::new(Expr::Call {
-                    callee: Box::new(Expr::Ident(f)),
-                    args: vec![Expr::Ident(tl), Expr::Ident(tr)],
-                    ret_buf: None,
-                }),
+                value,
             });
         }
         let count = match (&lvec, &rvec) {
@@ -572,9 +590,11 @@ impl Parser {
         let (tl, sl) = self.vec_materialize(l, lt, &res_ty);
         let (tr, sr) = self.vec_materialize(r, rt, &res_ty);
         let mut stmts = vec![sl, sr];
-        let elem_at = |t: SymId, i: usize, is_vec: bool, elem: &Type| -> Expr {
+        let elem_at = |p: &mut Parser, t: SymId, i: usize, is_vec: bool, elem: &Type| -> Expr {
             if is_vec {
-                Expr::Index(Box::new(Expr::Ident(t)), Box::new(Expr::Int(i as i64)))
+                let __e39 = p.alloc_expr(Expr::Ident(t));
+                let __e40 = p.alloc_expr(Expr::Int(i as i64));
+                Expr::Index(__e39, __e40)
             } else {
                 let _ = elem;
                 Expr::Ident(t)
@@ -583,32 +603,35 @@ impl Parser {
         let res_elem_tid = self.intern_ty(res_elem.clone());
         let entries: Vec<InitEntry> = (0..count)
             .map(|i| {
-                let lv = Expr::Cast(
-                    res_elem_tid,
-                    Box::new(elem_at(tl, i, vec_parts(lt).is_some(), &res_elem)),
-                );
+                let tmp_l = elem_at(self, tl, i, vec_parts(lt).is_some(), &res_elem);
+                let __e41 = self.alloc_expr(tmp_l);
+                let lv = Expr::Cast(res_elem_tid, __e41);
                 let value = if is_cmp {
-                    let rv = Expr::Cast(
-                        res_elem_tid,
-                        Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)),
-                    );
-                    Expr::Cond(
-                        Box::new(Expr::BinOp(op, Box::new(lv), Box::new(rv))),
-                        Box::new(Expr::Cast(res_elem_tid, Box::new(Expr::Int(-1)))),
-                        Box::new(Expr::Cast(res_elem_tid, Box::new(Expr::Int(0)))),
-                    )
+                    let tmp_r = elem_at(self, tr, i, vec_parts(rt).is_some(), &res_elem);
+                    let __e42 = self.alloc_expr(tmp_r);
+                    let rv = Expr::Cast(res_elem_tid, __e42);
+                    let __e43 = self.alloc_expr(lv);
+                    let __e44 = self.alloc_expr(rv);
+                    let __e45 = self.alloc_expr(Expr::BinOp(op, __e43, __e44));
+                    let __e46 = self.alloc_expr(Expr::Int(-1));
+                    let __e47 = self.alloc_expr(Expr::Cast(res_elem_tid, __e46));
+                    let __e48 = self.alloc_expr(Expr::Int(0));
+                    let __e49 = self.alloc_expr(Expr::Cast(res_elem_tid, __e48));
+                    Expr::Cond(__e45, __e47, __e49)
                 } else if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    let rv = Expr::Cast(
-                        TID_I32,
-                        Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)),
-                    );
-                    Expr::BinOp(op, Box::new(lv), Box::new(rv))
+                    let tmp_r = elem_at(self, tr, i, vec_parts(rt).is_some(), &res_elem);
+                    let __e50 = self.alloc_expr(tmp_r);
+                    let rv = Expr::Cast(TID_I32, __e50);
+                    let __e51 = self.alloc_expr(lv);
+                    let __e52 = self.alloc_expr(rv);
+                    Expr::BinOp(op, __e51, __e52)
                 } else {
-                    let rv = Expr::Cast(
-                        res_elem_tid,
-                        Box::new(elem_at(tr, i, vec_parts(rt).is_some(), &res_elem)),
-                    );
-                    Expr::BinOp(op, Box::new(lv), Box::new(rv))
+                    let tmp_r = elem_at(self, tr, i, vec_parts(rt).is_some(), &res_elem);
+                    let __e53 = self.alloc_expr(tmp_r);
+                    let rv = Expr::Cast(res_elem_tid, __e53);
+                    let __e54 = self.alloc_expr(lv);
+                    let __e55 = self.alloc_expr(rv);
+                    Expr::BinOp(op, __e54, __e55)
                 };
                 InitEntry {
                     designator: vec![],
@@ -617,15 +640,11 @@ impl Parser {
             })
             .collect();
         let tres = self.alloc_local("", res_ty.clone());
-        stmts.push(Stmt::Expr(Expr::Assign(
-            AssignOp::Set,
-            Box::new(Expr::Ident(tres)),
-            Box::new(Expr::CompoundLit { sym: tres, entries }),
-        )));
-        Ok(Expr::StmtExpr {
-            stmts,
-            value: Box::new(Expr::Ident(tres)),
-        })
+        let __e56 = self.alloc_expr(Expr::Ident(tres));
+        let __e57 = self.alloc_expr(Expr::CompoundLit { sym: tres, entries });
+        stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, __e56, __e57)));
+        let value = self.alloc_expr(Expr::Ident(tres));
+        Ok(Expr::StmtExpr { stmts, value })
     }
 
     /// Materialize a vector/scalar operand into a named temp of type
@@ -637,19 +656,16 @@ impl Parser {
             // lane-by-lane through the scalar expression path.
             let st = self.alloc_local("", ety.clone());
             let etid = self.intern_ty(ety.clone());
-            let stmt = Stmt::Expr(Expr::Assign(
-                AssignOp::Set,
-                Box::new(Expr::Ident(st)),
-                Box::new(Expr::Cast(etid, Box::new(e))),
-            ));
+            let __e58 = self.alloc_expr(Expr::Ident(st));
+            let __e59 = self.alloc_expr(e);
+            let __e60 = self.alloc_expr(Expr::Cast(etid, __e59));
+            let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, __e58, __e60));
             return (st, stmt);
         }
         let t = self.alloc_local("", want_ty.clone());
-        let stmt = Stmt::Expr(Expr::Assign(
-            AssignOp::Set,
-            Box::new(Expr::Ident(t)),
-            Box::new(e),
-        ));
+        let __e61 = self.alloc_expr(Expr::Ident(t));
+        let __e62 = self.alloc_expr(e);
+        let stmt = Stmt::Expr(Expr::Assign(AssignOp::Set, __e61, __e62));
         (t, stmt)
     }
 
@@ -677,28 +693,24 @@ impl Parser {
         };
         let tres = self.alloc_local("", et.clone());
         let entries: Vec<InitEntry> = (0..count)
-            .map(|i| InitEntry {
-                designator: vec![],
-                value: Expr::UnaryOp(
-                    UnOp::Neg,
-                    Box::new(Expr::Index(
-                        Box::new(Expr::Ident(tl)),
-                        Box::new(Expr::Int(i as i64)),
-                    )),
-                ),
+            .map(|i| {
+                let __e63 = self.alloc_expr(Expr::Ident(tl));
+                let __e64 = self.alloc_expr(Expr::Int(i as i64));
+                let idx = Expr::Index(__e63, __e64);
+                let __e65 = self.alloc_expr(idx);
+                InitEntry {
+                    designator: vec![],
+                    value: Expr::UnaryOp(UnOp::Neg, __e65),
+                }
             })
             .collect();
         let _ = elem;
+        let __e66 = self.alloc_expr(Expr::Ident(tres));
+        let __e67 = self.alloc_expr(Expr::CompoundLit { sym: tres, entries });
+        let value = self.alloc_expr(Expr::Ident(tres));
         Ok(Expr::StmtExpr {
-            stmts: vec![
-                sl,
-                Stmt::Expr(Expr::Assign(
-                    AssignOp::Set,
-                    Box::new(Expr::Ident(tres)),
-                    Box::new(Expr::CompoundLit { sym: tres, entries }),
-                )),
-            ],
-            value: Box::new(Expr::Ident(tres)),
+            stmts: vec![sl, Stmt::Expr(Expr::Assign(AssignOp::Set, __e66, __e67))],
+            value,
         })
     }
 
@@ -721,11 +733,15 @@ impl Parser {
         let (tl, sl) = self.cx_materialize(l, &elem);
         let (tr, sr) = self.cx_materialize(r, &elem);
         let mut stmts = vec![sl, sr];
-        let lr = Self::cx_part_ident(tl, false);
-        let li = Self::cx_part_ident(tl, true);
-        let rr = Self::cx_part_ident(tr, false);
-        let ri = Self::cx_part_ident(tr, true);
-        let bop = |o: BinOp, a: Expr, b: Expr| Expr::BinOp(o, Box::new(a), Box::new(b));
+        let lr = self.cx_part_ident(tl, false);
+        let li = self.cx_part_ident(tl, true);
+        let rr = self.cx_part_ident(tr, false);
+        let ri = self.cx_part_ident(tr, true);
+        let bop = |o: BinOp, a: Expr, b: Expr, p: &mut Parser| {
+            let __e68 = p.alloc_expr(a);
+            let __e69 = p.alloc_expr(b);
+            Expr::BinOp(o, __e68, __e69)
+        };
         let value = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
                 let tres = self.alloc_local("", Type::Complex(Rc::new(elem.clone())));
@@ -735,85 +751,96 @@ impl Parser {
                     let tden = self.alloc_local("", elem.clone());
                     let den = bop(
                         BinOp::Add,
-                        bop(BinOp::Mul, rr.clone(), rr.clone()),
-                        bop(BinOp::Mul, ri.clone(), ri.clone()),
+                        bop(BinOp::Mul, rr.clone(), rr.clone(), self),
+                        bop(BinOp::Mul, ri.clone(), ri.clone(), self),
+                        self,
                     );
-                    stmts.push(Stmt::Expr(Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(tden)),
-                        Box::new(den),
-                    )));
+                    let __e70 = self.alloc_expr(Expr::Ident(tden));
+                    let __e71 = self.alloc_expr(den);
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, __e70, __e71)));
                     let re = bop(
                         BinOp::Div,
                         bop(
                             BinOp::Add,
-                            bop(BinOp::Mul, lr.clone(), rr.clone()),
-                            bop(BinOp::Mul, li.clone(), ri.clone()),
+                            bop(BinOp::Mul, lr.clone(), rr.clone(), self),
+                            bop(BinOp::Mul, li.clone(), ri.clone(), self),
+                            self,
                         ),
                         Expr::Ident(tden),
+                        self,
                     );
                     let im = bop(
                         BinOp::Div,
                         bop(
                             BinOp::Sub,
-                            bop(BinOp::Mul, li.clone(), rr.clone()),
-                            bop(BinOp::Mul, lr.clone(), ri.clone()),
+                            bop(BinOp::Mul, li.clone(), rr.clone(), self),
+                            bop(BinOp::Mul, lr.clone(), ri.clone(), self),
+                            self,
                         ),
                         Expr::Ident(tden),
+                        self,
                     );
                     let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
-                    stmts.push(Stmt::Expr(Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(tres)),
-                        Box::new(Expr::ComplexLit {
-                            ty: cx_tid,
-                            re: Box::new(re),
-                            im: Box::new(im),
-                        }),
-                    )));
+                    let __e72 = self.alloc_expr(Expr::Ident(tres));
+                    let re_id = self.alloc_expr(re);
+                    let im_id = self.alloc_expr(im);
+                    let __e73 = self.alloc_expr(Expr::ComplexLit {
+                        ty: cx_tid,
+                        re: re_id,
+                        im: im_id,
+                    });
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, __e72, __e73)));
                     Expr::Ident(tres)
                 } else {
                     let (re, im) = match op {
                         BinOp::Add => (
-                            bop(BinOp::Add, lr.clone(), rr.clone()),
-                            bop(BinOp::Add, li.clone(), ri.clone()),
+                            bop(BinOp::Add, lr.clone(), rr.clone(), self),
+                            bop(BinOp::Add, li.clone(), ri.clone(), self),
                         ),
                         BinOp::Sub => (
-                            bop(BinOp::Sub, lr.clone(), rr.clone()),
-                            bop(BinOp::Sub, li.clone(), ri.clone()),
+                            bop(BinOp::Sub, lr.clone(), rr.clone(), self),
+                            bop(BinOp::Sub, li.clone(), ri.clone(), self),
                         ),
                         _ => (
                             bop(
                                 BinOp::Sub,
-                                bop(BinOp::Mul, lr.clone(), rr.clone()),
-                                bop(BinOp::Mul, li.clone(), ri.clone()),
+                                bop(BinOp::Mul, lr.clone(), rr.clone(), self),
+                                bop(BinOp::Mul, li.clone(), ri.clone(), self),
+                                self,
                             ),
                             bop(
                                 BinOp::Add,
-                                bop(BinOp::Mul, lr.clone(), ri.clone()),
-                                bop(BinOp::Mul, li.clone(), rr.clone()),
+                                bop(BinOp::Mul, lr.clone(), ri.clone(), self),
+                                bop(BinOp::Mul, li.clone(), rr.clone(), self),
+                                self,
                             ),
                         ),
                     };
                     let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
-                    stmts.push(Stmt::Expr(Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(tres)),
-                        Box::new(Expr::ComplexLit {
-                            ty: cx_tid,
-                            re: Box::new(re),
-                            im: Box::new(im),
-                        }),
-                    )));
+                    let __e74 = self.alloc_expr(Expr::Ident(tres));
+                    let re_id = self.alloc_expr(re);
+                    let im_id = self.alloc_expr(im);
+                    let __e75 = self.alloc_expr(Expr::ComplexLit {
+                        ty: cx_tid,
+                        re: re_id,
+                        im: im_id,
+                    });
+                    stmts.push(Stmt::Expr(Expr::Assign(AssignOp::Set, __e74, __e75)));
                     Expr::Ident(tres)
                 }
             }
             BinOp::Eq => bop(
                 BinOp::LogAnd,
-                bop(BinOp::Eq, lr, rr),
-                bop(BinOp::Eq, li, ri),
+                bop(BinOp::Eq, lr, rr, self),
+                bop(BinOp::Eq, li, ri, self),
+                self,
             ),
-            BinOp::Ne => bop(BinOp::LogOr, bop(BinOp::Ne, lr, rr), bop(BinOp::Ne, li, ri)),
+            BinOp::Ne => bop(
+                BinOp::LogOr,
+                bop(BinOp::Ne, lr, rr, self),
+                bop(BinOp::Ne, li, ri, self),
+                self,
+            ),
             _ => {
                 return Err(format!(
                     "operator {:?} is not defined for _Complex operands",
@@ -821,10 +848,8 @@ impl Parser {
                 ))
             }
         };
-        Ok(Expr::StmtExpr {
-            stmts,
-            value: Box::new(value),
-        })
+        let value = self.alloc_expr(value);
+        Ok(Expr::StmtExpr { stmts, value })
     }
 
     pub(super) fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
@@ -840,7 +865,7 @@ impl Parser {
             // `&&`/`||` are ordinary boolean operators on any scalar
             // (complex/decimal/vector included): no operand desugaring.
             if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-                lhs = Expr::BinOp(op, Box::new(lhs), Box::new(rhs));
+                lhs = Expr::BinOp(op, self.alloc_expr(lhs), self.alloc_expr(rhs));
             } else if crate::ast::is_decimal_ty(&lt) || crate::ast::is_decimal_ty(&rt) {
                 lhs = self.dec_desugar_binop(op, lhs, rhs, &lt, &rt)?;
             } else if matches!(lt, Type::Vector(..)) || matches!(rt, Type::Vector(..)) {
@@ -848,7 +873,7 @@ impl Parser {
             } else if matches!(lt, Type::Complex(_)) || matches!(rt, Type::Complex(_)) {
                 lhs = self.cx_desugar_binop(op, lhs, rhs, &lt, &rt)?;
             } else {
-                lhs = Expr::BinOp(op, Box::new(lhs), Box::new(rhs));
+                lhs = Expr::BinOp(op, self.alloc_expr(lhs), self.alloc_expr(rhs));
             }
         }
         Ok(lhs)
@@ -888,11 +913,11 @@ impl Parser {
             );
             let ptr_ty = self.intern_ty(Type::Ptr(Rc::new(base_ty)));
             let call = Expr::Call {
-                callee: Box::new(Expr::Ident(calloc_sym)),
+                callee: { self.alloc_expr(Expr::Ident(calloc_sym)) },
                 args: vec![count_expr.unwrap_or(Expr::Int(1)), Expr::Int(sz)],
                 ret_buf: None,
             };
-            return Ok(Expr::Cast(ptr_ty, Box::new(call)));
+            return Ok(Expr::Cast(ptr_ty, self.alloc_expr(call)));
         }
         if self.cxx_mode && self.is_kw("delete") {
             self.advance();
@@ -904,7 +929,7 @@ impl Parser {
             let free_sym =
                 self.ensure_synthetic_fn("free", Type::Void, vec![Type::Ptr(Rc::new(Type::Void))]);
             return Ok(Expr::Call {
-                callee: Box::new(Expr::Ident(free_sym)),
+                callee: { self.alloc_expr(Expr::Ident(free_sym)) },
                 args: vec![arg],
                 ret_buf: None,
             });
@@ -935,8 +960,8 @@ impl Parser {
                     let tmp = self.alloc_local("", vty);
                     stmts.push(Stmt::Expr(Expr::Assign(
                         AssignOp::Set,
-                        Box::new(Expr::Ident(tmp)),
-                        Box::new(value),
+                        self.alloc_expr(Expr::Ident(tmp)),
+                        self.alloc_expr(value),
                     )));
                     stmts.extend(self.emit_cleanup_calls(&cleanups));
                     value = Expr::Ident(tmp);
@@ -946,10 +971,8 @@ impl Parser {
                     value = Expr::Int(0);
                 }
             }
-            return self.parse_postfix_from(Expr::StmtExpr {
-                stmts,
-                value: Box::new(value),
-            });
+            let value = self.alloc_expr(value);
+            return self.parse_postfix_from(Expr::StmtExpr { stmts, value });
         }
         if self.is_punct("(") {
             let save = self.pos;
@@ -975,7 +998,7 @@ impl Parser {
                         self.syms[sym].qnode = q.clone();
                         let lit = Expr::CompoundLit { sym, entries };
                         let wrapped = if q.has_any() {
-                            Expr::Qual(q, Box::new(lit))
+                            Expr::Qual(q, self.alloc_expr(lit))
                         } else {
                             lit
                         };
@@ -983,9 +1006,9 @@ impl Parser {
                     }
                     let e = self.parse_unary()?;
                     let tid = self.intern_ty(ty);
-                    let c = Expr::Cast(tid, Box::new(e));
+                    let c = Expr::Cast(tid, self.alloc_expr(e));
                     return Ok(if q.has_any() {
-                        Expr::Qual(q, Box::new(c))
+                        Expr::Qual(q, self.alloc_expr(c))
                     } else {
                         c
                     });
@@ -1000,7 +1023,7 @@ impl Parser {
             return Ok(Expr::IncDec {
                 inc: true,
                 pre: true,
-                e: Box::new(e),
+                e: { self.alloc_expr(e) },
             });
         }
         if self.is_punct("--") {
@@ -1010,7 +1033,7 @@ impl Parser {
             return Ok(Expr::IncDec {
                 inc: false,
                 pre: true,
-                e: Box::new(e),
+                e: { self.alloc_expr(e) },
             });
         }
         // GNU `__real__` / `__imag__` operators.
@@ -1061,11 +1084,11 @@ impl Parser {
                     _ => Type::Decimal32,
                 };
                 let dt_tid = self.intern_ty(dt.clone());
-                let zero = Expr::Cast(dt_tid, Box::new(Expr::Int(0)));
+                let zero = Expr::Cast(dt_tid, self.alloc_expr(Expr::Int(0)));
                 let et = self.expr_type(&e);
                 return self.dec_desugar_binop(BinOp::Sub, zero, e, &dt, &et);
             }
-            return Ok(Expr::UnaryOp(op, Box::new(e)));
+            return Ok(Expr::UnaryOp(op, self.alloc_expr(e)));
         }
         if self.is_kw("sizeof") {
             self.advance();
@@ -1095,7 +1118,7 @@ impl Parser {
                                 .collect();
                             return Ok(Expr::StmtExpr {
                                 stmts: vec![Stmt::Decl(defs)],
-                                value: Box::new(Expr::Sizeof {
+                                value: self.alloc_expr(Expr::Sizeof {
                                     ty: Some(tid),
                                     e: None,
                                 }),
@@ -1113,7 +1136,7 @@ impl Parser {
             let e = self.parse_unary()?;
             return Ok(Expr::Sizeof {
                 ty: None,
-                e: Some(Box::new(e)),
+                e: Some(self.alloc_expr(e)),
             });
         }
         // C11 `_Alignof` / C23 `alignof`.
@@ -1157,6 +1180,7 @@ impl Parser {
                 // fall back to expression form
                 let e = self.parse_unary()?;
                 super::sema::collect_used_syms_expr(
+                    &self.expr_arena,
                     &self.stmt_arena,
                     &e,
                     &mut self.pre_opt_used_syms,
@@ -1193,6 +1217,7 @@ impl Parser {
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
                     super::sema::collect_used_syms_expr(
+                        &self.expr_arena,
                         &self.stmt_arena,
                         &e,
                         &mut self.pre_opt_used_syms,
@@ -1205,6 +1230,7 @@ impl Parser {
                     self.expect_punct(":")?;
                     let e = self.parse_assign()?;
                     super::sema::collect_used_syms_expr(
+                        &self.expr_arena,
                         &self.stmt_arena,
                         &e,
                         &mut self.pre_opt_used_syms,
@@ -1236,7 +1262,7 @@ impl Parser {
                 self.advance();
                 let idx = self.parse_expr()?;
                 self.expect_punct("]")?;
-                e = Expr::Index(Box::new(e), Box::new(idx));
+                e = Expr::Index(self.alloc_expr(e), self.alloc_expr(idx));
             } else if self.is_punct("(") {
                 self.advance();
                 let mut args = vec![];
@@ -1328,7 +1354,7 @@ impl Parser {
                             self.cx_materialize_ty(std::mem::replace(arg, Expr::Int(0)), aty);
                         *arg = Expr::StmtExpr {
                             stmts: vec![stmt],
-                            value: Box::new(Expr::Ident(t)),
+                            value: self.alloc_expr(Expr::Ident(t)),
                         };
                     }
                 }
@@ -1354,18 +1380,18 @@ impl Parser {
                     _ => None,
                 };
                 e = Expr::Call {
-                    callee: Box::new(e),
+                    callee: { self.alloc_expr(e) },
                     args,
                     ret_buf,
                 };
             } else if self.is_punct(".") {
                 self.advance();
                 let name = self.expect_ident()?;
-                e = Expr::Field(Box::new(e), name);
+                e = Expr::Field(self.alloc_expr(e), name);
             } else if self.is_punct("->") {
                 self.advance();
                 let name = self.expect_ident()?;
-                e = Expr::PtrField(Box::new(e), name);
+                e = Expr::PtrField(self.alloc_expr(e), name);
             } else if self.is_punct("++") || self.is_punct("--") {
                 let inc = self.is_punct("++");
                 self.advance();
@@ -1373,7 +1399,7 @@ impl Parser {
                 e = Expr::IncDec {
                     inc,
                     pre: false,
-                    e: Box::new(e),
+                    e: { self.alloc_expr(e) },
                 };
             } else {
                 break;
@@ -1427,7 +1453,7 @@ impl Parser {
         if let Some((is_root, segs, end_pos)) = self.cxx_peek_qual_path(self.pos) {
             if let Some((val, tid)) = self.cxx_lookup_scoped_enum_val(is_root, &segs) {
                 self.pos = end_pos;
-                return Ok(Expr::Cast(tid, Box::new(Expr::Int(val))));
+                return Ok(Expr::Cast(tid, self.alloc_expr(Expr::Int(val))));
             }
             if let Some(id) = self.cxx_lookup_qualified(is_root, &segs) {
                 self.pos = end_pos;
@@ -1507,7 +1533,7 @@ impl Parser {
             self.advance();
             // C23: nullptr has type void* (sizeof(nullptr) == sizeof(void*)).
             let vp = self.intern_ty(Type::Ptr(Rc::new(Type::Void)));
-            return Ok(Expr::Cast(vp, Box::new(Expr::Int(0))));
+            return Ok(Expr::Cast(vp, self.alloc_expr(Expr::Int(0))));
         }
         let t = self.cur().cloned();
         match t {
@@ -1522,34 +1548,36 @@ impl Parser {
             Some(Tok::Long(v)) => {
                 self.advance();
                 if self.long_size == 8 || v > i32::MAX as i64 || v < i32::MIN as i64 {
-                    Ok(Expr::Cast(TID_I64, Box::new(Expr::Int(v))))
+                    Ok(Expr::Cast(TID_I64, self.alloc_expr(Expr::Int(v))))
                 } else {
-                    Ok(Expr::Cast(TID_I32, Box::new(Expr::Int(v))))
+                    Ok(Expr::Cast(TID_I32, self.alloc_expr(Expr::Int(v))))
                 }
             }
             Some(Tok::ULong(v)) => {
                 self.advance();
                 if self.long_size == 8 || v > u32::MAX as u64 {
-                    Ok(Expr::Cast(TID_U64, Box::new(Expr::UInt(v))))
+                    Ok(Expr::Cast(TID_U64, self.alloc_expr(Expr::UInt(v))))
                 } else {
-                    Ok(Expr::Cast(TID_U32, Box::new(Expr::UInt(v))))
+                    Ok(Expr::Cast(TID_U32, self.alloc_expr(Expr::UInt(v))))
                 }
             }
             Some(Tok::HexLong(v)) => {
                 self.advance();
                 if self.long_size == 8 {
-                    Ok(Expr::Cast(TID_I64, Box::new(Expr::Int(v as i64))))
+                    Ok(Expr::Cast(TID_I64, {
+                        self.alloc_expr(Expr::Int(v as i64))
+                    }))
                 } else {
-                    Ok(Expr::Cast(TID_U32, Box::new(Expr::UInt(v))))
+                    Ok(Expr::Cast(TID_U32, self.alloc_expr(Expr::UInt(v))))
                 }
             }
             Some(Tok::LLong(v)) => {
                 self.advance();
-                Ok(Expr::Cast(TID_I64, Box::new(Expr::Int(v))))
+                Ok(Expr::Cast(TID_I64, self.alloc_expr(Expr::Int(v))))
             }
             Some(Tok::ULLong(v)) => {
                 self.advance();
-                Ok(Expr::Cast(TID_U64, Box::new(Expr::UInt(v))))
+                Ok(Expr::Cast(TID_U64, self.alloc_expr(Expr::UInt(v))))
             }
             Some(Tok::BitInt(v, signed, bits)) => {
                 self.advance();
@@ -1565,24 +1593,22 @@ impl Parser {
                     let hi = (v >> 64) as u64;
                     let lo = v as u64;
                     let t128 = self.intern_ty(Type::BitInt(128, signed));
-                    Expr::BinOp(
-                        BinOp::BitOr,
-                        Box::new(Expr::BinOp(
-                            BinOp::Shl,
-                            Box::new(Expr::Cast(t128, Box::new(Expr::UInt(hi)))),
-                            Box::new(Expr::Int(64)),
-                        )),
-                        Box::new(Expr::Cast(t128, Box::new(Expr::UInt(lo)))),
-                    )
+                    let __e108 = self.alloc_expr(Expr::UInt(hi));
+                    let __e109 = self.alloc_expr(Expr::Cast(t128, __e108));
+                    let __e110 = self.alloc_expr(Expr::Int(64));
+                    let __e111 = self.alloc_expr(Expr::BinOp(BinOp::Shl, __e109, __e110));
+                    let __e112 = self.alloc_expr(Expr::UInt(lo));
+                    let __e113 = self.alloc_expr(Expr::Cast(t128, __e112));
+                    Expr::BinOp(BinOp::BitOr, __e111, __e113)
                 };
                 let tid = self.intern_ty(ty);
-                Ok(Expr::Cast(tid, Box::new(val_expr)))
+                Ok(Expr::Cast(tid, self.alloc_expr(val_expr)))
             }
             Some(Tok::Float(v, kind)) => {
                 self.advance();
                 Ok(match kind {
-                    1 => Expr::Cast(TID_F32, Box::new(Expr::Float(v))),
-                    2 => Expr::Cast(TID_F80, Box::new(Expr::Float(v))),
+                    1 => Expr::Cast(TID_F32, self.alloc_expr(Expr::Float(v))),
+                    2 => Expr::Cast(TID_F80, self.alloc_expr(Expr::Float(v))),
                     _ => Expr::Float(v),
                 })
             }
@@ -1596,10 +1622,10 @@ impl Parser {
                 if kind == 4 {
                     // u8'x' is a C23 addition.
                     self.require_std(5, "u8 character literal")?;
-                    Ok(Expr::Cast(TID_U8, Box::new(Expr::Char(v))))
+                    Ok(Expr::Cast(TID_U8, self.alloc_expr(Expr::Char(v))))
                 } else {
                     let wt = self.intern_ty(crate::ast::wide_elem(kind));
-                    Ok(Expr::Cast(wt, Box::new(Expr::Char(v))))
+                    Ok(Expr::Cast(wt, self.alloc_expr(Expr::Char(v))))
                 }
             }
             Some(Tok::WStr(s, kind)) => {
@@ -1618,8 +1644,8 @@ impl Parser {
                 let cx_tid = self.intern_ty(Type::Complex(Rc::new(Type::F80)));
                 Ok(Expr::ComplexLit {
                     ty: cx_tid,
-                    re: Box::new(Expr::F80Lit([0u8; 16])),
-                    im: Box::new(Expr::F80Lit(bytes)),
+                    re: self.alloc_expr(Expr::F80Lit([0u8; 16])),
+                    im: self.alloc_expr(Expr::F80Lit(bytes)),
                 })
             }
             Some(Tok::Imag(v, kind)) => {
@@ -1632,8 +1658,8 @@ impl Parser {
                 let cx_tid = self.intern_ty(Type::Complex(Rc::new(elem)));
                 Ok(Expr::ComplexLit {
                     ty: cx_tid,
-                    re: Box::new(Expr::Float(0.0)),
-                    im: Box::new(Expr::Float(v)),
+                    re: self.alloc_expr(Expr::Float(0.0)),
+                    im: self.alloc_expr(Expr::Float(v)),
                 })
             }
             Some(Tok::Char(v)) => {
@@ -1701,7 +1727,7 @@ impl Parser {
                                     _ => None,
                                 };
                                 return Ok(Expr::Call {
-                                    callee: Box::new(Expr::Ident(adl_id)),
+                                    callee: { self.alloc_expr(Expr::Ident(adl_id)) },
                                     args,
                                     ret_buf,
                                 });

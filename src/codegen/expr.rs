@@ -98,10 +98,21 @@ impl<'a> CodeGen<'a> {
                 callee,
                 args,
                 ret_buf,
-            } => self.gen_call(callee, args, *ret_buf),
-            Expr::BinOp(op, l, r) => self.eval_binop(*op, l, r),
-            Expr::UnaryOp(op, e) => self.eval_unary(*op, e),
+            } => {
+                let parser = self.parser;
+                self.gen_call(parser.expr_ref(*callee), args, *ret_buf)
+            }
+            Expr::BinOp(op, l, r) => {
+                let parser = self.parser;
+                self.eval_binop(*op, parser.expr_ref(*l), parser.expr_ref(*r))
+            }
+            Expr::UnaryOp(op, e) => {
+                let parser = self.parser;
+                self.eval_unary(*op, parser.expr_ref(*e))
+            }
             Expr::IncDec { inc, pre, e } => {
+                let parser = self.parser;
+                let e = parser.expr_ref(*e);
                 let ty = self.parser.expr_type(e);
                 if self.is_f80(&ty) {
                     self.gen_f80_incdec(*inc, *pre, e, &ty);
@@ -129,7 +140,7 @@ impl<'a> CodeGen<'a> {
                     }
                     return;
                 }
-                if let Expr::Ident(sym) = &**e {
+                if let Expr::Ident(sym) = e {
                     if let Some(fr) = self.freg_of.get(*sym).copied().flatten() {
                         // FP incdec goes through memory; spill the XMM reg.
                         let slot = self.parser.syms[*sym].slot.unwrap();
@@ -160,13 +171,21 @@ impl<'a> CodeGen<'a> {
                 };
                 self.b.incdec(*inc, *pre, &eff_ty);
             }
-            Expr::Assign(op, l, r) => self.eval_assign(*op, l, r),
+            Expr::Assign(op, l, r) => {
+                let parser = self.parser;
+                self.eval_assign(*op, parser.expr_ref(*l), parser.expr_ref(*r))
+            }
             Expr::Cast(ty, e) => {
+                let parser = self.parser;
+                let e = parser.expr_ref(*e);
                 self.eval(e);
                 let from = self.parser.expr_type(e);
                 self.cast_conv(&from, self.parser.ty(*ty));
             }
-            Expr::Qual(_, inner) => self.eval(inner),
+            Expr::Qual(_, inner) => {
+                let parser = self.parser;
+                self.eval(parser.expr_ref(*inner))
+            }
             Expr::StmtExpr { stmts, value } => {
                 let mut map: std::collections::HashMap<String, String> =
                     std::collections::HashMap::new();
@@ -185,7 +204,7 @@ impl<'a> CodeGen<'a> {
                 for s in stmts {
                     self.gen_stmt(s);
                 }
-                self.eval(value);
+                self.eval(self.parser.expr_ref(*value));
                 if pushed {
                     self.lgt_scopes.pop();
                 }
@@ -194,6 +213,7 @@ impl<'a> CodeGen<'a> {
                 self.eval_cx(e);
             }
             Expr::ComplexPart { imag, e: inner } => {
+                let inner = self.parser.expr_ref(*inner);
                 let ty = self.parser.expr_type(inner);
                 let elem = self.cx_elem(&ty);
                 if !matches!(ty, Type::Complex(_)) {
@@ -205,7 +225,7 @@ impl<'a> CodeGen<'a> {
                 } else {
                     let off = if *imag { self.type_size(&elem) } else { 0 };
                     let is_lval = matches!(
-                        inner.as_ref(),
+                        inner,
                         Expr::Ident(_)
                             | Expr::Index(..)
                             | Expr::Field(..)
@@ -225,6 +245,10 @@ impl<'a> CodeGen<'a> {
             }
             Expr::AtomicOp { .. } => self.eval_atomic_op(e),
             Expr::Cond(c, a, b) => {
+                let parser = self.parser;
+                let c = parser.expr_ref(*c);
+                let a = parser.expr_ref(*a);
+                let b = parser.expr_ref(*b);
                 // The result type is the usual arithmetic conversion of both
                 // arms; convert each arm, otherwise e.g. `c ? 1.0 : -1` keeps
                 // the raw integer bits in a double slot.
@@ -252,6 +276,7 @@ impl<'a> CodeGen<'a> {
                 self.b.label(&end);
             }
             Expr::BuiltinConstP(inner) => {
+                let inner = self.parser.expr_ref(*inner);
                 let v = if self.parser.const_eval_ice(inner).is_some()
                     || self.parser.const_eval_f64(inner).is_some()
                 {
@@ -274,10 +299,12 @@ impl<'a> CodeGen<'a> {
                         };
                         self.b.imm(sz as i64);
                     }
-                } else if let Some(Expr::Str(s)) = e.as_deref() {
+                } else if let Some(Expr::Str(s)) = e.map(|id| self.parser.expr_ref(id)) {
                     self.b.imm((s.len() + 1) as i64);
                 } else if let Some(e) = e {
-                    let rt = self.parser.resolve_ty(&self.parser.expr_type(e));
+                    let rt = self
+                        .parser
+                        .resolve_ty(&self.parser.expr_type(self.parser.expr_ref(*e)));
                     if crate::ast::type_has_vla(&rt) {
                         self.emit_type_size(&rt);
                     } else {
@@ -293,6 +320,9 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::Index(base, idx) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
+                let idx = parser.expr_ref(*idx);
                 self.eval_index_base(base);
                 self.push();
                 self.eval(idx);
@@ -320,6 +350,8 @@ impl<'a> CodeGen<'a> {
                 self.load_value(&elem);
             }
             Expr::Field(base, name) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 let st = self.parser.expr_type(base);
                 if let Some(bit) = self.parser.field_bit(&st, name) {
                     self.bitfield_read(base, false, bit);
@@ -332,6 +364,8 @@ impl<'a> CodeGen<'a> {
                 self.load_value(&ty);
             }
             Expr::PtrField(base, name) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 let st = self.parser.expr_type(base);
                 if let Some(bit) = self.parser.field_bit(&st, name) {
                     self.bitfield_read(base, true, bit);
@@ -357,6 +391,7 @@ impl<'a> CodeGen<'a> {
                 self.load_var(*sym);
             }
             Expr::VaStart { ap, state } => {
+                let ap = self.parser.expr_ref(*ap);
                 if matches!(self.target, Target::X86_64 | Target::Aarch64) {
                     self.eval(ap);
                 } else {
@@ -367,6 +402,7 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::VaArg(ap, ty) => {
+                let ap = self.parser.expr_ref(*ap);
                 if matches!(self.target, Target::X86_64 | Target::Aarch64) {
                     self.eval(ap);
                 } else {
@@ -375,11 +411,12 @@ impl<'a> CodeGen<'a> {
                 self.b.va_arg_fetch(self.parser.ty(*ty));
             }
             Expr::VaEnd(ap) => {
-                self.eval(ap);
+                self.eval(self.parser.expr_ref(*ap));
             }
             Expr::VaCopy { dst, src, state } => {
-                self.eval(src);
+                self.eval(self.parser.expr_ref(*src));
                 self.push();
+                let dst = self.parser.expr_ref(*dst);
                 if matches!(self.target, Target::X86_64 | Target::Aarch64) {
                     self.eval(dst);
                 } else {
@@ -514,11 +551,7 @@ impl<'a> CodeGen<'a> {
                 let want = if is_cmp {
                     dbl
                 } else {
-                    is_double_ty(&self.parser.expr_type(&Expr::BinOp(
-                        op,
-                        Box::new(l.clone()),
-                        Box::new(r.clone()),
-                    )))
+                    is_double_ty(&binop_ty(self.parser, op, &lty, &rty))
                 };
                 // x86-64 direct FP path: evaluate operands straight into
                 // xmm registers, avoiding accumulator push/pop + shuffles.
@@ -527,11 +560,7 @@ impl<'a> CodeGen<'a> {
                     && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
                     && self.target == Target::X86_64
                 {
-                    let res_ty = self.parser.expr_type(&Expr::BinOp(
-                        op,
-                        Box::new(l.clone()),
-                        Box::new(r.clone()),
-                    ));
+                    let res_ty = binop_ty(self.parser, op, &lty, &rty);
                     if matches!(res_ty, Type::F64)
                         && self.fp_can_eval(r, "%xmm1", "%xmm0", 2)
                         && self.fp_can_eval(l, "%xmm0", "%xmm2", 1)
@@ -609,11 +638,7 @@ impl<'a> CodeGen<'a> {
                 if is_cmp {
                     self.b.compare(op, want, conv_ty.as_ref().unwrap_or(&lty));
                 } else {
-                    let res = self.parser.expr_type(&Expr::BinOp(
-                        op,
-                        Box::new(l.clone()),
-                        Box::new(r.clone()),
-                    ));
+                    let res = binop_ty(self.parser, op, &lty, &rty);
                     let ty = if let Some(ct) = &conv_ty {
                         ct.clone()
                     } else if is_double_ty(&lty) {
@@ -1102,7 +1127,7 @@ impl<'a> CodeGen<'a> {
                 if self.is_f80(&targets[i]) {
                     if let Expr::StmtExpr { stmts, value } = arg {
                         self.gen_materialized_stmts(stmts);
-                        self.eval(value);
+                        self.eval(self.parser.expr_ref(*value));
                     } else {
                         self.eval(arg);
                     }
@@ -1118,7 +1143,7 @@ impl<'a> CodeGen<'a> {
                 {
                     if let Expr::StmtExpr { stmts, value } = arg {
                         self.gen_materialized_stmts(stmts);
-                        self.eval(value);
+                        self.eval(self.parser.expr_ref(*value));
                     } else {
                         self.eval(arg);
                     }
@@ -1133,7 +1158,7 @@ impl<'a> CodeGen<'a> {
                 {
                     if let Expr::StmtExpr { stmts, value } = arg {
                         self.gen_materialized_stmts(stmts);
-                        self.eval(value);
+                        self.eval(self.parser.expr_ref(*value));
                     } else {
                         self.eval(arg);
                     }
@@ -1145,7 +1170,7 @@ impl<'a> CodeGen<'a> {
                     // One 16-byte NEON slot: load the temp, store as one slot.
                     if let Expr::StmtExpr { stmts, value } = arg {
                         self.gen_materialized_stmts(stmts);
-                        self.eval(value);
+                        self.eval(self.parser.expr_ref(*value));
                     } else {
                         self.eval_wide_typed_m(arg, &targets[i]);
                     }
@@ -1164,7 +1189,7 @@ impl<'a> CodeGen<'a> {
                     // straight from its slot — no stack temp interleaved
                     // with the outgoing argument slots.
                     if let Expr::StmtExpr { stmts, value } = arg {
-                        if let Expr::Ident(sym) = value.as_ref() {
+                        if let Expr::Ident(sym) = self.parser.expr_ref(*value) {
                             if *self.parser.sym_ty(*sym) != targets[i] {
                                 // Temp element type differs from the parameter
                                 // type: fall through to the converting path.
@@ -1326,7 +1351,7 @@ impl<'a> CodeGen<'a> {
                 }
                 if let Expr::StmtExpr { stmts, value } = arg {
                     self.gen_materialized_stmts(stmts);
-                    self.eval(value);
+                    self.eval(self.parser.expr_ref(*value));
                 } else {
                     self.eval(arg);
                 }
@@ -1588,6 +1613,9 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::Index(base, idx) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
+                let idx = parser.expr_ref(*idx);
                 self.eval_index_base(base);
                 self.push();
                 self.eval(idx);
@@ -1614,27 +1642,40 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::Field(base, name) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 self.eval_lvalue(base);
                 let off = self.parser.field_offset(&self.parser.expr_type(base), name);
                 self.b.add_const(off);
             }
             Expr::PtrField(base, name) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 self.eval(base);
                 let off = self.parser.field_offset(&self.parser.expr_type(base), name);
                 self.b.add_const(off);
             }
-            Expr::UnaryOp(UnOp::Deref, inner) => self.eval(inner),
+            Expr::UnaryOp(UnOp::Deref, inner) => {
+                let parser = self.parser;
+                self.eval(parser.expr_ref(*inner))
+            }
             Expr::Cast(_, inner) if is_big_vec(&self.parser.expr_type(e)) => {
+                let parser = self.parser;
+                let inner = parser.expr_ref(*inner);
                 let from = self.parser.expr_type(inner);
                 let to = self.parser.expr_type(e);
                 self.eval_lvalue(inner);
                 self.cast_conv(&from, &to);
             }
-            Expr::Qual(_, inner) => self.eval_lvalue(inner),
+            Expr::Qual(_, inner) => {
+                let parser = self.parser;
+                self.eval_lvalue(parser.expr_ref(*inner))
+            }
             Expr::ComplexPart { imag, e: inner } => {
                 // Address of a complex part: base address plus the part
                 // offset (makes `__real__ z op= v`, `&__imag__ z`, and
                 // part inc/dec work through the generic lvalue paths).
+                let inner = self.parser.expr_ref(*inner);
                 self.eval_lvalue(inner);
                 if *imag {
                     let ity = self.parser.expr_type(inner);
@@ -1650,6 +1691,10 @@ impl<'a> CodeGen<'a> {
                 self.compound_lit_addr(*sym);
             }
             Expr::Cond(c, a, b) => {
+                let parser = self.parser;
+                let c = parser.expr_ref(*c);
+                let a = parser.expr_ref(*a);
+                let b = parser.expr_ref(*b);
                 // A conditional yielding an aggregate: both branches must
                 // produce an address, not the first eightbytes of a value.
                 let els = self.new_label("else");
@@ -1664,14 +1709,14 @@ impl<'a> CodeGen<'a> {
             }
             Expr::StmtExpr { stmts, value } => {
                 self.gen_materialized_stmts(stmts);
-                self.eval_lvalue(value);
+                self.eval_lvalue(self.parser.expr_ref(*value));
             }
             other => {
                 if std::env::var_os("CRUSTY_DEBUG").is_some() {
                     let d = format!("{:?}", other);
                     let mut extra = String::new();
                     if let Expr::IncDec { e, .. } = other {
-                        if let Expr::Ident(s) = &**e {
+                        if let Expr::Ident(s) = self.parser.expr_ref(*e) {
                             extra = format!(
                                 " ident={} ty={:?}",
                                 self.parser.syms[*s].name, self.parser.syms[*s].ty
@@ -1682,6 +1727,138 @@ impl<'a> CodeGen<'a> {
                 }
                 self.eval(other)
             }
+        }
+    }
+}
+
+fn binop_ty(parser: &Parser, op: BinOp, a: &Type, b: &Type) -> Type {
+    if matches!(op, BinOp::Add | BinOp::Sub) {
+        if matches!(a, Type::Ptr(_) | Type::Array(..) | Type::Vla(..)) && is_int_ty(b) {
+            return match a {
+                Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e.clone()),
+                t => t.clone(),
+            };
+        }
+        if matches!(op, BinOp::Add)
+            && matches!(b, Type::Ptr(_) | Type::Array(..) | Type::Vla(..))
+            && is_int_ty(a)
+        {
+            return match b {
+                Type::Array(e, _) | Type::Vla(e, _) => Type::Ptr(e.clone()),
+                t => t.clone(),
+            };
+        }
+        if matches!(op, BinOp::Sub)
+            && matches!(a, Type::Ptr(_) | Type::Array(..) | Type::Vla(..))
+            && matches!(b, Type::Ptr(_) | Type::Array(..) | Type::Vla(..))
+        {
+            return if crate::ast::target_ptr_size(parser.target) == 4 {
+                Type::I32
+            } else {
+                Type::I64
+            };
+        }
+    }
+    if matches!(
+        op,
+        BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::LogAnd
+            | BinOp::LogOr
+    ) {
+        Type::I32
+    } else if crate::ast::decimal_width(a).is_some() || crate::ast::decimal_width(b).is_some() {
+        match crate::ast::decimal_width(a)
+            .unwrap_or(0)
+            .max(crate::ast::decimal_width(b).unwrap_or(0))
+        {
+            128 => Type::Decimal128,
+            64 => Type::Decimal64,
+            _ => Type::Decimal32,
+        }
+    } else if matches!(a, Type::F80) || matches!(b, Type::F80) {
+        Type::F80
+    } else if matches!(a, Type::F64) || matches!(b, Type::F64) {
+        Type::F64
+    } else if matches!(a, Type::F32) || matches!(b, Type::F32) {
+        Type::F32
+    } else if let (Type::BitInt(ab, asg), Type::BitInt(bb, bsg)) = (a, b) {
+        let bits = (*ab).max(*bb);
+        let sg = if ab == bb {
+            *asg && *bsg
+        } else if ab > bb {
+            *asg
+        } else {
+            *bsg
+        };
+        Type::BitInt(bits, sg)
+    } else if matches!(a, Type::I128 | Type::U128) || matches!(b, Type::I128 | Type::U128) {
+        if matches!(op, BinOp::Shl | BinOp::Shr) {
+            if matches!(a, Type::I128 | Type::U128) {
+                a.clone()
+            } else {
+                b.clone()
+            }
+        } else if matches!(a, Type::U128) || matches!(b, Type::U128) {
+            Type::U128
+        } else {
+            Type::I128
+        }
+    } else if matches!(a, Type::BitInt(..)) || matches!(b, Type::BitInt(..)) {
+        fn promoted(t: &Type) -> Type {
+            match t {
+                Type::I8 | Type::I16 | Type::U8 | Type::U16 | Type::Bool => Type::I32,
+                other => other.clone(),
+            }
+        }
+        fn std_width(t: &Type) -> Option<u16> {
+            match t {
+                Type::I32 | Type::U32 => Some(32),
+                Type::I64 | Type::U64 => Some(64),
+                _ => None,
+            }
+        }
+        let (bi_bits, bi_sg, other) = if let Type::BitInt(bits, sg) = a {
+            (*bits, *sg, promoted(b))
+        } else if let Type::BitInt(bits, sg) = b {
+            (*bits, *sg, promoted(a))
+        } else {
+            unreachable!()
+        };
+        if let Some(ow) = std_width(&other) {
+            if bi_bits > ow {
+                Type::BitInt(bi_bits, bi_sg)
+            } else {
+                other
+            }
+        } else {
+            Type::BitInt(bi_bits, bi_sg)
+        }
+    } else {
+        fn promoted(t: &Type) -> Type {
+            match t {
+                Type::I8 | Type::I16 | Type::U8 | Type::U16 | Type::Bool => Type::I32,
+                other => other.clone(),
+            }
+        }
+        let pa = promoted(a);
+        let pb = promoted(b);
+        if matches!(pa, Type::U64) || matches!(pb, Type::U64) {
+            Type::U64
+        } else if matches!(pa, Type::I64) || matches!(pb, Type::I64) {
+            Type::I64
+        } else if matches!(pa, Type::U32) || matches!(pb, Type::U32) {
+            Type::U32
+        } else if matches!(pa, Type::Ptr(_)) {
+            pa
+        } else if matches!(pb, Type::Ptr(_)) {
+            pb
+        } else {
+            Type::I32
         }
     }
 }

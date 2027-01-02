@@ -256,7 +256,10 @@ impl<'a> CodeGen<'a> {
                 let (re, im) = match self.cx_static_parts(&val, &std::collections::HashMap::new()) {
                     Some((r, i)) => (Expr::Float(r), Expr::Float(i)),
                     None => match &val {
-                        Expr::ComplexLit { re, im, .. } => ((**re).clone(), (**im).clone()),
+                        Expr::ComplexLit { re, im, .. } => (
+                            self.parser.expr_ref(*re).clone(),
+                            self.parser.expr_ref(*im).clone(),
+                        ),
                         Expr::InitList(entries) => {
                             let mut parts: Vec<Expr> =
                                 entries.iter().map(|e| e.value.clone()).collect();
@@ -516,9 +519,11 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::Str(_) => None,
-            Expr::UnaryOp(UnOp::Addr, inner) => self.sym_addr_lvalue(inner),
-            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
+            Expr::UnaryOp(UnOp::Addr, inner) => self.sym_addr_lvalue(self.parser.expr_ref(*inner)),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(self.parser.expr_ref(*inner)),
             Expr::Index(base, idx) => {
+                let base = self.parser.expr_ref(*base);
+                let idx = self.parser.expr_ref(*idx);
                 let (name, off) = self.sym_addr_value(base)?;
                 let i = self.parser.const_eval(idx)?;
                 let elem = match self.parser.expr_type(base) {
@@ -528,6 +533,8 @@ impl<'a> CodeGen<'a> {
                 Some((name, off + i * elem as i64))
             }
             Expr::BinOp(BinOp::Add, a, b) => {
+                let a = self.parser.expr_ref(*a);
+                let b = self.parser.expr_ref(*b);
                 if let Some((name, off)) = self.sym_addr(a) {
                     if let Some(v) = self.parser.const_eval(b) {
                         return Some((name, off + v));
@@ -537,7 +544,9 @@ impl<'a> CodeGen<'a> {
                 let v = self.parser.const_eval(a)?;
                 Some((name, off + v))
             }
-            Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.sym_addr(inner),
+            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                self.sym_addr(self.parser.expr_ref(*inner))
+            }
             _ => None,
         }
     }
@@ -554,8 +563,10 @@ impl<'a> CodeGen<'a> {
             Expr::Field(..) if matches!(self.parser.expr_type(e), Type::Array(..)) => {
                 self.sym_addr_lvalue(e)
             }
-            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
-            Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.sym_addr_value(inner),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(self.parser.expr_ref(*inner)),
+            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                self.sym_addr_value(self.parser.expr_ref(*inner))
+            }
             other => self.sym_addr(other),
         }
     }
@@ -573,6 +584,8 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::Index(base, idx) => {
+                let base = self.parser.expr_ref(*base);
+                let idx = self.parser.expr_ref(*idx);
                 let (name, off) = self.sym_addr_value(base)?;
                 let i = self.parser.const_eval(idx)?;
                 let elem = match self.parser.expr_type(base) {
@@ -582,12 +595,15 @@ impl<'a> CodeGen<'a> {
                 Some((name, off + i * elem as i64))
             }
             Expr::Field(base, name) => {
+                let base = self.parser.expr_ref(*base);
                 let (gname, off) = self.sym_addr_lvalue(base)?;
                 let fo = self.parser.field_offset(&self.parser.expr_type(base), name);
                 Some((gname, off + fo as i64))
             }
-            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(inner),
-            Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.sym_addr_lvalue(inner),
+            Expr::UnaryOp(UnOp::Deref, inner) => self.sym_addr(self.parser.expr_ref(*inner)),
+            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                self.sym_addr_lvalue(self.parser.expr_ref(*inner))
+            }
             other => self.sym_addr(other),
         }
     }
@@ -609,15 +625,18 @@ impl<'a> CodeGen<'a> {
         env: &std::collections::HashMap<SymId, (f64, f64)>,
     ) -> Option<(f64, f64)> {
         match e {
-            Expr::ComplexLit { re, im, .. } => {
-                Some((self.scalar_static(re, env)?, self.scalar_static(im, env)?))
-            }
+            Expr::ComplexLit { re, im, .. } => Some((
+                self.scalar_static(self.parser.expr_ref(*re), env)?,
+                self.scalar_static(self.parser.expr_ref(*im), env)?,
+            )),
             Expr::StmtExpr { stmts, value } => {
                 let mut env = env.clone();
                 for stmt in stmts {
                     match stmt {
                         Stmt::Expr(Expr::Assign(AssignOp::Set, l, r)) => {
-                            if let Expr::Ident(sym) = l.as_ref() {
+                            let l = self.parser.expr_ref(*l);
+                            let r = self.parser.expr_ref(*r);
+                            if let Expr::Ident(sym) = l {
                                 let v = self
                                     .cx_static_parts(r, &env)
                                     .or_else(|| self.scalar_static(r, &env).map(|x| (x, 0.0)))?;
@@ -629,23 +648,23 @@ impl<'a> CodeGen<'a> {
                         _ => return None,
                     }
                 }
-                self.cx_static_parts(value, &env)
+                self.cx_static_parts(self.parser.expr_ref(*value), &env)
             }
             Expr::Ident(sym) => env.get(sym).copied(),
             Expr::Cast(to, inner) => {
                 if matches!(self.parser.ty(*to), Type::Complex(_)) {
-                    self.cx_static_parts(inner, env)
+                    self.cx_static_parts(self.parser.expr_ref(*inner), env)
                 } else {
                     self.scalar_static(e, env).map(|v| (v, 0.0))
                 }
             }
-            Expr::Qual(_, inner) => self.cx_static_parts(inner, env),
+            Expr::Qual(_, inner) => self.cx_static_parts(self.parser.expr_ref(*inner), env),
             Expr::Cond(c, a, b) => {
-                let cv = self.scalar_static(c, env)?;
+                let cv = self.scalar_static(self.parser.expr_ref(*c), env)?;
                 if cv != 0.0 {
-                    self.cx_static_parts(a, env)
+                    self.cx_static_parts(self.parser.expr_ref(*a), env)
                 } else {
-                    self.cx_static_parts(b, env)
+                    self.cx_static_parts(self.parser.expr_ref(*b), env)
                 }
             }
             other => self.scalar_static(other, env).map(|v| (v, 0.0)),
@@ -659,40 +678,54 @@ impl<'a> CodeGen<'a> {
     ) -> Option<f64> {
         // Pure constant subexpressions go through the parser evaluator
         // (exact integer semantics included).
-        fn has_env_ref(e: &Expr) -> bool {
+        fn has_env_ref(ea: &crate::ast::AstArena<Expr>, e: &Expr) -> bool {
             match e {
                 Expr::Ident(_) | Expr::ComplexPart { .. } => true,
-                Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::UnaryOp(_, a) => has_env_ref(a),
-                Expr::BinOp(_, a, b) => has_env_ref(a) || has_env_ref(b),
-                Expr::Cond(c, a, b) => has_env_ref(c) || has_env_ref(a) || has_env_ref(b),
-                Expr::ComplexLit { re, im, .. } => has_env_ref(re) || has_env_ref(im),
+                Expr::Cast(_, a) | Expr::Qual(_, a) | Expr::UnaryOp(_, a) => {
+                    has_env_ref(ea, ea.get(*a))
+                }
+                Expr::BinOp(_, a, b) => has_env_ref(ea, ea.get(*a)) || has_env_ref(ea, ea.get(*b)),
+                Expr::Cond(c, a, b) => {
+                    has_env_ref(ea, ea.get(*c))
+                        || has_env_ref(ea, ea.get(*a))
+                        || has_env_ref(ea, ea.get(*b))
+                }
+                Expr::ComplexLit { re, im, .. } => {
+                    has_env_ref(ea, ea.get(*re)) || has_env_ref(ea, ea.get(*im))
+                }
                 _ => false,
             }
         }
-        if !has_env_ref(e) {
+        if !has_env_ref(&self.parser.expr_arena, e) {
             return self.parser.const_eval_f64(e);
         }
         match e {
             Expr::ComplexPart { imag, e: inner } => {
-                if let Expr::Ident(sym) = inner.as_ref() {
+                let inner_e = self.parser.expr_ref(*inner);
+                if let Expr::Ident(sym) = inner_e {
                     let p = env.get(sym)?;
                     Some(if *imag { p.1 } else { p.0 })
                 } else {
-                    let p = self.cx_static_parts(inner, env)?;
+                    let p = self.cx_static_parts(inner_e, env)?;
                     Some(if *imag { p.1 } else { p.0 })
                 }
             }
             Expr::Ident(sym) => env.get(sym).map(|p| p.0),
-            Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.scalar_static(inner, env),
-            Expr::UnaryOp(op, a) => match op {
-                UnOp::Neg => Some(-self.scalar_static(a, env)?),
-                UnOp::Plus => self.scalar_static(a, env),
-                UnOp::Not => Some((self.scalar_static(a, env)? == 0.0) as i64 as f64),
-                _ => None,
-            },
+            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                self.scalar_static(self.parser.expr_ref(*inner), env)
+            }
+            Expr::UnaryOp(op, a) => {
+                let a = self.parser.expr_ref(*a);
+                match op {
+                    UnOp::Neg => Some(-self.scalar_static(a, env)?),
+                    UnOp::Plus => self.scalar_static(a, env),
+                    UnOp::Not => Some((self.scalar_static(a, env)? == 0.0) as i64 as f64),
+                    _ => None,
+                }
+            }
             Expr::BinOp(op, a, b) => {
-                let x = self.scalar_static(a, env)?;
-                let y = self.scalar_static(b, env)?;
+                let x = self.scalar_static(self.parser.expr_ref(*a), env)?;
+                let y = self.scalar_static(self.parser.expr_ref(*b), env)?;
                 match op {
                     BinOp::Add => Some(x + y),
                     BinOp::Sub => Some(x - y),
@@ -710,10 +743,10 @@ impl<'a> CodeGen<'a> {
                 }
             }
             Expr::Cond(c, a, b) => {
-                if self.scalar_static(c, env)? != 0.0 {
-                    self.scalar_static(a, env)
+                if self.scalar_static(self.parser.expr_ref(*c), env)? != 0.0 {
+                    self.scalar_static(self.parser.expr_ref(*a), env)
                 } else {
-                    self.scalar_static(b, env)
+                    self.scalar_static(self.parser.expr_ref(*b), env)
                 }
             }
             _ => None,
@@ -723,11 +756,16 @@ impl<'a> CodeGen<'a> {
     pub(super) fn decimal_bits_const(&self, val: &Expr, width: u8) -> u128 {
         match val {
             Expr::DecimalLit { bits, .. } => *bits,
-            Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.decimal_bits_const(inner, width),
-            Expr::UnaryOp(UnOp::Neg, inner) => {
-                self.decimal_bits_const(inner, width) ^ (1u128 << (width as u32 - 1))
+            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                self.decimal_bits_const(self.parser.expr_ref(*inner), width)
             }
-            Expr::UnaryOp(UnOp::Plus, inner) => self.decimal_bits_const(inner, width),
+            Expr::UnaryOp(UnOp::Neg, inner) => {
+                self.decimal_bits_const(self.parser.expr_ref(*inner), width)
+                    ^ (1u128 << (width as u32 - 1))
+            }
+            Expr::UnaryOp(UnOp::Plus, inner) => {
+                self.decimal_bits_const(self.parser.expr_ref(*inner), width)
+            }
             Expr::Int(v) => {
                 let d = crate::ast::big_to_decimal_digits(&crate::ast::Big(vec![v.unsigned_abs()]));
                 crate::ast::encode_bid_digits(*v < 0, &d, 0, width)
@@ -754,17 +792,21 @@ impl<'a> CodeGen<'a> {
             Expr::F80Lit(b) => Some(crate::ast::f80_to_f64(b)),
             Expr::Int(v) => Some(*v as f64),
             Expr::UInt(v) => Some(*v as f64),
-            Expr::Cast(_, inner) | Expr::Qual(_, inner) => self.float_const(inner),
-            Expr::UnaryOp(UnOp::Neg, inner) => self.float_const(inner).map(|v| -v),
-            Expr::UnaryOp(UnOp::Plus, inner) => self.float_const(inner),
+            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                self.float_const(self.parser.expr_ref(*inner))
+            }
+            Expr::UnaryOp(UnOp::Neg, inner) => {
+                self.float_const(self.parser.expr_ref(*inner)).map(|v| -v)
+            }
+            Expr::UnaryOp(UnOp::Plus, inner) => self.float_const(self.parser.expr_ref(*inner)),
             Expr::BinOp(op, a, b) => {
                 // Integer arithmetic keeps C semantics (truncating division),
                 // floating point is evaluated as f64.
                 if !is_double_ty(&self.parser.expr_type(val)) {
                     return self.parser.const_eval(val).map(|v| v as f64);
                 }
-                let x = self.float_const(a)?;
-                let y = self.float_const(b)?;
+                let x = self.float_const(self.parser.expr_ref(*a))?;
+                let y = self.float_const(self.parser.expr_ref(*b))?;
                 match op {
                     BinOp::Add => Some(x + y),
                     BinOp::Sub => Some(x - y),

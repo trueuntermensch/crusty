@@ -1,6 +1,6 @@
 # crusty — открытые задачи
 
-> Версия `0.13.3` (`Cargo.toml`), **~86k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
+> Версия `0.13.4` (`Cargo.toml`), **~86k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
 > Выполненные пункты (в т.ч. `libgcc`-независимость, DWARF v4 с `.debug_ranges`/`.debug_macro` для всех 7 целей, SSA+SROA+GVN+TBAA+LICM+`Select`/`cmov`+SIB, IR-бэкенды и `DirectChunk` для всех 7 целей, `F32`/`F64` IR, AVX2/AVX-512/NEON/RVV/RVC/SVE, LTO/PGO, `-Os`/`-Oz`, `-W*`, `-fsanitize=*`, PCH, `TypeId`/`AstArena`, разбиение модулей, собственный `dynlink`/`crt1` и EVEX/TLS) убраны; ниже только реально открытые задачи без дублей.
 
 Легенда: **[P1]** важное для корректности, тулчейна и производительности, **[P2]** желательно / редкие расширения.
@@ -36,9 +36,9 @@
 
 ## 3. Архитектурный рефакторинг (P2)
 
-- [ ] **Перевод AST на индексные арены (`ExprId` / `StmtId`)**:
+- [x] **Перевод AST на индексные арены (`ExprId` / `StmtId`)**:
   - **Выполнено:** весь `Stmt` (`7` полей `Box<Stmt>` в [src/ast.rs](file:///home/darling/crusty/src/ast.rs)) полностью переведён на `StmtId` (`u32`) и `Parser::stmt_arena` (`AstArena<Stmt>`) во всех модулях (`parser/{stmt,cxx,intrinsics,types,expr,sema}.rs`, `codegen/{mod,stmt,complex}.rs`, `ir.rs`). Также добавлены `ExprId`/`StmtId`, `AstArena::get_cloned` и хелперы `alloc_expr`/`expr_ref`/`expr_mut`/`alloc_stmt`/`stmt_ref`/`stmt_mut` на `Parser`.
-  - **Осталось:** заменить `27` полей `Box<Expr>` (`~1.26k` `Box::new`, из них `827` в `src/parser/intrinsics.rs`) на `ExprId` в `Parser::expr_arena`.
+  - **Выполнено (ExprId):** все `Box<Expr>` поля AST переведены на `ExprId` в `Parser::expr_arena`: `Call.callee`, `BinOp`, `UnaryOp`, `IncDec.e`, `Assign`, `Cast`, `Qual`, `Cond`, `Index`, `Field`, `PtrField`, `Sizeof.e`, `BuiltinConstP`, `VaStart.ap`, `VaArg`, `VaEnd`, `VaCopy.{dst,src}`, `StmtExpr.value`, `ComplexLit.{re,im}`, `ComplexPart.e`, `AtomicOp.{ptr,val,expected}`, `AsmOperand.expr`. Парсер (включая `intrinsics.rs`), sema, codegen и IR обновлены; `Box<Expr>` в AST больше нет. Проект собирается и проходит `cargo fmt`/`cargo clippy -D warnings`/`cargo test`.
 
 ---
 

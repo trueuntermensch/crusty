@@ -254,7 +254,12 @@ impl<'a> IrBuilder<'a> {
             }
         }
         let mut addr_taken_set = HashSet::new();
-        collect_addr_taken_stmts(&f.body, &parser.stmt_arena, &mut addr_taken_set);
+        collect_addr_taken_stmts(
+            &f.body,
+            &parser.expr_arena,
+            &parser.stmt_arena,
+            &mut addr_taken_set,
+        );
         let mut b = IrBuilder {
             parser,
             func: IrFunc {
@@ -418,12 +423,20 @@ impl<'a> IrBuilder<'a> {
                 }
                 None
             }
-            Expr::Qual(_, inner) => self.lower_lvalue_addr(inner),
+            Expr::Qual(_, inner) => {
+                let parser = self.parser;
+                self.lower_lvalue_addr(parser.expr_ref(*inner))
+            }
             Expr::UnaryOp(UnOp::Deref, ptr) => {
+                let parser = self.parser;
+                let ptr = parser.expr_ref(*ptr);
                 let pv = self.lower_expr(ptr)?;
                 Some(self.maybe_cast(pv, pty))
             }
             Expr::Index(base, idx) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
+                let idx = parser.expr_ref(*idx);
                 let bty = self.parser.expr_type(base);
                 let elem = match &bty {
                     Type::Ptr(el) | Type::Array(el, _) => el.as_ref(),
@@ -449,6 +462,8 @@ impl<'a> IrBuilder<'a> {
                 Some(addr)
             }
             Expr::Field(base, fname) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 let bty = self.parser.expr_type(base);
                 let (off, lay) = self.parser.find_field(&bty, fname)?;
                 if lay.bit.is_some() {
@@ -458,6 +473,8 @@ impl<'a> IrBuilder<'a> {
                 Some(self.emit_offset(bv, off))
             }
             Expr::PtrField(base, fname) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 let bty = self.parser.expr_type(base);
                 let sty = match &bty {
                     Type::Ptr(s) => s.as_ref(),
@@ -488,7 +505,7 @@ impl<'a> IrBuilder<'a> {
                 None
             }
             Expr::VaEnd(ap) => {
-                let _ = self.lower_expr(ap)?;
+                let _ = self.lower_expr(self.parser.expr_ref(*ap))?;
                 let d = self.func.fresh_vreg(IrTy::I32);
                 self.emit(Some(d), IrTy::I32, IrOp::Const(0));
                 Some(d)
@@ -500,7 +517,7 @@ impl<'a> IrBuilder<'a> {
                         return None;
                     }
                 }
-                self.lower_lvalue_addr(value)
+                self.lower_lvalue_addr(self.parser.expr_ref(*value))
             }
             Expr::CompoundLit { sym, entries } => {
                 let rty = self.parser.resolve_ty(self.parser.sym_ty(*sym));
@@ -972,6 +989,10 @@ impl<'a> IrBuilder<'a> {
                     }
                 }
                 if let Some(Expr::Cond(c, t, el)) = e {
+                    let parser = self.parser;
+                    let c = parser.expr_ref(*c);
+                    let t = parser.expr_ref(*t);
+                    let el = parser.expr_ref(*el);
                     self.lower_return_cond(c, t, el)?;
                     return Some(());
                 }
@@ -1362,6 +1383,8 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::UnaryOp(UnOp::Deref, ptr) => {
+                let parser = self.parser;
+                let ptr = parser.expr_ref(*ptr);
                 let pty = self.parser.expr_type(ptr);
                 let elem = match &pty {
                     Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
@@ -1376,6 +1399,9 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::Index(base, idx) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
+                let idx = parser.expr_ref(*idx);
                 let bty = self.parser.expr_type(base);
                 let elem = match &bty {
                     Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
@@ -1406,6 +1432,8 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::Field(base, fname) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 let bty = self.parser.expr_type(base);
                 let (off, lay) = self
                     .parser
@@ -1433,6 +1461,8 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::PtrField(base, fname) => {
+                let parser = self.parser;
+                let base = parser.expr_ref(*base);
                 let bty = self.parser.expr_type(base);
                 let sty = match &bty {
                     Type::Ptr(s) => s.as_ref(),
@@ -1461,12 +1491,15 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::UnaryOp(UnOp::Addr, inner) => {
-                if let Some(addr) = self.lower_lvalue_addr(inner) {
+                let parser = self.parser;
+                if let Some(addr) = self.lower_lvalue_addr(parser.expr_ref(*inner)) {
                     return Some(addr);
                 }
                 self.reject_v("addrof")
             }
             Expr::UnaryOp(op @ (UnOp::Neg | UnOp::Plus | UnOp::Not | UnOp::BitNot), a) => {
+                let parser = self.parser;
+                let a = parser.expr_ref(*a);
                 let av = self.lower_expr(a)?;
                 let ty = if *op == UnOp::Not {
                     IrTy::I32
@@ -1478,6 +1511,9 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::BinOp(op @ (BinOp::LogAnd | BinOp::LogOr), a, b) => {
+                let parser = self.parser;
+                let a = parser.expr_ref(*a);
+                let b = parser.expr_ref(*b);
                 let av = self.lower_expr(a)?;
                 let tmp = self.fresh_synth_local(IrTy::I32);
                 let rhs_b = self.new_block();
@@ -1518,6 +1554,9 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::BinOp(op, a, b) => {
+                let parser = self.parser;
+                let a = parser.expr_ref(*a);
+                let b = parser.expr_ref(*b);
                 let aty_ast = self.parser.resolve_ty(&self.parser.expr_type(a));
                 let bty_ast = self.parser.resolve_ty(&self.parser.expr_type(b));
                 let av = self.lower_expr(a)?;
@@ -1623,6 +1662,10 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::Cond(c, t, f) => {
+                let parser = self.parser;
+                let c = parser.expr_ref(*c);
+                let t = parser.expr_ref(*t);
+                let f = parser.expr_ref(*f);
                 let cv = self.lower_expr(c)?;
                 let then_ty = IrTy::from_type(&self.parser.expr_type(t))?;
                 let else_ty = IrTy::from_type(&self.parser.expr_type(f))?;
@@ -1654,8 +1697,12 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::Assign(op, l, r) => {
-                if !matches!(l.as_ref(), Expr::Ident(_)) {
-                    if let Expr::UnaryOp(UnOp::Deref, ptr) = l.as_ref() {
+                let parser = self.parser;
+                let l = parser.expr_ref(*l);
+                let r = parser.expr_ref(*r);
+                if !matches!(l, Expr::Ident(_)) {
+                    if let Expr::UnaryOp(UnOp::Deref, ptr) = l {
+                        let ptr = parser.expr_ref(*ptr);
                         let pty = self.parser.expr_type(ptr);
                         let elem = match &pty {
                             Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
@@ -1690,7 +1737,9 @@ impl<'a> IrBuilder<'a> {
                         self.emit(None, ir_elem, IrOp::StorePtr(ir_elem, pv, val));
                         return Some(val);
                     }
-                    if let Expr::Index(base, idx) = l.as_ref() {
+                    if let Expr::Index(base, idx) = l {
+                        let base = parser.expr_ref(*base);
+                        let idx = parser.expr_ref(*idx);
                         let bty = self.parser.expr_type(base);
                         let elem = match &bty {
                             Type::Ptr(e) | Type::Array(e, _) => e.as_ref(),
@@ -1741,7 +1790,8 @@ impl<'a> IrBuilder<'a> {
                         self.emit(None, ir_elem, IrOp::StorePtr(ir_elem, addr, val));
                         return Some(val);
                     }
-                    if let Expr::Field(base, fname) = l.as_ref() {
+                    if let Expr::Field(base, fname) = l {
+                        let base = parser.expr_ref(*base);
                         let bty = self.parser.expr_type(base);
                         let (off, lay) = self
                             .parser
@@ -1801,7 +1851,8 @@ impl<'a> IrBuilder<'a> {
                         self.emit(None, ir_ft, IrOp::StorePtr(ir_ft, addr, val));
                         return Some(val);
                     }
-                    if let Expr::PtrField(base, fname) = l.as_ref() {
+                    if let Expr::PtrField(base, fname) = l {
+                        let base = parser.expr_ref(*base);
                         let bty = self.parser.expr_type(base);
                         let sty = match &bty {
                             Type::Ptr(s) => s.as_ref(),
@@ -1877,7 +1928,7 @@ impl<'a> IrBuilder<'a> {
                         return Some(dst);
                     }
                 }
-                let Expr::Ident(sym) = l.as_ref() else {
+                let Expr::Ident(sym) = l else {
                     return self.reject_v("assign_lhs");
                 };
                 if let Some(&(pv, sty)) = self.addr_taken_scalars.get(sym) {
@@ -1978,7 +2029,9 @@ impl<'a> IrBuilder<'a> {
                 Some(val)
             }
             Expr::IncDec { e: inner, inc, pre } => {
-                if let Expr::Ident(sym) = inner.as_ref() {
+                let parser = self.parser;
+                let inner = parser.expr_ref(*inner);
+                if let Expr::Ident(sym) = inner {
                     if let Some(&(pv, ty)) = self.addr_taken_scalars.get(sym) {
                         let sym_ty = self.parser.resolve_ty(self.parser.sym_ty(*sym));
                         let step = if ty.is_float() {
@@ -2004,7 +2057,7 @@ impl<'a> IrBuilder<'a> {
                         return Some(if *pre { new_v } else { old });
                     }
                 }
-                let Expr::Ident(sym) = inner.as_ref() else {
+                let Expr::Ident(sym) = inner else {
                     return None;
                 };
                 let ty = self.ensure_local(*sym)?;
@@ -2034,10 +2087,14 @@ impl<'a> IrBuilder<'a> {
             Expr::Cast(to, inner) => {
                 let to_ast = self.parser.ty(*to).clone();
                 let to_ir = IrTy::from_type_ptr(&to_ast, self.func.ptr_is_64)?;
-                let iv = self.lower_expr(inner)?;
+                let parser = self.parser;
+                let iv = self.lower_expr(parser.expr_ref(*inner))?;
                 Some(self.maybe_bool_norm(iv, &to_ast, to_ir))
             }
-            Expr::Qual(_, inner) => self.lower_expr(inner),
+            Expr::Qual(_, inner) => {
+                let parser = self.parser;
+                self.lower_expr(parser.expr_ref(*inner))
+            }
             Expr::Call {
                 callee,
                 args,
@@ -2047,7 +2104,8 @@ impl<'a> IrBuilder<'a> {
                 if args.len() + extra > 6 {
                     return None;
                 }
-                let Expr::Ident(csym) = callee.as_ref() else {
+                let parser = self.parser;
+                let Expr::Ident(csym) = parser.expr_ref(*callee) else {
                     return None;
                 };
                 let cs = &self.parser.syms[*csym];
@@ -2158,6 +2216,7 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::BuiltinConstP(inner) => {
+                let inner = self.parser.expr_ref(*inner);
                 let v = if self.parser.const_eval_ice(inner).is_some()
                     || self.parser.const_eval_f64(inner).is_some()
                 {
@@ -2175,7 +2234,7 @@ impl<'a> IrBuilder<'a> {
                 Some(d)
             }
             Expr::VaEnd(ap) => {
-                let _ = self.lower_expr(ap)?;
+                let _ = self.lower_expr(self.parser.expr_ref(*ap))?;
                 let d = self.func.fresh_vreg(IrTy::I32);
                 self.emit(Some(d), IrTy::I32, IrOp::Const(0));
                 Some(d)
@@ -2187,7 +2246,7 @@ impl<'a> IrBuilder<'a> {
                         return self.reject_v("stmt_expr_term");
                     }
                 }
-                self.lower_expr(value)
+                self.lower_expr(self.parser.expr_ref(*value))
             }
             _ => self.reject_v(match e {
                 Expr::UnaryOp(UnOp::Deref, _) => "deref",
@@ -4491,47 +4550,53 @@ fn assign_to_binop(op: AssignOp) -> BinOp {
     }
 }
 
-fn collect_addr_taken_expr(e: &Expr, sa: &crate::ast::AstArena<Stmt>, out: &mut HashSet<SymId>) {
+fn collect_addr_taken_expr(
+    e: &Expr,
+    ea: &crate::ast::AstArena<Expr>,
+    sa: &crate::ast::AstArena<Stmt>,
+    out: &mut HashSet<SymId>,
+) {
     match e {
         Expr::UnaryOp(UnOp::Addr, inner) => {
-            if let Expr::Ident(sym) = inner.as_ref() {
+            let inner = ea.get(*inner);
+            if let Expr::Ident(sym) = inner {
                 out.insert(*sym);
             }
-            collect_addr_taken_expr(inner, sa, out);
+            collect_addr_taken_expr(inner, ea, sa, out);
         }
         Expr::UnaryOp(_, inner)
         | Expr::Cast(_, inner)
         | Expr::Qual(_, inner)
         | Expr::Field(inner, _)
         | Expr::PtrField(inner, _)
-        | Expr::IncDec { e: inner, .. } => collect_addr_taken_expr(inner, sa, out),
+        | Expr::IncDec { e: inner, .. } => collect_addr_taken_expr(ea.get(*inner), ea, sa, out),
         Expr::BinOp(_, l, r) | Expr::Index(l, r) | Expr::Assign(_, l, r) => {
-            collect_addr_taken_expr(l, sa, out);
-            collect_addr_taken_expr(r, sa, out);
+            collect_addr_taken_expr(ea.get(*l), ea, sa, out);
+            collect_addr_taken_expr(ea.get(*r), ea, sa, out);
         }
         Expr::Cond(c, t, f) => {
-            collect_addr_taken_expr(c, sa, out);
-            collect_addr_taken_expr(t, sa, out);
-            collect_addr_taken_expr(f, sa, out);
+            collect_addr_taken_expr(ea.get(*c), ea, sa, out);
+            collect_addr_taken_expr(ea.get(*t), ea, sa, out);
+            collect_addr_taken_expr(ea.get(*f), ea, sa, out);
         }
         Expr::Call { callee, args, .. } => {
-            collect_addr_taken_expr(callee, sa, out);
+            collect_addr_taken_expr(ea.get(*callee), ea, sa, out);
             for a in args {
-                collect_addr_taken_expr(a, sa, out);
+                collect_addr_taken_expr(a, ea, sa, out);
             }
         }
         Expr::Comma(es) => {
             for x in es {
-                collect_addr_taken_expr(x, sa, out);
+                collect_addr_taken_expr(x, ea, sa, out);
             }
         }
         Expr::StmtExpr { stmts, value } => {
-            collect_addr_taken_stmts(stmts, sa, out);
-            collect_addr_taken_expr(value, sa, out);
+            collect_addr_taken_stmts(stmts, ea, sa, out);
+            collect_addr_taken_expr(ea.get(*value), ea, sa, out);
         }
         Expr::InitList(es) | Expr::CompoundLit { entries: es, .. } => {
             for en in es {
-                collect_addr_taken_expr(&en.value, sa, out);
+                collect_addr_taken_expr(&en.value, ea, sa, out);
             }
         }
         _ => {}
@@ -4540,6 +4605,7 @@ fn collect_addr_taken_expr(e: &Expr, sa: &crate::ast::AstArena<Stmt>, out: &mut 
 
 fn collect_addr_taken_stmts(
     stmts: &[Stmt],
+    ea: &crate::ast::AstArena<Expr>,
     sa: &crate::ast::AstArena<Stmt>,
     out: &mut HashSet<SymId>,
 ) {
@@ -4548,28 +4614,28 @@ fn collect_addr_taken_stmts(
             Stmt::Decl(vars) => {
                 for vd in vars {
                     if let Some(init) = &vd.init {
-                        collect_addr_taken_expr(init, sa, out);
+                        collect_addr_taken_expr(init, ea, sa, out);
                     }
                 }
             }
-            Stmt::Expr(e) | Stmt::Return(Some(e)) => collect_addr_taken_expr(e, sa, out),
+            Stmt::Expr(e) | Stmt::Return(Some(e)) => collect_addr_taken_expr(e, ea, sa, out),
             Stmt::Block(v) | Stmt::Seq(v) | Stmt::VlaScope { stmts: v, .. } => {
-                collect_addr_taken_stmts(v, sa, out);
+                collect_addr_taken_stmts(v, ea, sa, out);
             }
             Stmt::If { cond, then, els } => {
-                collect_addr_taken_expr(cond, sa, out);
-                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*then)), sa, out);
+                collect_addr_taken_expr(cond, ea, sa, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*then)), ea, sa, out);
                 if let Some(e) = els {
-                    collect_addr_taken_stmts(std::slice::from_ref(sa.get(*e)), sa, out);
+                    collect_addr_taken_stmts(std::slice::from_ref(sa.get(*e)), ea, sa, out);
                 }
             }
             Stmt::While { cond, body } => {
-                collect_addr_taken_expr(cond, sa, out);
-                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
+                collect_addr_taken_expr(cond, ea, sa, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), ea, sa, out);
             }
             Stmt::DoWhile { body, cond } => {
-                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
-                collect_addr_taken_expr(cond, sa, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), ea, sa, out);
+                collect_addr_taken_expr(cond, ea, sa, out);
             }
             Stmt::For {
                 init,
@@ -4578,24 +4644,24 @@ fn collect_addr_taken_stmts(
                 body,
             } => {
                 if let Some(i) = init {
-                    collect_addr_taken_stmts(std::slice::from_ref(sa.get(*i)), sa, out);
+                    collect_addr_taken_stmts(std::slice::from_ref(sa.get(*i)), ea, sa, out);
                 }
                 if let Some(c) = cond {
-                    collect_addr_taken_expr(c, sa, out);
+                    collect_addr_taken_expr(c, ea, sa, out);
                 }
                 if let Some(st) = step {
-                    collect_addr_taken_expr(st, sa, out);
+                    collect_addr_taken_expr(st, ea, sa, out);
                 }
-                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), ea, sa, out);
             }
             Stmt::Switch { tag, cases } => {
-                collect_addr_taken_expr(tag, sa, out);
+                collect_addr_taken_expr(tag, ea, sa, out);
                 for c in cases {
-                    collect_addr_taken_stmts(std::slice::from_ref(&c.body), sa, out);
+                    collect_addr_taken_stmts(std::slice::from_ref(&c.body), ea, sa, out);
                 }
             }
             Stmt::Label { body, .. } => {
-                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), sa, out);
+                collect_addr_taken_stmts(std::slice::from_ref(sa.get(*body)), ea, sa, out);
             }
             _ => {}
         }

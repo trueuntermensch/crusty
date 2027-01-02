@@ -3,18 +3,18 @@ use super::*;
 
 impl Parser {
     // ---------- statements ----------
-    pub(super) fn emit_cleanup_calls(&self, pairs: &[(SymId, SymId)]) -> Vec<Stmt> {
-        pairs
-            .iter()
-            .rev()
-            .map(|&(var_sym, fn_sym)| {
-                Stmt::Expr(Expr::Call {
-                    callee: Box::new(Expr::Ident(fn_sym)),
-                    args: vec![Expr::UnaryOp(UnOp::Addr, Box::new(Expr::Ident(var_sym)))],
-                    ret_buf: None,
-                })
-            })
-            .collect()
+    pub(super) fn emit_cleanup_calls(&mut self, pairs: &[(SymId, SymId)]) -> Vec<Stmt> {
+        let mut out = Vec::new();
+        for &(var_sym, fn_sym) in pairs.iter().rev() {
+            let callee = self.alloc_expr(Expr::Ident(fn_sym));
+            let var_id = self.alloc_expr(Expr::Ident(var_sym));
+            out.push(Stmt::Expr(Expr::Call {
+                callee,
+                args: vec![Expr::UnaryOp(UnOp::Addr, var_id)],
+                ret_buf: None,
+            }));
+        }
+        out
     }
 
     pub(super) fn resolve_label(&self, name: &str) -> String {
@@ -428,7 +428,9 @@ impl Parser {
                 .copied()
                 .unwrap_or(self.cleanup_scopes.len());
             let mut cs = Vec::new();
-            for scope in self.cleanup_scopes[depth..].iter().rev() {
+            let scopes: Vec<Vec<(SymId, SymId)>> =
+                self.cleanup_scopes[depth..].iter().rev().cloned().collect();
+            for scope in &scopes {
                 cs.extend(self.emit_cleanup_calls(scope));
             }
             if cs.is_empty() {
@@ -446,7 +448,9 @@ impl Parser {
                 .copied()
                 .unwrap_or(self.cleanup_scopes.len());
             let mut cs = Vec::new();
-            for scope in self.cleanup_scopes[depth..].iter().rev() {
+            let scopes: Vec<Vec<(SymId, SymId)>> =
+                self.cleanup_scopes[depth..].iter().rev().cloned().collect();
+            for scope in &scopes {
                 cs.extend(self.emit_cleanup_calls(scope));
             }
             if cs.is_empty() {
@@ -464,7 +468,9 @@ impl Parser {
             };
             self.expect_punct(";")?;
             let mut cs = Vec::new();
-            for scope in self.cleanup_scopes.iter().rev() {
+            let scopes: Vec<Vec<(SymId, SymId)>> =
+                self.cleanup_scopes.iter().rev().cloned().collect();
+            for scope in &scopes {
                 cs.extend(self.emit_cleanup_calls(scope));
             }
             if cs.is_empty() {
@@ -1044,7 +1050,7 @@ impl Parser {
                         label: skip_lbl.clone(),
                     });
                     out.push(Stmt::If {
-                        cond: Expr::UnaryOp(UnOp::Not, Box::new(cond)),
+                        cond: Expr::UnaryOp(UnOp::Not, p.alloc_expr(cond)),
                         then: goto_s,
                         els: None,
                     });

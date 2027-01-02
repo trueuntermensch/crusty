@@ -52,9 +52,10 @@ impl<'a> CodeGen<'a> {
             Expr::BuiltinConstP(_) => true,
             Expr::Ident(sym) => self.fp_ident_can_load(*sym),
             Expr::Cast(to, inner) => {
-                matches!(self.parser.ty(*to), Type::F64 | Type::F32) && self.fp_can_load(inner)
+                matches!(self.parser.ty(*to), Type::F64 | Type::F32)
+                    && self.fp_can_load(self.parser.expr_ref(*inner))
             }
-            Expr::Qual(_, inner) => self.fp_can_load(inner),
+            Expr::Qual(_, inner) => self.fp_can_load(self.parser.expr_ref(*inner)),
             _ => false,
         }
     }
@@ -146,6 +147,7 @@ impl<'a> CodeGen<'a> {
                 self.b.emit(format!("movsd {}(%rip), {}", label, dest));
             }
             Expr::BuiltinConstP(inner) => {
+                let inner = self.parser.expr_ref(*inner);
                 let v = if self.parser.const_eval_ice(inner).is_some()
                     || self.parser.const_eval_f64(inner).is_some()
                 {
@@ -158,6 +160,7 @@ impl<'a> CodeGen<'a> {
             }
             Expr::Ident(sym) => self.fp_load_ident_xmm(*sym, dest),
             Expr::Cast(to, inner) => {
+                let inner = self.parser.expr_ref(*inner);
                 let inner_ty = self.parser.expr_type(inner);
                 if !self.fp_load_xmm(inner, dest) {
                     return false;
@@ -168,7 +171,7 @@ impl<'a> CodeGen<'a> {
                     self.b.emit(format!("cvtss2sd {0}, {0}", dest));
                 }
             }
-            Expr::Qual(_, inner) => return self.fp_load_xmm(inner, dest),
+            Expr::Qual(_, inner) => return self.fp_load_xmm(self.parser.expr_ref(*inner), dest),
             _ => return false,
         }
         true
@@ -191,6 +194,8 @@ impl<'a> CodeGen<'a> {
             return false;
         }
         if let Expr::BinOp(op, l, r) = e {
+            let l = self.parser.expr_ref(*l);
+            let r = self.parser.expr_ref(*r);
             if fp_arith_ins(*op).is_some() && matches!(self.parser.expr_type(e), Type::F64) {
                 let third = Self::fp_third_reg(dest, scratch);
                 return self.fp_can_eval(r, scratch, third, depth - 1) && self.fp_can_load(l);
@@ -207,6 +212,8 @@ impl<'a> CodeGen<'a> {
             return false;
         }
         if let Expr::BinOp(op, l, r) = e {
+            let l = self.parser.expr_ref(*l);
+            let r = self.parser.expr_ref(*r);
             if let Some(ins) = fp_arith_ins(*op) {
                 if !matches!(self.parser.expr_type(e), Type::F64) {
                     return false;

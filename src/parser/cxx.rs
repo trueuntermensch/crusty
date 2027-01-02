@@ -355,9 +355,10 @@ impl Parser {
 
     /// Wraps an lvalue/rvalue reference identifier read in `Deref` so uses of `r`
     /// transparently access the referent.
-    pub(super) fn cxx_wrap_ref_ident(&self, id: SymId) -> Expr {
+    pub(super) fn cxx_wrap_ref_ident(&mut self, id: SymId) -> Expr {
         if self.cxx_mode && self.syms[id].ref_kind != RefKind::None {
-            Expr::UnaryOp(UnOp::Deref, Box::new(Expr::Ident(id)))
+            let __e1 = self.alloc_expr(Expr::Ident(id));
+            Expr::UnaryOp(UnOp::Deref, __e1)
         } else {
             Expr::Ident(id)
         }
@@ -368,19 +369,21 @@ impl Parser {
     /// - rvalue / temporary -> materializes a local temporary and takes its address.
     pub(super) fn cxx_bind_ref_expr(&mut self, target_ty: &Type, init: Expr) -> Expr {
         if self.is_lvalue_expr(&init) {
-            return Expr::UnaryOp(UnOp::Addr, Box::new(init));
+            return Expr::UnaryOp(UnOp::Addr, self.alloc_expr(init));
         }
         let inner_ty = match target_ty {
             Type::Ptr(inner) => self.resolve_ty(inner),
             other => other.clone(),
         };
         let tmp = self.alloc_local("", inner_ty);
+        let __e3 = self.alloc_expr(Expr::Ident(tmp));
+        let value = self.alloc_expr(Expr::UnaryOp(UnOp::Addr, __e3));
         Expr::StmtExpr {
             stmts: vec![Stmt::Decl(vec![VarDef {
                 sym: tmp,
                 init: Some(init),
             }])],
-            value: Box::new(Expr::UnaryOp(UnOp::Addr, Box::new(Expr::Ident(tmp)))),
+            value,
         }
     }
 
@@ -417,9 +420,11 @@ impl Parser {
             match e {
                 Expr::Int(v) => Some(*v),
                 Expr::Ident(id) => env.get(id).copied().or(p.syms[*id].const_value),
-                Expr::Cast(_, inner) | Expr::Qual(_, inner) => eval_expr(p, inner, env, depth),
+                Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                    eval_expr(p, p.expr_ref(*inner), env, depth)
+                }
                 Expr::UnaryOp(op, inner) => {
-                    let v = eval_expr(p, inner, env, depth)?;
+                    let v = eval_expr(p, p.expr_ref(*inner), env, depth)?;
                     Some(match op {
                         UnOp::Neg => v.wrapping_neg(),
                         UnOp::Plus => v,
@@ -430,23 +435,23 @@ impl Parser {
                 }
                 Expr::BinOp(op, l, r) => {
                     if *op == BinOp::LogAnd {
-                        let lv = eval_expr(p, l, env, depth)?;
+                        let lv = eval_expr(p, p.expr_ref(*l), env, depth)?;
                         return Some(if lv == 0 {
                             0
                         } else {
-                            i64::from(eval_expr(p, r, env, depth)? != 0)
+                            i64::from(eval_expr(p, p.expr_ref(*r), env, depth)? != 0)
                         });
                     }
                     if *op == BinOp::LogOr {
-                        let lv = eval_expr(p, l, env, depth)?;
+                        let lv = eval_expr(p, p.expr_ref(*l), env, depth)?;
                         return Some(if lv != 0 {
                             1
                         } else {
-                            i64::from(eval_expr(p, r, env, depth)? != 0)
+                            i64::from(eval_expr(p, p.expr_ref(*r), env, depth)? != 0)
                         });
                     }
-                    let lv = eval_expr(p, l, env, depth)?;
-                    let rv = eval_expr(p, r, env, depth)?;
+                    let lv = eval_expr(p, p.expr_ref(*l), env, depth)?;
+                    let rv = eval_expr(p, p.expr_ref(*r), env, depth)?;
                     Some(match op {
                         BinOp::Add => lv.wrapping_add(rv),
                         BinOp::Sub => lv.wrapping_sub(rv),
@@ -468,17 +473,17 @@ impl Parser {
                     })
                 }
                 Expr::Cond(c, t, f_e) => {
-                    if eval_expr(p, c, env, depth)? != 0 {
-                        eval_expr(p, t, env, depth)
+                    if eval_expr(p, p.expr_ref(*c), env, depth)? != 0 {
+                        eval_expr(p, p.expr_ref(*t), env, depth)
                     } else {
-                        eval_expr(p, f_e, env, depth)
+                        eval_expr(p, p.expr_ref(*f_e), env, depth)
                     }
                 }
                 Expr::Assign(op, lhs, rhs) => {
-                    let Expr::Ident(id) = lhs.as_ref() else {
+                    let Expr::Ident(id) = p.expr_ref(*lhs) else {
                         return None;
                     };
-                    let rv = eval_expr(p, rhs, env, depth)?;
+                    let rv = eval_expr(p, p.expr_ref(*rhs), env, depth)?;
                     let cur = env.get(id).copied().unwrap_or(0);
                     let nv = match op {
                         AssignOp::Set => rv,
@@ -497,7 +502,7 @@ impl Parser {
                     Some(nv)
                 }
                 Expr::IncDec { e, inc, pre } => {
-                    let Expr::Ident(id) = e.as_ref() else {
+                    let Expr::Ident(id) = p.expr_ref(*e) else {
                         return None;
                     };
                     let cur = env.get(id).copied()?;
@@ -510,7 +515,7 @@ impl Parser {
                     Some(if *pre { nv } else { cur })
                 }
                 Expr::Call { callee, args, .. } => {
-                    let Expr::Ident(fsym) = callee.as_ref() else {
+                    let Expr::Ident(fsym) = p.expr_ref(*callee) else {
                         return None;
                     };
                     let &c_fidx = p.cxx_constexpr_fns.get(fsym)?;

@@ -721,7 +721,7 @@ impl<'a> CodeGen<'a> {
         else {
             return false;
         };
-        let Expr::Ident(csym) = callee.as_ref() else {
+        let Expr::Ident(csym) = self.parser.expr_ref(*callee) else {
             return false;
         };
         let (varargs, ptypes, cret) = match self.parser.sym_ty(*csym) {

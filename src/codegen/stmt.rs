@@ -12,7 +12,8 @@ impl<'a> CodeGen<'a> {
         // `x++;` as a statement only needs the update, not the old
         // value: fold it into a single memory operation.
         if let Expr::IncDec { inc, e: inner, .. } = e {
-            if let Expr::Ident(sym) = &**inner {
+            let inner = self.parser.expr_ref(*inner);
+            if let Expr::Ident(sym) = inner {
                 let ty = self.parser.expr_type(inner);
                 let step = self.pointed_size(&ty) as i64;
                 let delta = if *inc { step } else { -step };
@@ -149,11 +150,17 @@ impl<'a> CodeGen<'a> {
                 if let Some(v) = self.parser.const_truthy(cond).map(|t| t as i64) {
                     // Never drop a branch containing labelled statements:
                     // `if (0) { fail: ... }` is a common "goto target" idiom.
-                    if stmt_has_label(&self.parser.stmt_arena, self.parser.stmt_ref(*then))
-                        || els.is_some_and(|e| {
-                            stmt_has_label(&self.parser.stmt_arena, self.parser.stmt_ref(e))
-                        })
-                    {
+                    if stmt_has_label(
+                        &self.parser.expr_arena,
+                        &self.parser.stmt_arena,
+                        self.parser.stmt_ref(*then),
+                    ) || els.is_some_and(|e| {
+                        stmt_has_label(
+                            &self.parser.expr_arena,
+                            &self.parser.stmt_arena,
+                            self.parser.stmt_ref(e),
+                        )
+                    }) {
                         // fall through to normal codegen
                     } else {
                         if v != 0 {

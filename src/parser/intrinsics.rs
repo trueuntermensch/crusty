@@ -47,12 +47,12 @@ impl Parser {
         let val = if actual == ty {
             e
         } else {
-            Expr::Cast(tid, Box::new(e))
+            Expr::Cast(tid, self.alloc_expr(e))
         };
         let st = Stmt::Expr(Expr::Assign(
             AssignOp::Set,
-            Box::new(Expr::Ident(t)),
-            Box::new(val),
+            self.alloc_expr(Expr::Ident(t)),
+            self.alloc_expr(val),
         ));
         (t, ty, st)
     }
@@ -86,12 +86,14 @@ impl Parser {
         (syms, is_vec, stmts)
     }
 
-    pub(super) fn ix_lane_vals(syms: &[SymId], is_vec: &[bool], i: usize) -> Vec<Expr> {
+    pub(super) fn ix_lane_vals(&mut self, syms: &[SymId], is_vec: &[bool], i: usize) -> Vec<Expr> {
         syms.iter()
             .zip(is_vec.iter())
             .map(|(s, v)| {
                 if *v {
-                    Expr::Index(Box::new(Expr::Ident(*s)), Box::new(Expr::Int(i as i64)))
+                    Expr::Index(self.alloc_expr(Expr::Ident(*s)), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    })
                 } else {
                     Expr::Ident(*s)
                 }
@@ -116,9 +118,9 @@ impl Parser {
         let mut entries = Vec::with_capacity(n);
         let lane_tid = self.intern_ty(lane.clone());
         for i in 0..n {
-            let vals = Self::ix_lane_vals(&syms, &is_vec, i);
+            let vals = self.ix_lane_vals(&syms, &is_vec, i);
             let v = f(self, i, &vals)?;
-            let v = Expr::Cast(lane_tid, Box::new(v));
+            let v = Expr::Cast(lane_tid, self.alloc_expr(v));
             entries.push(InitEntry {
                 designator: vec![],
                 value: v,
@@ -127,19 +129,19 @@ impl Parser {
         let mut all = stmts;
         all.push(Stmt::Expr(Expr::Assign(
             AssignOp::Set,
-            Box::new(Expr::Ident(res)),
-            Box::new(Expr::CompoundLit { sym: res, entries }),
+            self.alloc_expr(Expr::Ident(res)),
+            self.alloc_expr(Expr::CompoundLit { sym: res, entries }),
         )));
         let result = Expr::Ident(res);
         let result = if ret_ty == lane_vec {
             result
         } else {
             let ret_tid = self.intern_ty(ret_ty);
-            Expr::Cast(ret_tid, Box::new(result))
+            Expr::Cast(ret_tid, self.alloc_expr(result))
         };
         Ok(Expr::StmtExpr {
             stmts: all,
-            value: Box::new(result),
+            value: self.alloc_expr(result),
         })
     }
 
@@ -162,7 +164,7 @@ impl Parser {
             ),
         };
         Expr::Call {
-            callee: Box::new(Expr::Ident(id)),
+            callee: { self.alloc_expr(Expr::Ident(id)) },
             args: vec![x],
             ret_buf: None,
         }
@@ -171,7 +173,7 @@ impl Parser {
     pub(super) fn ix_mat_ptr(&mut self, ptr: Expr, elem: &Type) -> (SymId, Stmt) {
         let pty = Type::Ptr(Rc::new(elem.clone()));
         let ptid = self.intern_ty(pty.clone());
-        let cast = Expr::Cast(ptid, Box::new(ptr));
+        let cast = Expr::Cast(ptid, self.alloc_expr(ptr));
         let (t, _, st) = self.ix_mat(cast, Some(pty));
         (t, st)
     }
@@ -184,24 +186,26 @@ impl Parser {
         let entries: Vec<InitEntry> = (0..n)
             .map(|i| InitEntry {
                 designator: vec![],
-                value: Expr::Index(Box::new(p.clone()), Box::new(Expr::Int(i as i64))),
+                value: Expr::Index(self.alloc_expr(p.clone()), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                }),
             })
             .collect();
         let assign = Stmt::Expr(Expr::Assign(
             AssignOp::Set,
-            Box::new(Expr::Ident(res)),
-            Box::new(Expr::CompoundLit { sym: res, entries }),
+            self.alloc_expr(Expr::Ident(res)),
+            self.alloc_expr(Expr::CompoundLit { sym: res, entries }),
         ));
         let result = Expr::Ident(res);
         let result = if ret_c_ty == lane_vec {
             result
         } else {
             let ret_tid = self.intern_ty(ret_c_ty);
-            Expr::Cast(ret_tid, Box::new(result))
+            Expr::Cast(ret_tid, self.alloc_expr(result))
         };
         Expr::StmtExpr {
             stmts: vec![st, assign],
-            value: Box::new(result),
+            value: self.alloc_expr(result),
         }
     }
 
@@ -212,21 +216,25 @@ impl Parser {
         let vty_actual = self.expr_type(&val);
         let (vt, _, st2) = self.ix_mat(val, Some(vty_actual));
         let vtid = self.intern_ty(lane_vec);
-        let vcast = Expr::Cast(vtid, Box::new(Expr::Ident(vt)));
+        let vcast = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(vt)));
         let p = Expr::Ident(pt);
         let mut stmts = vec![st1, st2];
         for i in 0..n {
-            let lhs = Expr::Index(Box::new(p.clone()), Box::new(Expr::Int(i as i64)));
-            let rhs = Expr::Index(Box::new(vcast.clone()), Box::new(Expr::Int(i as i64)));
+            let lhs = Expr::Index(self.alloc_expr(p.clone()), {
+                self.alloc_expr(Expr::Int(i as i64))
+            });
+            let rhs = Expr::Index(self.alloc_expr(vcast.clone()), {
+                self.alloc_expr(Expr::Int(i as i64))
+            });
             stmts.push(Stmt::Expr(Expr::Assign(
                 AssignOp::Set,
-                Box::new(lhs),
-                Box::new(rhs),
+                self.alloc_expr(lhs),
+                self.alloc_expr(rhs),
             )));
         }
         Expr::StmtExpr {
             stmts,
-            value: Box::new(Expr::Int(0)),
+            value: self.alloc_expr(Expr::Int(0)),
         }
     }
 
@@ -242,33 +250,32 @@ impl Parser {
         let (t, _, st) = self.ix_mat(base, None);
         let src_ty = Self::ix_vty(lane.clone(), src_n);
         let src_tid = self.intern_ty(src_ty);
-        let cast = Expr::Cast(src_tid, Box::new(Expr::Ident(t)));
+        let cast = Expr::Cast(src_tid, self.alloc_expr(Expr::Ident(t)));
         let res_ty = Self::ix_vty(lane.clone(), n_out);
         let res = self.alloc_local("", res_ty.clone());
         let entries: Vec<InitEntry> = (0..n_out)
             .map(|i| InitEntry {
                 designator: vec![],
-                value: Expr::Index(
-                    Box::new(cast.clone()),
-                    Box::new(Expr::Int((i + offset) as i64)),
-                ),
+                value: Expr::Index(self.alloc_expr(cast.clone()), {
+                    self.alloc_expr(Expr::Int((i + offset) as i64))
+                }),
             })
             .collect();
         let assign = Stmt::Expr(Expr::Assign(
             AssignOp::Set,
-            Box::new(Expr::Ident(res)),
-            Box::new(Expr::CompoundLit { sym: res, entries }),
+            self.alloc_expr(Expr::Ident(res)),
+            self.alloc_expr(Expr::CompoundLit { sym: res, entries }),
         ));
         let result = Expr::Ident(res);
         let result = if ret_ty == res_ty {
             result
         } else {
             let ret_tid = self.intern_ty(ret_ty);
-            Expr::Cast(ret_tid, Box::new(result))
+            Expr::Cast(ret_tid, self.alloc_expr(result))
         };
         Expr::StmtExpr {
             stmts: vec![st, assign],
-            value: Box::new(result),
+            value: self.alloc_expr(result),
         }
     }
 
@@ -286,28 +293,30 @@ impl Parser {
             .into_iter()
             .map(|v| InitEntry {
                 designator: vec![],
-                value: Expr::Cast(lane_tid, Box::new(v)),
+                value: Expr::Cast(lane_tid, self.alloc_expr(v)),
             })
             .collect();
         let mut all = stmts;
         all.push(Stmt::Expr(Expr::Assign(
             AssignOp::Set,
-            Box::new(Expr::Ident(res)),
-            Box::new(Expr::CompoundLit {
-                sym: res,
-                entries: ientries,
-            }),
+            self.alloc_expr(Expr::Ident(res)),
+            {
+                self.alloc_expr(Expr::CompoundLit {
+                    sym: res,
+                    entries: ientries,
+                })
+            },
         )));
         let result = Expr::Ident(res);
         let result = if ret_c_ty == lane_vec {
             result
         } else {
             let ret_tid = self.intern_ty(ret_c_ty);
-            Expr::Cast(ret_tid, Box::new(result))
+            Expr::Cast(ret_tid, self.alloc_expr(result))
         };
         Expr::StmtExpr {
             stmts: all,
-            value: Box::new(result),
+            value: self.alloc_expr(result),
         }
     }
 
@@ -335,7 +344,7 @@ impl Parser {
         canon.ends_with("_ss") || canon.ends_with("_sd")
     }
 
-    pub(super) fn ix_sat(a: Expr, b: Expr, ty: &Type, sub: bool) -> Expr {
+    pub(super) fn ix_sat(&mut self, a: Expr, b: Expr, ty: &Type, sub: bool) -> Expr {
         let signed = matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64);
         let bits = crate::ast::type_size(ty) * 8;
         let (minv, maxv) = if signed {
@@ -351,51 +360,59 @@ impl Parser {
         };
         let op = if sub { BinOp::Sub } else { BinOp::Add };
         if signed && bits < 64 {
-            let wide = Expr::Cast(TID_I64, Box::new(a));
-            let wideb = Expr::Cast(TID_I64, Box::new(b));
-            let r = Expr::BinOp(op, Box::new(wide), Box::new(wideb));
+            let wide = Expr::Cast(TID_I64, self.alloc_expr(a));
+            let wideb = Expr::Cast(TID_I64, self.alloc_expr(b));
+            let r = Expr::BinOp(op, self.alloc_expr(wide), self.alloc_expr(wideb));
             let lo = Expr::Cond(
-                Box::new(Expr::BinOp(
-                    BinOp::Lt,
-                    Box::new(r.clone()),
-                    Box::new(Expr::Int(minv)),
-                )),
-                Box::new(Expr::Int(minv)),
-                Box::new(r.clone()),
+                {
+                    let __e7 = self.alloc_expr(r.clone());
+                    let __e8 = self.alloc_expr(Expr::Int(minv));
+
+                    self.alloc_expr(Expr::BinOp(BinOp::Lt, __e7, __e8))
+                },
+                self.alloc_expr(Expr::Int(minv)),
+                self.alloc_expr(r.clone()),
             );
             let hi = Expr::Cond(
-                Box::new(Expr::BinOp(
-                    BinOp::Gt,
-                    Box::new(r),
-                    Box::new(Expr::Int(maxv)),
-                )),
-                Box::new(Expr::Int(maxv)),
-                Box::new(lo),
+                {
+                    let __e12 = self.alloc_expr(r);
+                    let __e13 = self.alloc_expr(Expr::Int(maxv));
+
+                    self.alloc_expr(Expr::BinOp(BinOp::Gt, __e12, __e13))
+                },
+                self.alloc_expr(Expr::Int(maxv)),
+                self.alloc_expr(lo),
             );
-            Expr::Cast(TypeInterner::prim_id(ty).unwrap_or(TID_I32), Box::new(hi))
+            Expr::Cast(TypeInterner::prim_id(ty).unwrap_or(TID_I32), {
+                self.alloc_expr(hi)
+            })
         } else if !signed && bits < 64 {
-            let wide = Expr::Cast(TID_I64, Box::new(a));
-            let wideb = Expr::Cast(TID_I64, Box::new(b));
-            let r = Expr::BinOp(op, Box::new(wide), Box::new(wideb));
+            let wide = Expr::Cast(TID_I64, self.alloc_expr(a));
+            let wideb = Expr::Cast(TID_I64, self.alloc_expr(b));
+            let r = Expr::BinOp(op, self.alloc_expr(wide), self.alloc_expr(wideb));
             let lo = Expr::Cond(
-                Box::new(Expr::BinOp(
-                    BinOp::Lt,
-                    Box::new(r.clone()),
-                    Box::new(Expr::Int(0)),
-                )),
-                Box::new(Expr::Int(0)),
-                Box::new(r.clone()),
+                {
+                    let __e22 = self.alloc_expr(r.clone());
+                    let __e23 = self.alloc_expr(Expr::Int(0));
+
+                    self.alloc_expr(Expr::BinOp(BinOp::Lt, __e22, __e23))
+                },
+                self.alloc_expr(Expr::Int(0)),
+                self.alloc_expr(r.clone()),
             );
             let hi = Expr::Cond(
-                Box::new(Expr::BinOp(
-                    BinOp::Gt,
-                    Box::new(r),
-                    Box::new(Expr::Int(maxv)),
-                )),
-                Box::new(Expr::Int(maxv)),
-                Box::new(lo),
+                {
+                    let __e27 = self.alloc_expr(r);
+                    let __e28 = self.alloc_expr(Expr::Int(maxv));
+
+                    self.alloc_expr(Expr::BinOp(BinOp::Gt, __e27, __e28))
+                },
+                self.alloc_expr(Expr::Int(maxv)),
+                self.alloc_expr(lo),
             );
-            Expr::Cast(TypeInterner::prim_id(ty).unwrap_or(TID_I32), Box::new(hi))
+            Expr::Cast(TypeInterner::prim_id(ty).unwrap_or(TID_I32), {
+                self.alloc_expr(hi)
+            })
         } else {
             // 64-bit saturating: use comparisons that avoid overflow.
             let min_e = Expr::Int(minv);
@@ -406,136 +423,150 @@ impl Parser {
                     // a-b: b<0 && a>max+b; b>0 && a<min+b
                     (
                         Expr::Cond(
-                            Box::new(Expr::BinOp(
-                                BinOp::Lt,
-                                Box::new(b.clone()),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Cond(
-                                Box::new(Expr::BinOp(
-                                    BinOp::Gt,
-                                    Box::new(a.clone()),
-                                    Box::new(Expr::BinOp(
-                                        BinOp::Add,
-                                        Box::new(max_e.clone()),
-                                        Box::new(b.clone()),
-                                    )),
-                                )),
-                                Box::new(Expr::Int(1)),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Int(0)),
+                            {
+                                let __e33 = self.alloc_expr(b.clone());
+                                let __e34 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Lt, __e33, __e34))
+                            },
+                            {
+                                let __e36 = self.alloc_expr(a.clone());
+                                let __e37 = self.alloc_expr(max_e.clone());
+                                let __e38 = self.alloc_expr(b.clone());
+                                let __e39 = self.alloc_expr(Expr::BinOp(BinOp::Add, __e37, __e38));
+                                let __e40 = self.alloc_expr(Expr::BinOp(BinOp::Gt, __e36, __e39));
+                                let __e41 = self.alloc_expr(Expr::Int(1));
+                                let __e42 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cond(__e40, __e41, __e42))
+                            },
+                            self.alloc_expr(Expr::Int(0)),
                         ),
                         Expr::Cond(
-                            Box::new(Expr::BinOp(
-                                BinOp::Gt,
-                                Box::new(b.clone()),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Cond(
-                                Box::new(Expr::BinOp(
-                                    BinOp::Lt,
-                                    Box::new(a.clone()),
-                                    Box::new(Expr::BinOp(
-                                        BinOp::Add,
-                                        Box::new(min_e.clone()),
-                                        Box::new(b.clone()),
-                                    )),
-                                )),
-                                Box::new(Expr::Int(1)),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Int(0)),
+                            {
+                                let __e45 = self.alloc_expr(b.clone());
+                                let __e46 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Gt, __e45, __e46))
+                            },
+                            {
+                                let __e48 = self.alloc_expr(a.clone());
+                                let __e49 = self.alloc_expr(min_e.clone());
+                                let __e50 = self.alloc_expr(b.clone());
+                                let __e51 = self.alloc_expr(Expr::BinOp(BinOp::Add, __e49, __e50));
+                                let __e52 = self.alloc_expr(Expr::BinOp(BinOp::Lt, __e48, __e51));
+                                let __e53 = self.alloc_expr(Expr::Int(1));
+                                let __e54 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cond(__e52, __e53, __e54))
+                            },
+                            self.alloc_expr(Expr::Int(0)),
                         ),
                     )
                 } else {
                     (
                         Expr::Cond(
-                            Box::new(Expr::BinOp(
-                                BinOp::Gt,
-                                Box::new(b.clone()),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Cond(
-                                Box::new(Expr::BinOp(
-                                    BinOp::Gt,
-                                    Box::new(a.clone()),
-                                    Box::new(Expr::BinOp(
-                                        BinOp::Sub,
-                                        Box::new(max_e.clone()),
-                                        Box::new(b.clone()),
-                                    )),
-                                )),
-                                Box::new(Expr::Int(1)),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Int(0)),
+                            {
+                                let __e57 = self.alloc_expr(b.clone());
+                                let __e58 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Gt, __e57, __e58))
+                            },
+                            {
+                                let __e60 = self.alloc_expr(a.clone());
+                                let __e61 = self.alloc_expr(max_e.clone());
+                                let __e62 = self.alloc_expr(b.clone());
+                                let __e63 = self.alloc_expr(Expr::BinOp(BinOp::Sub, __e61, __e62));
+                                let __e64 = self.alloc_expr(Expr::BinOp(BinOp::Gt, __e60, __e63));
+                                let __e65 = self.alloc_expr(Expr::Int(1));
+                                let __e66 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cond(__e64, __e65, __e66))
+                            },
+                            self.alloc_expr(Expr::Int(0)),
                         ),
                         Expr::Cond(
-                            Box::new(Expr::BinOp(
-                                BinOp::Lt,
-                                Box::new(b.clone()),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Cond(
-                                Box::new(Expr::BinOp(
-                                    BinOp::Lt,
-                                    Box::new(a.clone()),
-                                    Box::new(Expr::BinOp(
-                                        BinOp::Sub,
-                                        Box::new(min_e.clone()),
-                                        Box::new(b.clone()),
-                                    )),
-                                )),
-                                Box::new(Expr::Int(1)),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::Int(0)),
+                            {
+                                let __e69 = self.alloc_expr(b.clone());
+                                let __e70 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Lt, __e69, __e70))
+                            },
+                            {
+                                let __e72 = self.alloc_expr(a.clone());
+                                let __e73 = self.alloc_expr(min_e.clone());
+                                let __e74 = self.alloc_expr(b.clone());
+                                let __e75 = self.alloc_expr(Expr::BinOp(BinOp::Sub, __e73, __e74));
+                                let __e76 = self.alloc_expr(Expr::BinOp(BinOp::Lt, __e72, __e75));
+                                let __e77 = self.alloc_expr(Expr::Int(1));
+                                let __e78 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cond(__e76, __e77, __e78))
+                            },
+                            self.alloc_expr(Expr::Int(0)),
                         ),
                     )
                 };
-                let normal = Expr::BinOp(op, Box::new(a), Box::new(b));
+                let normal = Expr::BinOp(op, self.alloc_expr(a), self.alloc_expr(b));
                 Expr::Cond(
-                    Box::new(Expr::BinOp(
-                        BinOp::Eq,
-                        Box::new(ov_hi),
-                        Box::new(Expr::Int(1)),
-                    )),
-                    Box::new(max_e),
-                    Box::new(Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Eq,
-                            Box::new(ov_lo),
-                            Box::new(Expr::Int(1)),
-                        )),
-                        Box::new(min_e),
-                        Box::new(normal),
-                    )),
+                    {
+                        let __e83 = self.alloc_expr(ov_hi);
+                        let __e84 = self.alloc_expr(Expr::Int(1));
+
+                        self.alloc_expr(Expr::BinOp(BinOp::Eq, __e83, __e84))
+                    },
+                    self.alloc_expr(max_e),
+                    {
+                        let __e87 = self.alloc_expr(ov_lo);
+                        let __e88 = self.alloc_expr(Expr::Int(1));
+                        let __e89 = self.alloc_expr(Expr::BinOp(BinOp::Eq, __e87, __e88));
+                        let __e90 = self.alloc_expr(min_e);
+                        let __e91 = self.alloc_expr(normal);
+
+                        self.alloc_expr(Expr::Cond(__e89, __e90, __e91))
+                    },
                 )
             } else {
                 // Unsigned 64 saturating add/sub.
-                let a64 = Expr::Cast(TID_U64, Box::new(a));
-                let b64 = Expr::Cast(TID_U64, Box::new(b));
+                let a64 = Expr::Cast(TID_U64, self.alloc_expr(a));
+                let b64 = Expr::Cast(TID_U64, self.alloc_expr(b));
                 let max_u = Expr::UInt(u64::MAX);
                 if sub {
                     Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(a64.clone()),
-                            Box::new(b64.clone()),
-                        )),
-                        Box::new(Expr::Int(0)),
-                        Box::new(Expr::BinOp(BinOp::Sub, Box::new(a64), Box::new(b64))),
+                        {
+                            let __e95 = self.alloc_expr(a64.clone());
+                            let __e96 = self.alloc_expr(b64.clone());
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Lt, __e95, __e96))
+                        },
+                        self.alloc_expr(Expr::Int(0)),
+                        {
+                            let __e99 = self.alloc_expr(a64);
+                            let __e100 = self.alloc_expr(b64);
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Sub, __e99, __e100))
+                        },
                     )
                 } else {
-                    let sum = Expr::BinOp(BinOp::Add, Box::new(a64.clone()), Box::new(b64.clone()));
+                    let sum = Expr::BinOp(BinOp::Add, self.alloc_expr(a64.clone()), {
+                        self.alloc_expr(b64.clone())
+                    });
                     Expr::Cond(
-                        Box::new(Expr::BinOp(BinOp::Lt, Box::new(sum.clone()), Box::new(a64))),
-                        Box::new(Expr::Cast(
-                            TypeInterner::prim_id(ty).unwrap_or(TID_I32),
-                            Box::new(max_u),
-                        )),
-                        Box::new(sum),
+                        {
+                            let __e104 = self.alloc_expr(sum.clone());
+                            let __e105 = self.alloc_expr(a64);
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Lt, __e104, __e105))
+                        },
+                        {
+                            let __e107 = self.alloc_expr(max_u);
+
+                            self.alloc_expr(Expr::Cast(
+                                TypeInterner::prim_id(ty).unwrap_or(TID_I32),
+                                __e107,
+                            ))
+                        },
+                        self.alloc_expr(sum),
                     )
                 }
             }
@@ -574,7 +605,7 @@ impl Parser {
             };
             let lt_id = self.intern_ty(lt.clone());
             let entries = (0..nn)
-                .map(|_| Expr::Cast(lt_id, Box::new(Expr::Int(0))))
+                .map(|_| Expr::Cast(lt_id, self.alloc_expr(Expr::Int(0))))
                 .collect::<Vec<_>>();
             return Ok(self.ix_build_vec_from_entries(ret, lt, entries, vec![]));
         }
@@ -665,14 +696,13 @@ impl Parser {
                 Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1))
             };
             let rt_id = self.intern_ty(rt);
-            return Ok(Expr::Cast(
-                rt_id,
-                Box::new(
+            return Ok(Expr::Cast(rt_id, {
+                self.alloc_expr(
                     args.into_iter()
                         .next()
                         .ok_or("intrinsic: missing argument")?,
-                ),
-            ));
+                )
+            }));
         }
         // Broadcast memory/register forms.
         if canon.starts_with("broadcast_ss") || canon.starts_with("broadcast_sd") {
@@ -687,7 +717,9 @@ impl Parser {
                 .next()
                 .ok_or_else(|| format!("{} expects 1 argument", orig))?;
             let (pt, st) = self.ix_mat_ptr(ptr, &lt);
-            let ld = Expr::Index(Box::new(Expr::Ident(pt)), Box::new(Expr::Int(0)));
+            let ld = Expr::Index(self.alloc_expr(Expr::Ident(pt)), {
+                self.alloc_expr(Expr::Int(0))
+            });
             let entries = (0..nn).map(|_| ld.clone()).collect();
             let ret = Self::ix_vty(lt.clone(), nn);
             return Ok(self.ix_build_vec_from_entries(ret, lt, entries, vec![st]));
@@ -703,7 +735,11 @@ impl Parser {
             let (pt, st) = self.ix_mat_ptr(ptr, &lt);
             let p = Expr::Ident(pt);
             let entries = (0..nn)
-                .map(|i| Expr::Index(Box::new(p.clone()), Box::new(Expr::Int((i % srcn) as i64))))
+                .map(|i| {
+                    Expr::Index(self.alloc_expr(p.clone()), {
+                        self.alloc_expr(Expr::Int((i % srcn) as i64))
+                    })
+                })
                 .collect();
             let ret = Self::ix_vty(lt.clone(), nn);
             return Ok(self.ix_build_vec_from_entries(ret, lt, entries, vec![st]));
@@ -719,7 +755,11 @@ impl Parser {
             let (pt, st) = self.ix_mat_ptr(ptr, &lt);
             let p = Expr::Ident(pt);
             let entries = (0..nn)
-                .map(|i| Expr::Index(Box::new(p.clone()), Box::new(Expr::Int((i % srcn) as i64))))
+                .map(|i| {
+                    Expr::Index(self.alloc_expr(p.clone()), {
+                        self.alloc_expr(Expr::Int((i % srcn) as i64))
+                    })
+                })
                 .collect();
             let ret = Self::ix_vty(lt.clone(), nn);
             return Ok(self.ix_build_vec_from_entries(ret, lt, entries, vec![st]));
@@ -774,14 +814,18 @@ impl Parser {
             let (tb, _, sb) = self.ix_mat(b, Some(Self::ix_vty(lt.clone(), half)));
             let ca_tid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
             let cb_tid = self.intern_ty(Self::ix_vty(lt.clone(), half));
-            let ca = Expr::Cast(ca_tid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(cb_tid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(ca_tid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(cb_tid, self.alloc_expr(Expr::Ident(tb)));
             let entries: Vec<Expr> = (0..nn)
                 .map(|i| {
                     if i >= off && i < off + half {
-                        Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int((i - off) as i64)))
+                        Expr::Index(self.alloc_expr(cb.clone()), {
+                            self.alloc_expr(Expr::Int((i - off) as i64))
+                        })
                     } else {
-                        Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)))
+                        Expr::Index(self.alloc_expr(ca.clone()), {
+                            self.alloc_expr(Expr::Int(i as i64))
+                        })
                     }
                 })
                 .collect();
@@ -806,8 +850,8 @@ impl Parser {
             let (ta, _, sa) = self.ix_mat(a, Some(Self::ix_vty(lt.clone(), nn)));
             let (tb, _, sb) = self.ix_mat(b, Some(Self::ix_vty(lt.clone(), nn)));
             let vtid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for lane_i in 0..nn {
                 let sel = if lane_i < half {
@@ -824,10 +868,9 @@ impl Parser {
                         ca.clone()
                     };
                     let off = if sel & 0x1 != 0 { half } else { 0 };
-                    Expr::Index(
-                        Box::new(src),
-                        Box::new(Expr::Int((off + (lane_i % half)) as i64)),
-                    )
+                    Expr::Index(self.alloc_expr(src), {
+                        self.alloc_expr(Expr::Int((off + (lane_i % half)) as i64))
+                    })
                 };
                 entries.push(val);
             }
@@ -849,8 +892,10 @@ impl Parser {
             let nn = Self::ix_bytes_to_lanes(&lt, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lt.clone(), nn)));
             let vtid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
-            let val = Expr::Index(Box::new(cv), Box::new(Expr::Int((imm % nn) as i64)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
+            let val = Expr::Index(self.alloc_expr(cv), {
+                self.alloc_expr(Expr::Int((imm % nn) as i64))
+            });
             let ret = if matches!(
                 lt,
                 Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32 | Type::U32
@@ -864,9 +909,11 @@ impl Parser {
                 lt.clone()
             };
             let ret_tid = self.intern_ty(ret);
+            let val_id = self.alloc_expr(val);
+            let val_cast = self.alloc_expr(Expr::Cast(ret_tid, val_id));
             return Ok(Expr::StmtExpr {
                 stmts: vec![st],
-                value: Box::new(Expr::Cast(ret_tid, Box::new(val))),
+                value: val_cast,
             });
         }
         // Insert scalar into lane.
@@ -879,13 +926,15 @@ impl Parser {
             let (tx, _, sx) = self.ix_mat(args[1].clone(), None);
             let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
             let lane_tid = self.intern_ty(lane.clone());
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
             let entries: Vec<Expr> = (0..n)
                 .map(|i| {
                     if i == imm {
-                        Expr::Cast(lane_tid, Box::new(Expr::Ident(tx)))
+                        Expr::Cast(lane_tid, self.alloc_expr(Expr::Ident(tx)))
                     } else {
-                        Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)))
+                        Expr::Index(self.alloc_expr(ca.clone()), {
+                            self.alloc_expr(Expr::Int(i as i64))
+                        })
                     }
                 })
                 .collect();
@@ -910,10 +959,12 @@ impl Parser {
             let sn = Self::ix_bytes_to_lanes(&src_ty, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(src_ty.clone(), sn)));
             let sv_tid = self.intern_ty(Self::ix_vty(src_ty.clone(), sn));
-            let cv = Expr::Cast(sv_tid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(sv_tid, self.alloc_expr(Expr::Ident(t)));
             let mut acc: Option<Expr> = None;
             for i in 0..sn.min(64) {
-                let lane_v = Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)));
+                let lane_v = Expr::Index(self.alloc_expr(cv.clone()), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                });
                 let sign_cond = if matches!(src_ty, Type::F32 | Type::F64) {
                     let bits_t = if matches!(src_ty, Type::F32) {
                         Type::I32
@@ -922,26 +973,32 @@ impl Parser {
                     };
                     let bn = Self::ix_bytes_to_lanes(&bits_t, bytes);
                     let bt_tid = self.intern_ty(Self::ix_vty(bits_t, bn));
-                    let bt = Expr::Cast(bt_tid, Box::new(Expr::Ident(t)));
-                    let bv = Expr::Index(Box::new(bt), Box::new(Expr::Int(i as i64)));
-                    Expr::BinOp(BinOp::Lt, Box::new(bv), Box::new(Expr::Int(0)))
+                    let bt = Expr::Cast(bt_tid, self.alloc_expr(Expr::Ident(t)));
+                    let bv = Expr::Index(self.alloc_expr(bt), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    });
+                    Expr::BinOp(BinOp::Lt, self.alloc_expr(bv), {
+                        self.alloc_expr(Expr::Int(0))
+                    })
                 } else {
-                    Expr::BinOp(BinOp::Lt, Box::new(lane_v), Box::new(Expr::Int(0)))
+                    Expr::BinOp(BinOp::Lt, self.alloc_expr(lane_v), {
+                        self.alloc_expr(Expr::Int(0))
+                    })
                 };
                 let bit = Expr::Cond(
-                    Box::new(sign_cond),
-                    Box::new(Expr::Int(1i64 << i)),
-                    Box::new(Expr::Int(0)),
+                    self.alloc_expr(sign_cond),
+                    self.alloc_expr(Expr::Int(1i64 << i)),
+                    self.alloc_expr(Expr::Int(0)),
                 );
                 acc = Some(match acc {
-                    Some(a) => Expr::BinOp(BinOp::BitOr, Box::new(a), Box::new(bit)),
+                    Some(a) => Expr::BinOp(BinOp::BitOr, self.alloc_expr(a), self.alloc_expr(bit)),
                     None => bit,
                 });
             }
             let v = acc.unwrap_or(Expr::Int(0));
             return Ok(Expr::StmtExpr {
                 stmts: vec![st],
-                value: Box::new(v),
+                value: self.alloc_expr(v),
             });
         }
         // testz / testc / test_*
@@ -958,43 +1015,50 @@ impl Parser {
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(it.clone(), nn)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(it.clone(), nn)));
             let it_tid = self.intern_ty(Self::ix_vty(it, nn));
-            let ca = Expr::Cast(it_tid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(it_tid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(it_tid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(it_tid, self.alloc_expr(Expr::Ident(tb)));
             let complement = canon.starts_with("testc") || canon.starts_with("testn");
             let mut any: Option<Expr> = None;
             for i in 0..nn {
-                let av = Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)));
-                let bv = Expr::Index(Box::new(cb.clone()), Box::new(Expr::Int(i as i64)));
+                let av = Expr::Index(self.alloc_expr(ca.clone()), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                });
+                let bv = Expr::Index(self.alloc_expr(cb.clone()), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                });
                 let aa = if complement {
-                    Expr::UnaryOp(UnOp::BitNot, Box::new(av))
+                    Expr::UnaryOp(UnOp::BitNot, self.alloc_expr(av))
                 } else {
                     av
                 };
-                let part = Expr::BinOp(BinOp::BitAnd, Box::new(aa), Box::new(bv));
+                let part = Expr::BinOp(BinOp::BitAnd, self.alloc_expr(aa), self.alloc_expr(bv));
                 let nz = Expr::Cond(
-                    Box::new(Expr::BinOp(
-                        BinOp::Ne,
-                        Box::new(part),
-                        Box::new(Expr::Int(0)),
-                    )),
-                    Box::new(Expr::Int(1)),
-                    Box::new(Expr::Int(0)),
+                    {
+                        let __e82 = self.alloc_expr(part);
+                        let __e83 = self.alloc_expr(Expr::Int(0));
+
+                        self.alloc_expr(Expr::BinOp(BinOp::Ne, __e82, __e83))
+                    },
+                    self.alloc_expr(Expr::Int(1)),
+                    self.alloc_expr(Expr::Int(0)),
                 );
                 any = Some(match any {
-                    Some(a) => Expr::BinOp(BinOp::BitOr, Box::new(a), Box::new(nz)),
+                    Some(a) => Expr::BinOp(BinOp::BitOr, self.alloc_expr(a), self.alloc_expr(nz)),
                     None => nz,
                 });
             }
             let nzv = any.unwrap_or(Expr::Int(0));
-            let res = Expr::BinOp(BinOp::Eq, Box::new(nzv), Box::new(Expr::Int(0)));
+            let res = Expr::BinOp(BinOp::Eq, self.alloc_expr(nzv), {
+                self.alloc_expr(Expr::Int(0))
+            });
             let v = Expr::Cond(
-                Box::new(res),
-                Box::new(Expr::Int(1)),
-                Box::new(Expr::Int(0)),
+                self.alloc_expr(res),
+                self.alloc_expr(Expr::Int(1)),
+                self.alloc_expr(Expr::Int(0)),
             );
             return Ok(Expr::StmtExpr {
                 stmts: vec![sa, sb],
-                value: Box::new(v),
+                value: self.alloc_expr(v),
             });
         }
         // Float compare mask intrinsics (produce all-ones bit mask lanes).
@@ -1014,7 +1078,7 @@ impl Parser {
             };
             let mut entries = Vec::new();
             for i in 0..n {
-                let v = Self::ix_lane_vals(&syms, &is_vec, i);
+                let v = self.ix_lane_vals(&syms, &is_vec, i);
                 let cond = if stem == "cmpeq" {
                     BinOp::Eq
                 } else if stem == "cmplt" || stem == "cmpnlt" {
@@ -1028,17 +1092,23 @@ impl Parser {
                 } else {
                     BinOp::Ne
                 };
-                let mut c = Expr::BinOp(cond, Box::new(v[0].clone()), Box::new(v[1].clone()));
+                let mut c = Expr::BinOp(cond, self.alloc_expr(v[0].clone()), {
+                    self.alloc_expr(v[1].clone())
+                });
                 if stem == "cmpnlt" {
-                    c = Expr::BinOp(BinOp::Ge, Box::new(v[0].clone()), Box::new(v[1].clone()));
+                    c = Expr::BinOp(BinOp::Ge, self.alloc_expr(v[0].clone()), {
+                        self.alloc_expr(v[1].clone())
+                    });
                 }
                 if stem == "cmpnle" {
-                    c = Expr::BinOp(BinOp::Gt, Box::new(v[0].clone()), Box::new(v[1].clone()));
+                    c = Expr::BinOp(BinOp::Gt, self.alloc_expr(v[0].clone()), {
+                        self.alloc_expr(v[1].clone())
+                    });
                 }
                 entries.push(Expr::Cond(
-                    Box::new(c),
-                    Box::new(Expr::Int(-1)),
-                    Box::new(Expr::Int(0)),
+                    self.alloc_expr(c),
+                    self.alloc_expr(Expr::Int(-1)),
+                    self.alloc_expr(Expr::Int(0)),
                 ));
             }
             let ret = self.intern_ty(Self::ix_vty(lane.clone(), n));
@@ -1048,7 +1118,7 @@ impl Parser {
                 entries,
                 stmts,
             );
-            return Ok(Expr::Cast(ret, Box::new(res)));
+            return Ok(Expr::Cast(ret, self.alloc_expr(res)));
         }
         // cmp_ps/pd with predicate immediate.
         if stem == "cmp" && matches!(lane, Type::F32 | Type::F64) {
@@ -1064,7 +1134,7 @@ impl Parser {
             };
             let mut entries = Vec::new();
             for i in 0..n {
-                let v = Self::ix_lane_vals(&syms, &is_vec, i);
+                let v = self.ix_lane_vals(&syms, &is_vec, i);
                 let (op, inv) = match pred & 0xf {
                     0 => (BinOp::Eq, false),
                     1 => (BinOp::Lt, false),
@@ -1081,27 +1151,43 @@ impl Parser {
                     3 | 7 => (BinOp::Eq, false),
                     _ => (BinOp::Eq, true),
                 };
-                let mut c = Expr::BinOp(op, Box::new(v[0].clone()), Box::new(v[1].clone()));
+                let mut c = Expr::BinOp(op, self.alloc_expr(v[0].clone()), {
+                    self.alloc_expr(v[1].clone())
+                });
                 if pred & 0xf == 9 {
-                    c = Expr::BinOp(BinOp::Ge, Box::new(v[0].clone()), Box::new(v[1].clone()));
+                    c = Expr::BinOp(BinOp::Ge, self.alloc_expr(v[0].clone()), {
+                        self.alloc_expr(v[1].clone())
+                    });
                 }
                 if pred & 0xf == 10 {
-                    c = Expr::BinOp(BinOp::Gt, Box::new(v[0].clone()), Box::new(v[1].clone()));
+                    c = Expr::BinOp(BinOp::Gt, self.alloc_expr(v[0].clone()), {
+                        self.alloc_expr(v[1].clone())
+                    });
                 }
                 if matches!(pred & 0xf, 11) {
-                    c = Expr::BinOp(BinOp::Eq, Box::new(Expr::Int(0)), Box::new(Expr::Int(1)));
+                    c = Expr::BinOp(BinOp::Eq, self.alloc_expr(Expr::Int(0)), {
+                        self.alloc_expr(Expr::Int(1))
+                    });
                 }
                 if matches!(pred & 0xf, 15) {
-                    c = Expr::BinOp(BinOp::Eq, Box::new(Expr::Int(0)), Box::new(Expr::Int(0)));
+                    c = Expr::BinOp(BinOp::Eq, self.alloc_expr(Expr::Int(0)), {
+                        self.alloc_expr(Expr::Int(0))
+                    });
                 }
                 let val = if matches!(pred & 0xf, 11) {
                     Expr::Int(0)
                 } else if matches!(pred & 0xf, 15) {
                     Expr::Int(-1)
                 } else if inv {
-                    Expr::Cond(Box::new(c), Box::new(Expr::Int(0)), Box::new(Expr::Int(-1)))
+                    Expr::Cond(self.alloc_expr(c), self.alloc_expr(Expr::Int(0)), {
+                        self.alloc_expr(Expr::Int(-1))
+                    })
                 } else {
-                    Expr::Cond(Box::new(c), Box::new(Expr::Int(-1)), Box::new(Expr::Int(0)))
+                    Expr::Cond(
+                        self.alloc_expr(c),
+                        self.alloc_expr(Expr::Int(-1)),
+                        self.alloc_expr(Expr::Int(0)),
+                    )
                 };
                 entries.push(val);
             }
@@ -1112,7 +1198,7 @@ impl Parser {
                 entries,
                 stmts,
             );
-            return Ok(Expr::Cast(ret, Box::new(res)));
+            return Ok(Expr::Cast(ret, self.alloc_expr(res)));
         }
         // Integer comparisons.
         if matches!(stem, "cmpeq" | "cmpgt") && !matches!(lane, Type::F32 | Type::F64) {
@@ -1120,10 +1206,10 @@ impl Parser {
                 return Err(format!("{} expects 2 arguments", orig));
             }
             let unsigned = matches!(lane, Type::U8 | Type::U16 | Type::U32 | Type::U64);
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |p, _, v| {
                 let (a, b) = (v[0].clone(), v[1].clone());
                 let cond = if stem == "cmpeq" {
-                    Expr::BinOp(BinOp::Eq, Box::new(a), Box::new(b))
+                    Expr::BinOp(BinOp::Eq, p.alloc_expr(a), p.alloc_expr(b))
                 } else if unsigned {
                     let ut = if matches!(lane, Type::U8) {
                         Type::U32
@@ -1140,33 +1226,33 @@ impl Parser {
                     } else {
                         0
                     };
-                    let to_unsigned = |e: Expr| -> Expr {
-                        let c = Expr::Cast(ut_tid, Box::new(e));
+                    let mut to_unsigned = |e: Expr| -> Expr {
+                        let c = Expr::Cast(ut_tid, p.alloc_expr(e));
                         if shift > 0 {
-                            let s = Expr::Cast(ut_tid, Box::new(c));
+                            let s = Expr::Cast(ut_tid, p.alloc_expr(c));
                             // convert signed narrow to unsigned by masking
                             let mask = if matches!(lane, Type::U8) {
                                 0xffi64
                             } else {
                                 0xffffi64
                             };
-                            Expr::BinOp(BinOp::BitAnd, Box::new(s), Box::new(Expr::Int(mask)))
+                            Expr::BinOp(BinOp::BitAnd, p.alloc_expr(s), {
+                                p.alloc_expr(Expr::Int(mask))
+                            })
                         } else {
                             c
                         }
                     };
-                    Expr::BinOp(
-                        BinOp::Gt,
-                        Box::new(to_unsigned(a)),
-                        Box::new(to_unsigned(b)),
-                    )
+                    let ua = to_unsigned(a);
+                    let ub = to_unsigned(b);
+                    Expr::BinOp(BinOp::Gt, p.alloc_expr(ua), p.alloc_expr(ub))
                 } else {
-                    Expr::BinOp(BinOp::Gt, Box::new(a), Box::new(b))
+                    Expr::BinOp(BinOp::Gt, p.alloc_expr(a), p.alloc_expr(b))
                 };
                 Ok(Expr::Cond(
-                    Box::new(cond),
-                    Box::new(Expr::Int(-1)),
-                    Box::new(Expr::Int(0)),
+                    p.alloc_expr(cond),
+                    p.alloc_expr(Expr::Int(-1)),
+                    p.alloc_expr(Expr::Int(0)),
                 ))
             });
         }
@@ -1191,23 +1277,25 @@ impl Parser {
             if args.len() < 2 {
                 return Err(format!("{} expects 2 arguments", orig));
             }
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
-                Ok(Expr::BinOp(
-                    op,
-                    Box::new(v[0].clone()),
-                    Box::new(v[1].clone()),
-                ))
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |p, _, v| {
+                Ok(Expr::BinOp(op, p.alloc_expr(v[0].clone()), {
+                    p.alloc_expr(v[1].clone())
+                }))
             });
         }
         if stem == "andnot" {
             if args.len() < 2 {
                 return Err(format!("{} expects 2 arguments", orig));
             }
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, |_, _, v| {
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, |p, _, v| {
                 Ok(Expr::BinOp(
                     BinOp::BitAnd,
-                    Box::new(Expr::UnaryOp(UnOp::BitNot, Box::new(v[0].clone()))),
-                    Box::new(v[1].clone()),
+                    {
+                        let __e136 = p.alloc_expr(v[0].clone());
+
+                        p.alloc_expr(Expr::UnaryOp(UnOp::BitNot, __e136))
+                    },
+                    p.alloc_expr(v[1].clone()),
                 ))
             });
         }
@@ -1216,7 +1304,7 @@ impl Parser {
                 return Err(format!("{} expects 2 arguments", orig));
             }
             let unsigned = matches!(lane, Type::U8 | Type::U16 | Type::U32 | Type::U64);
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |__p, _, v| {
                 let (mut a, mut b) = (v[0].clone(), v[1].clone());
                 if unsigned && matches!(lane, Type::U8 | Type::U16 | Type::U32) {
                     let ut = if matches!(lane, Type::U8) {
@@ -1236,20 +1324,33 @@ impl Parser {
                     let ut_tid = TypeInterner::prim_id(&ut).unwrap_or(TID_U32);
                     a = Expr::BinOp(
                         BinOp::BitAnd,
-                        Box::new(Expr::Cast(ut_tid, Box::new(a))),
-                        Box::new(Expr::Int(mask)),
+                        {
+                            let __e139 = __p.alloc_expr(a);
+
+                            __p.alloc_expr(Expr::Cast(ut_tid, __e139))
+                        },
+                        __p.alloc_expr(Expr::Int(mask)),
                     );
                     b = Expr::BinOp(
                         BinOp::BitAnd,
-                        Box::new(Expr::Cast(ut_tid, Box::new(b))),
-                        Box::new(Expr::Int(mask)),
+                        {
+                            let __e142 = __p.alloc_expr(b);
+
+                            __p.alloc_expr(Expr::Cast(ut_tid, __e142))
+                        },
+                        __p.alloc_expr(Expr::Int(mask)),
                     );
                 }
                 let cmp = if stem == "min" { BinOp::Lt } else { BinOp::Gt };
                 Ok(Expr::Cond(
-                    Box::new(Expr::BinOp(cmp, Box::new(a.clone()), Box::new(b.clone()))),
-                    Box::new(a),
-                    Box::new(b),
+                    {
+                        let __e145 = __p.alloc_expr(a.clone());
+                        let __e146 = __p.alloc_expr(b.clone());
+
+                        __p.alloc_expr(Expr::BinOp(cmp, __e145, __e146))
+                    },
+                    __p.alloc_expr(a),
+                    __p.alloc_expr(b),
                 ))
             });
         }
@@ -1260,16 +1361,17 @@ impl Parser {
         }
         if stem == "rcp" || stem == "rsqrt" {
             return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |p, _, v| {
-                let one = Expr::Cast(
-                    TypeInterner::prim_id(&lane).unwrap_or(TID_I32),
-                    Box::new(Expr::Int(1)),
-                );
+                let one = Expr::Cast(TypeInterner::prim_id(&lane).unwrap_or(TID_I32), {
+                    p.alloc_expr(Expr::Int(1))
+                });
                 let x = if stem == "rsqrt" {
                     p.ix_sqrt(v[0].clone(), &lane)
                 } else {
                     v[0].clone()
                 };
-                Ok(Expr::BinOp(BinOp::Div, Box::new(one), Box::new(x)))
+                Ok(Expr::BinOp(BinOp::Div, p.alloc_expr(one), {
+                    p.alloc_expr(x)
+                }))
             });
         }
         if stem == "abs" || stem == "neg" {
@@ -1278,26 +1380,32 @@ impl Parser {
             }
             let is_float_abs = stem == "abs" && matches!(lane, Type::F32 | Type::F64);
             let unsigned = matches!(lane, Type::U8 | Type::U16 | Type::U32 | Type::U64);
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |__p, _, v| {
                 let x = v[0].clone();
                 if stem == "neg" {
-                    return Ok(Expr::UnaryOp(UnOp::Neg, Box::new(x)));
+                    return Ok(Expr::UnaryOp(UnOp::Neg, __p.alloc_expr(x)));
                 }
                 if unsigned {
                     return Ok(x);
                 }
                 let _ = is_float_abs;
                 Ok(Expr::Cond(
-                    Box::new(Expr::BinOp(
-                        BinOp::Lt,
-                        Box::new(x.clone()),
-                        Box::new(Expr::Cast(
+                    {
+                        let __e154 = __p.alloc_expr(x.clone());
+                        let __e155 = __p.alloc_expr(Expr::Int(0));
+                        let __e156 = __p.alloc_expr(Expr::Cast(
                             TypeInterner::prim_id(&lane).unwrap_or(TID_I32),
-                            Box::new(Expr::Int(0)),
-                        )),
-                    )),
-                    Box::new(Expr::UnaryOp(UnOp::Neg, Box::new(x.clone()))),
-                    Box::new(x),
+                            __e155,
+                        ));
+
+                        __p.alloc_expr(Expr::BinOp(BinOp::Lt, __e154, __e156))
+                    },
+                    {
+                        let __e158 = __p.alloc_expr(x.clone());
+
+                        __p.alloc_expr(Expr::UnaryOp(UnOp::Neg, __e158))
+                    },
+                    __p.alloc_expr(x),
                 ))
             });
         }
@@ -1307,8 +1415,8 @@ impl Parser {
             }
             let sub = stem == "subs";
             let ty = lane.clone();
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
-                Ok(Self::ix_sat(v[0].clone(), v[1].clone(), &ty, sub))
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |__p, _, v| {
+                Ok(__p.ix_sat(v[0].clone(), v[1].clone(), &ty, sub))
             });
         }
         if stem == "avg" {
@@ -1316,24 +1424,31 @@ impl Parser {
                 return Err(format!("{} expects 2 arguments", orig));
             }
             let ty = lane.clone();
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |__p, _, v| {
                 let wide = if matches!(ty, Type::U8) {
                     Type::U32
                 } else {
                     Type::U32
                 };
                 let wide_tid = TypeInterner::prim_id(&wide).unwrap_or(TID_I64);
-                let a = Expr::Cast(wide_tid, Box::new(v[0].clone()));
-                let b = Expr::Cast(wide_tid, Box::new(v[1].clone()));
+                let a = Expr::Cast(wide_tid, __p.alloc_expr(v[0].clone()));
+                let b = Expr::Cast(wide_tid, __p.alloc_expr(v[1].clone()));
                 let s = Expr::BinOp(
                     BinOp::Add,
-                    Box::new(Expr::BinOp(BinOp::Add, Box::new(a), Box::new(b))),
-                    Box::new(Expr::Int(1)),
+                    {
+                        let __e163 = __p.alloc_expr(a);
+                        let __e164 = __p.alloc_expr(b);
+
+                        __p.alloc_expr(Expr::BinOp(BinOp::Add, __e163, __e164))
+                    },
+                    __p.alloc_expr(Expr::Int(1)),
                 );
-                Ok(Expr::Cast(
-                    TypeInterner::prim_id(&ty).unwrap_or(TID_I32),
-                    Box::new(Expr::BinOp(BinOp::Shr, Box::new(s), Box::new(Expr::Int(1)))),
-                ))
+                Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap_or(TID_I32), {
+                    let __e167 = __p.alloc_expr(s);
+                    let __e168 = __p.alloc_expr(Expr::Int(1));
+
+                    __p.alloc_expr(Expr::BinOp(BinOp::Shr, __e167, __e168))
+                }))
             });
         }
         if stem == "mulhi" {
@@ -1350,7 +1465,7 @@ impl Parser {
                 Type::I64
             };
             let unsigned = matches!(ty, Type::U8 | Type::U16 | Type::U32 | Type::U64);
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |p, _, v| {
                 let (a, b) = if unsigned {
                     let ut = if bits <= 16 { Type::U32 } else { Type::U64 };
                     let mask = if bits <= 16 {
@@ -1361,20 +1476,28 @@ impl Parser {
                     let ut_tid = TypeInterner::prim_id(&ut).unwrap_or(TID_U32);
                     let ca = Expr::BinOp(
                         BinOp::BitAnd,
-                        Box::new(Expr::Cast(ut_tid, Box::new(v[0].clone()))),
-                        Box::new(Expr::Int(mask)),
+                        {
+                            let __e170 = p.alloc_expr(v[0].clone());
+
+                            p.alloc_expr(Expr::Cast(ut_tid, __e170))
+                        },
+                        p.alloc_expr(Expr::Int(mask)),
                     );
                     let cb = Expr::BinOp(
                         BinOp::BitAnd,
-                        Box::new(Expr::Cast(ut_tid, Box::new(v[1].clone()))),
-                        Box::new(Expr::Int(mask)),
+                        {
+                            let __e173 = p.alloc_expr(v[1].clone());
+
+                            p.alloc_expr(Expr::Cast(ut_tid, __e173))
+                        },
+                        p.alloc_expr(Expr::Int(mask)),
                     );
                     (ca, cb)
                 } else {
                     let w_tid = TypeInterner::prim_id(&wide).unwrap_or(TID_I64);
                     (
-                        Expr::Cast(w_tid, Box::new(v[0].clone())),
-                        Expr::Cast(w_tid, Box::new(v[1].clone())),
+                        Expr::Cast(w_tid, p.alloc_expr(v[0].clone())),
+                        Expr::Cast(w_tid, p.alloc_expr(v[1].clone())),
                     )
                 };
                 let wt = if unsigned {
@@ -1389,8 +1512,16 @@ impl Parser {
                 let wt_tid = TypeInterner::prim_id(&wt).unwrap_or(TID_I64);
                 let prod = Expr::BinOp(
                     BinOp::Mul,
-                    Box::new(Expr::Cast(wt_tid, Box::new(a))),
-                    Box::new(Expr::Cast(wt_tid, Box::new(b))),
+                    {
+                        let __e178 = p.alloc_expr(a);
+
+                        p.alloc_expr(Expr::Cast(wt_tid, __e178))
+                    },
+                    {
+                        let __e180 = p.alloc_expr(b);
+
+                        p.alloc_expr(Expr::Cast(wt_tid, __e180))
+                    },
                 );
                 let sh = if bits == 16 {
                     16
@@ -1399,14 +1530,12 @@ impl Parser {
                 } else {
                     0
                 };
-                Ok(Expr::Cast(
-                    TypeInterner::prim_id(&ty).unwrap_or(TID_I32),
-                    Box::new(Expr::BinOp(
-                        BinOp::Shr,
-                        Box::new(prod),
-                        Box::new(Expr::Int(sh)),
-                    )),
-                ))
+                Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap_or(TID_I32), {
+                    let __e182 = p.alloc_expr(prod);
+                    let __e183 = p.alloc_expr(Expr::Int(sh));
+
+                    p.alloc_expr(Expr::BinOp(BinOp::Shr, __e182, __e183))
+                }))
             });
         }
         // Constant / variable shifts.
@@ -1431,27 +1560,27 @@ impl Parser {
             let is_var = stem.ends_with('v');
             if !is_var {
                 let sh = self.const_eval_ice(&args[1]).unwrap_or(0);
-                return self.ix_map_vec(ret_lane, lane.clone(), n, &args[..1], move |_, _, v| {
+                return self.ix_map_vec(ret_lane, lane.clone(), n, &args[..1], move |__p, _, v| {
                     let x = if is_left || !is_arith {
-                        Expr::Cast(
-                            TypeInterner::prim_id(&wide_u).unwrap_or(TID_U64),
-                            Box::new(v[0].clone()),
-                        )
+                        Expr::Cast(TypeInterner::prim_id(&wide_u).unwrap_or(TID_U64), {
+                            __p.alloc_expr(v[0].clone())
+                        })
                     } else {
-                        Expr::Cast(
-                            TypeInterner::prim_id(&wide_s).unwrap_or(TID_I64),
-                            Box::new(v[0].clone()),
-                        )
+                        Expr::Cast(TypeInterner::prim_id(&wide_s).unwrap_or(TID_I64), {
+                            __p.alloc_expr(v[0].clone())
+                        })
                     };
                     let op = if is_left { BinOp::Shl } else { BinOp::Shr };
-                    Ok(Expr::Cast(
-                        TypeInterner::prim_id(&ty).unwrap_or(TID_I32),
-                        Box::new(Expr::BinOp(op, Box::new(x), Box::new(Expr::Int(sh)))),
-                    ))
+                    Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap_or(TID_I32), {
+                        let __e187 = __p.alloc_expr(x);
+                        let __e188 = __p.alloc_expr(Expr::Int(sh));
+
+                        __p.alloc_expr(Expr::BinOp(op, __e187, __e188))
+                    }))
                 });
             } else {
                 // variable shift: second arg is vector of counts
-                return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, _, v| {
+                return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |__p, _, v| {
                     let mask = if bits == 64 {
                         63
                     } else if bits == 32 {
@@ -1463,28 +1592,32 @@ impl Parser {
                     };
                     let cnt = Expr::BinOp(
                         BinOp::BitAnd,
-                        Box::new(Expr::Cast(
-                            TypeInterner::prim_id(&wide_s).unwrap_or(TID_I64),
-                            Box::new(v[1].clone()),
-                        )),
-                        Box::new(Expr::Int(mask)),
+                        {
+                            let __e190 = __p.alloc_expr(v[1].clone());
+
+                            __p.alloc_expr(Expr::Cast(
+                                TypeInterner::prim_id(&wide_s).unwrap_or(TID_I64),
+                                __e190,
+                            ))
+                        },
+                        __p.alloc_expr(Expr::Int(mask)),
                     );
                     let x = if is_left || !is_arith {
-                        Expr::Cast(
-                            TypeInterner::prim_id(&wide_u).unwrap_or(TID_U64),
-                            Box::new(v[0].clone()),
-                        )
+                        Expr::Cast(TypeInterner::prim_id(&wide_u).unwrap_or(TID_U64), {
+                            __p.alloc_expr(v[0].clone())
+                        })
                     } else {
-                        Expr::Cast(
-                            TypeInterner::prim_id(&wide_s).unwrap_or(TID_I64),
-                            Box::new(v[0].clone()),
-                        )
+                        Expr::Cast(TypeInterner::prim_id(&wide_s).unwrap_or(TID_I64), {
+                            __p.alloc_expr(v[0].clone())
+                        })
                     };
                     let op = if is_left { BinOp::Shl } else { BinOp::Shr };
-                    Ok(Expr::Cast(
-                        TypeInterner::prim_id(&ty).unwrap_or(TID_I32),
-                        Box::new(Expr::BinOp(op, Box::new(x), Box::new(cnt))),
-                    ))
+                    Ok(Expr::Cast(TypeInterner::prim_id(&ty).unwrap_or(TID_I32), {
+                        let __e195 = __p.alloc_expr(x);
+                        let __e196 = __p.alloc_expr(cnt);
+
+                        __p.alloc_expr(Expr::BinOp(op, __e195, __e196))
+                    }))
                 });
             }
         }
@@ -1506,16 +1639,15 @@ impl Parser {
             let per = 16 / bsize;
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let block = i / per;
                 let j = i % per;
                 let sel = ((imm >> (2 * j)) & 3) as usize;
-                entries.push(Expr::Index(
-                    Box::new(cv.clone()),
-                    Box::new(Expr::Int((block * per + sel) as i64)),
-                ));
+                entries.push(Expr::Index(self.alloc_expr(cv.clone()), {
+                    self.alloc_expr(Expr::Int((block * per + sel) as i64))
+                }));
             }
             let _ = l;
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![st]));
@@ -1528,8 +1660,8 @@ impl Parser {
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
             let per = 16 / bsize;
             let mut entries = Vec::new();
             for i in 0..n {
@@ -1545,10 +1677,9 @@ impl Parser {
                     let sel = ((imm >> j) & 1) as usize;
                     (if sel == 1 { cb.clone() } else { ca.clone() }, j)
                 };
-                entries.push(Expr::Index(
-                    Box::new(src),
-                    Box::new(Expr::Int((block * per + li) as i64)),
-                ));
+                entries.push(Expr::Index(self.alloc_expr(src), {
+                    self.alloc_expr(Expr::Int((block * per + li) as i64))
+                }));
             }
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![sa, sb]));
         }
@@ -1559,7 +1690,7 @@ impl Parser {
                 .unwrap_or(0);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let per = 16 / bsize;
             let mut entries = Vec::new();
             for i in 0..n {
@@ -1572,10 +1703,9 @@ impl Parser {
                     let bit_shift = if bytes == 16 { j } else { i };
                     (block * per, ((imm >> bit_shift) & 1) as usize)
                 };
-                entries.push(Expr::Index(
-                    Box::new(cv.clone()),
-                    Box::new(Expr::Int((base + sel).min(n - 1) as i64)),
-                ));
+                entries.push(Expr::Index(self.alloc_expr(cv.clone()), {
+                    self.alloc_expr(Expr::Int((base + sel).min(n - 1) as i64))
+                }));
             }
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![st]));
         }
@@ -1585,32 +1715,37 @@ impl Parser {
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lt.clone(), nn)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lt.clone(), nn)));
             let vtid = self.intern_ty(Self::ix_vty(lt.clone(), nn));
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..nn {
                 let block = (i / 16) * 16;
-                let idx = Expr::Cast(
-                    TID_I32,
-                    Box::new(Expr::Index(
-                        Box::new(cb.clone()),
-                        Box::new(Expr::Int(i as i64)),
-                    )),
-                );
-                let valid = Expr::BinOp(BinOp::Ge, Box::new(idx.clone()), Box::new(Expr::Int(0)));
-                let li = Expr::BinOp(BinOp::BitAnd, Box::new(idx), Box::new(Expr::Int(15)));
-                let lv = Expr::Index(
-                    Box::new(ca.clone()),
-                    Box::new(Expr::BinOp(
-                        BinOp::Add,
-                        Box::new(Expr::Int(block as i64)),
-                        Box::new(li),
-                    )),
-                );
+                let idx = Expr::Cast(TID_I32, {
+                    let __e210 = self.alloc_expr(cb.clone());
+                    let __e211 = self.alloc_expr(Expr::Int(i as i64));
+
+                    self.alloc_expr(Expr::Index(__e210, __e211))
+                });
+                let valid = Expr::BinOp(BinOp::Ge, self.alloc_expr(idx.clone()), {
+                    self.alloc_expr(Expr::Int(0))
+                });
+                let li = Expr::BinOp(BinOp::BitAnd, self.alloc_expr(idx), {
+                    self.alloc_expr(Expr::Int(15))
+                });
+                let lv = Expr::Index(self.alloc_expr(ca.clone()), {
+                    let __e218 = self.alloc_expr(Expr::Int(block as i64));
+                    let __e219 = self.alloc_expr(li);
+
+                    self.alloc_expr(Expr::BinOp(BinOp::Add, __e218, __e219))
+                });
                 entries.push(Expr::Cond(
-                    Box::new(valid),
-                    Box::new(Expr::Cast(TID_I8, Box::new(lv))),
-                    Box::new(Expr::Int(0)),
+                    self.alloc_expr(valid),
+                    {
+                        let __e222 = self.alloc_expr(lv);
+
+                        self.alloc_expr(Expr::Cast(TID_I8, __e222))
+                    },
+                    self.alloc_expr(Expr::Int(0)),
                 ));
             }
             let rt = Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1));
@@ -1624,13 +1759,15 @@ impl Parser {
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let sel = (imm >> (i % 8)) & 1;
                 let src = if sel != 0 { cb.clone() } else { ca.clone() };
-                entries.push(Expr::Index(Box::new(src), Box::new(Expr::Int(i as i64))));
+                entries.push(Expr::Index(self.alloc_expr(src), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                }));
             }
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![sa, sb]));
         }
@@ -1651,27 +1788,37 @@ impl Parser {
             let (tm, _, sm) = self.ix_mat(args[2].clone(), Some(Self::ix_vty(mt.clone(), n)));
             let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
             let mt_tid = self.intern_ty(Self::ix_vty(mt.clone(), n));
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
-            let cm = Expr::Cast(mt_tid, Box::new(Expr::Ident(tm)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
+            let cm = Expr::Cast(mt_tid, self.alloc_expr(Expr::Ident(tm)));
             let mut entries = Vec::new();
             for i in 0..n {
-                let m = Expr::Index(Box::new(cm.clone()), Box::new(Expr::Int(i as i64)));
+                let m = Expr::Index(self.alloc_expr(cm.clone()), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                });
                 let cond = Expr::BinOp(
                     BinOp::Lt,
-                    Box::new(Expr::Cast(TID_I64, Box::new(m))),
-                    Box::new(Expr::Int(0)),
+                    {
+                        let __e234 = self.alloc_expr(m);
+
+                        self.alloc_expr(Expr::Cast(TID_I64, __e234))
+                    },
+                    self.alloc_expr(Expr::Int(0)),
                 );
                 entries.push(Expr::Cond(
-                    Box::new(cond),
-                    Box::new(Expr::Index(
-                        Box::new(cb.clone()),
-                        Box::new(Expr::Int(i as i64)),
-                    )),
-                    Box::new(Expr::Index(
-                        Box::new(ca.clone()),
-                        Box::new(Expr::Int(i as i64)),
-                    )),
+                    self.alloc_expr(cond),
+                    {
+                        let __e238 = self.alloc_expr(cb.clone());
+                        let __e239 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e238, __e239))
+                    },
+                    {
+                        let __e241 = self.alloc_expr(ca.clone());
+                        let __e242 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e241, __e242))
+                    },
                 ));
             }
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![sa, sb, sm]));
@@ -1685,17 +1832,16 @@ impl Parser {
             }
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(Type::F32, in_n)));
             let vtid = self.intern_ty(Self::ix_vty(Type::F32, in_n));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let out_tid = self.intern_ty(out_lane.clone());
             let entries: Vec<Expr> = (0..in_n)
                 .map(|i| {
-                    Expr::Cast(
-                        out_tid,
-                        Box::new(Expr::Index(
-                            Box::new(cv.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    )
+                    Expr::Cast(out_tid, {
+                        let __e245 = self.alloc_expr(cv.clone());
+                        let __e246 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e245, __e246))
+                    })
                 })
                 .collect();
             let ret = Self::ix_vty(out_lane.clone(), in_n);
@@ -1709,17 +1855,16 @@ impl Parser {
             }
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(Type::F64, in_n)));
             let vtid = self.intern_ty(Self::ix_vty(Type::F64, in_n));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let out_tid = self.intern_ty(out_lane.clone());
             let entries: Vec<Expr> = (0..in_n)
                 .map(|i| {
-                    Expr::Cast(
-                        out_tid,
-                        Box::new(Expr::Index(
-                            Box::new(cv.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    )
+                    Expr::Cast(out_tid, {
+                        let __e249 = self.alloc_expr(cv.clone());
+                        let __e250 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e249, __e250))
+                    })
                 })
                 .collect();
             let ret = Self::ix_vty(out_lane.clone(), in_n);
@@ -1730,16 +1875,15 @@ impl Parser {
             let nn = Self::ix_bytes_to_lanes(&in_lane, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(in_lane.clone(), nn)));
             let vtid = self.intern_ty(Self::ix_vty(in_lane.clone(), nn));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..nn)
                 .map(|i| {
-                    Expr::Cast(
-                        TID_F32,
-                        Box::new(Expr::Index(
-                            Box::new(cv.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    )
+                    Expr::Cast(TID_F32, {
+                        let __e253 = self.alloc_expr(cv.clone());
+                        let __e254 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e253, __e254))
+                    })
                 })
                 .collect();
             let ret = Self::ix_vty(Type::F32, nn);
@@ -1750,16 +1894,15 @@ impl Parser {
             let nn = Self::ix_bytes_to_lanes(&in_lane, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(in_lane.clone(), nn)));
             let vtid = self.intern_ty(Self::ix_vty(in_lane.clone(), nn));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..nn)
                 .map(|i| {
-                    Expr::Cast(
-                        TID_I32,
-                        Box::new(Expr::Index(
-                            Box::new(cv.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    )
+                    Expr::Cast(TID_I32, {
+                        let __e257 = self.alloc_expr(cv.clone());
+                        let __e258 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e257, __e258))
+                    })
                 })
                 .collect();
             let ret = Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1));
@@ -1770,16 +1913,15 @@ impl Parser {
             let nn = Self::ix_bytes_to_lanes(&in_lane, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(in_lane.clone(), nn)));
             let vtid = self.intern_ty(Self::ix_vty(in_lane.clone(), nn));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..nn)
                 .map(|i| {
-                    Expr::Cast(
-                        TID_I32,
-                        Box::new(Expr::Index(
-                            Box::new(cv.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    )
+                    Expr::Cast(TID_I32, {
+                        let __e261 = self.alloc_expr(cv.clone());
+                        let __e262 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e261, __e262))
+                    })
                 })
                 .collect();
             let ret = Type::Vector(Rc::new(Type::I64), (bytes / 8).max(1));
@@ -1789,16 +1931,15 @@ impl Parser {
             let nn = Self::ix_bytes_to_lanes(&Type::I32, bytes);
             let (t, _, st) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(Type::I32, nn)));
             let vtid = self.intern_ty(Self::ix_vty(Type::I32, nn));
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..nn)
                 .map(|i| {
-                    Expr::Cast(
-                        TID_F64,
-                        Box::new(Expr::Index(
-                            Box::new(cv.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    )
+                    Expr::Cast(TID_F64, {
+                        let __e265 = self.alloc_expr(cv.clone());
+                        let __e266 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e265, __e266))
+                    })
                 })
                 .collect();
             let ret = Self::ix_vty(Type::F64, nn);
@@ -1859,17 +2000,16 @@ impl Parser {
                 let (t, _, st) =
                     self.ix_mat(args[0].clone(), Some(Self::ix_vty(src_lane.clone(), src_n)));
                 let vtid = self.intern_ty(Self::ix_vty(src_lane.clone(), src_n));
-                let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+                let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
                 let dst_tid = self.intern_ty(dst_lane.clone());
                 let entries: Vec<Expr> = (0..out_n)
                     .map(|i| {
-                        Expr::Cast(
-                            dst_tid,
-                            Box::new(Expr::Index(
-                                Box::new(cv.clone()),
-                                Box::new(Expr::Int(i as i64)),
-                            )),
-                        )
+                        Expr::Cast(dst_tid, {
+                            let __e269 = self.alloc_expr(cv.clone());
+                            let __e270 = self.alloc_expr(Expr::Int(i as i64));
+
+                            self.alloc_expr(Expr::Index(__e269, __e270))
+                        })
                     })
                     .collect();
                 let ret = Self::ix_vty(dst_lane.clone(), out_n);
@@ -1885,35 +2025,49 @@ impl Parser {
                 return Err(format!("{} expects 3 arguments", orig));
             }
             let scalar = scalar_op;
-            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |_, i, v| {
+            return self.ix_map_vec(ret_lane, lane.clone(), n, &args, move |p, i, v| {
                 if scalar && i > 0 {
                     return Ok(v[0].clone());
                 }
-                let ab = Expr::BinOp(BinOp::Mul, Box::new(v[0].clone()), Box::new(v[1].clone()));
+                let ab = Expr::BinOp(BinOp::Mul, p.alloc_expr(v[0].clone()), {
+                    p.alloc_expr(v[1].clone())
+                });
                 let expr = match stem {
-                    "fmadd" => Expr::BinOp(BinOp::Add, Box::new(ab), Box::new(v[2].clone())),
-                    "fmsub" => Expr::BinOp(BinOp::Sub, Box::new(ab), Box::new(v[2].clone())),
-                    "fnmadd" => Expr::BinOp(BinOp::Sub, Box::new(v[2].clone()), Box::new(ab)),
-                    "fnmsub" => Expr::UnaryOp(
-                        UnOp::Neg,
-                        Box::new(Expr::BinOp(
-                            BinOp::Add,
-                            Box::new(ab),
-                            Box::new(v[2].clone()),
-                        )),
-                    ),
+                    "fmadd" => {
+                        Expr::BinOp(BinOp::Add, p.alloc_expr(ab), p.alloc_expr(v[2].clone()))
+                    }
+                    "fmsub" => {
+                        Expr::BinOp(BinOp::Sub, p.alloc_expr(ab), p.alloc_expr(v[2].clone()))
+                    }
+                    "fnmadd" => {
+                        Expr::BinOp(BinOp::Sub, p.alloc_expr(v[2].clone()), p.alloc_expr(ab))
+                    }
+                    "fnmsub" => Expr::UnaryOp(UnOp::Neg, {
+                        let __e280 = p.alloc_expr(ab);
+                        let __e281 = p.alloc_expr(v[2].clone());
+
+                        p.alloc_expr(Expr::BinOp(BinOp::Add, __e280, __e281))
+                    }),
                     "fmaddsub" => {
                         if i % 2 == 0 {
-                            Expr::BinOp(BinOp::Add, Box::new(ab), Box::new(v[2].clone()))
+                            Expr::BinOp(BinOp::Add, p.alloc_expr(ab), {
+                                p.alloc_expr(v[2].clone())
+                            })
                         } else {
-                            Expr::BinOp(BinOp::Sub, Box::new(ab), Box::new(v[2].clone()))
+                            Expr::BinOp(BinOp::Sub, p.alloc_expr(ab), {
+                                p.alloc_expr(v[2].clone())
+                            })
                         }
                     }
                     _ => {
                         if i % 2 == 0 {
-                            Expr::BinOp(BinOp::Sub, Box::new(ab), Box::new(v[2].clone()))
+                            Expr::BinOp(BinOp::Sub, p.alloc_expr(ab), {
+                                p.alloc_expr(v[2].clone())
+                            })
                         } else {
-                            Expr::BinOp(BinOp::Add, Box::new(ab), Box::new(v[2].clone()))
+                            Expr::BinOp(BinOp::Add, p.alloc_expr(ab), {
+                                p.alloc_expr(v[2].clone())
+                            })
                         }
                     }
                 };
@@ -1928,8 +2082,8 @@ impl Parser {
             let (ta, _, sa) = self.ix_mat(args[0].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let (tb, _, sb) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(lane.clone(), n)));
             let vtid = self.intern_ty(Self::ix_vty(lane.clone(), n));
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let block = i / per;
@@ -1940,10 +2094,9 @@ impl Parser {
                 } else {
                     cb.clone()
                 };
-                entries.push(Expr::Index(
-                    Box::new(src),
-                    Box::new(Expr::Int(src_idx as i64)),
-                ));
+                entries.push(Expr::Index(self.alloc_expr(src), {
+                    self.alloc_expr(Expr::Int(src_idx as i64))
+                }));
             }
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![sa, sb]));
         }
@@ -1963,24 +2116,27 @@ impl Parser {
             let (ti, _, si) = self.ix_mat(args[1].clone(), Some(Self::ix_vty(idx_lane.clone(), n)));
             let ca_tid = self.intern_ty(Self::ix_vty(lane.clone(), n));
             let ci_tid = self.intern_ty(Self::ix_vty(idx_lane.clone(), n));
-            let ca = Expr::Cast(ca_tid, Box::new(Expr::Ident(ta)));
-            let ci = Expr::Cast(ci_tid, Box::new(Expr::Ident(ti)));
+            let ca = Expr::Cast(ca_tid, self.alloc_expr(Expr::Ident(ta)));
+            let ci = Expr::Cast(ci_tid, self.alloc_expr(Expr::Ident(ti)));
             let mut entries = Vec::new();
             for i in 0..n {
-                let idx = Expr::Cast(
-                    TID_I64,
-                    Box::new(Expr::Index(
-                        Box::new(ci.clone()),
-                        Box::new(Expr::Int(i as i64)),
-                    )),
-                );
+                let idx = Expr::Cast(TID_I64, {
+                    let __e297 = self.alloc_expr(ci.clone());
+                    let __e298 = self.alloc_expr(Expr::Int(i as i64));
+
+                    self.alloc_expr(Expr::Index(__e297, __e298))
+                });
                 let mask = if n.is_power_of_two() {
                     (n - 1) as i64
                 } else {
                     7
                 };
-                let li = Expr::BinOp(BinOp::BitAnd, Box::new(idx), Box::new(Expr::Int(mask)));
-                entries.push(Expr::Index(Box::new(ca.clone()), Box::new(li)));
+                let li = Expr::BinOp(BinOp::BitAnd, self.alloc_expr(idx), {
+                    self.alloc_expr(Expr::Int(mask))
+                });
+                entries.push(Expr::Index(self.alloc_expr(ca.clone()), {
+                    self.alloc_expr(li)
+                }));
             }
             return Ok(self.ix_build_vec_from_entries(ret_lane, lane, entries, vec![sa, si]));
         }
@@ -2072,43 +2228,43 @@ impl Parser {
         let mut entries = Vec::with_capacity(n);
         let out_tid = self.intern_ty(out_lane.clone());
         for i in 0..n {
-            let vals = Self::ix_lane_vals(&syms, &is_vec, i);
+            let vals = self.ix_lane_vals(&syms, &is_vec, i);
             let v = f(self, i, &vals)?;
             entries.push(InitEntry {
                 designator: vec![],
-                value: Expr::Cast(out_tid, Box::new(v)),
+                value: Expr::Cast(out_tid, self.alloc_expr(v)),
             });
         }
         let mut all = stmts;
         all.push(Stmt::Expr(Expr::Assign(
             AssignOp::Set,
-            Box::new(Expr::Ident(res)),
-            Box::new(Expr::CompoundLit { sym: res, entries }),
+            self.alloc_expr(Expr::Ident(res)),
+            self.alloc_expr(Expr::CompoundLit { sym: res, entries }),
         )));
         let result = Expr::Ident(res);
         let result = if ret_ty == out_vec {
             result
         } else {
             let ret_tid = self.intern_ty(ret_ty);
-            Expr::Cast(ret_tid, Box::new(result))
+            Expr::Cast(ret_tid, self.alloc_expr(result))
         };
         Ok(Expr::StmtExpr {
             stmts: all,
-            value: Box::new(result),
+            value: self.alloc_expr(result),
         })
     }
 
-    pub(super) fn ix_fold_scalar(&self, stmts: Vec<Stmt>, value: Expr, ty: &Type) -> Expr {
-        Expr::StmtExpr {
-            stmts,
-            value: Box::new(Expr::Cast(
-                TypeInterner::prim_id(ty).unwrap_or(TID_I32),
-                Box::new(value),
-            )),
-        }
+    pub(super) fn ix_fold_scalar(&mut self, stmts: Vec<Stmt>, value: Expr, ty: &Type) -> Expr {
+        let inner = self.alloc_expr(value);
+        let value = self.alloc_expr(Expr::Cast(
+            TypeInterner::prim_id(ty).unwrap_or(TID_I32),
+            inner,
+        ));
+        Expr::StmtExpr { stmts, value }
     }
 
     pub(super) fn ix_clamp_narrow(
+        &mut self,
         x: Expr,
         in_lane: &Type,
         out_lane: &Type,
@@ -2128,29 +2284,29 @@ impl Parser {
         } else {
             (-(1i64 << (out_bits - 1)), (1i64 << (out_bits - 1)) - 1)
         };
-        let xw = Expr::Cast(TID_I64, Box::new(x));
+        let xw = Expr::Cast(TID_I64, self.alloc_expr(x));
         let clamped = Expr::Cond(
-            Box::new(Expr::BinOp(
-                BinOp::Lt,
-                Box::new(xw.clone()),
-                Box::new(Expr::Int(minv)),
-            )),
-            Box::new(Expr::Int(minv)),
-            Box::new(Expr::Cond(
-                Box::new(Expr::BinOp(
-                    BinOp::Gt,
-                    Box::new(xw.clone()),
-                    Box::new(Expr::Int(maxv)),
-                )),
-                Box::new(Expr::Int(maxv)),
-                Box::new(xw),
-            )),
+            {
+                let __e111 = self.alloc_expr(xw.clone());
+                let __e112 = self.alloc_expr(Expr::Int(minv));
+
+                self.alloc_expr(Expr::BinOp(BinOp::Lt, __e111, __e112))
+            },
+            self.alloc_expr(Expr::Int(minv)),
+            {
+                let __e115 = self.alloc_expr(xw.clone());
+                let __e116 = self.alloc_expr(Expr::Int(maxv));
+                let __e117 = self.alloc_expr(Expr::BinOp(BinOp::Gt, __e115, __e116));
+                let __e118 = self.alloc_expr(Expr::Int(maxv));
+                let __e119 = self.alloc_expr(xw);
+
+                self.alloc_expr(Expr::Cond(__e117, __e118, __e119))
+            },
         );
         let _ = signed_in;
-        Expr::Cast(
-            TypeInterner::prim_id(out_lane).unwrap_or(TID_I32),
-            Box::new(clamped),
-        )
+        Expr::Cast(TypeInterner::prim_id(out_lane).unwrap_or(TID_I32), {
+            self.alloc_expr(clamped)
+        })
     }
 
     pub(super) fn ix_expand_neon(&mut self, intr: &str, args: Vec<Expr>) -> Result<Expr, String> {
@@ -2184,19 +2340,18 @@ impl Parser {
                 );
                 let in_vtid = self.intern_ty(in_vty);
                 let out_tid = self.intern_ty(out_lane.clone());
-                let cv = Expr::Cast(in_vtid, Box::new(Expr::Ident(t)));
+                let cv = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(t)));
                 let entries: Vec<Expr> = (0..out_n)
                     .map(|i| {
                         if i < in_n {
-                            Expr::Cast(
-                                out_tid,
-                                Box::new(Expr::Index(
-                                    Box::new(cv.clone()),
-                                    Box::new(Expr::Int(i as i64)),
-                                )),
-                            )
+                            Expr::Cast(out_tid, {
+                                let __e310 = self.alloc_expr(cv.clone());
+                                let __e311 = self.alloc_expr(Expr::Int(i as i64));
+
+                                self.alloc_expr(Expr::Index(__e310, __e311))
+                            })
                         } else {
-                            Expr::Cast(out_tid, Box::new(Expr::Int(0)))
+                            Expr::Cast(out_tid, self.alloc_expr(Expr::Int(0)))
                         }
                     })
                     .collect();
@@ -2271,20 +2426,18 @@ impl Parser {
                 Some(in_vty.clone()),
             );
             let in_vtid = self.intern_ty(in_vty);
-            let c0 = Expr::Cast(in_vtid, Box::new(Expr::Ident(t0)));
-            let c1 = Expr::Cast(in_vtid, Box::new(Expr::Ident(t1)));
+            let c0 = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(t0)));
+            let c1 = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(t1)));
             let mut entries = Vec::new();
             for i in 0..n_in {
-                entries.push(Expr::Index(
-                    Box::new(c0.clone()),
-                    Box::new(Expr::Int(i as i64)),
-                ));
+                entries.push(Expr::Index(self.alloc_expr(c0.clone()), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                }));
             }
             for i in 0..n_in {
-                entries.push(Expr::Index(
-                    Box::new(c1.clone()),
-                    Box::new(Expr::Int(i as i64)),
-                ));
+                entries.push(Expr::Index(self.alloc_expr(c1.clone()), {
+                    self.alloc_expr(Expr::Int(i as i64))
+                }));
             }
             return Ok(self.ix_build_vec_from_entries(out_vty, lane, entries, vec![s0, s1]));
         }
@@ -2327,14 +2480,16 @@ impl Parser {
                 Some(vty.clone()),
             );
             let vtid = self.intern_ty(vty.clone());
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
             let mut entries = Vec::new();
             for i in 0..n {
                 let j = i + imm;
                 let src = if j < n { ca.clone() } else { cb.clone() };
                 let idx = if j < n { j } else { j - n };
-                entries.push(Expr::Index(Box::new(src), Box::new(Expr::Int(idx as i64))));
+                entries.push(Expr::Index(self.alloc_expr(src), {
+                    self.alloc_expr(Expr::Int(idx as i64))
+                }));
             }
             return Ok(self.ix_build_vec_from_entries(vty, lane, entries, vec![sa, sb]));
         }
@@ -2358,11 +2513,15 @@ impl Parser {
             );
             let lvtid = self.intern_ty(lvty);
             let lane_tid = self.intern_ty(lane);
-            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(t)));
-            let idx = Expr::Index(Box::new(cv), Box::new(Expr::Int(imm as i64)));
+            let cv = Expr::Cast(lvtid, self.alloc_expr(Expr::Ident(t)));
+            let idx = Expr::Index(self.alloc_expr(cv), {
+                self.alloc_expr(Expr::Int(imm as i64))
+            });
+            let idx_id = self.alloc_expr(idx);
+            let idx_cast = self.alloc_expr(Expr::Cast(lane_tid, idx_id));
             return Ok(Expr::StmtExpr {
                 stmts: vec![st],
-                value: Box::new(Expr::Cast(lane_tid, Box::new(idx))),
+                value: idx_cast,
             });
         }
         if stem == "vset_lane" || stem == "vsetq_lane" {
@@ -2383,13 +2542,15 @@ impl Parser {
                 Some(lvty.clone()),
             );
             let lvtid = self.intern_ty(lvty.clone());
-            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(tv)));
+            let cv = Expr::Cast(lvtid, self.alloc_expr(Expr::Ident(tv)));
             let entries: Vec<Expr> = (0..ln)
                 .map(|i| {
                     if i == imm {
                         Expr::Ident(ts)
                     } else {
-                        Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)))
+                        Expr::Index(self.alloc_expr(cv.clone()), {
+                            self.alloc_expr(Expr::Int(i as i64))
+                        })
                     }
                 })
                 .collect();
@@ -2414,17 +2575,18 @@ impl Parser {
                 Some(lvty.clone()),
             );
             let lvtid = self.intern_ty(lvty.clone());
-            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(tv)));
+            let cv = Expr::Cast(lvtid, self.alloc_expr(Expr::Ident(tv)));
             let p = Expr::Ident(pt);
             let mut entries = Vec::new();
             for i in 0..ln {
                 if i == imm {
-                    entries.push(Expr::Index(Box::new(p.clone()), Box::new(Expr::Int(0))));
+                    entries.push(Expr::Index(self.alloc_expr(p.clone()), {
+                        self.alloc_expr(Expr::Int(0))
+                    }));
                 } else {
-                    entries.push(Expr::Index(
-                        Box::new(cv.clone()),
-                        Box::new(Expr::Int(i as i64)),
-                    ));
+                    entries.push(Expr::Index(self.alloc_expr(cv.clone()), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    }));
                 }
             }
             return Ok(self.ix_build_vec_from_entries(lvty, lane, entries, vec![sp, sv]));
@@ -2448,13 +2610,19 @@ impl Parser {
                 Some(lvty.clone()),
             );
             let lvtid = self.intern_ty(lvty);
-            let cv = Expr::Cast(lvtid, Box::new(Expr::Ident(tv)));
-            let lhs = Expr::Index(Box::new(Expr::Ident(pt)), Box::new(Expr::Int(0)));
-            let rhs = Expr::Index(Box::new(cv), Box::new(Expr::Int(imm as i64)));
-            let st = Stmt::Expr(Expr::Assign(AssignOp::Set, Box::new(lhs), Box::new(rhs)));
+            let cv = Expr::Cast(lvtid, self.alloc_expr(Expr::Ident(tv)));
+            let lhs = Expr::Index(self.alloc_expr(Expr::Ident(pt)), {
+                self.alloc_expr(Expr::Int(0))
+            });
+            let rhs = Expr::Index(self.alloc_expr(cv), {
+                self.alloc_expr(Expr::Int(imm as i64))
+            });
+            let st = Stmt::Expr(Expr::Assign(AssignOp::Set, self.alloc_expr(lhs), {
+                self.alloc_expr(rhs)
+            }));
             return Ok(Expr::StmtExpr {
                 stmts: vec![sp, sv, st],
-                value: Box::new(Expr::Int(0)),
+                value: self.alloc_expr(Expr::Int(0)),
             });
         }
         // Horizontal reductions.
@@ -2470,7 +2638,7 @@ impl Parser {
                 Some(vty.clone()),
             );
             let vtid = self.intern_ty(vty);
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let out_lane = if rbase == "vaddlv" {
                 Self::ix_wider_lane(&lane).unwrap_or_else(|| lane.clone())
             } else {
@@ -2479,35 +2647,36 @@ impl Parser {
             let out_tid = self.intern_ty(out_lane.clone());
             let mut acc: Option<Expr> = None;
             for i in 0..n {
-                let x = Expr::Cast(
-                    out_tid,
-                    Box::new(Expr::Index(
-                        Box::new(cv.clone()),
-                        Box::new(Expr::Int(i as i64)),
-                    )),
-                );
+                let x = Expr::Cast(out_tid, {
+                    let __e344 = self.alloc_expr(cv.clone());
+                    let __e345 = self.alloc_expr(Expr::Int(i as i64));
+
+                    self.alloc_expr(Expr::Index(__e344, __e345))
+                });
                 acc = Some(match acc {
                     None => x,
                     Some(a) => match rbase {
                         "vmaxv" => Expr::Cond(
-                            Box::new(Expr::BinOp(
-                                BinOp::Gt,
-                                Box::new(a.clone()),
-                                Box::new(x.clone()),
-                            )),
-                            Box::new(a),
-                            Box::new(x),
+                            {
+                                let __e347 = self.alloc_expr(a.clone());
+                                let __e348 = self.alloc_expr(x.clone());
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Gt, __e347, __e348))
+                            },
+                            self.alloc_expr(a),
+                            self.alloc_expr(x),
                         ),
                         "vminv" => Expr::Cond(
-                            Box::new(Expr::BinOp(
-                                BinOp::Lt,
-                                Box::new(a.clone()),
-                                Box::new(x.clone()),
-                            )),
-                            Box::new(a),
-                            Box::new(x),
+                            {
+                                let __e352 = self.alloc_expr(a.clone());
+                                let __e353 = self.alloc_expr(x.clone());
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Lt, __e352, __e353))
+                            },
+                            self.alloc_expr(a),
+                            self.alloc_expr(x),
                         ),
-                        _ => Expr::BinOp(BinOp::Add, Box::new(a), Box::new(x)),
+                        _ => Expr::BinOp(BinOp::Add, self.alloc_expr(a), self.alloc_expr(x)),
                     },
                 });
             }
@@ -2533,12 +2702,10 @@ impl Parser {
                     .into_iter()
                     .next()
                     .ok_or("intrinsic: missing argument")?];
-                return self.ix_map_vec(vty, lane, n, &arg0, move |_, _, v| {
-                    Ok(Expr::BinOp(
-                        op,
-                        Box::new(v[0].clone()),
-                        Box::new(Expr::Int(imm as i64)),
-                    ))
+                return self.ix_map_vec(vty, lane, n, &arg0, move |p, _, v| {
+                    Ok(Expr::BinOp(op, p.alloc_expr(v[0].clone()), {
+                        p.alloc_expr(Expr::Int(imm as i64))
+                    }))
                 });
             }
         }
@@ -2556,9 +2723,13 @@ impl Parser {
                 Some(in_vty.clone()),
             );
             let in_vtid = self.intern_ty(in_vty);
-            let cv = Expr::Cast(in_vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..in_n)
-                .map(|i| Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64))))
+                .map(|i| {
+                    Expr::Index(self.alloc_expr(cv.clone()), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    })
+                })
                 .collect();
             return Ok(self.ix_build_vec_from_entries(out_vty, out_lane, entries, vec![st]));
         }
@@ -2576,15 +2747,17 @@ impl Parser {
             );
             let in_vtid = self.intern_ty(in_vty);
             let out_tid = self.intern_ty(out_lane.clone());
-            let cv = Expr::Cast(in_vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(t)));
             let unsigned_out = matches!(out_lane, Type::U8 | Type::U16 | Type::U32 | Type::U64);
             let entries: Vec<Expr> = (0..in_n)
                 .map(|i| {
-                    let x = Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(i as i64)));
+                    let x = Expr::Index(self.alloc_expr(cv.clone()), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    });
                     if stem == "vmovn" {
-                        Expr::Cast(out_tid, Box::new(x))
+                        Expr::Cast(out_tid, self.alloc_expr(x))
                     } else {
-                        Self::ix_clamp_narrow(x, &lane, &out_lane, unsigned_out)
+                        self.ix_clamp_narrow(x, &lane, &out_lane, unsigned_out)
                     }
                 })
                 .collect();
@@ -2610,8 +2783,8 @@ impl Parser {
             );
             let in_vtid = self.intern_ty(in_vty);
             let out_tid = self.intern_ty(out_lane.clone());
-            let ca = Expr::Cast(in_vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(in_vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(tb)));
             let op = if stem == "vaddl" {
                 BinOp::Add
             } else {
@@ -2619,21 +2792,19 @@ impl Parser {
             };
             let entries: Vec<Expr> = (0..n_in)
                 .map(|i| {
-                    let a = Expr::Cast(
-                        out_tid,
-                        Box::new(Expr::Index(
-                            Box::new(ca.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    );
-                    let b = Expr::Cast(
-                        out_tid,
-                        Box::new(Expr::Index(
-                            Box::new(cb.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    );
-                    Expr::BinOp(op, Box::new(a), Box::new(b))
+                    let a = Expr::Cast(out_tid, {
+                        let __e370 = self.alloc_expr(ca.clone());
+                        let __e371 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e370, __e371))
+                    });
+                    let b = Expr::Cast(out_tid, {
+                        let __e373 = self.alloc_expr(cb.clone());
+                        let __e374 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e373, __e374))
+                    });
+                    Expr::BinOp(op, self.alloc_expr(a), self.alloc_expr(b))
                 })
                 .collect();
             return Ok(self.ix_build_vec_from_entries(out_vty, out_lane, entries, vec![sa, sb]));
@@ -2659,8 +2830,8 @@ impl Parser {
             let out_vtid = self.intern_ty(out_vty.clone());
             let in_vtid = self.intern_ty(in_vty);
             let out_tid = self.intern_ty(out_lane.clone());
-            let ca = Expr::Cast(out_vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(in_vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(out_vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(in_vtid, self.alloc_expr(Expr::Ident(tb)));
             let op = if stem == "vaddw" {
                 BinOp::Add
             } else {
@@ -2668,15 +2839,16 @@ impl Parser {
             };
             let entries: Vec<Expr> = (0..n_in)
                 .map(|i| {
-                    let a = Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)));
-                    let b = Expr::Cast(
-                        out_tid,
-                        Box::new(Expr::Index(
-                            Box::new(cb.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    );
-                    Expr::BinOp(op, Box::new(a), Box::new(b))
+                    let a = Expr::Index(self.alloc_expr(ca.clone()), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    });
+                    let b = Expr::Cast(out_tid, {
+                        let __e382 = self.alloc_expr(cb.clone());
+                        let __e383 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e382, __e383))
+                    });
+                    Expr::BinOp(op, self.alloc_expr(a), self.alloc_expr(b))
                 })
                 .collect();
             return Ok(self.ix_build_vec_from_entries(out_vty, out_lane, entries, vec![sa, sb]));
@@ -2713,29 +2885,35 @@ impl Parser {
             );
             let mask_vtid = self.intern_ty(mask_vty);
             let vtid = self.intern_ty(vty.clone());
-            let cm = Expr::Cast(mask_vtid, Box::new(Expr::Ident(tm)));
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(vtid, Box::new(Expr::Ident(tb)));
+            let cm = Expr::Cast(mask_vtid, self.alloc_expr(Expr::Ident(tm)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tb)));
             let entries: Vec<Expr> = (0..n)
                 .map(|i| {
                     let c = Expr::BinOp(
                         BinOp::Ne,
-                        Box::new(Expr::Index(
-                            Box::new(cm.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                        Box::new(Expr::Int(0)),
+                        {
+                            let __e390 = self.alloc_expr(cm.clone());
+                            let __e391 = self.alloc_expr(Expr::Int(i as i64));
+
+                            self.alloc_expr(Expr::Index(__e390, __e391))
+                        },
+                        self.alloc_expr(Expr::Int(0)),
                     );
                     Expr::Cond(
-                        Box::new(c),
-                        Box::new(Expr::Index(
-                            Box::new(ca.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                        Box::new(Expr::Index(
-                            Box::new(cb.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
+                        self.alloc_expr(c),
+                        {
+                            let __e395 = self.alloc_expr(ca.clone());
+                            let __e396 = self.alloc_expr(Expr::Int(i as i64));
+
+                            self.alloc_expr(Expr::Index(__e395, __e396))
+                        },
+                        {
+                            let __e398 = self.alloc_expr(cb.clone());
+                            let __e399 = self.alloc_expr(Expr::Int(i as i64));
+
+                            self.alloc_expr(Expr::Index(__e398, __e399))
+                        },
                     )
                 })
                 .collect();
@@ -2753,30 +2931,42 @@ impl Parser {
             };
             let ret_vty = Self::ix_vty(ret_lane.clone(), n);
             let ret_tid = self.intern_ty(ret_lane.clone());
-            let ones = Expr::Cast(ret_tid, Box::new(Expr::UInt(u64::MAX)));
-            let zero = Expr::Cast(ret_tid, Box::new(Expr::Int(0)));
+            let ones = Expr::Cast(ret_tid, self.alloc_expr(Expr::UInt(u64::MAX)));
+            let zero = Expr::Cast(ret_tid, self.alloc_expr(Expr::Int(0)));
             let opn = opname.to_string();
-            return self.ix_map_vec_out(ret_vty, ret_lane, lane, n, &args[..2], move |_, _, v| {
-                let a = v[0].clone();
-                let b = v[1].clone();
-                let cond = match opn.as_str() {
-                    "vceq" => Expr::BinOp(BinOp::Eq, Box::new(a), Box::new(b)),
-                    "vcge" => Expr::BinOp(BinOp::Ge, Box::new(a), Box::new(b)),
-                    "vcgt" => Expr::BinOp(BinOp::Gt, Box::new(a), Box::new(b)),
-                    "vcle" => Expr::BinOp(BinOp::Le, Box::new(a), Box::new(b)),
-                    "vclt" => Expr::BinOp(BinOp::Lt, Box::new(a), Box::new(b)),
-                    _ => Expr::BinOp(
-                        BinOp::Ne,
-                        Box::new(Expr::BinOp(BinOp::BitAnd, Box::new(a), Box::new(b))),
-                        Box::new(Expr::Int(0)),
-                    ),
-                };
-                Ok(Expr::Cond(
-                    Box::new(cond),
-                    Box::new(ones.clone()),
-                    Box::new(zero.clone()),
-                ))
-            });
+            return self.ix_map_vec_out(
+                ret_vty,
+                ret_lane,
+                lane,
+                n,
+                &args[..2],
+                move |__p, _, v| {
+                    let a = v[0].clone();
+                    let b = v[1].clone();
+                    let cond = match opn.as_str() {
+                        "vceq" => Expr::BinOp(BinOp::Eq, __p.alloc_expr(a), __p.alloc_expr(b)),
+                        "vcge" => Expr::BinOp(BinOp::Ge, __p.alloc_expr(a), __p.alloc_expr(b)),
+                        "vcgt" => Expr::BinOp(BinOp::Gt, __p.alloc_expr(a), __p.alloc_expr(b)),
+                        "vcle" => Expr::BinOp(BinOp::Le, __p.alloc_expr(a), __p.alloc_expr(b)),
+                        "vclt" => Expr::BinOp(BinOp::Lt, __p.alloc_expr(a), __p.alloc_expr(b)),
+                        _ => Expr::BinOp(
+                            BinOp::Ne,
+                            {
+                                let __e413 = __p.alloc_expr(a);
+                                let __e414 = __p.alloc_expr(b);
+
+                                __p.alloc_expr(Expr::BinOp(BinOp::BitAnd, __e413, __e414))
+                            },
+                            __p.alloc_expr(Expr::Int(0)),
+                        ),
+                    };
+                    Ok(Expr::Cond(
+                        __p.alloc_expr(cond),
+                        __p.alloc_expr(ones.clone()),
+                        __p.alloc_expr(zero.clone()),
+                    ))
+                },
+            );
         }
         // Select / min / max / absolute difference.
         if matches!(opname, "vmax" | "vmin" | "vabd") {
@@ -2784,40 +2974,49 @@ impl Parser {
                 return Err(format!("__builtin_neon_{} expects 2 arguments", intr));
             }
             let opn = opname.to_string();
-            return self.ix_map_vec(vty, lane, n, &args[..2], move |_, _, v| {
+            return self.ix_map_vec(vty, lane, n, &args[..2], move |__p, _, v| {
                 let a = v[0].clone();
                 let b = v[1].clone();
                 Ok(match opn.as_str() {
                     "vmax" => Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Gt,
-                            Box::new(a.clone()),
-                            Box::new(b.clone()),
-                        )),
-                        Box::new(a),
-                        Box::new(b),
+                        {
+                            let __e420 = __p.alloc_expr(a.clone());
+                            let __e421 = __p.alloc_expr(b.clone());
+
+                            __p.alloc_expr(Expr::BinOp(BinOp::Gt, __e420, __e421))
+                        },
+                        __p.alloc_expr(a),
+                        __p.alloc_expr(b),
                     ),
                     "vmin" => Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(a.clone()),
-                            Box::new(b.clone()),
-                        )),
-                        Box::new(a),
-                        Box::new(b),
+                        {
+                            let __e425 = __p.alloc_expr(a.clone());
+                            let __e426 = __p.alloc_expr(b.clone());
+
+                            __p.alloc_expr(Expr::BinOp(BinOp::Lt, __e425, __e426))
+                        },
+                        __p.alloc_expr(a),
+                        __p.alloc_expr(b),
                     ),
                     _ => Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Gt,
-                            Box::new(a.clone()),
-                            Box::new(b.clone()),
-                        )),
-                        Box::new(Expr::BinOp(
-                            BinOp::Sub,
-                            Box::new(a.clone()),
-                            Box::new(b.clone()),
-                        )),
-                        Box::new(Expr::BinOp(BinOp::Sub, Box::new(b), Box::new(a))),
+                        {
+                            let __e430 = __p.alloc_expr(a.clone());
+                            let __e431 = __p.alloc_expr(b.clone());
+
+                            __p.alloc_expr(Expr::BinOp(BinOp::Gt, __e430, __e431))
+                        },
+                        {
+                            let __e433 = __p.alloc_expr(a.clone());
+                            let __e434 = __p.alloc_expr(b.clone());
+
+                            __p.alloc_expr(Expr::BinOp(BinOp::Sub, __e433, __e434))
+                        },
+                        {
+                            let __e436 = __p.alloc_expr(b);
+                            let __e437 = __p.alloc_expr(a);
+
+                            __p.alloc_expr(Expr::BinOp(BinOp::Sub, __e436, __e437))
+                        },
                     ),
                 })
             });
@@ -2827,10 +3026,14 @@ impl Parser {
                 return Err(format!("__builtin_neon_{} expects 3 arguments", intr));
             }
             let sub = opname == "vmls" || opname == "vfms";
-            return self.ix_map_vec(vty, lane, n, &args[..3], move |_, _, v| {
-                let prod = Expr::BinOp(BinOp::Mul, Box::new(v[1].clone()), Box::new(v[2].clone()));
+            return self.ix_map_vec(vty, lane, n, &args[..3], move |p, _, v| {
+                let prod = Expr::BinOp(BinOp::Mul, p.alloc_expr(v[1].clone()), {
+                    p.alloc_expr(v[2].clone())
+                });
                 let op = if sub { BinOp::Sub } else { BinOp::Add };
-                Ok(Expr::BinOp(op, Box::new(v[0].clone()), Box::new(prod)))
+                Ok(Expr::BinOp(op, p.alloc_expr(v[0].clone()), {
+                    p.alloc_expr(prod)
+                }))
             });
         }
         if opname == "vqadd" || opname == "vqsub" {
@@ -2839,8 +3042,8 @@ impl Parser {
             }
             let sub = opname == "vqsub";
             let l = lane.clone();
-            return self.ix_map_vec(vty, lane, n, &args[..2], move |_, _, v| {
-                Ok(Self::ix_sat(v[0].clone(), v[1].clone(), &l, sub))
+            return self.ix_map_vec(vty, lane, n, &args[..2], move |p, _, v| {
+                Ok(p.ix_sat(v[0].clone(), v[1].clone(), &l, sub))
             });
         }
         // Vector shifts by lane-wise signed counts.
@@ -2861,27 +3064,36 @@ impl Parser {
             );
             let vtid = self.intern_ty(vty.clone());
             let sc_vtid = self.intern_ty(sc_vty);
-            let ca = Expr::Cast(vtid, Box::new(Expr::Ident(ta)));
-            let cb = Expr::Cast(sc_vtid, Box::new(Expr::Ident(tb)));
+            let ca = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(ta)));
+            let cb = Expr::Cast(sc_vtid, self.alloc_expr(Expr::Ident(tb)));
             let is_left = opname == "vshl";
             let entries: Vec<Expr> = (0..n)
                 .map(|i| {
-                    let a = Expr::Index(Box::new(ca.clone()), Box::new(Expr::Int(i as i64)));
-                    let c = Expr::Cast(
-                        TID_I64,
-                        Box::new(Expr::Index(
-                            Box::new(cb.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    );
-                    let negc = Expr::UnaryOp(UnOp::Neg, Box::new(c.clone()));
-                    let cond = Expr::BinOp(BinOp::Ge, Box::new(c.clone()), Box::new(Expr::Int(0)));
-                    let left = Expr::BinOp(BinOp::Shl, Box::new(a.clone()), Box::new(c));
-                    let right = Expr::BinOp(BinOp::Shr, Box::new(a), Box::new(negc));
+                    let a = Expr::Index(self.alloc_expr(ca.clone()), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    });
+                    let c = Expr::Cast(TID_I64, {
+                        let __e447 = self.alloc_expr(cb.clone());
+                        let __e448 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e447, __e448))
+                    });
+                    let negc = Expr::UnaryOp(UnOp::Neg, self.alloc_expr(c.clone()));
+                    let cond = Expr::BinOp(BinOp::Ge, self.alloc_expr(c.clone()), {
+                        self.alloc_expr(Expr::Int(0))
+                    });
+                    let left = Expr::BinOp(BinOp::Shl, self.alloc_expr(a.clone()), {
+                        self.alloc_expr(c)
+                    });
+                    let right = Expr::BinOp(BinOp::Shr, self.alloc_expr(a), self.alloc_expr(negc));
                     if is_left {
-                        Expr::Cond(Box::new(cond), Box::new(left), Box::new(right))
+                        Expr::Cond(self.alloc_expr(cond), self.alloc_expr(left), {
+                            self.alloc_expr(right)
+                        })
                     } else {
-                        Expr::Cond(Box::new(cond), Box::new(right), Box::new(left))
+                        Expr::Cond(self.alloc_expr(cond), self.alloc_expr(right), {
+                            self.alloc_expr(left)
+                        })
                     }
                 })
                 .collect();
@@ -2908,13 +3120,15 @@ impl Parser {
                 Some(vty.clone()),
             );
             let vtid = self.intern_ty(vty.clone());
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
             let entries: Vec<Expr> = (0..n)
                 .map(|i| {
                     let block = i / bl;
                     let within = i % bl;
                     let idx = block * bl + (bl - 1 - within);
-                    Expr::Index(Box::new(cv.clone()), Box::new(Expr::Int(idx as i64)))
+                    Expr::Index(self.alloc_expr(cv.clone()), {
+                        self.alloc_expr(Expr::Int(idx as i64))
+                    })
                 })
                 .collect();
             return Ok(self.ix_build_vec_from_entries(vty, lane, entries, vec![st]));
@@ -2937,23 +3151,31 @@ impl Parser {
                 let a = v[0].clone();
                 Ok(match opn.as_str() {
                     "vabs" => Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(a.clone()),
-                            Box::new(Expr::Int(0)),
-                        )),
-                        Box::new(Expr::UnaryOp(UnOp::Neg, Box::new(a.clone()))),
-                        Box::new(a),
+                        {
+                            let __e466 = s.alloc_expr(a.clone());
+                            let __e467 = s.alloc_expr(Expr::Int(0));
+
+                            s.alloc_expr(Expr::BinOp(BinOp::Lt, __e466, __e467))
+                        },
+                        {
+                            let __e469 = s.alloc_expr(a.clone());
+
+                            s.alloc_expr(Expr::UnaryOp(UnOp::Neg, __e469))
+                        },
+                        s.alloc_expr(a),
                     ),
-                    "vneg" => Expr::UnaryOp(UnOp::Neg, Box::new(a)),
-                    "vnot" | "vmvn" => Expr::UnaryOp(UnOp::BitNot, Box::new(a)),
+                    "vneg" => Expr::UnaryOp(UnOp::Neg, s.alloc_expr(a)),
+                    "vnot" | "vmvn" => Expr::UnaryOp(UnOp::BitNot, s.alloc_expr(a)),
                     "vsqrt" => s.ix_sqrt(a, &l),
-                    "vrecpe" => Expr::BinOp(BinOp::Div, Box::new(Expr::Float(1.0)), Box::new(a)),
-                    _ => Expr::BinOp(
-                        BinOp::Div,
-                        Box::new(Expr::Float(1.0)),
-                        Box::new(s.ix_sqrt(a, &l)),
-                    ),
+                    "vrecpe" => Expr::BinOp(BinOp::Div, s.alloc_expr(Expr::Float(1.0)), {
+                        s.alloc_expr(a)
+                    }),
+                    _ => {
+                        let one = s.alloc_expr(Expr::Float(1.0));
+                        let sq = s.ix_sqrt(a, &l);
+                        let sq_id = s.alloc_expr(sq);
+                        Expr::BinOp(BinOp::Div, one, sq_id)
+                    }
                 })
             });
         }
@@ -2963,23 +3185,23 @@ impl Parser {
                 return Err(format!("__builtin_neon_{} expects 2 arguments", intr));
             }
             let opn = opname.to_string();
-            return self.ix_map_vec(vty, lane, n, &args[..2], move |_, _, v| {
+            return self.ix_map_vec(vty, lane, n, &args[..2], move |__p, _, v| {
                 let a = v[0].clone();
                 let b = v[1].clone();
                 Ok(match opn.as_str() {
-                    "vand" => Expr::BinOp(BinOp::BitAnd, Box::new(a), Box::new(b)),
-                    "vorr" => Expr::BinOp(BinOp::BitOr, Box::new(a), Box::new(b)),
-                    "veor" => Expr::BinOp(BinOp::BitXor, Box::new(a), Box::new(b)),
-                    "vbic" => Expr::BinOp(
-                        BinOp::BitAnd,
-                        Box::new(a),
-                        Box::new(Expr::UnaryOp(UnOp::BitNot, Box::new(b))),
-                    ),
-                    _ => Expr::BinOp(
-                        BinOp::BitOr,
-                        Box::new(a),
-                        Box::new(Expr::UnaryOp(UnOp::BitNot, Box::new(b))),
-                    ),
+                    "vand" => Expr::BinOp(BinOp::BitAnd, __p.alloc_expr(a), __p.alloc_expr(b)),
+                    "vorr" => Expr::BinOp(BinOp::BitOr, __p.alloc_expr(a), __p.alloc_expr(b)),
+                    "veor" => Expr::BinOp(BinOp::BitXor, __p.alloc_expr(a), __p.alloc_expr(b)),
+                    "vbic" => Expr::BinOp(BinOp::BitAnd, __p.alloc_expr(a), {
+                        let __e485 = __p.alloc_expr(b);
+
+                        __p.alloc_expr(Expr::UnaryOp(UnOp::BitNot, __e485))
+                    }),
+                    _ => Expr::BinOp(BinOp::BitOr, __p.alloc_expr(a), {
+                        let __e488 = __p.alloc_expr(b);
+
+                        __p.alloc_expr(Expr::UnaryOp(UnOp::BitNot, __e488))
+                    }),
                 })
             });
         }
@@ -2994,12 +3216,10 @@ impl Parser {
             if args.len() < 2 {
                 return Err(format!("__builtin_neon_{} expects 2 arguments", intr));
             }
-            return self.ix_map_vec(vty, lane, n, &args[..2], move |_, _, v| {
-                Ok(Expr::BinOp(
-                    op,
-                    Box::new(v[0].clone()),
-                    Box::new(v[1].clone()),
-                ))
+            return self.ix_map_vec(vty, lane, n, &args[..2], move |__p, _, v| {
+                Ok(Expr::BinOp(op, __p.alloc_expr(v[0].clone()), {
+                    __p.alloc_expr(v[1].clone())
+                }))
             });
         }
         Err(format!("unsupported NEON intrinsic {}", intr))
@@ -3068,7 +3288,9 @@ impl Parser {
         if let Some(rest) = intr.strip_prefix("vsetvlmax_") {
             let n = Self::ix_rvv_e_lmul(rest)
                 .ok_or_else(|| format!("unsupported RVV intrinsic {}", intr))?;
-            return Ok(Expr::Cast(TID_U64, Box::new(Expr::Int(n as i64))));
+            return Ok(Expr::Cast(TID_U64, {
+                self.alloc_expr(Expr::Int(n as i64))
+            }));
         }
         if let Some(rest) = intr.strip_prefix("vsetvl_") {
             let n = Self::ix_rvv_e_lmul(rest)
@@ -3078,19 +3300,17 @@ impl Parser {
                 .next()
                 .ok_or_else(|| format!("RVV intrinsic {} expects an argument", intr))?;
             let (t, _, st) = self.ix_mat(avl, Some(Type::U64));
-            let cmp = Expr::BinOp(
-                BinOp::Lt,
-                Box::new(Expr::Ident(t)),
-                Box::new(Expr::UInt(n as u64)),
-            );
-            let val = Expr::Cond(
-                Box::new(cmp),
-                Box::new(Expr::Ident(t)),
-                Box::new(Expr::Cast(TID_U64, Box::new(Expr::Int(n as i64)))),
-            );
+            let cmp = Expr::BinOp(BinOp::Lt, self.alloc_expr(Expr::Ident(t)), {
+                self.alloc_expr(Expr::UInt(n as u64))
+            });
+            let val = Expr::Cond(self.alloc_expr(cmp), self.alloc_expr(Expr::Ident(t)), {
+                let __e497 = self.alloc_expr(Expr::Int(n as i64));
+
+                self.alloc_expr(Expr::Cast(TID_U64, __e497))
+            });
             return Ok(Expr::StmtExpr {
                 stmts: vec![st],
-                value: Box::new(val),
+                value: self.alloc_expr(val),
             });
         }
         // Scalar moves out of lane 0.
@@ -3110,14 +3330,16 @@ impl Parser {
             let (t, _, st) = self.ix_mat(arg, Some(vty.clone()));
             let vtid = self.intern_ty(vty);
             let lane_tid = self.intern_ty(lane);
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(t)));
-            let val = Expr::Cast(
-                lane_tid,
-                Box::new(Expr::Index(Box::new(cv), Box::new(Expr::Int(0)))),
-            );
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(t)));
+            let val = Expr::Cast(lane_tid, {
+                let __e500 = self.alloc_expr(cv);
+                let __e501 = self.alloc_expr(Expr::Int(0));
+
+                self.alloc_expr(Expr::Index(__e500, __e501))
+            });
             return Ok(Expr::StmtExpr {
                 stmts: vec![st],
-                value: Box::new(val),
+                value: self.alloc_expr(val),
             });
         }
         let parts: Vec<&str> = intr.split('_').collect();
@@ -3157,18 +3379,22 @@ impl Parser {
                 let lane_tid = self.intern_ty(lane.clone());
                 let entries: Vec<Expr> = (0..n)
                     .map(|i| {
-                        let cond = Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(Expr::UInt(i as u64)),
-                            Box::new(vl_expr.clone()),
-                        );
+                        let cond = Expr::BinOp(BinOp::Lt, self.alloc_expr(Expr::UInt(i as u64)), {
+                            self.alloc_expr(vl_expr.clone())
+                        });
                         Expr::Cond(
-                            Box::new(cond),
-                            Box::new(Expr::Index(
-                                Box::new(p.clone()),
-                                Box::new(Expr::Int(i as i64)),
-                            )),
-                            Box::new(Expr::Cast(lane_tid, Box::new(Expr::Int(0)))),
+                            self.alloc_expr(cond),
+                            {
+                                let __e506 = self.alloc_expr(p.clone());
+                                let __e507 = self.alloc_expr(Expr::Int(i as i64));
+
+                                self.alloc_expr(Expr::Index(__e506, __e507))
+                            },
+                            {
+                                let __e509 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cast(lane_tid, __e509))
+                            },
                         )
                     })
                     .collect();
@@ -3185,7 +3411,7 @@ impl Parser {
                 let (tv, _, sv) = self.ix_mat(val, Some(vty.clone()));
                 let vtid = self.intern_ty(vty);
                 let lane_tid = self.intern_ty(lane);
-                let cv = Expr::Cast(vtid, Box::new(Expr::Ident(tv)));
+                let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tv)));
                 let mut stmts = vec![sp, sv];
                 let vl_expr = if let Some(v) = vl {
                     let (tv2, _, sv2) = self.ix_mat(v, Some(Type::U64));
@@ -3196,24 +3422,22 @@ impl Parser {
                 };
                 let p = Expr::Ident(pt);
                 for i in 0..n {
-                    let cond = Expr::BinOp(
-                        BinOp::Lt,
-                        Box::new(Expr::UInt(i as u64)),
-                        Box::new(vl_expr.clone()),
-                    );
-                    let lhs = Expr::Index(Box::new(p.clone()), Box::new(Expr::Int(i as i64)));
-                    let rhs = Expr::Cast(
-                        lane_tid,
-                        Box::new(Expr::Index(
-                            Box::new(cv.clone()),
-                            Box::new(Expr::Int(i as i64)),
-                        )),
-                    );
-                    let assign_s = self.alloc_stmt(Stmt::Expr(Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(lhs),
-                        Box::new(rhs),
-                    )));
+                    let cond = Expr::BinOp(BinOp::Lt, self.alloc_expr(Expr::UInt(i as u64)), {
+                        self.alloc_expr(vl_expr.clone())
+                    });
+                    let lhs = Expr::Index(self.alloc_expr(p.clone()), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    });
+                    let rhs = Expr::Cast(lane_tid, {
+                        let __e516 = self.alloc_expr(cv.clone());
+                        let __e517 = self.alloc_expr(Expr::Int(i as i64));
+
+                        self.alloc_expr(Expr::Index(__e516, __e517))
+                    });
+                    let lhs_id = self.alloc_expr(lhs);
+                    let rhs_id = self.alloc_expr(rhs);
+                    let assign_s =
+                        self.alloc_stmt(Stmt::Expr(Expr::Assign(AssignOp::Set, lhs_id, rhs_id)));
                     stmts.push(Stmt::If {
                         cond,
                         then: assign_s,
@@ -3222,7 +3446,7 @@ impl Parser {
                 }
                 return Ok(Expr::StmtExpr {
                     stmts,
-                    value: Box::new(Expr::Int(0)),
+                    value: self.alloc_expr(Expr::Int(0)),
                 });
             }
         }
@@ -3240,61 +3464,66 @@ impl Parser {
             let (tv, _, sv) = self.ix_mat(vec_arg, Some(vty.clone()));
             let vtid = self.intern_ty(vty.clone());
             let lane_tid = self.intern_ty(lane.clone());
-            let cv = Expr::Cast(vtid, Box::new(Expr::Ident(tv)));
+            let cv = Expr::Cast(vtid, self.alloc_expr(Expr::Ident(tv)));
             let init_ty = self.expr_type(&init_arg);
             let (ti, si) = if matches!(init_ty, Type::Vector(..)) {
                 let (t, _, st) = self.ix_mat(init_arg, Some(vty.clone()));
                 let lane0 = Expr::Index(
-                    Box::new(Expr::Cast(vtid, Box::new(Expr::Ident(t)))),
-                    Box::new(Expr::Int(0)),
+                    {
+                        let __e522 = self.alloc_expr(Expr::Ident(t));
+
+                        self.alloc_expr(Expr::Cast(vtid, __e522))
+                    },
+                    self.alloc_expr(Expr::Int(0)),
                 );
                 (lane0, st)
             } else {
                 let (t, _, st) = self.ix_mat(init_arg, None);
                 (Expr::Ident(t), st)
             };
-            let mut acc = Expr::Cast(lane_tid, Box::new(ti));
+            let mut acc = Expr::Cast(lane_tid, self.alloc_expr(ti));
             let is_max = op.starts_with("vredmax") || op.starts_with("vfredmax");
             let is_min = op.starts_with("vredmin") || op.starts_with("vfredmin");
             let is_and = op.starts_with("vredand");
             let is_or = op.starts_with("vredor");
             let is_xor = op.starts_with("vredxor");
             for i in 0..n {
-                let x = Expr::Cast(
-                    lane_tid,
-                    Box::new(Expr::Index(
-                        Box::new(cv.clone()),
-                        Box::new(Expr::Int(i as i64)),
-                    )),
-                );
+                let x = Expr::Cast(lane_tid, {
+                    let __e526 = self.alloc_expr(cv.clone());
+                    let __e527 = self.alloc_expr(Expr::Int(i as i64));
+
+                    self.alloc_expr(Expr::Index(__e526, __e527))
+                });
                 acc = if is_max {
                     Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Gt,
-                            Box::new(acc.clone()),
-                            Box::new(x.clone()),
-                        )),
-                        Box::new(acc),
-                        Box::new(x),
+                        {
+                            let __e529 = self.alloc_expr(acc.clone());
+                            let __e530 = self.alloc_expr(x.clone());
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Gt, __e529, __e530))
+                        },
+                        self.alloc_expr(acc),
+                        self.alloc_expr(x),
                     )
                 } else if is_min {
                     Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(acc.clone()),
-                            Box::new(x.clone()),
-                        )),
-                        Box::new(acc),
-                        Box::new(x),
+                        {
+                            let __e534 = self.alloc_expr(acc.clone());
+                            let __e535 = self.alloc_expr(x.clone());
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Lt, __e534, __e535))
+                        },
+                        self.alloc_expr(acc),
+                        self.alloc_expr(x),
                     )
                 } else if is_and {
-                    Expr::BinOp(BinOp::BitAnd, Box::new(acc), Box::new(x))
+                    Expr::BinOp(BinOp::BitAnd, self.alloc_expr(acc), self.alloc_expr(x))
                 } else if is_or {
-                    Expr::BinOp(BinOp::BitOr, Box::new(acc), Box::new(x))
+                    Expr::BinOp(BinOp::BitOr, self.alloc_expr(acc), self.alloc_expr(x))
                 } else if is_xor {
-                    Expr::BinOp(BinOp::BitXor, Box::new(acc), Box::new(x))
+                    Expr::BinOp(BinOp::BitXor, self.alloc_expr(acc), self.alloc_expr(x))
                 } else {
-                    Expr::BinOp(BinOp::Add, Box::new(acc), Box::new(x))
+                    Expr::BinOp(BinOp::Add, self.alloc_expr(acc), self.alloc_expr(x))
                 };
             }
             let entries: Vec<Expr> = (0..n)
@@ -3302,7 +3531,7 @@ impl Parser {
                     if i == 0 {
                         acc.clone()
                     } else {
-                        Expr::Cast(lane_tid, Box::new(Expr::Int(0)))
+                        Expr::Cast(lane_tid, self.alloc_expr(Expr::Int(0)))
                     }
                 })
                 .collect();
@@ -3325,7 +3554,7 @@ impl Parser {
         if op == "vid" && form == "v" {
             let lane_tid = self.intern_ty(lane.clone());
             let entries: Vec<Expr> = (0..n)
-                .map(|i| Expr::Cast(lane_tid, Box::new(Expr::Int(i as i64))))
+                .map(|i| Expr::Cast(lane_tid, self.alloc_expr(Expr::Int(i as i64))))
                 .collect();
             return Ok(self.ix_build_vec_from_entries(vty, lane, entries, vec![]));
         }
@@ -3338,22 +3567,30 @@ impl Parser {
                 return Err(format!("RVV intrinsic {} expects 3 arguments", intr));
             }
             let opn = op.to_string();
-            return self.ix_map_vec(vty, lane, n, &args[..3], move |_, _, v| {
-                let prod = Expr::BinOp(BinOp::Mul, Box::new(v[1].clone()), Box::new(v[2].clone()));
+            return self.ix_map_vec(vty, lane, n, &args[..3], move |__p, _, v| {
+                let prod = Expr::BinOp(BinOp::Mul, __p.alloc_expr(v[1].clone()), {
+                    __p.alloc_expr(v[2].clone())
+                });
                 Ok(match opn.as_str() {
-                    "vfmacc" | "vmacc" => {
-                        Expr::BinOp(BinOp::Add, Box::new(v[0].clone()), Box::new(prod))
-                    }
+                    "vfmacc" | "vmacc" => Expr::BinOp(BinOp::Add, __p.alloc_expr(v[0].clone()), {
+                        __p.alloc_expr(prod)
+                    }),
                     "vfnmacc" | "vnmsac" => {
-                        Expr::BinOp(BinOp::Sub, Box::new(v[0].clone()), Box::new(prod))
+                        Expr::BinOp(BinOp::Sub, __p.alloc_expr(v[0].clone()), {
+                            __p.alloc_expr(prod)
+                        })
                     }
-                    "vfmsac" | "vmsac" => {
-                        Expr::BinOp(BinOp::Sub, Box::new(prod), Box::new(v[0].clone()))
-                    }
+                    "vfmsac" | "vmsac" => Expr::BinOp(BinOp::Sub, __p.alloc_expr(prod), {
+                        __p.alloc_expr(v[0].clone())
+                    }),
                     _ => Expr::BinOp(
                         BinOp::Sub,
-                        Box::new(Expr::UnaryOp(UnOp::Neg, Box::new(prod))),
-                        Box::new(v[0].clone()),
+                        {
+                            let __e557 = __p.alloc_expr(prod);
+
+                            __p.alloc_expr(Expr::UnaryOp(UnOp::Neg, __e557))
+                        },
+                        __p.alloc_expr(v[0].clone()),
                     ),
                 })
             });
@@ -3375,22 +3612,30 @@ impl Parser {
                     "vfsqrt" => s.ix_sqrt(a, &l),
                     "vfsgnj" => a,
                     "vfabs" | "vabs" => Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(a.clone()),
-                            Box::new(Expr::Int(0)),
-                        )),
-                        Box::new(Expr::UnaryOp(UnOp::Neg, Box::new(a.clone()))),
-                        Box::new(a),
+                        {
+                            let __e560 = s.alloc_expr(a.clone());
+                            let __e561 = s.alloc_expr(Expr::Int(0));
+
+                            s.alloc_expr(Expr::BinOp(BinOp::Lt, __e560, __e561))
+                        },
+                        {
+                            let __e563 = s.alloc_expr(a.clone());
+
+                            s.alloc_expr(Expr::UnaryOp(UnOp::Neg, __e563))
+                        },
+                        s.alloc_expr(a),
                     ),
-                    "vfneg" | "vneg" => Expr::UnaryOp(UnOp::Neg, Box::new(a)),
-                    "vnot" => Expr::UnaryOp(UnOp::BitNot, Box::new(a)),
-                    "vfrec7" => Expr::BinOp(BinOp::Div, Box::new(Expr::Float(1.0)), Box::new(a)),
-                    "vfrsqrt7" => Expr::BinOp(
-                        BinOp::Div,
-                        Box::new(Expr::Float(1.0)),
-                        Box::new(s.ix_sqrt(a, &l)),
-                    ),
+                    "vfneg" | "vneg" => Expr::UnaryOp(UnOp::Neg, s.alloc_expr(a)),
+                    "vnot" => Expr::UnaryOp(UnOp::BitNot, s.alloc_expr(a)),
+                    "vfrec7" => Expr::BinOp(BinOp::Div, s.alloc_expr(Expr::Float(1.0)), {
+                        s.alloc_expr(a)
+                    }),
+                    "vfrsqrt7" => {
+                        let one = s.alloc_expr(Expr::Float(1.0));
+                        let sq = s.ix_sqrt(a, &l);
+                        let sq_id = s.alloc_expr(sq);
+                        Expr::BinOp(BinOp::Div, one, sq_id)
+                    }
                     _ => return Err(format!("unsupported RVV intrinsic {}", opn)),
                 })
             });
@@ -3403,7 +3648,7 @@ impl Parser {
             let opn = op.to_string();
             let l = lane.clone();
             let reverse = matches!(op, "vrsub" | "vfrsub" | "vfrdiv");
-            return self.ix_map_vec(vty, lane, n, &args[..2], move |_, _, v| {
+            return self.ix_map_vec(vty, lane, n, &args[..2], move |p, _, v| {
                 let a = v[0].clone();
                 let b = v[1].clone();
                 let (x, y) = if reverse { (b, a) } else { (a, b) };
@@ -3419,70 +3664,124 @@ impl Parser {
                         | Type::U64
                 );
                 Ok(match opn.as_str() {
-                    "vadd" | "vfadd" => Expr::BinOp(BinOp::Add, Box::new(x), Box::new(y)),
+                    "vadd" | "vfadd" => Expr::BinOp(BinOp::Add, p.alloc_expr(x), p.alloc_expr(y)),
                     "vsub" | "vfsub" | "vrsub" | "vfrsub" => {
-                        Expr::BinOp(BinOp::Sub, Box::new(x), Box::new(y))
+                        Expr::BinOp(BinOp::Sub, p.alloc_expr(x), p.alloc_expr(y))
                     }
-                    "vmul" | "vfmul" => Expr::BinOp(BinOp::Mul, Box::new(x), Box::new(y)),
+                    "vmul" | "vfmul" => Expr::BinOp(BinOp::Mul, p.alloc_expr(x), p.alloc_expr(y)),
                     "vdiv" | "vfdiv" | "vfrdiv" => {
-                        Expr::BinOp(BinOp::Div, Box::new(x), Box::new(y))
+                        Expr::BinOp(BinOp::Div, p.alloc_expr(x), p.alloc_expr(y))
                     }
-                    "vrem" => Expr::BinOp(BinOp::Mod, Box::new(x), Box::new(y)),
-                    "vand" => Expr::BinOp(BinOp::BitAnd, Box::new(x), Box::new(y)),
-                    "vor" => Expr::BinOp(BinOp::BitOr, Box::new(x), Box::new(y)),
-                    "vxor" => Expr::BinOp(BinOp::BitXor, Box::new(x), Box::new(y)),
-                    "vsll" => Expr::BinOp(BinOp::Shl, Box::new(x), Box::new(y)),
-                    "vsrl" | "vsra" => Expr::BinOp(BinOp::Shr, Box::new(x), Box::new(y)),
+                    "vrem" => Expr::BinOp(BinOp::Mod, p.alloc_expr(x), p.alloc_expr(y)),
+                    "vand" => Expr::BinOp(BinOp::BitAnd, p.alloc_expr(x), p.alloc_expr(y)),
+                    "vor" => Expr::BinOp(BinOp::BitOr, p.alloc_expr(x), p.alloc_expr(y)),
+                    "vxor" => Expr::BinOp(BinOp::BitXor, p.alloc_expr(x), p.alloc_expr(y)),
+                    "vsll" => Expr::BinOp(BinOp::Shl, p.alloc_expr(x), p.alloc_expr(y)),
+                    "vsrl" | "vsra" => Expr::BinOp(BinOp::Shr, p.alloc_expr(x), p.alloc_expr(y)),
                     "vmin" | "vfmin" => Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(x.clone()),
-                            Box::new(y.clone()),
-                        )),
-                        Box::new(x),
-                        Box::new(y),
+                        {
+                            let __e592 = p.alloc_expr(x.clone());
+                            let __e593 = p.alloc_expr(y.clone());
+
+                            p.alloc_expr(Expr::BinOp(BinOp::Lt, __e592, __e593))
+                        },
+                        p.alloc_expr(x),
+                        p.alloc_expr(y),
                     ),
                     "vmax" | "vfmax" => Expr::Cond(
-                        Box::new(Expr::BinOp(
-                            BinOp::Gt,
-                            Box::new(x.clone()),
-                            Box::new(y.clone()),
-                        )),
-                        Box::new(x),
-                        Box::new(y),
+                        {
+                            let __e597 = p.alloc_expr(x.clone());
+                            let __e598 = p.alloc_expr(y.clone());
+
+                            p.alloc_expr(Expr::BinOp(BinOp::Gt, __e597, __e598))
+                        },
+                        p.alloc_expr(x),
+                        p.alloc_expr(y),
                     ),
-                    "vsadd" if is_int => Self::ix_sat(x, y, &l, false),
-                    "vssub" if is_int => Self::ix_sat(x, y, &l, true),
+                    "vsadd" if is_int => p.ix_sat(x, y, &l, false),
+                    "vssub" if is_int => p.ix_sat(x, y, &l, true),
                     "vmseq" => {
                         let l_tid = TypeInterner::prim_id(&l).unwrap_or(TID_I32);
                         Expr::Cond(
-                            Box::new(Expr::BinOp(BinOp::Eq, Box::new(x), Box::new(y))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))),
+                            {
+                                let __e602 = p.alloc_expr(x);
+                                let __e603 = p.alloc_expr(y);
+
+                                p.alloc_expr(Expr::BinOp(BinOp::Eq, __e602, __e603))
+                            },
+                            {
+                                let __e605 = p.alloc_expr(Expr::UInt(u64::MAX));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e605))
+                            },
+                            {
+                                let __e607 = p.alloc_expr(Expr::Int(0));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e607))
+                            },
                         )
                     }
                     "vmsne" => {
                         let l_tid = TypeInterner::prim_id(&l).unwrap_or(TID_I32);
                         Expr::Cond(
-                            Box::new(Expr::BinOp(BinOp::Ne, Box::new(x), Box::new(y))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))),
+                            {
+                                let __e609 = p.alloc_expr(x);
+                                let __e610 = p.alloc_expr(y);
+
+                                p.alloc_expr(Expr::BinOp(BinOp::Ne, __e609, __e610))
+                            },
+                            {
+                                let __e612 = p.alloc_expr(Expr::UInt(u64::MAX));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e612))
+                            },
+                            {
+                                let __e614 = p.alloc_expr(Expr::Int(0));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e614))
+                            },
                         )
                     }
                     "vmslt" | "vmsltu" => {
                         let l_tid = TypeInterner::prim_id(&l).unwrap_or(TID_I32);
                         Expr::Cond(
-                            Box::new(Expr::BinOp(BinOp::Lt, Box::new(x), Box::new(y))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))),
+                            {
+                                let __e616 = p.alloc_expr(x);
+                                let __e617 = p.alloc_expr(y);
+
+                                p.alloc_expr(Expr::BinOp(BinOp::Lt, __e616, __e617))
+                            },
+                            {
+                                let __e619 = p.alloc_expr(Expr::UInt(u64::MAX));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e619))
+                            },
+                            {
+                                let __e621 = p.alloc_expr(Expr::Int(0));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e621))
+                            },
                         )
                     }
                     "vmsgt" | "vmsgtu" => {
                         let l_tid = TypeInterner::prim_id(&l).unwrap_or(TID_I32);
                         Expr::Cond(
-                            Box::new(Expr::BinOp(BinOp::Gt, Box::new(x), Box::new(y))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::UInt(u64::MAX)))),
-                            Box::new(Expr::Cast(l_tid, Box::new(Expr::Int(0)))),
+                            {
+                                let __e623 = p.alloc_expr(x);
+                                let __e624 = p.alloc_expr(y);
+
+                                p.alloc_expr(Expr::BinOp(BinOp::Gt, __e623, __e624))
+                            },
+                            {
+                                let __e626 = p.alloc_expr(Expr::UInt(u64::MAX));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e626))
+                            },
+                            {
+                                let __e628 = p.alloc_expr(Expr::Int(0));
+
+                                p.alloc_expr(Expr::Cast(l_tid, __e628))
+                            },
                         )
                     }
                     _ => return Err(format!("unsupported RVV intrinsic {}", opn)),
@@ -3612,7 +3911,7 @@ impl Parser {
             self.advance();
             let args = self.parse_call_args()?;
             return Ok(Some(Expr::Call {
-                callee: Box::new(Expr::Ident(id)),
+                callee: { self.alloc_expr(Expr::Ident(id)) },
                 args,
                 ret_buf: None,
             }));
@@ -3641,7 +3940,7 @@ impl Parser {
                 } else if !self.in_func {
                     Ok(Some(Expr::Int(0)))
                 } else {
-                    Ok(Some(Expr::BuiltinConstP(Box::new(e))))
+                    Ok(Some(Expr::BuiltinConstP(self.alloc_expr(e))))
                 }
             }
             "__builtin_unreachable" | "__builtin_trap" | "__builtin_debugtrap" => {
@@ -3667,7 +3966,7 @@ impl Parser {
                     ),
                 };
                 Ok(Some(Expr::Call {
-                    callee: Box::new(Expr::Ident(id)),
+                    callee: { self.alloc_expr(Expr::Ident(id)) },
                     args: vec![],
                     ret_buf: None,
                 }))
@@ -3732,15 +4031,13 @@ impl Parser {
                             off = off.wrapping_add((n as usize).wrapping_mul(esz));
                         } else if esz > 0 {
                             let sz_tid = self.intern_ty(Type::U64);
-                            let cast_idx = Expr::Cast(sz_tid, Box::new(idx));
+                            let cast_idx = Expr::Cast(sz_tid, self.alloc_expr(idx));
                             let term = if esz == 1 {
                                 cast_idx
                             } else {
-                                Expr::BinOp(
-                                    BinOp::Mul,
-                                    Box::new(cast_idx),
-                                    Box::new(Expr::Int(esz as i64)),
-                                )
+                                Expr::BinOp(BinOp::Mul, self.alloc_expr(cast_idx), {
+                                    self.alloc_expr(Expr::Int(esz as i64))
+                                })
                             };
                             dyn_terms.push(term);
                         }
@@ -3761,7 +4058,7 @@ impl Parser {
                 self.expect_punct(")")?;
                 let mut res = Expr::Int(off as i64);
                 for term in dyn_terms {
-                    res = Expr::BinOp(BinOp::Add, Box::new(res), Box::new(term));
+                    res = Expr::BinOp(BinOp::Add, self.alloc_expr(res), self.alloc_expr(term));
                 }
                 Ok(Some(res))
             }
@@ -3791,7 +4088,7 @@ impl Parser {
                 }
                 self.expect_punct(")")?;
                 Ok(Some(Expr::VaStart {
-                    ap: Box::new(ap),
+                    ap: self.alloc_expr(ap),
                     state: 0,
                 }))
             }
@@ -3803,14 +4100,14 @@ impl Parser {
                 let ty = self.parse_type_name()?;
                 self.expect_punct(")")?;
                 let ty_id = self.intern_ty(ty);
-                Ok(Some(Expr::VaArg(Box::new(ap), ty_id)))
+                Ok(Some(Expr::VaArg(self.alloc_expr(ap), ty_id)))
             }
             "__builtin_va_end" => {
                 self.advance();
                 self.expect_punct("(")?;
                 let ap = self.parse_assign()?;
                 self.expect_punct(")")?;
-                Ok(Some(Expr::VaEnd(Box::new(ap))))
+                Ok(Some(Expr::VaEnd(self.alloc_expr(ap))))
             }
             "__builtin_va_copy" => {
                 self.advance();
@@ -3820,8 +4117,8 @@ impl Parser {
                 let src = self.parse_assign()?;
                 self.expect_punct(")")?;
                 Ok(Some(Expr::VaCopy {
-                    dst: Box::new(dst),
-                    src: Box::new(src),
+                    dst: self.alloc_expr(dst),
+                    src: self.alloc_expr(src),
                     state: 0,
                 }))
             }
@@ -3880,13 +4177,13 @@ impl Parser {
                     let (t, stmt) = self.cx_materialize(arg, &el);
                     Expr::StmtExpr {
                         stmts: vec![stmt],
-                        value: Box::new(Expr::Ident(t)),
+                        value: self.alloc_expr(Expr::Ident(t)),
                     }
                 } else {
                     arg
                 };
                 Ok(Some(Expr::Call {
-                    callee: Box::new(callee),
+                    callee: { self.alloc_expr(callee) },
                     args: vec![arg],
                     ret_buf: None,
                 }))
@@ -3905,8 +4202,12 @@ impl Parser {
                         _ => (v as u64).swap_bytes(),
                     };
                     return Ok(Some(match name {
-                        "__builtin_bswap16" => Expr::Cast(TID_U16, Box::new(Expr::UInt(res))),
-                        "__builtin_bswap32" => Expr::Cast(TID_U32, Box::new(Expr::UInt(res))),
+                        "__builtin_bswap16" => {
+                            Expr::Cast(TID_U16, self.alloc_expr(Expr::UInt(res)))
+                        }
+                        "__builtin_bswap32" => {
+                            Expr::Cast(TID_U32, self.alloc_expr(Expr::UInt(res)))
+                        }
                         _ => Expr::UInt(res),
                     }));
                 }
@@ -3918,7 +4219,7 @@ impl Parser {
                     };
                     let id = self.ensure_synthetic_fn(sname, rty.clone(), vec![rty]);
                     return Ok(Some(Expr::Call {
-                        callee: Box::new(Expr::Ident(id)),
+                        callee: { self.alloc_expr(Expr::Ident(id)) },
                         args: vec![arg],
                         ret_buf: None,
                     }));
@@ -3930,34 +4231,35 @@ impl Parser {
                 };
                 let t = self.alloc_local("", work_ty.clone());
                 let work_tid = self.intern_ty(work_ty.clone());
-                let cast_id = || Expr::Cast(work_tid, Box::new(Expr::Ident(t)));
                 let mut acc: Option<Expr> = None;
                 for i in 0..nbytes {
                     let src_shift = (i * 8) as i64;
                     let dst_shift = ((nbytes - 1 - i) * 8) as i64;
-                    let byte = Expr::BinOp(
-                        BinOp::BitAnd,
-                        Box::new(Expr::BinOp(
-                            BinOp::Shr,
-                            Box::new(cast_id()),
-                            Box::new(Expr::Int(src_shift)),
-                        )),
-                        Box::new(Expr::Int(0xff)),
-                    );
+                    let ident_id = self.alloc_expr(Expr::Ident(t));
+                    let cast_expr = Expr::Cast(work_tid, ident_id);
+                    let __e642 = self.alloc_expr(cast_expr);
+                    let __e643 = self.alloc_expr(Expr::Int(src_shift));
+                    let __e644 = self.alloc_expr(Expr::BinOp(BinOp::Shr, __e642, __e643));
+                    let __e645 = self.alloc_expr(Expr::Int(0xff));
+                    let byte = Expr::BinOp(BinOp::BitAnd, __e644, __e645);
                     let term = if dst_shift > 0 {
-                        Expr::BinOp(BinOp::Shl, Box::new(byte), Box::new(Expr::Int(dst_shift)))
+                        Expr::BinOp(BinOp::Shl, self.alloc_expr(byte), {
+                            self.alloc_expr(Expr::Int(dst_shift))
+                        })
                     } else {
                         byte
                     };
                     acc = Some(match acc {
                         None => term,
-                        Some(a) => Expr::BinOp(BinOp::BitOr, Box::new(a), Box::new(term)),
+                        Some(a) => {
+                            Expr::BinOp(BinOp::BitOr, self.alloc_expr(a), self.alloc_expr(term))
+                        }
                     });
                 }
                 let value = match acc {
                     Some(v) if result_ty != work_ty => {
                         let rtid = self.intern_ty(result_ty);
-                        Expr::Cast(rtid, Box::new(v))
+                        Expr::Cast(rtid, self.alloc_expr(v))
                     }
                     Some(v) => v,
                     None => Expr::Int(0),
@@ -3967,7 +4269,7 @@ impl Parser {
                         sym: t,
                         init: Some(arg),
                     }])],
-                    value: Box::new(value),
+                    value: self.alloc_expr(value),
                 }))
             }
             "__builtin_choose_expr" => {
@@ -3978,7 +4280,9 @@ impl Parser {
                     (Some(c), Some(x), Some(y)) => Ok(Some(match self.const_eval(&c) {
                         Some(v) if v != 0 => x,
                         Some(_) => y,
-                        None => Expr::Cond(Box::new(c), Box::new(x), Box::new(y)),
+                        None => Expr::Cond(self.alloc_expr(c), self.alloc_expr(x), {
+                            self.alloc_expr(y)
+                        }),
                     })),
                     _ => Ok(None),
                 }
@@ -4031,24 +4335,35 @@ impl Parser {
                     (Some(x), Some(y)) => (x, y),
                     _ => return Ok(None),
                 };
-                let deref = |e: Expr| Expr::UnaryOp(UnOp::Deref, Box::new(e));
-                let aop = |kind: AtomicKind, ptr: Expr, val: Option<Expr>| Expr::AtomicOp {
-                    kind,
-                    ptr: Box::new(ptr),
-                    val: val.map(Box::new),
-                    expected: None,
+                let aop = |p_self: &mut Parser, kind: AtomicKind, ptr: Expr, val: Option<Expr>| {
+                    let ptr = p_self.alloc_expr(ptr);
+                    let val = val.map(|v| p_self.alloc_expr(v));
+                    Expr::AtomicOp {
+                        kind,
+                        ptr,
+                        val,
+                        expected: None,
+                    }
                 };
                 let out = match name {
-                    "__atomic_load_n" => aop(AtomicKind::Load, a0, None),
+                    "__atomic_load_n" => aop(self, AtomicKind::Load, a0, None),
                     "__atomic_load" => {
-                        let load = aop(AtomicKind::Load, a0, None);
-                        Expr::Assign(AssignOp::Set, Box::new(deref(a1)), Box::new(load))
+                        let load = aop(self, AtomicKind::Load, a0, None);
+                        let d = Expr::UnaryOp(UnOp::Deref, self.alloc_expr(a1));
+                        let __e655 = self.alloc_expr(d);
+                        let __e656 = self.alloc_expr(load);
+                        Expr::Assign(AssignOp::Set, __e655, __e656)
                     }
-                    "__atomic_store_n" => aop(AtomicKind::Store, a0, Some(a1)),
-                    "__atomic_store" => aop(AtomicKind::Store, a0, Some(deref(a1))),
-                    "__atomic_test_and_set" => aop(AtomicKind::Exchange, a0, Some(Expr::Int(1))),
-                    "__atomic_clear" => aop(AtomicKind::Store, a0, Some(Expr::Int(0))),
-                    "__atomic_exchange_n" => aop(AtomicKind::Exchange, a0, Some(a1)),
+                    "__atomic_store_n" => aop(self, AtomicKind::Store, a0, Some(a1)),
+                    "__atomic_store" => {
+                        let d = Expr::UnaryOp(UnOp::Deref, self.alloc_expr(a1));
+                        aop(self, AtomicKind::Store, a0, Some(d))
+                    }
+                    "__atomic_test_and_set" => {
+                        aop(self, AtomicKind::Exchange, a0, Some(Expr::Int(1)))
+                    }
+                    "__atomic_clear" => aop(self, AtomicKind::Store, a0, Some(Expr::Int(0))),
+                    "__atomic_exchange_n" => aop(self, AtomicKind::Exchange, a0, Some(a1)),
                     "__atomic_exchange" => {
                         let a2 = match a2 {
                             Some(x) => x,
@@ -4059,17 +4374,16 @@ impl Parser {
                             _ => Type::I64,
                         };
                         let tmp = self.alloc_local("", elem);
+                        let d1 = Expr::UnaryOp(UnOp::Deref, self.alloc_expr(a1));
+                        let ex = aop(self, AtomicKind::Exchange, a0, Some(d1));
+                        let d2 = Expr::UnaryOp(UnOp::Deref, self.alloc_expr(a2));
                         Expr::Comma(vec![
-                            Expr::Assign(
-                                AssignOp::Set,
-                                Box::new(Expr::Ident(tmp)),
-                                Box::new(aop(AtomicKind::Exchange, a0, Some(deref(a1)))),
-                            ),
-                            Expr::Assign(
-                                AssignOp::Set,
-                                Box::new(deref(a2)),
-                                Box::new(Expr::Ident(tmp)),
-                            ),
+                            Expr::Assign(AssignOp::Set, self.alloc_expr(Expr::Ident(tmp)), {
+                                self.alloc_expr(ex)
+                            }),
+                            Expr::Assign(AssignOp::Set, self.alloc_expr(d2), {
+                                self.alloc_expr(Expr::Ident(tmp))
+                            }),
                             Expr::Ident(tmp),
                         ])
                     }
@@ -4080,9 +4394,9 @@ impl Parser {
                         };
                         Expr::AtomicOp {
                             kind: AtomicKind::Cas,
-                            ptr: Box::new(a0),
-                            val: Some(Box::new(a2)),
-                            expected: Some(Box::new(a1)),
+                            ptr: self.alloc_expr(a0),
+                            val: Some(self.alloc_expr(a2)),
+                            expected: Some(self.alloc_expr(a1)),
                         }
                     }
                     "__atomic_compare_exchange" => {
@@ -4091,11 +4405,13 @@ impl Parser {
                             None => return Ok(None),
                         };
                         let _ = a3;
+                        let d2 = Expr::UnaryOp(UnOp::Deref, self.alloc_expr(a2));
+                        let d2_id = self.alloc_expr(d2);
                         Expr::AtomicOp {
                             kind: AtomicKind::Cas,
-                            ptr: Box::new(a0),
-                            val: Some(Box::new(deref(a2))),
-                            expected: Some(Box::new(a1)),
+                            ptr: self.alloc_expr(a0),
+                            val: Some(d2_id),
+                            expected: Some(self.alloc_expr(a1)),
                         }
                     }
                     _ => {
@@ -4122,7 +4438,7 @@ impl Parser {
                                 name
                             ));
                         }
-                        aop(kind, a0, Some(a1))
+                        aop(self, kind, a0, Some(a1))
                     }
                 };
                 Ok(Some(out))
@@ -4132,7 +4448,7 @@ impl Parser {
                 self.skip_parens()?;
                 Ok(Some(Expr::AtomicOp {
                     kind: AtomicKind::Fence,
-                    ptr: Box::new(Expr::Int(0)),
+                    ptr: self.alloc_expr(Expr::Int(0)),
                     val: None,
                     expected: None,
                 }))
@@ -4142,7 +4458,7 @@ impl Parser {
                 self.skip_parens()?;
                 Ok(Some(Expr::AtomicOp {
                     kind: AtomicKind::Fence,
-                    ptr: Box::new(Expr::Int(0)),
+                    ptr: self.alloc_expr(Expr::Int(0)),
                     val: None,
                     expected: None,
                 }))
@@ -4218,7 +4534,7 @@ impl Parser {
                     };
                     let id = self.ensure_synthetic_fn(sname, Type::I32, vec![tt]);
                     return Ok(Some(Expr::Call {
-                        callee: Box::new(Expr::Ident(id)),
+                        callee: { self.alloc_expr(Expr::Ident(id)) },
                         args: vec![arg],
                         ret_buf: None,
                     }));
@@ -4226,33 +4542,29 @@ impl Parser {
                 let t = self.alloc_local("", tt.clone());
                 let n = self.alloc_local("", Type::I32);
                 let id = |s: SymId| Expr::Ident(s);
-                let shift1 = Expr::Assign(
-                    AssignOp::Set,
-                    Box::new(id(t)),
-                    Box::new(Expr::BinOp(
-                        BinOp::Shr,
-                        Box::new(id(t)),
-                        Box::new(Expr::Int(1)),
-                    )),
-                );
+                let shift1 = Expr::Assign(AssignOp::Set, self.alloc_expr(id(t)), {
+                    let __e663 = self.alloc_expr(id(t));
+                    let __e664 = self.alloc_expr(Expr::Int(1));
+
+                    self.alloc_expr(Expr::BinOp(BinOp::Shr, __e663, __e664))
+                });
                 let incn = Expr::IncDec {
                     inc: true,
                     pre: false,
-                    e: Box::new(id(n)),
+                    e: { self.alloc_expr(id(n)) },
                 };
                 let (cond, body, value): (Expr, Vec<Stmt>, Expr) = if name.contains("popcount") {
                     (
-                        Expr::BinOp(BinOp::Ne, Box::new(id(t)), Box::new(Expr::Int(0))),
+                        Expr::BinOp(BinOp::Ne, self.alloc_expr(id(t)), {
+                            self.alloc_expr(Expr::Int(0))
+                        }),
                         vec![
-                            Stmt::Expr(Expr::Assign(
-                                AssignOp::Add,
-                                Box::new(id(n)),
-                                Box::new(Expr::BinOp(
-                                    BinOp::BitAnd,
-                                    Box::new(id(t)),
-                                    Box::new(Expr::Int(1)),
-                                )),
-                            )),
+                            Stmt::Expr(Expr::Assign(AssignOp::Add, self.alloc_expr(id(n)), {
+                                let __e670 = self.alloc_expr(id(t));
+                                let __e671 = self.alloc_expr(Expr::Int(1));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::BitAnd, __e670, __e671))
+                            })),
                             Stmt::Expr(shift1),
                         ],
                         id(n),
@@ -4261,20 +4573,21 @@ impl Parser {
                     (
                         Expr::BinOp(
                             BinOp::LogAnd,
-                            Box::new(Expr::BinOp(
-                                BinOp::Ne,
-                                Box::new(id(t)),
-                                Box::new(Expr::Int(0)),
-                            )),
-                            Box::new(Expr::BinOp(
-                                BinOp::Eq,
-                                Box::new(Expr::BinOp(
-                                    BinOp::BitAnd,
-                                    Box::new(id(t)),
-                                    Box::new(Expr::Int(1)),
-                                )),
-                                Box::new(Expr::Int(0)),
-                            )),
+                            {
+                                let __e673 = self.alloc_expr(id(t));
+                                let __e674 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Ne, __e673, __e674))
+                            },
+                            {
+                                let __e676 = self.alloc_expr(id(t));
+                                let __e677 = self.alloc_expr(Expr::Int(1));
+                                let __e678 =
+                                    self.alloc_expr(Expr::BinOp(BinOp::BitAnd, __e676, __e677));
+                                let __e679 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::Eq, __e678, __e679))
+                            },
                         ),
                         vec![Stmt::Expr(shift1), Stmt::Expr(incn)],
                         id(n),
@@ -4282,9 +4595,13 @@ impl Parser {
                 } else {
                     // clz: count shifts to zero, answer is width - count.
                     (
-                        Expr::BinOp(BinOp::Ne, Box::new(id(t)), Box::new(Expr::Int(0))),
+                        Expr::BinOp(BinOp::Ne, self.alloc_expr(id(t)), {
+                            self.alloc_expr(Expr::Int(0))
+                        }),
                         vec![Stmt::Expr(shift1), Stmt::Expr(incn)],
-                        Expr::BinOp(BinOp::Sub, Box::new(Expr::Int(width)), Box::new(id(n))),
+                        Expr::BinOp(BinOp::Sub, self.alloc_expr(Expr::Int(width)), {
+                            self.alloc_expr(id(n))
+                        }),
                     )
                 };
                 let tt_id = self.intern_ty(tt);
@@ -4292,7 +4609,7 @@ impl Parser {
                 let stmts = vec![
                     Stmt::Decl(vec![VarDef {
                         sym: t,
-                        init: Some(Expr::Cast(tt_id, Box::new(arg))),
+                        init: Some(Expr::Cast(tt_id, self.alloc_expr(arg))),
                     }]),
                     Stmt::Decl(vec![VarDef {
                         sym: n,
@@ -4305,7 +4622,7 @@ impl Parser {
                 ];
                 Ok(Some(Expr::StmtExpr {
                     stmts,
-                    value: Box::new(value),
+                    value: self.alloc_expr(value),
                 }))
             }
             "__builtin_add_overflow"
@@ -4340,64 +4657,92 @@ impl Parser {
                     let vb = self.alloc_local("", wty.clone());
                     let vr = self.alloc_local("", wty.clone());
                     let id = |s: SymId| Expr::Ident(s);
-                    let sum_e = Expr::BinOp(op, Box::new(id(va)), Box::new(id(vb)));
+                    let sum_e = Expr::BinOp(op, self.alloc_expr(id(va)), self.alloc_expr(id(vb)));
                     let wty_id = self.intern_ty(wty.clone());
                     let cond = match (&op, signed) {
-                        (BinOp::Add, false) => {
-                            Expr::BinOp(BinOp::Lt, Box::new(id(vr)), Box::new(id(va)))
-                        }
-                        (BinOp::Sub, false) => {
-                            Expr::BinOp(BinOp::Lt, Box::new(id(va)), Box::new(id(vb)))
-                        }
+                        (BinOp::Add, false) => Expr::BinOp(BinOp::Lt, self.alloc_expr(id(vr)), {
+                            self.alloc_expr(id(va))
+                        }),
+                        (BinOp::Sub, false) => Expr::BinOp(BinOp::Lt, self.alloc_expr(id(va)), {
+                            self.alloc_expr(id(vb))
+                        }),
                         (BinOp::Add, true) => {
-                            let x1 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vr)));
-                            let x2 = Expr::BinOp(BinOp::BitXor, Box::new(id(vb)), Box::new(id(vr)));
-                            let both = Expr::BinOp(BinOp::BitAnd, Box::new(x1), Box::new(x2));
-                            Expr::BinOp(
-                                BinOp::Lt,
-                                Box::new(both),
-                                Box::new(Expr::Cast(wty_id, Box::new(Expr::Int(0)))),
-                            )
+                            let x1 = Expr::BinOp(BinOp::BitXor, self.alloc_expr(id(va)), {
+                                self.alloc_expr(id(vr))
+                            });
+                            let x2 = Expr::BinOp(BinOp::BitXor, self.alloc_expr(id(vb)), {
+                                self.alloc_expr(id(vr))
+                            });
+                            let both = Expr::BinOp(BinOp::BitAnd, self.alloc_expr(x1), {
+                                self.alloc_expr(x2)
+                            });
+                            Expr::BinOp(BinOp::Lt, self.alloc_expr(both), {
+                                let __e699 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cast(wty_id, __e699))
+                            })
                         }
                         (BinOp::Sub, true) => {
-                            let x1 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vb)));
-                            let x2 = Expr::BinOp(BinOp::BitXor, Box::new(id(va)), Box::new(id(vr)));
-                            let both = Expr::BinOp(BinOp::BitAnd, Box::new(x1), Box::new(x2));
-                            Expr::BinOp(
-                                BinOp::Lt,
-                                Box::new(both),
-                                Box::new(Expr::Cast(wty_id, Box::new(Expr::Int(0)))),
-                            )
+                            let x1 = Expr::BinOp(BinOp::BitXor, self.alloc_expr(id(va)), {
+                                self.alloc_expr(id(vb))
+                            });
+                            let x2 = Expr::BinOp(BinOp::BitXor, self.alloc_expr(id(va)), {
+                                self.alloc_expr(id(vr))
+                            });
+                            let both = Expr::BinOp(BinOp::BitAnd, self.alloc_expr(x1), {
+                                self.alloc_expr(x2)
+                            });
+                            Expr::BinOp(BinOp::Lt, self.alloc_expr(both), {
+                                let __e708 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cast(wty_id, __e708))
+                            })
                         }
                         _ => {
                             // mul: b != 0 && (res / b != a)
-                            let nz = Expr::BinOp(
-                                BinOp::Ne,
-                                Box::new(id(vb)),
-                                Box::new(Expr::Cast(wty_id, Box::new(Expr::Int(0)))),
-                            );
-                            let div = Expr::BinOp(BinOp::Div, Box::new(id(vr)), Box::new(id(vb)));
-                            let neq = Expr::BinOp(BinOp::Ne, Box::new(div), Box::new(id(va)));
-                            Expr::BinOp(BinOp::LogAnd, Box::new(nz), Box::new(neq))
+                            let nz = Expr::BinOp(BinOp::Ne, self.alloc_expr(id(vb)), {
+                                let __e711 = self.alloc_expr(Expr::Int(0));
+
+                                self.alloc_expr(Expr::Cast(wty_id, __e711))
+                            });
+                            let div = Expr::BinOp(BinOp::Div, self.alloc_expr(id(vr)), {
+                                self.alloc_expr(id(vb))
+                            });
+                            let neq = Expr::BinOp(BinOp::Ne, self.alloc_expr(div), {
+                                self.alloc_expr(id(va))
+                            });
+                            Expr::BinOp(BinOp::LogAnd, self.alloc_expr(nz), {
+                                self.alloc_expr(neq)
+                            })
                         }
                     };
                     let elem_id = self.intern_ty(elem.clone());
                     return Ok(Some(Expr::Comma(vec![
+                        Expr::Assign(AssignOp::Set, self.alloc_expr(id(va)), {
+                            let __e720 = self.alloc_expr(a);
+
+                            self.alloc_expr(Expr::Cast(wty_id, __e720))
+                        }),
+                        Expr::Assign(AssignOp::Set, self.alloc_expr(id(vb)), {
+                            let __e723 = self.alloc_expr(b);
+
+                            self.alloc_expr(Expr::Cast(wty_id, __e723))
+                        }),
+                        Expr::Assign(AssignOp::Set, self.alloc_expr(id(vr)), {
+                            self.alloc_expr(sum_e)
+                        }),
                         Expr::Assign(
                             AssignOp::Set,
-                            Box::new(id(va)),
-                            Box::new(Expr::Cast(wty_id, Box::new(a))),
-                        ),
-                        Expr::Assign(
-                            AssignOp::Set,
-                            Box::new(id(vb)),
-                            Box::new(Expr::Cast(wty_id, Box::new(b))),
-                        ),
-                        Expr::Assign(AssignOp::Set, Box::new(id(vr)), Box::new(sum_e)),
-                        Expr::Assign(
-                            AssignOp::Set,
-                            Box::new(Expr::UnaryOp(UnOp::Deref, Box::new(res))),
-                            Box::new(Expr::Cast(elem_id, Box::new(id(vr)))),
+                            {
+                                let __e727 = self.alloc_expr(res);
+
+                                self.alloc_expr(Expr::UnaryOp(UnOp::Deref, __e727))
+                            },
+                            {
+                                let __e729 = self.alloc_expr(id(vr));
+
+                                self.alloc_expr(Expr::Cast(elem_id, __e729))
+                            },
                         ),
                         cond,
                     ])));
@@ -4406,8 +4751,16 @@ impl Parser {
                 let tmp = self.alloc_local("", elem.clone());
                 let wide_expr = Expr::BinOp(
                     op,
-                    Box::new(Expr::Cast(TID_I128, Box::new(a))),
-                    Box::new(Expr::Cast(TID_I128, Box::new(b))),
+                    {
+                        let __e731 = self.alloc_expr(a);
+
+                        self.alloc_expr(Expr::Cast(TID_I128, __e731))
+                    },
+                    {
+                        let __e733 = self.alloc_expr(b);
+
+                        self.alloc_expr(Expr::Cast(TID_I128, __e733))
+                    },
                 );
                 let (bits, signed) = match &elem {
                     Type::BitInt(b, s) => ((*b as u32).clamp(1, 64), *s),
@@ -4421,63 +4774,73 @@ impl Parser {
                     let minv = (-(1i128 << (bits - 1))) as i64;
                     Expr::BinOp(
                         BinOp::LogOr,
-                        Box::new(Expr::BinOp(
-                            BinOp::Gt,
-                            Box::new(Expr::Ident(wide)),
-                            Box::new(Expr::Int(maxv)),
-                        )),
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(Expr::Ident(wide)),
-                            Box::new(Expr::Int(minv)),
-                        )),
+                        {
+                            let __e735 = self.alloc_expr(Expr::Ident(wide));
+                            let __e736 = self.alloc_expr(Expr::Int(maxv));
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Gt, __e735, __e736))
+                        },
+                        {
+                            let __e738 = self.alloc_expr(Expr::Ident(wide));
+                            let __e739 = self.alloc_expr(Expr::Int(minv));
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Lt, __e738, __e739))
+                        },
                     )
                 } else if bits >= 64 {
                     Expr::BinOp(
                         BinOp::LogOr,
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(Expr::Ident(wide)),
-                            Box::new(Expr::Int(0)),
-                        )),
-                        Box::new(Expr::BinOp(
-                            BinOp::Gt,
-                            Box::new(Expr::Cast(TID_U128, Box::new(Expr::Ident(wide)))),
-                            Box::new(Expr::Cast(TID_U128, Box::new(Expr::UInt(u64::MAX)))),
-                        )),
+                        {
+                            let __e741 = self.alloc_expr(Expr::Ident(wide));
+                            let __e742 = self.alloc_expr(Expr::Int(0));
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Lt, __e741, __e742))
+                        },
+                        {
+                            let __e744 = self.alloc_expr(Expr::Ident(wide));
+                            let __e745 = self.alloc_expr(Expr::Cast(TID_U128, __e744));
+                            let __e746 = self.alloc_expr(Expr::UInt(u64::MAX));
+                            let __e747 = self.alloc_expr(Expr::Cast(TID_U128, __e746));
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Gt, __e745, __e747))
+                        },
                     )
                 } else {
                     let maxv = (((1u128 << bits) - 1) as u64) as i64;
                     Expr::BinOp(
                         BinOp::LogOr,
-                        Box::new(Expr::BinOp(
-                            BinOp::Lt,
-                            Box::new(Expr::Ident(wide)),
-                            Box::new(Expr::Int(0)),
-                        )),
-                        Box::new(Expr::BinOp(
-                            BinOp::Gt,
-                            Box::new(Expr::Ident(wide)),
-                            Box::new(Expr::Int(maxv)),
-                        )),
+                        {
+                            let __e749 = self.alloc_expr(Expr::Ident(wide));
+                            let __e750 = self.alloc_expr(Expr::Int(0));
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Lt, __e749, __e750))
+                        },
+                        {
+                            let __e752 = self.alloc_expr(Expr::Ident(wide));
+                            let __e753 = self.alloc_expr(Expr::Int(maxv));
+
+                            self.alloc_expr(Expr::BinOp(BinOp::Gt, __e752, __e753))
+                        },
                     )
                 };
                 let elem_id = self.intern_ty(elem);
                 Ok(Some(Expr::Comma(vec![
+                    Expr::Assign(AssignOp::Set, self.alloc_expr(Expr::Ident(wide)), {
+                        self.alloc_expr(wide_expr)
+                    }),
+                    Expr::Assign(AssignOp::Set, self.alloc_expr(Expr::Ident(tmp)), {
+                        let __e758 = self.alloc_expr(Expr::Ident(wide));
+
+                        self.alloc_expr(Expr::Cast(elem_id, __e758))
+                    }),
                     Expr::Assign(
                         AssignOp::Set,
-                        Box::new(Expr::Ident(wide)),
-                        Box::new(wide_expr),
-                    ),
-                    Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(tmp)),
-                        Box::new(Expr::Cast(elem_id, Box::new(Expr::Ident(wide)))),
-                    ),
-                    Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::UnaryOp(UnOp::Deref, Box::new(res))),
-                        Box::new(Expr::Ident(tmp)),
+                        {
+                            let __e760 = self.alloc_expr(res);
+
+                            self.alloc_expr(Expr::UnaryOp(UnOp::Deref, __e760))
+                        },
+                        self.alloc_expr(Expr::Ident(tmp)),
                     ),
                     cond,
                 ])))
@@ -4499,19 +4862,23 @@ impl Parser {
                     (Some(x), Some(y)) => (x, y),
                     _ => return Ok(None),
                 };
-                let aop = |kind: AtomicKind, ptr: Expr, val: Option<Expr>| Expr::AtomicOp {
-                    kind,
-                    ptr: Box::new(ptr),
-                    val: val.map(Box::new),
-                    expected: None,
+                let aop = |p_self: &mut Parser, kind: AtomicKind, ptr: Expr, val: Option<Expr>| {
+                    let ptr = p_self.alloc_expr(ptr);
+                    let val = val.map(|v| p_self.alloc_expr(v));
+                    Expr::AtomicOp {
+                        kind,
+                        ptr,
+                        val,
+                        expected: None,
+                    }
                 };
                 let out = match name {
-                    "__sync_lock_test_and_set" => aop(AtomicKind::Exchange, a0, Some(a1)),
-                    "__sync_fetch_and_add" => aop(AtomicKind::FetchAdd, a0, Some(a1)),
-                    "__sync_fetch_and_sub" => aop(AtomicKind::FetchSub, a0, Some(a1)),
-                    "__sync_fetch_and_and" => aop(AtomicKind::FetchAnd, a0, Some(a1)),
-                    "__sync_fetch_and_or" => aop(AtomicKind::FetchOr, a0, Some(a1)),
-                    "__sync_fetch_and_xor" => aop(AtomicKind::FetchXor, a0, Some(a1)),
+                    "__sync_lock_test_and_set" => aop(self, AtomicKind::Exchange, a0, Some(a1)),
+                    "__sync_fetch_and_add" => aop(self, AtomicKind::FetchAdd, a0, Some(a1)),
+                    "__sync_fetch_and_sub" => aop(self, AtomicKind::FetchSub, a0, Some(a1)),
+                    "__sync_fetch_and_and" => aop(self, AtomicKind::FetchAnd, a0, Some(a1)),
+                    "__sync_fetch_and_or" => aop(self, AtomicKind::FetchOr, a0, Some(a1)),
+                    "__sync_fetch_and_xor" => aop(self, AtomicKind::FetchXor, a0, Some(a1)),
                     _ => {
                         // val/bool compare-and-swap via a temporary expected slot.
                         let a2 = match a2 {
@@ -4523,17 +4890,18 @@ impl Parser {
                             _ => Type::I64,
                         };
                         let tmp = self.alloc_local("", elem);
+                        let tmp_ident = self.alloc_expr(Expr::Ident(tmp));
+                        let tmp_addr = self.alloc_expr(Expr::UnaryOp(UnOp::Addr, tmp_ident));
                         let cas = Expr::AtomicOp {
                             kind: AtomicKind::Cas,
-                            ptr: Box::new(a0),
-                            val: Some(Box::new(a2)),
-                            expected: Some(Box::new(Expr::UnaryOp(
-                                UnOp::Addr,
-                                Box::new(Expr::Ident(tmp)),
-                            ))),
+                            ptr: self.alloc_expr(a0),
+                            val: Some(self.alloc_expr(a2)),
+                            expected: Some(tmp_addr),
                         };
                         let mut seq = vec![
-                            Expr::Assign(AssignOp::Set, Box::new(Expr::Ident(tmp)), Box::new(a1)),
+                            Expr::Assign(AssignOp::Set, self.alloc_expr(Expr::Ident(tmp)), {
+                                self.alloc_expr(a1)
+                            }),
                             cas,
                         ];
                         if name == "__sync_val_compare_and_swap" {
@@ -4585,34 +4953,32 @@ impl Parser {
                 let ctz_expr = if self.target == Target::X86_64 {
                     let id = self.ensure_synthetic_fn(ctz_fn, Type::I32, vec![tt.clone()]);
                     Expr::Call {
-                        callee: Box::new(Expr::Ident(id)),
+                        callee: { self.alloc_expr(Expr::Ident(id)) },
                         args: vec![Expr::Ident(t)],
                         ret_buf: None,
                     }
                 } else {
                     let n = self.alloc_local("", Type::I32);
-                    let shift1 = Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(t)),
-                        Box::new(Expr::BinOp(
-                            BinOp::Shr,
-                            Box::new(Expr::Ident(t)),
-                            Box::new(Expr::Int(1)),
-                        )),
-                    );
+                    let shift1 = Expr::Assign(AssignOp::Set, self.alloc_expr(Expr::Ident(t)), {
+                        let __e768 = self.alloc_expr(Expr::Ident(t));
+                        let __e769 = self.alloc_expr(Expr::Int(1));
+
+                        self.alloc_expr(Expr::BinOp(BinOp::Shr, __e768, __e769))
+                    });
                     let incn = Expr::IncDec {
                         inc: true,
                         pre: false,
-                        e: Box::new(Expr::Ident(n)),
+                        e: { self.alloc_expr(Expr::Ident(n)) },
                     };
                     let cond = Expr::BinOp(
                         BinOp::Eq,
-                        Box::new(Expr::BinOp(
-                            BinOp::BitAnd,
-                            Box::new(Expr::Ident(t)),
-                            Box::new(Expr::Int(1)),
-                        )),
-                        Box::new(Expr::Int(0)),
+                        {
+                            let __e772 = self.alloc_expr(Expr::Ident(t));
+                            let __e773 = self.alloc_expr(Expr::Int(1));
+
+                            self.alloc_expr(Expr::BinOp(BinOp::BitAnd, __e772, __e773))
+                        },
+                        self.alloc_expr(Expr::Int(0)),
                     );
                     let body_id =
                         self.alloc_stmt(Stmt::Block(vec![Stmt::Expr(shift1), Stmt::Expr(incn)]));
@@ -4627,23 +4993,26 @@ impl Parser {
                                 body: body_id,
                             },
                         ],
-                        value: Box::new(Expr::Ident(n)),
+                        value: self.alloc_expr(Expr::Ident(n)),
                     }
                 };
-                let cond_zero =
-                    Expr::BinOp(BinOp::Eq, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
-                let plus1 = Expr::BinOp(BinOp::Add, Box::new(ctz_expr), Box::new(Expr::Int(1)));
+                let cond_zero = Expr::BinOp(BinOp::Eq, self.alloc_expr(Expr::Ident(t)), {
+                    self.alloc_expr(Expr::Int(0))
+                });
+                let plus1 = Expr::BinOp(BinOp::Add, self.alloc_expr(ctz_expr), {
+                    self.alloc_expr(Expr::Int(1))
+                });
                 let tt_id = self.intern_ty(tt.clone());
+                let __e781 = self.alloc_expr(cond_zero);
+                let __e782 = self.alloc_expr(Expr::Int(0));
+                let __e783 = self.alloc_expr(plus1);
+                let cond_value = self.alloc_expr(Expr::Cond(__e781, __e782, __e783));
                 Ok(Some(Expr::StmtExpr {
                     stmts: vec![Stmt::Decl(vec![VarDef {
                         sym: t,
-                        init: Some(Expr::Cast(tt_id, Box::new(arg))),
+                        init: Some(Expr::Cast(tt_id, self.alloc_expr(arg))),
                     }])],
-                    value: Box::new(Expr::Cond(
-                        Box::new(cond_zero),
-                        Box::new(Expr::Int(0)),
-                        Box::new(plus1),
-                    )),
+                    value: cond_value,
                 }))
             }
             "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" => {
@@ -4678,33 +5047,32 @@ impl Parser {
                     };
                     let id = self.ensure_synthetic_fn(sname, Type::I32, vec![tt]);
                     Expr::Call {
-                        callee: Box::new(Expr::Ident(id)),
-                        args: vec![Expr::Cast(tt_id, Box::new(arg))],
+                        callee: { self.alloc_expr(Expr::Ident(id)) },
+                        args: vec![Expr::Cast(tt_id, self.alloc_expr(arg))],
                         ret_buf: None,
                     }
                 } else {
                     let t = self.alloc_local("", tt);
                     let n = self.alloc_local("", Type::I32);
-                    let shift1 = Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(t)),
-                        Box::new(Expr::BinOp(
-                            BinOp::Shr,
-                            Box::new(Expr::Ident(t)),
-                            Box::new(Expr::Int(1)),
-                        )),
-                    );
-                    let cond =
-                        Expr::BinOp(BinOp::Ne, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
+                    let shift1 = Expr::Assign(AssignOp::Set, self.alloc_expr(Expr::Ident(t)), {
+                        let __e787 = self.alloc_expr(Expr::Ident(t));
+                        let __e788 = self.alloc_expr(Expr::Int(1));
+
+                        self.alloc_expr(Expr::BinOp(BinOp::Shr, __e787, __e788))
+                    });
+                    let cond = Expr::BinOp(BinOp::Ne, self.alloc_expr(Expr::Ident(t)), {
+                        self.alloc_expr(Expr::Int(0))
+                    });
                     let body = vec![
                         Stmt::Expr(Expr::Assign(
                             AssignOp::Add,
-                            Box::new(Expr::Ident(n)),
-                            Box::new(Expr::BinOp(
-                                BinOp::BitAnd,
-                                Box::new(Expr::Ident(t)),
-                                Box::new(Expr::Int(1)),
-                            )),
+                            self.alloc_expr(Expr::Ident(n)),
+                            {
+                                let __e793 = self.alloc_expr(Expr::Ident(t));
+                                let __e794 = self.alloc_expr(Expr::Int(1));
+
+                                self.alloc_expr(Expr::BinOp(BinOp::BitAnd, __e793, __e794))
+                            },
                         )),
                         Stmt::Expr(shift1),
                     ];
@@ -4713,7 +5081,7 @@ impl Parser {
                         stmts: vec![
                             Stmt::Decl(vec![VarDef {
                                 sym: t,
-                                init: Some(Expr::Cast(tt_id, Box::new(arg))),
+                                init: Some(Expr::Cast(tt_id, self.alloc_expr(arg))),
                             }]),
                             Stmt::Decl(vec![VarDef {
                                 sym: n,
@@ -4724,13 +5092,13 @@ impl Parser {
                                 body: body_id,
                             },
                         ],
-                        value: Box::new(Expr::Ident(n)),
+                        value: self.alloc_expr(Expr::Ident(n)),
                     }
                 };
                 Ok(Some(Expr::BinOp(
                     BinOp::BitAnd,
-                    Box::new(pop_expr),
-                    Box::new(Expr::Int(1)),
+                    self.alloc_expr(pop_expr),
+                    self.alloc_expr(Expr::Int(1)),
                 )))
             }
             "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" => {
@@ -4771,18 +5139,18 @@ impl Parser {
                 let utype = if wide { Type::U64 } else { Type::U32 };
                 let s = self.alloc_local("", stype.clone());
                 let u = self.alloc_local("", utype.clone());
-                let cond_neg =
-                    Expr::BinOp(BinOp::Lt, Box::new(Expr::Ident(s)), Box::new(Expr::Int(0)));
-                let inv = Expr::UnaryOp(UnOp::BitNot, Box::new(Expr::Ident(s)));
+                let cond_neg = Expr::BinOp(BinOp::Lt, self.alloc_expr(Expr::Ident(s)), {
+                    self.alloc_expr(Expr::Int(0))
+                });
+                let inv = Expr::UnaryOp(UnOp::BitNot, self.alloc_expr(Expr::Ident(s)));
                 let utype_id = self.intern_ty(utype.clone());
-                let abs_u = Expr::Cast(
-                    utype_id,
-                    Box::new(Expr::Cond(
-                        Box::new(cond_neg),
-                        Box::new(inv),
-                        Box::new(Expr::Ident(s)),
-                    )),
-                );
+                let abs_u = Expr::Cast(utype_id, {
+                    let __e802 = self.alloc_expr(cond_neg);
+                    let __e803 = self.alloc_expr(inv);
+                    let __e804 = self.alloc_expr(Expr::Ident(s));
+
+                    self.alloc_expr(Expr::Cond(__e802, __e803, __e804))
+                });
                 let clz_e = if self.target == Target::X86_64 {
                     let id = self.ensure_synthetic_fn(
                         if wide {
@@ -4794,31 +5162,32 @@ impl Parser {
                         vec![utype.clone()],
                     );
                     Expr::Call {
-                        callee: Box::new(Expr::Ident(id)),
+                        callee: { self.alloc_expr(Expr::Ident(id)) },
                         args: vec![Expr::Ident(u)],
                         ret_buf: None,
                     }
                 } else {
                     let n = self.alloc_local("", Type::I32);
                     let t = self.alloc_local("", utype.clone());
-                    let shift1 = Expr::Assign(
-                        AssignOp::Set,
-                        Box::new(Expr::Ident(t)),
-                        Box::new(Expr::BinOp(
-                            BinOp::Shr,
-                            Box::new(Expr::Ident(t)),
-                            Box::new(Expr::Int(1)),
-                        )),
-                    );
+                    let shift1 = Expr::Assign(AssignOp::Set, self.alloc_expr(Expr::Ident(t)), {
+                        let __e808 = self.alloc_expr(Expr::Ident(t));
+                        let __e809 = self.alloc_expr(Expr::Int(1));
+
+                        self.alloc_expr(Expr::BinOp(BinOp::Shr, __e808, __e809))
+                    });
                     let incn = Expr::IncDec {
                         inc: true,
                         pre: false,
-                        e: Box::new(Expr::Ident(n)),
+                        e: { self.alloc_expr(Expr::Ident(n)) },
                     };
-                    let cond =
-                        Expr::BinOp(BinOp::Ne, Box::new(Expr::Ident(t)), Box::new(Expr::Int(0)));
+                    let cond = Expr::BinOp(BinOp::Ne, self.alloc_expr(Expr::Ident(t)), {
+                        self.alloc_expr(Expr::Int(0))
+                    });
                     let body_id =
                         self.alloc_stmt(Stmt::Block(vec![Stmt::Expr(shift1), Stmt::Expr(incn)]));
+                    let __e814 = self.alloc_expr(Expr::Int(width));
+                    let __e815 = self.alloc_expr(Expr::Ident(n));
+                    let sub_value = self.alloc_expr(Expr::BinOp(BinOp::Sub, __e814, __e815));
                     Expr::StmtExpr {
                         stmts: vec![
                             Stmt::Decl(vec![VarDef {
@@ -4834,36 +5203,35 @@ impl Parser {
                                 body: body_id,
                             },
                         ],
-                        value: Box::new(Expr::BinOp(
-                            BinOp::Sub,
-                            Box::new(Expr::Int(width)),
-                            Box::new(Expr::Ident(n)),
-                        )),
+                        value: sub_value,
                     }
                 };
-                let is_z = Expr::BinOp(BinOp::Eq, Box::new(Expr::Ident(u)), Box::new(Expr::Int(0)));
+                let is_z = Expr::BinOp(BinOp::Eq, self.alloc_expr(Expr::Ident(u)), {
+                    self.alloc_expr(Expr::Int(0))
+                });
                 let res = Expr::Cond(
-                    Box::new(is_z),
-                    Box::new(Expr::Int(width - 1)),
-                    Box::new(Expr::BinOp(
-                        BinOp::Sub,
-                        Box::new(clz_e),
-                        Box::new(Expr::Int(1)),
-                    )),
+                    self.alloc_expr(is_z),
+                    self.alloc_expr(Expr::Int(width - 1)),
+                    {
+                        let __e820 = self.alloc_expr(clz_e);
+                        let __e821 = self.alloc_expr(Expr::Int(1));
+
+                        self.alloc_expr(Expr::BinOp(BinOp::Sub, __e820, __e821))
+                    },
                 );
                 let stype_id = self.intern_ty(stype);
                 Ok(Some(Expr::StmtExpr {
                     stmts: vec![
                         Stmt::Decl(vec![VarDef {
                             sym: s,
-                            init: Some(Expr::Cast(stype_id, Box::new(arg))),
+                            init: Some(Expr::Cast(stype_id, self.alloc_expr(arg))),
                         }]),
                         Stmt::Decl(vec![VarDef {
                             sym: u,
                             init: Some(abs_u),
                         }]),
                     ],
-                    value: Box::new(res),
+                    value: self.alloc_expr(res),
                 }))
             }
             "__builtin_object_size" => {
@@ -4876,11 +5244,12 @@ impl Parser {
                 } else {
                     Type::U64
                 };
-                let known = ptr.and_then(|mut p| {
-                    while let Expr::Cast(_, inner) | Expr::Qual(_, inner) = p {
-                        p = *inner;
+                let known = ptr.and_then(|p| {
+                    let mut cur: &Expr = &p;
+                    while let Expr::Cast(_, inner) | Expr::Qual(_, inner) = cur {
+                        cur = self.expr_ref(*inner);
                     }
-                    match &p {
+                    match cur {
                         Expr::Ident(s) => {
                             let t = self.resolve_ty(self.sym_ty(*s));
                             if matches!(t, Type::Array(_, Some(_))) {
@@ -4890,7 +5259,7 @@ impl Parser {
                             }
                         }
                         Expr::Field(..) | Expr::PtrField(..) => {
-                            let t = self.resolve_ty(&self.expr_type(&p));
+                            let t = self.resolve_ty(&self.expr_type(cur));
                             if matches!(t, Type::Array(_, Some(_))) {
                                 Some(self.type_size(&t))
                             } else {
@@ -4898,9 +5267,9 @@ impl Parser {
                             }
                         }
                         Expr::UnaryOp(UnOp::Addr, inner) => {
-                            let mut cur = inner.as_ref();
+                            let mut cur = self.expr_ref(*inner);
                             while let Expr::Qual(_, x) = cur {
-                                cur = x.as_ref();
+                                cur = self.expr_ref(*x);
                             }
                             match cur {
                                 Expr::Ident(s) => {
@@ -4935,7 +5304,9 @@ impl Parser {
                     u64::MAX
                 };
                 let sz_tid = self.intern_ty(sz_ty);
-                Ok(Some(Expr::Cast(sz_tid, Box::new(Expr::UInt(val)))))
+                Ok(Some(Expr::Cast(sz_tid, {
+                    self.alloc_expr(Expr::UInt(val))
+                })))
             }
             "__builtin___memcpy_chk"
             | "__builtin___memmove_chk"
@@ -4963,23 +5334,28 @@ impl Parser {
                     || (name == "__builtin_strcmp" && args.len() == 2)
                     || (name == "__builtin_strncmp" && args.len() == 3)
                 {
-                    fn str_lit_bytes(e: &Expr) -> Option<&[u8]> {
+                    fn str_lit_bytes<'a>(ea: &'a AstArena<Expr>, e: &'a Expr) -> Option<&'a [u8]> {
                         match e {
                             Expr::Str(b) => Some(b),
-                            Expr::Cast(_, inner) | Expr::Qual(_, inner) => str_lit_bytes(inner),
+                            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                                str_lit_bytes(ea, ea.get(*inner))
+                            }
                             _ => None,
                         }
                     }
                     if name == "__builtin_strlen" {
-                        if let Some(bytes) = str_lit_bytes(&args[0]) {
+                        if let Some(bytes) = str_lit_bytes(&self.expr_arena, &args[0]) {
                             let len =
                                 bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()) as u64;
                             let sz_id = self.intern_ty(sz);
-                            return Ok(Some(Expr::Cast(sz_id, Box::new(Expr::UInt(len)))));
+                            return Ok(Some(Expr::Cast(sz_id, {
+                                self.alloc_expr(Expr::UInt(len))
+                            })));
                         }
-                    } else if let (Some(b1), Some(b2)) =
-                        (str_lit_bytes(&args[0]), str_lit_bytes(&args[1]))
-                    {
+                    } else if let (Some(b1), Some(b2)) = (
+                        str_lit_bytes(&self.expr_arena, &args[0]),
+                        str_lit_bytes(&self.expr_arena, &args[1]),
+                    ) {
                         let s1 = &b1[..b1.iter().position(|&b| b == 0).unwrap_or(b1.len())];
                         let s2 = &b2[..b2.iter().position(|&b| b == 0).unwrap_or(b2.len())];
                         let limit = if name == "__builtin_strncmp" {
@@ -5034,17 +5410,25 @@ impl Parser {
                                 let u64p = self.intern_ty(Type::Ptr(Rc::new(Type::U64)));
                                 for idx in 0..2i64 {
                                     let lhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(d_sym)))),
-                                        Box::new(Expr::Int(idx)),
+                                        {
+                                            let __e826 = self.alloc_expr(Expr::Ident(d_sym));
+
+                                            self.alloc_expr(Expr::Cast(u64p, __e826))
+                                        },
+                                        self.alloc_expr(Expr::Int(idx)),
                                     );
                                     let rhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(s_sym)))),
-                                        Box::new(Expr::Int(idx)),
+                                        {
+                                            let __e829 = self.alloc_expr(Expr::Ident(s_sym));
+
+                                            self.alloc_expr(Expr::Cast(u64p, __e829))
+                                        },
+                                        self.alloc_expr(Expr::Int(idx)),
                                     );
                                     stmts.push(Stmt::Expr(Expr::Assign(
                                         AssignOp::Set,
-                                        Box::new(lhs),
-                                        Box::new(rhs),
+                                        self.alloc_expr(lhs),
+                                        self.alloc_expr(rhs),
                                     )));
                                 }
                             } else if n > 0 {
@@ -5055,23 +5439,25 @@ impl Parser {
                                     _ => Type::U64,
                                 };
                                 let ep = self.intern_ty(Type::Ptr(Rc::new(elem)));
-                                let lhs = Expr::UnaryOp(
-                                    UnOp::Deref,
-                                    Box::new(Expr::Cast(ep, Box::new(Expr::Ident(d_sym)))),
-                                );
-                                let rhs = Expr::UnaryOp(
-                                    UnOp::Deref,
-                                    Box::new(Expr::Cast(ep, Box::new(Expr::Ident(s_sym)))),
-                                );
+                                let lhs = Expr::UnaryOp(UnOp::Deref, {
+                                    let __e834 = self.alloc_expr(Expr::Ident(d_sym));
+
+                                    self.alloc_expr(Expr::Cast(ep, __e834))
+                                });
+                                let rhs = Expr::UnaryOp(UnOp::Deref, {
+                                    let __e836 = self.alloc_expr(Expr::Ident(s_sym));
+
+                                    self.alloc_expr(Expr::Cast(ep, __e836))
+                                });
                                 stmts.push(Stmt::Expr(Expr::Assign(
                                     AssignOp::Set,
-                                    Box::new(lhs),
-                                    Box::new(rhs),
+                                    self.alloc_expr(lhs),
+                                    self.alloc_expr(rhs),
                                 )));
                             }
                             return Ok(Some(Expr::StmtExpr {
                                 stmts,
-                                value: Box::new(Expr::Ident(d_sym)),
+                                value: self.alloc_expr(Expr::Ident(d_sym)),
                             }));
                         }
                     }
@@ -5084,7 +5470,7 @@ impl Parser {
                 };
                 let id = self.ensure_synthetic_fn(real, ret, params);
                 Ok(Some(Expr::Call {
-                    callee: Box::new(Expr::Ident(id)),
+                    callee: { self.alloc_expr(Expr::Ident(id)) },
                     args,
                     ret_buf: None,
                 }))
@@ -5114,7 +5500,7 @@ impl Parser {
                             size: sz_arg,
                             elem_size: 1,
                         }],
-                        value: Box::new(Expr::Ident(sym)),
+                        value: self.alloc_expr(Expr::Ident(sym)),
                     }));
                 }
                 let real = if name == "__builtin_alloca" {
@@ -5137,23 +5523,28 @@ impl Parser {
                     || (name == "__builtin_strcmp" && args.len() == 2)
                     || (name == "__builtin_strncmp" && args.len() == 3)
                 {
-                    fn str_lit_bytes(e: &Expr) -> Option<&[u8]> {
+                    fn str_lit_bytes<'a>(ea: &'a AstArena<Expr>, e: &'a Expr) -> Option<&'a [u8]> {
                         match e {
                             Expr::Str(b) => Some(b),
-                            Expr::Cast(_, inner) | Expr::Qual(_, inner) => str_lit_bytes(inner),
+                            Expr::Cast(_, inner) | Expr::Qual(_, inner) => {
+                                str_lit_bytes(ea, ea.get(*inner))
+                            }
                             _ => None,
                         }
                     }
                     if name == "__builtin_strlen" {
-                        if let Some(bytes) = str_lit_bytes(&args[0]) {
+                        if let Some(bytes) = str_lit_bytes(&self.expr_arena, &args[0]) {
                             let len =
                                 bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()) as u64;
                             let sz_id = self.intern_ty(sz);
-                            return Ok(Some(Expr::Cast(sz_id, Box::new(Expr::UInt(len)))));
+                            return Ok(Some(Expr::Cast(sz_id, {
+                                self.alloc_expr(Expr::UInt(len))
+                            })));
                         }
-                    } else if let (Some(b1), Some(b2)) =
-                        (str_lit_bytes(&args[0]), str_lit_bytes(&args[1]))
-                    {
+                    } else if let (Some(b1), Some(b2)) = (
+                        str_lit_bytes(&self.expr_arena, &args[0]),
+                        str_lit_bytes(&self.expr_arena, &args[1]),
+                    ) {
                         let s1 = &b1[..b1.iter().position(|&b| b == 0).unwrap_or(b1.len())];
                         let s2 = &b2[..b2.iter().position(|&b| b == 0).unwrap_or(b2.len())];
                         let limit = if name == "__builtin_strncmp" {
@@ -5208,17 +5599,25 @@ impl Parser {
                                 let u64p = self.intern_ty(Type::Ptr(Rc::new(Type::U64)));
                                 for idx in 0..2i64 {
                                     let lhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(d_sym)))),
-                                        Box::new(Expr::Int(idx)),
+                                        {
+                                            let __e842 = self.alloc_expr(Expr::Ident(d_sym));
+
+                                            self.alloc_expr(Expr::Cast(u64p, __e842))
+                                        },
+                                        self.alloc_expr(Expr::Int(idx)),
                                     );
                                     let rhs = Expr::Index(
-                                        Box::new(Expr::Cast(u64p, Box::new(Expr::Ident(s_sym)))),
-                                        Box::new(Expr::Int(idx)),
+                                        {
+                                            let __e845 = self.alloc_expr(Expr::Ident(s_sym));
+
+                                            self.alloc_expr(Expr::Cast(u64p, __e845))
+                                        },
+                                        self.alloc_expr(Expr::Int(idx)),
                                     );
                                     stmts.push(Stmt::Expr(Expr::Assign(
                                         AssignOp::Set,
-                                        Box::new(lhs),
-                                        Box::new(rhs),
+                                        self.alloc_expr(lhs),
+                                        self.alloc_expr(rhs),
                                     )));
                                 }
                             } else if n > 0 {
@@ -5229,23 +5628,25 @@ impl Parser {
                                     _ => Type::U64,
                                 };
                                 let ep = self.intern_ty(Type::Ptr(Rc::new(elem)));
-                                let lhs = Expr::UnaryOp(
-                                    UnOp::Deref,
-                                    Box::new(Expr::Cast(ep, Box::new(Expr::Ident(d_sym)))),
-                                );
-                                let rhs = Expr::UnaryOp(
-                                    UnOp::Deref,
-                                    Box::new(Expr::Cast(ep, Box::new(Expr::Ident(s_sym)))),
-                                );
+                                let lhs = Expr::UnaryOp(UnOp::Deref, {
+                                    let __e850 = self.alloc_expr(Expr::Ident(d_sym));
+
+                                    self.alloc_expr(Expr::Cast(ep, __e850))
+                                });
+                                let rhs = Expr::UnaryOp(UnOp::Deref, {
+                                    let __e852 = self.alloc_expr(Expr::Ident(s_sym));
+
+                                    self.alloc_expr(Expr::Cast(ep, __e852))
+                                });
                                 stmts.push(Stmt::Expr(Expr::Assign(
                                     AssignOp::Set,
-                                    Box::new(lhs),
-                                    Box::new(rhs),
+                                    self.alloc_expr(lhs),
+                                    self.alloc_expr(rhs),
                                 )));
                             }
                             return Ok(Some(Expr::StmtExpr {
                                 stmts,
-                                value: Box::new(Expr::Ident(d_sym)),
+                                value: self.alloc_expr(Expr::Ident(d_sym)),
                             }));
                         }
                     }
@@ -5272,7 +5673,7 @@ impl Parser {
                 };
                 let id = self.ensure_synthetic_fn(real, ret, params);
                 Ok(Some(Expr::Call {
-                    callee: Box::new(Expr::Ident(id)),
+                    callee: { self.alloc_expr(Expr::Ident(id)) },
                     args,
                     ret_buf: None,
                 }))
@@ -5285,7 +5686,7 @@ impl Parser {
                     return Ok(Some(a));
                 }
                 let vp_id = self.intern_ty(vp);
-                Ok(Some(Expr::Cast(vp_id, Box::new(Expr::Int(0)))))
+                Ok(Some(Expr::Cast(vp_id, self.alloc_expr(Expr::Int(0)))))
             }
             "__builtin_return_address" | "__builtin_frame_address" => {
                 self.advance();
@@ -5294,7 +5695,7 @@ impl Parser {
                 let vp = Type::Ptr(Rc::new(Type::Void));
                 let vp_id = self.intern_ty(vp.clone());
                 if lvl != 0 {
-                    return Ok(Some(Expr::Cast(vp_id, Box::new(Expr::Int(0)))));
+                    return Ok(Some(Expr::Cast(vp_id, self.alloc_expr(Expr::Int(0)))));
                 }
                 let out = self.alloc_local("", vp.clone());
                 let asm_tmpl = match (name, self.target) {
@@ -5308,14 +5709,14 @@ impl Parser {
                     ("__builtin_return_address", Target::LoongArch64) => "ld.d %0, $fp, -8",
                     ("__builtin_frame_address", Target::Ppc64) => "mr %0, 31",
                     ("__builtin_return_address", Target::Ppc64) => "ld %0, 32(31)",
-                    _ => return Ok(Some(Expr::Cast(vp_id, Box::new(Expr::Int(0))))),
+                    _ => return Ok(Some(Expr::Cast(vp_id, self.alloc_expr(Expr::Int(0))))),
                 };
                 let asm_stmt = Stmt::InlineAsmExt {
                     template: asm_tmpl.into(),
                     outputs: vec![AsmOperand {
                         constraint: "=r".into(),
                         name: None,
-                        expr: Box::new(Expr::Ident(out)),
+                        expr: self.alloc_expr(Expr::Ident(out)),
                     }],
                     inputs: vec![],
                     clobbers: vec![],
@@ -5323,14 +5724,14 @@ impl Parser {
                 };
                 Ok(Some(Expr::StmtExpr {
                     stmts: vec![asm_stmt],
-                    value: Box::new(Expr::Ident(out)),
+                    value: self.alloc_expr(Expr::Ident(out)),
                 }))
             }
             "__builtin_prefetch" | "__builtin_assume" => {
                 self.advance();
                 let args = self.parse_call_args()?;
                 let mut seq: Vec<Expr> = args;
-                seq.push(Expr::Cast(TID_VOID, Box::new(Expr::Int(0))));
+                seq.push(Expr::Cast(TID_VOID, self.alloc_expr(Expr::Int(0))));
                 Ok(Some(Expr::Comma(seq)))
             }
             "__builtin_convertvector" => {
@@ -5349,22 +5750,22 @@ impl Parser {
                 let mut entries = Vec::with_capacity(dst_len);
                 let dst_elem_id = self.intern_ty(dst_elem);
                 for i in 0..dst_len {
-                    let elem_e =
-                        Expr::Index(Box::new(Expr::Ident(tmp)), Box::new(Expr::Int(i as i64)));
+                    let elem_e = Expr::Index(self.alloc_expr(Expr::Ident(tmp)), {
+                        self.alloc_expr(Expr::Int(i as i64))
+                    });
                     entries.push(InitEntry {
                         designator: vec![],
-                        value: Expr::Cast(dst_elem_id, Box::new(elem_e)),
+                        value: Expr::Cast(dst_elem_id, self.alloc_expr(elem_e)),
                     });
                 }
+                let csym = self.alloc_local("", dst_ty);
+                let value = self.alloc_expr(Expr::CompoundLit { sym: csym, entries });
                 Ok(Some(Expr::StmtExpr {
                     stmts: vec![Stmt::Decl(vec![VarDef {
                         sym: tmp,
                         init: Some(src),
                     }])],
-                    value: Box::new({
-                        let csym = self.alloc_local("", dst_ty);
-                        Expr::CompoundLit { sym: csym, entries }
-                    }),
+                    value,
                 }))
             }
             "__builtin_shufflevector" => {
@@ -5388,14 +5789,15 @@ impl Parser {
                 for idx_e in &args {
                     let idx = self.const_eval_ice(idx_e).unwrap_or(0);
                     let val = if idx < 0 {
-                        Expr::Cast(elem_id, Box::new(Expr::Int(0)))
+                        Expr::Cast(elem_id, self.alloc_expr(Expr::Int(0)))
                     } else if (idx as usize) < n1 {
-                        Expr::Index(Box::new(Expr::Ident(t1)), Box::new(Expr::Int(idx)))
+                        Expr::Index(self.alloc_expr(Expr::Ident(t1)), {
+                            self.alloc_expr(Expr::Int(idx))
+                        })
                     } else {
-                        Expr::Index(
-                            Box::new(Expr::Ident(t2)),
-                            Box::new(Expr::Int(idx - n1 as i64)),
-                        )
+                        Expr::Index(self.alloc_expr(Expr::Ident(t2)), {
+                            self.alloc_expr(Expr::Int(idx - n1 as i64))
+                        })
                     };
                     entries.push(InitEntry {
                         designator: vec![],
@@ -5403,6 +5805,8 @@ impl Parser {
                     });
                 }
                 let res_ty = Type::Vector(Rc::new(elem_ty), entries.len());
+                let csym = self.alloc_local("", res_ty);
+                let value = self.alloc_expr(Expr::CompoundLit { sym: csym, entries });
                 Ok(Some(Expr::StmtExpr {
                     stmts: vec![Stmt::Decl(vec![
                         VarDef {
@@ -5414,10 +5818,7 @@ impl Parser {
                             init: Some(v2),
                         },
                     ])],
-                    value: Box::new({
-                        let csym = self.alloc_local("", res_ty);
-                        Expr::CompoundLit { sym: csym, entries }
-                    }),
+                    value,
                 }))
             }
             _ => Ok(None),

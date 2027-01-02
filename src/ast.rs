@@ -289,31 +289,31 @@ pub enum Expr {
     },
     Ident(SymId),
     Call {
-        callee: Box<Expr>,
+        callee: ExprId,
         args: Vec<Expr>,
         ret_buf: Option<SymId>,
     },
-    BinOp(BinOp, Box<Expr>, Box<Expr>),
-    UnaryOp(UnOp, Box<Expr>),
+    BinOp(BinOp, ExprId, ExprId),
+    UnaryOp(UnOp, ExprId),
     IncDec {
         inc: bool,
         pre: bool,
-        e: Box<Expr>,
+        e: ExprId,
     },
-    Assign(AssignOp, Box<Expr>, Box<Expr>),
-    Cast(TypeId, Box<Expr>),
+    Assign(AssignOp, ExprId, ExprId),
+    Cast(TypeId, ExprId),
     /// Preserves type qualifiers (`const`/`volatile`/`restrict`) on an expression
     /// (notably pointer casts like `*(const int *)p` or `*(volatile int *)p`).
-    Qual(QNode, Box<Expr>),
-    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Qual(QNode, ExprId),
+    Cond(ExprId, ExprId, ExprId),
     Sizeof {
         ty: Option<TypeId>,
-        e: Option<Box<Expr>>,
+        e: Option<ExprId>,
     },
-    BuiltinConstP(Box<Expr>),
-    Index(Box<Expr>, Box<Expr>),
-    Field(Box<Expr>, String),
-    PtrField(Box<Expr>, String),
+    BuiltinConstP(ExprId),
+    Index(ExprId, ExprId),
+    Field(ExprId, String),
+    PtrField(ExprId, String),
     Comma(Vec<Expr>),
     /// Brace-enclosed initializer list (also used for compound literals).
     InitList(Vec<InitEntry>),
@@ -325,43 +325,43 @@ pub enum Expr {
     /// `va_start(ap, last)`: `state` is hidden 24-byte storage for the
     /// `va_list`; the register save area lives in `FuncDef::va_area`.
     VaStart {
-        ap: Box<Expr>,
+        ap: ExprId,
         state: SymId,
     },
     /// `va_arg(ap, T)`.
-    VaArg(Box<Expr>, TypeId),
+    VaArg(ExprId, TypeId),
     /// `va_end(ap)` (no-op on our targets).
-    VaEnd(Box<Expr>),
+    VaEnd(ExprId),
     /// `va_copy(dst, src)`.
     VaCopy {
-        dst: Box<Expr>,
-        src: Box<Expr>,
+        dst: ExprId,
+        src: ExprId,
         state: SymId,
     },
     /// GNU statement expression `({ stmts; expr; })`.
     StmtExpr {
         stmts: Vec<Stmt>,
-        value: Box<Expr>,
+        value: ExprId,
     },
     /// Complex literal `(re, im)` with result type `ty` (a `Complex` type);
     /// parser desugaring also builds these for complex arithmetic.
     ComplexLit {
         ty: TypeId,
-        re: Box<Expr>,
-        im: Box<Expr>,
+        re: ExprId,
+        im: ExprId,
     },
     /// `__real__ e` (imag=false) / `__imag__ e` (imag=true).
     ComplexPart {
         imag: bool,
-        e: Box<Expr>,
+        e: ExprId,
     },
     /// `__atomic_*` builtin operation. `expected` is only for Cas
     /// (pointer to the expected value, updated on failure).
     AtomicOp {
         kind: AtomicKind,
-        ptr: Box<Expr>,
-        val: Option<Box<Expr>>,
-        expected: Option<Box<Expr>>,
+        ptr: ExprId,
+        val: Option<ExprId>,
+        expected: Option<ExprId>,
     },
     /// An 80-bit long double literal, as little-endian tbyte bytes
     /// (mantissa 8 bytes, then sign/exponent word; upper bytes zero).
@@ -1025,7 +1025,7 @@ pub enum Stmt {
 pub struct AsmOperand {
     pub constraint: String,
     pub name: Option<String>,
-    pub expr: Box<Expr>,
+    pub expr: ExprId,
 }
 
 #[derive(Debug, Clone)]
