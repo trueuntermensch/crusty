@@ -1,6 +1,6 @@
 # crusty — открытые задачи
 
-> Версия `0.13.5` (`Cargo.toml`), **~86k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
+> Версия `0.13.4` (`Cargo.toml`), **~86k LoC**, 7 целей (`x86_64`, `aarch64`, `arm`, `i386`, `riscv64`, `loongarch64`, `ppc64le`) на полном паритете по `Backend`-методам.
 > Выполненные пункты (в т.ч. `libgcc`-независимость, DWARF v4 с `.debug_ranges`/`.debug_macro` для всех 7 целей, SSA+SROA+GVN+TBAA+LICM+`Select`/`cmov`+SIB, IR-бэкенды и `DirectChunk` для всех 7 целей, `F32`/`F64` IR, AVX2/AVX-512/NEON/RVV/RVC/SVE, LTO/PGO, `-Os`/`-Oz`, `-W*`, `-fsanitize=*`, PCH, `TypeId`/`AstArena`, разбиение модулей, собственный `dynlink`/`crt1` и EVEX/TLS) убраны; ниже только реально открытые задачи без дублей.
 
 Легенда: **[P1]** важное для корректности, тулчейна и производительности, **[P2]** желательно / редкие расширения.
