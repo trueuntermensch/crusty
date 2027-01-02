@@ -2661,9 +2661,1257 @@ pub fn has_float(f: &IrFunc) -> bool {
         || f.vreg_tys.iter().any(|t| t.is_float())
 }
 
+fn remap_op_vregs(op: &mut IrOp, map: &HashMap<VReg, VReg>) {
+    let get = |v: VReg| map.get(&v).copied().unwrap_or(v);
+    match op {
+        IrOp::Const(_) | IrOp::Str(_) | IrOp::LoadLocal(_) | IrOp::Alloca(_) => {}
+        IrOp::Copy(a) | IrOp::UnaryOp(_, a) | IrOp::Cast(_, a) | IrOp::LoadPtr(_, a) => {
+            *a = get(*a);
+        }
+        IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => {
+            *a = get(*a);
+            *b = get(*b);
+        }
+        IrOp::Select(a, b, c) => {
+            *a = get(*a);
+            *b = get(*b);
+            *c = get(*c);
+        }
+        IrOp::StoreLocal(_, a) => *a = get(*a),
+        IrOp::Phi(edges) => {
+            for (_, v) in edges.iter_mut() {
+                *v = get(*v);
+            }
+        }
+        IrOp::Call { args, .. } => {
+            for a in args.iter_mut() {
+                *a = get(*a);
+            }
+        }
+    }
+}
+
+fn remap_term_vregs(t: &mut IrTerm, map: &HashMap<VReg, VReg>) {
+    let get = |v: VReg| map.get(&v).copied().unwrap_or(v);
+    match t {
+        IrTerm::Branch(c, _, _) => *c = get(*c),
+        IrTerm::Return(Some(v)) => *v = get(*v),
+        _ => {}
+    }
+}
+
+fn op_uses(op: &IrOp, out: &mut Vec<VReg>) {
+    match op {
+        IrOp::Copy(a)
+        | IrOp::UnaryOp(_, a)
+        | IrOp::Cast(_, a)
+        | IrOp::StoreLocal(_, a)
+        | IrOp::LoadPtr(_, a) => out.push(*a),
+        IrOp::BinOp(_, a, b) | IrOp::StorePtr(_, a, b) => {
+            out.push(*a);
+            out.push(*b);
+        }
+        IrOp::Select(a, b, c) => {
+            out.push(*a);
+            out.push(*b);
+            out.push(*c);
+        }
+        IrOp::Phi(edges) => out.extend(edges.iter().map(|&(_, v)| v)),
+        IrOp::Call { args, .. } => out.extend(args.iter().copied()),
+        _ => {}
+    }
+}
+
+fn collect_vreg_consts(f: &IrFunc) -> HashMap<VReg, i64> {
+    let mut counts: HashMap<VReg, u32> = HashMap::new();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let Some(d) = inst.dst {
+                *counts.entry(d).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for blk in &f.blocks {
+        for inst in &blk.insts {
+            if let (Some(d), IrOp::Const(c)) = (inst.dst, &inst.op) {
+                if counts.get(&d).copied() == Some(1) {
+                    out.insert(d, *c);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_preds(f: &IrFunc) -> Vec<Vec<usize>> {
+    let n = f.blocks.len();
+    let mut preds = vec![Vec::new(); n];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        match blk.term {
+            IrTerm::Jump(t) if t < n => preds[t].push(bi),
+            IrTerm::Branch(_, t, e) => {
+                if t < n {
+                    preds[t].push(bi);
+                }
+                if e < n && e != t {
+                    preds[e].push(bi);
+                }
+            }
+            _ => {}
+        }
+    }
+    preds
+}
+
+fn is_loop_endpoint(f: &IrFunc, b: usize) -> bool {
+    f.loops.iter().any(|&(pre, hdr)| pre == b || hdr == b)
+}
+
+/// Thread jumps/branches through empty trampoline blocks with a single `Jump`.
+/// Runs after out-of-SSA, so no Phis need to be rewritten.
+pub fn jump_thread(f: &mut IrFunc) -> bool {
+    let n = f.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let protected: HashSet<usize> = f.loops.iter().flat_map(|&(pre, hdr)| [pre, hdr]).collect();
+    let preds = collect_preds(f);
+    let tramp: Vec<bool> = (0..n)
+        .map(|b| {
+            !protected.contains(&b)
+                && preds[b].len() == 1
+                && f.blocks[b].insts.is_empty()
+                && matches!(f.blocks[b].term, IrTerm::Jump(_))
+        })
+        .collect();
+    let resolve = |mut b: usize, f: &IrFunc| -> usize {
+        for _ in 0..n {
+            if b >= n || !tramp[b] {
+                break;
+            }
+            match f.blocks[b].term {
+                IrTerm::Jump(t) if t != b && t < n => b = t,
+                _ => break,
+            }
+        }
+        b
+    };
+    let mut changed = false;
+    for i in 0..n {
+        let term = f.blocks[i].term.clone();
+        match term {
+            IrTerm::Jump(t) => {
+                let nt = resolve(t, f);
+                if nt != t {
+                    f.blocks[i].term = IrTerm::Jump(nt);
+                    changed = true;
+                }
+            }
+            IrTerm::Branch(c, t, e) => {
+                let nt = resolve(t, f);
+                let ne = resolve(e, f);
+                if nt != t || ne != e {
+                    f.blocks[i].term = IrTerm::Branch(c, nt, ne);
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Tail duplication: inline small return blocks into predecessors that end with
+/// an unconditional jump to them. Removes a jump on the hot path and enables
+/// further layout/threading.
+pub fn tail_duplicate(f: &mut IrFunc) -> bool {
+    let n = f.blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let preds = collect_preds(f);
+    let mut changed = false;
+    let cloned_blocks: Vec<usize> = (0..n)
+        .filter(|&b| {
+            let blk = &f.blocks[b];
+            !is_loop_endpoint(f, b)
+                && matches!(blk.term, IrTerm::Return(_))
+                && blk.insts.len() <= 8
+                && !blk.insts.iter().any(|i| matches!(i.op, IrOp::Phi(_)))
+                && preds[b].len() >= 2
+        })
+        .collect();
+    for b in cloned_blocks {
+        let pred_list = preds[b].clone();
+        for p in pred_list {
+            if p >= f.blocks.len() || b >= f.blocks.len() {
+                continue;
+            }
+            if !matches!(f.blocks[p].term, IrTerm::Jump(t) if t == b) {
+                continue;
+            }
+            let src = f.blocks[b].clone();
+            let mut vmap: HashMap<VReg, VReg> = HashMap::new();
+            for inst in &src.insts {
+                if let Some(d) = inst.dst {
+                    let nd = f.fresh_vreg(inst.ty);
+                    vmap.insert(d, nd);
+                }
+            }
+            let mut new_insts = Vec::with_capacity(src.insts.len());
+            for inst in &src.insts {
+                let mut ni = inst.clone();
+                ni.dst = inst.dst.map(|d| vmap.get(&d).copied().unwrap_or(d));
+                remap_op_vregs(&mut ni.op, &vmap);
+                new_insts.push(ni);
+            }
+            let mut term = src.term.clone();
+            remap_term_vregs(&mut term, &vmap);
+            f.blocks[p].insts.extend(new_insts);
+            f.blocks[p].term = term;
+            changed = true;
+        }
+    }
+    changed
+}
+
+struct UnrollPlan {
+    chain: Vec<usize>,
+    count: usize,
+    exit: usize,
+}
+
+fn analyze_simple_loop(f: &IrFunc, pre: usize, hdr: usize) -> Option<UnrollPlan> {
+    let loops = &f.loops;
+    if pre >= f.blocks.len() || hdr >= f.blocks.len() || pre == hdr {
+        return None;
+    }
+    if !matches!(f.blocks[pre].term, IrTerm::Jump(t) if t == hdr) {
+        return None;
+    }
+    let (cond, body, exit) = match f.blocks[hdr].term {
+        IrTerm::Branch(c, t, e) => (c, t, e),
+        _ => return None,
+    };
+    if body >= f.blocks.len() || exit >= f.blocks.len() || body == hdr || exit == hdr {
+        return None;
+    }
+    let consts = collect_vreg_consts(f);
+    let preds = collect_preds(f);
+    // Header must be pure and compute a simple IV comparison.
+    let mut hdr_iv_sym: Option<SymId> = None;
+    let mut hdr_loads: HashMap<VReg, SymId> = HashMap::new();
+    let mut hdr_vals: HashMap<VReg, i64> = HashMap::new();
+    let mut cmp: Option<(BinOp, VReg, VReg)> = None;
+    for inst in &f.blocks[hdr].insts {
+        let d = inst.dst?;
+        match &inst.op {
+            IrOp::LoadLocal(sym) => {
+                hdr_loads.insert(d, *sym);
+            }
+            IrOp::Const(c) => {
+                hdr_vals.insert(d, *c);
+            }
+            IrOp::Copy(a) => {
+                if let Some(s) = hdr_loads.get(a).copied() {
+                    hdr_loads.insert(d, s);
+                }
+            }
+            IrOp::BinOp(op, a, b) => {
+                if d == cond {
+                    if let (Some(&sym), Some(&c)) = (hdr_loads.get(a), consts.get(b)) {
+                        hdr_iv_sym = Some(sym);
+                        cmp = Some((*op, *a, *b));
+                        let _ = c;
+                    } else if let (Some(&c), Some(&sym)) = (consts.get(a), hdr_loads.get(b)) {
+                        let flipped = match op {
+                            BinOp::Lt => BinOp::Gt,
+                            BinOp::Le => BinOp::Ge,
+                            BinOp::Gt => BinOp::Lt,
+                            BinOp::Ge => BinOp::Le,
+                            other => *other,
+                        };
+                        hdr_iv_sym = Some(sym);
+                        cmp = Some((flipped, *a, *b));
+                        let _ = c;
+                    }
+                }
+            }
+            IrOp::Cast(_, a) | IrOp::UnaryOp(_, a) => {
+                if let Some(s) = hdr_loads.get(a).copied() {
+                    hdr_loads.insert(d, s);
+                }
+            }
+            IrOp::LoadPtr(..)
+            | IrOp::StorePtr(..)
+            | IrOp::StoreLocal(..)
+            | IrOp::Alloca(_)
+            | IrOp::Str(_)
+            | IrOp::Call { .. }
+            | IrOp::Phi(_)
+            | IrOp::Select(..) => return None,
+        }
+    }
+    let (cmp_op, cmp_l, cmp_r) = cmp?;
+    let iv_sym = hdr_iv_sym?;
+    // find bound operand constant
+    let bound = if consts.contains_key(&cmp_r) {
+        *consts.get(&cmp_r)?
+    } else if consts.contains_key(&cmp_l) {
+        *consts.get(&cmp_l)?
+    } else {
+        return None;
+    };
+    // ensure the other cmp operand is the IV load
+    if !((hdr_loads.get(&cmp_l) == Some(&iv_sym) && consts.contains_key(&cmp_r))
+        || (hdr_loads.get(&cmp_r) == Some(&iv_sym) && consts.contains_key(&cmp_l)))
+    {
+        return None;
+    }
+    // init in pre
+    let mut init_val: Option<i64> = None;
+    let mut iv_ty = None;
+    for inst in &f.blocks[pre].insts {
+        if let IrOp::StoreLocal(sym, v) = &inst.op {
+            if *sym == iv_sym {
+                if let Some(&c) = consts.get(v) {
+                    init_val = Some(c);
+                    iv_ty = Some(inst.ty);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    let init_val = init_val?;
+    let iv_ty = iv_ty?;
+    if !matches!(iv_ty, IrTy::I32 | IrTy::I64 | IrTy::U32 | IrTy::U64) {
+        return None;
+    }
+    // Find linear chain from body to latch -> hdr.
+    let mut chain = Vec::new();
+    let mut cur = body;
+    let mut steps = 0usize;
+    while cur != hdr {
+        if cur >= f.blocks.len() || cur == exit || cur == pre || steps > 16 {
+            return None;
+        }
+        if chain.contains(&cur) {
+            return None;
+        }
+        // no nested loop header in chain
+        if loops
+            .iter()
+            .any(|&(lp, lh)| lh == cur || (lp == cur && lp != pre))
+        {
+            return None;
+        }
+        let is_leftmost = if chain.is_empty() {
+            preds[cur].len() == 1 && preds[cur][0] == hdr
+        } else {
+            preds[cur].len() == 1 && preds[cur][0] == *chain.last().unwrap()
+        };
+        if !is_leftmost {
+            return None;
+        }
+        if f.blocks[cur]
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IrOp::Phi(_)))
+        {
+            return None;
+        }
+        chain.push(cur);
+        match f.blocks[cur].term {
+            IrTerm::Jump(t) => {
+                cur = t;
+            }
+            _ => return None,
+        }
+        steps += 1;
+    }
+    if chain.is_empty() || steps > 8 {
+        return None;
+    }
+    let latch = *chain.last()?;
+    // Collect header-defined vregs; chain must not depend on them.
+    let mut hdr_defs: HashSet<VReg> = HashSet::new();
+    for inst in &f.blocks[hdr].insts {
+        if let Some(d) = inst.dst {
+            hdr_defs.insert(d);
+        }
+    }
+    let mut chain_inst_count = 0usize;
+    for &b in &chain {
+        for inst in &f.blocks[b].insts {
+            chain_inst_count += 1;
+            if inst.dst == Some(cond) {
+                return None;
+            }
+            let mut uses = Vec::new();
+            op_uses(&inst.op, &mut uses);
+            if uses.iter().any(|u| hdr_defs.contains(u)) {
+                return None;
+            }
+            if let IrOp::StoreLocal(sym, _) = &inst.op {
+                if *sym == iv_sym && b != latch {
+                    return None;
+                }
+            }
+        }
+        if !matches!(f.blocks[b].term, IrTerm::Jump(_)) {
+            return None;
+        }
+    }
+    // Find step in latch: StoreLocal(iv_sym, new) where new = Add/Sub(iv_load, const).
+    let mut latch_loads: HashMap<VReg, SymId> = HashMap::new();
+    let mut step_val: Option<i64> = None;
+    let mut step_found = false;
+    for inst in &f.blocks[latch].insts {
+        match &inst.op {
+            IrOp::LoadLocal(sym) => {
+                if let Some(d) = inst.dst {
+                    latch_loads.insert(d, *sym);
+                }
+            }
+            IrOp::BinOp(op, a, b) => {
+                if !matches!(op, BinOp::Add | BinOp::Sub) {
+                    continue;
+                }
+                if let Some(d) = inst.dst {
+                    if consts.contains_key(b) && latch_loads.get(a) == Some(&iv_sym) {
+                        let c = *consts.get(b)?;
+                        let v = if *op == BinOp::Add { c } else { -c };
+                        // Only treat as IV update if this value feeds StoreLocal(iv_sym).
+                        // Record in a temp map keyed by dst.
+                        latch_loads.remove(&d);
+                        // store in a side map via special negative key impossible; use separate
+                        let _ = v;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Simpler direct pass: find StoreLocal(iv_sym, val) and resolve val's defining BinOp.
+    let mut step_def: Option<(VReg, BinOp, VReg, VReg)> = None;
+    for inst in &f.blocks[latch].insts {
+        if let (Some(d), IrOp::BinOp(op, a, b)) = (inst.dst, &inst.op) {
+            if matches!(op, BinOp::Add | BinOp::Sub) {
+                step_def = Some((d, *op, *a, *b));
+            }
+        }
+    }
+    for inst in &f.blocks[latch].insts {
+        if let IrOp::StoreLocal(sym, v) = &inst.op {
+            if *sym != iv_sym {
+                continue;
+            }
+            if step_found {
+                return None;
+            }
+            step_found = true;
+            let (_, op, a, b) = step_def?;
+            if *v != step_def.unwrap().0 {
+                return None;
+            }
+            if consts.contains_key(&b) && latch_loads.get(&a) == Some(&iv_sym) {
+                let c = *consts.get(&b)?;
+                step_val = Some(if op == BinOp::Add { c } else { -c });
+            } else if consts.contains_key(&a) && latch_loads.get(&b) == Some(&iv_sym) {
+                let c = *consts.get(&a)?;
+                if op == BinOp::Sub {
+                    return None;
+                }
+                step_val = Some(c);
+            } else {
+                return None;
+            }
+        }
+    }
+    if !step_found {
+        return None;
+    }
+    let step = step_val?;
+    if step == 0 {
+        return None;
+    }
+    let count = compute_trip_count(iv_ty, cmp_op, init_val, bound, step)?;
+    if count > 16 || count.saturating_mul(chain_inst_count.max(1)) > 200 {
+        return None;
+    }
+    Some(UnrollPlan { chain, count, exit })
+}
+
+fn compute_trip_count(ty: IrTy, op: BinOp, init: i64, bound: i64, step: i64) -> Option<usize> {
+    // Normalize negative steps by negating values and flipping ordered comparisons.
+    let (op, init, bound, step) = if step < 0 {
+        let flip = match op {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            other => other,
+        };
+        (flip, -init as i128, -bound as i128, -(step as i128))
+    } else {
+        (op, init as i128, bound as i128, step as i128)
+    };
+    let signed = ty.is_signed();
+    let (cmp_result, delta) = match op {
+        BinOp::Lt => {
+            if !less(ty, signed, init, bound) {
+                return Some(0);
+            }
+            let d = bound - init;
+            (true, (d + step - 1) / step)
+        }
+        BinOp::Le => {
+            if !le(ty, signed, init, bound) {
+                return Some(0);
+            }
+            (true, (bound - init) / step + 1)
+        }
+        BinOp::Gt => {
+            if !less(ty, signed, bound, init) {
+                return Some(0);
+            }
+            let d = init - bound;
+            (true, (d + step - 1) / step)
+        }
+        BinOp::Ge => {
+            if !le(ty, signed, bound, init) {
+                return Some(0);
+            }
+            (true, (init - bound) / step + 1)
+        }
+        BinOp::Eq => {
+            if init == bound {
+                (true, 1)
+            } else {
+                (true, 0)
+            }
+        }
+        BinOp::Ne => {
+            if init == bound {
+                (true, 0)
+            } else {
+                let d = (bound - init).abs();
+                if d % step != 0 {
+                    return None;
+                }
+                (true, d / step)
+            }
+        }
+        _ => return None,
+    };
+    if !cmp_result || delta < 0 {
+        return None;
+    }
+    usize::try_from(delta).ok()
+}
+
+fn less(ty: IrTy, signed: bool, a: i128, b: i128) -> bool {
+    if signed {
+        a < b
+    } else {
+        let bits = if ty.is_64() { 64 } else { 32 };
+        let mask = if bits == 64 {
+            u128::MAX
+        } else {
+            (1u128 << bits) - 1
+        };
+        ((a as u128) & mask) < ((b as u128) & mask)
+    }
+}
+
+fn le(ty: IrTy, signed: bool, a: i128, b: i128) -> bool {
+    less(ty, signed, a, b) || a == b
+}
+
+/// Fully unroll tiny constant-trip-count loops before SSA promotion (while the
+/// IR still uses locals, so no Phi rewriting is needed).
+pub fn unroll_small_loops(f: &mut IrFunc) -> bool {
+    let mut changed = false;
+    for _ in 0..32 {
+        let loops = f.loops.clone();
+        let mut did = false;
+        for (pre, hdr) in loops {
+            let Some(plan) = analyze_simple_loop(f, pre, hdr) else {
+                continue;
+            };
+            let chain = plan.chain;
+            let exit = plan.exit;
+            let count = plan.count;
+            let chain_blocks: Vec<BasicBlock> =
+                chain.iter().map(|&b| f.blocks[b].clone()).collect();
+            if count == 0 {
+                f.blocks[pre].term = IrTerm::Jump(exit);
+            } else {
+                let base = f.blocks.len();
+                let mut new_blocks = Vec::with_capacity(chain.len() * count);
+                for it in 0..count {
+                    let mut vmap: HashMap<VReg, VReg> = HashMap::new();
+                    for blk in &chain_blocks {
+                        for inst in &blk.insts {
+                            if let Some(d) = inst.dst {
+                                let nd = f.fresh_vreg(inst.ty);
+                                vmap.insert(d, nd);
+                            }
+                        }
+                    }
+                    let iter_base = base + it * chain.len();
+                    for (ci, blk) in chain_blocks.iter().enumerate() {
+                        let mut nb = blk.clone();
+                        nb.id = iter_base + ci;
+                        for inst in &mut nb.insts {
+                            inst.dst = inst.dst.map(|d| vmap.get(&d).copied().unwrap_or(d));
+                            remap_op_vregs(&mut inst.op, &vmap);
+                        }
+                        nb.term = match blk.term {
+                            IrTerm::Jump(t) => {
+                                if t == hdr {
+                                    let next = if it + 1 < count {
+                                        base + (it + 1) * chain.len()
+                                    } else {
+                                        exit
+                                    };
+                                    IrTerm::Jump(next)
+                                } else if let Some(pos) = chain.iter().position(|&cb| cb == t) {
+                                    IrTerm::Jump(iter_base + pos)
+                                } else {
+                                    IrTerm::Jump(t)
+                                }
+                            }
+                            _ => unreachable!(),
+                        };
+                        let mut term = nb.term.clone();
+                        remap_term_vregs(&mut term, &vmap);
+                        nb.term = term;
+                        new_blocks.push(nb);
+                    }
+                }
+                let first = base;
+                f.blocks.extend(new_blocks);
+                f.blocks[pre].term = IrTerm::Jump(first);
+            }
+            f.loops.retain(|&(p, h)| !(p == pre && h == hdr));
+            did = true;
+            changed = true;
+            break;
+        }
+        if !did {
+            break;
+        }
+    }
+    changed
+}
+
+/// Induction-variable strength reduction (SCEV-lite): turn loop-carried
+/// `i * c` / `i << k` into a separate induction variable incremented by the
+/// scaled step, eliminating the multiply from the loop body.
+pub fn loop_strength_reduce(f: &mut IrFunc) -> bool {
+    let mut changed = false;
+    let loops = f.loops.clone();
+    for (pre, hdr) in loops {
+        if pre >= f.blocks.len() || hdr >= f.blocks.len() || pre == hdr {
+            continue;
+        }
+        if !matches!(f.blocks[pre].term, IrTerm::Jump(t) if t == hdr) {
+            continue;
+        }
+        let preds = collect_preds(f);
+        let mut hpreds = preds[hdr].clone();
+        hpreds.sort_unstable();
+        hpreds.dedup();
+        if hpreds.len() != 2 || !hpreds.contains(&pre) {
+            continue;
+        }
+        let latch = *hpreds.iter().find(|&&p| p != pre).unwrap();
+        if latch == hdr || !matches!(f.blocks[latch].term, IrTerm::Jump(t) if t == hdr) {
+            continue;
+        }
+        let consts = collect_vreg_consts(f);
+        let hdr_insts = f.blocks[hdr].insts.clone();
+        let mut iv_phi: Option<(VReg, VReg, VReg, IrTy)> = None;
+        for inst in &hdr_insts {
+            if let IrOp::Phi(edges) = &inst.op {
+                if edges.len() != 2 {
+                    continue;
+                }
+                let start = edges.iter().find(|&&(p, _)| p == pre).map(|&(_, v)| v);
+                let next = edges.iter().find(|&&(p, _)| p == latch).map(|&(_, v)| v);
+                if let (Some(s), Some(n)) = (start, next) {
+                    if let Some(d) = inst.dst {
+                        if f.blocks[latch].insts.iter().any(|i| i.dst == Some(n)) {
+                            iv_phi = Some((d, s, n, inst.ty));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let Some((iv, start, next, iv_ty)) = iv_phi else {
+            continue;
+        };
+        if !iv_ty.is_64() && (iv_ty.is_float()) {
+            continue;
+        }
+        // Find next = iv +/- const in latch (following Copy chains).
+        let mut all_copies: HashMap<VReg, VReg> = HashMap::new();
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                if let (Some(d), IrOp::Copy(a)) = (inst.dst, &inst.op) {
+                    all_copies.insert(d, *a);
+                }
+            }
+        }
+        let follow_copy = |mut v: VReg| -> VReg {
+            for _ in 0..16 {
+                match all_copies.get(&v).copied() {
+                    Some(n) if n != v => v = n,
+                    _ => break,
+                }
+            }
+            v
+        };
+        let mut step: Option<i64> = None;
+        for inst in &f.blocks[latch].insts {
+            if inst.dst != Some(next) {
+                continue;
+            }
+            if let IrOp::BinOp(op @ (BinOp::Add | BinOp::Sub), a, b) = &inst.op {
+                if follow_copy(*a) == iv && consts.contains_key(b) {
+                    let c = *consts.get(b).unwrap();
+                    step = Some(if *op == BinOp::Add { c } else { -c });
+                } else if *op == BinOp::Add && follow_copy(*b) == iv && consts.contains_key(a) {
+                    step = Some(*consts.get(a).unwrap());
+                }
+            }
+        }
+        let Some(step) = step else {
+            continue;
+        };
+        if step == 0 {
+            continue;
+        }
+        // Collect natural loop blocks (copy of LICM's computation).
+        let (_, _, idom) = compute_rpo_and_doms(f);
+        let dominates = |a: usize, mut b: usize| -> bool {
+            loop {
+                if a == b {
+                    return true;
+                }
+                match idom[b] {
+                    Some(p) if p != b => b = p,
+                    _ => return false,
+                }
+            }
+        };
+        let mut loop_blocks: HashSet<usize> = HashSet::new();
+        loop_blocks.insert(hdr);
+        let mut work: Vec<usize> = preds[hdr]
+            .iter()
+            .copied()
+            .filter(|&p| dominates(hdr, p))
+            .collect();
+        while let Some(b) = work.pop() {
+            if loop_blocks.insert(b) {
+                for &p in &preds[b] {
+                    if !loop_blocks.contains(&p) && dominates(hdr, p) {
+                        work.push(p);
+                    }
+                }
+            }
+        }
+        let resolve_copy = follow_copy;
+        // Map casted forms of the induction variable (e.g. i32 -> i64).
+        let mut cast_of: HashMap<VReg, IrTy> = HashMap::new();
+        for _ in 0..2 {
+            for &b in &loop_blocks {
+                for inst in &f.blocks[b].insts {
+                    if let (Some(d), IrOp::Cast(ty, a)) = (inst.dst, &inst.op) {
+                        if resolve_copy(*a) == iv || cast_of.contains_key(&resolve_copy(*a)) {
+                            let ok_ty = if resolve_copy(*a) == iv {
+                                iv_ty
+                            } else {
+                                *cast_of.get(&resolve_copy(*a)).unwrap()
+                            };
+                            let _ = ok_ty;
+                            cast_of.insert(d, *ty);
+                        }
+                    }
+                }
+            }
+        }
+        let base_matches = |v: VReg, want_ty: IrTy| -> bool {
+            let rv = resolve_copy(v);
+            (rv == iv && iv_ty == want_ty) || cast_of.get(&rv) == Some(&want_ty)
+        };
+        // Candidates inside the loop scaling the induction variable.
+        let mut cands: Vec<(usize, usize, VReg, i64, IrTy)> = Vec::new();
+        let mut factors: Vec<(IrTy, i64)> = Vec::new();
+        for &b in &loop_blocks {
+            for (ii, inst) in f.blocks[b].insts.iter().enumerate() {
+                let Some(d) = inst.dst else { continue };
+                if d == iv || inst.ty.is_float() {
+                    continue;
+                }
+                let res_ty = inst.ty;
+                let factor = match &inst.op {
+                    IrOp::BinOp(BinOp::Mul, a, b)
+                        if base_matches(*a, res_ty) && consts.contains_key(b) =>
+                    {
+                        Some(*consts.get(b).unwrap())
+                    }
+                    IrOp::BinOp(BinOp::Mul, a, b)
+                        if base_matches(*b, res_ty) && consts.contains_key(a) =>
+                    {
+                        Some(*consts.get(a).unwrap())
+                    }
+                    IrOp::BinOp(BinOp::Shl, a, b)
+                        if base_matches(*a, res_ty) && consts.contains_key(b) =>
+                    {
+                        let sh = *consts.get(b).unwrap();
+                        if (0..63).contains(&sh) {
+                            Some(1i64 << sh)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(fc) = factor {
+                    if fc != 1 {
+                        cands.push((b, ii, d, fc, res_ty));
+                        if !factors.contains(&(res_ty, fc)) {
+                            factors.push((res_ty, fc));
+                        }
+                    }
+                }
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        let trunc = |ty: IrTy, v: i64| -> i64 {
+            if ty.is_64() {
+                v
+            } else {
+                (v as i32) as i64
+            }
+        };
+        let mut repl: HashMap<VReg, VReg> = HashMap::new();
+        let mut new_phis: Vec<IrInst> = Vec::new();
+        let mut pre_add: Vec<IrInst> = Vec::new();
+        let mut latch_add: Vec<IrInst> = Vec::new();
+        for &(res_ty, fc) in &factors {
+            let sr = f.fresh_vreg(res_ty);
+            let start_typed = if res_ty == iv_ty {
+                start
+            } else {
+                let cv = f.fresh_vreg(res_ty);
+                pre_add.push(IrInst {
+                    dst: Some(cv),
+                    ty: res_ty,
+                    op: IrOp::Cast(res_ty, start),
+                });
+                cv
+            };
+            let c_init = f.fresh_vreg(res_ty);
+            pre_add.push(IrInst {
+                dst: Some(c_init),
+                ty: res_ty,
+                op: IrOp::Const(trunc(res_ty, fc)),
+            });
+            let sr_init = f.fresh_vreg(res_ty);
+            pre_add.push(IrInst {
+                dst: Some(sr_init),
+                ty: res_ty,
+                op: IrOp::BinOp(BinOp::Mul, start_typed, c_init),
+            });
+            let scaled_step = trunc(res_ty, step.wrapping_mul(fc));
+            let c_step = f.fresh_vreg(res_ty);
+            latch_add.push(IrInst {
+                dst: Some(c_step),
+                ty: res_ty,
+                op: IrOp::Const(scaled_step),
+            });
+            let sr_next = f.fresh_vreg(res_ty);
+            latch_add.push(IrInst {
+                dst: Some(sr_next),
+                ty: res_ty,
+                op: IrOp::BinOp(BinOp::Add, sr, c_step),
+            });
+            new_phis.push(IrInst {
+                dst: Some(sr),
+                ty: res_ty,
+                op: IrOp::Phi(vec![(pre, sr_init), (latch, sr_next)]),
+            });
+            for &(_, _, d, f2, rt) in &cands {
+                if rt == res_ty && f2 == fc {
+                    repl.insert(d, sr);
+                }
+            }
+        }
+        let phi_pos = f.blocks[hdr]
+            .insts
+            .iter()
+            .rposition(|i| matches!(i.op, IrOp::Phi(_)))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        f.blocks[hdr].insts.splice(phi_pos..phi_pos, new_phis);
+        f.blocks[pre].insts.extend(pre_add);
+        f.blocks[latch].insts.extend(latch_add);
+        for blk in &mut f.blocks {
+            for inst in &mut blk.insts {
+                if let Some(d) = inst.dst {
+                    if let Some(&sr) = repl.get(&d) {
+                        if matches!(
+                            inst.op,
+                            IrOp::BinOp(BinOp::Mul, ..) | IrOp::BinOp(BinOp::Shl, ..)
+                        ) {
+                            inst.op = IrOp::Copy(sr);
+                        }
+                    }
+                }
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// Recognize canonical byte-copy loops (`for (i = 0; i < n; i++) d[i] = s[i]`)
+/// and lower them to a `memcpy` call when the count is positive.
+pub fn recognize_memcpy_loops(f: &mut IrFunc) -> bool {
+    for _ in 0..16 {
+        let loops = f.loops.clone();
+        let mut did = false;
+        for (pre, hdr) in loops {
+            if let Some((body, latch, exit, _iv_sym, bound_sym, dst_sym, src_sym, cmp_op, iv_ty)) =
+                analyze_byte_copy_loop(f, pre, hdr)
+            {
+                let pty = if f.ptr_is_64 { IrTy::U64 } else { IrTy::U32 };
+                // Build guard: positive trip count branch to call block.
+                let zero = f.fresh_vreg(iv_ty);
+                let mut pre_add = vec![IrInst {
+                    dst: Some(zero),
+                    ty: iv_ty,
+                    op: IrOp::Const(0),
+                }];
+                let bound = f.fresh_vreg(iv_ty);
+                pre_add.push(IrInst {
+                    dst: Some(bound),
+                    ty: iv_ty,
+                    op: IrOp::LoadLocal(bound_sym),
+                });
+                let cond = f.fresh_vreg(IrTy::I32);
+                let guard_cmp = if cmp_op == BinOp::Lt {
+                    BinOp::Gt
+                } else {
+                    BinOp::Ge
+                };
+                pre_add.push(IrInst {
+                    dst: Some(cond),
+                    ty: IrTy::I32,
+                    op: IrOp::BinOp(guard_cmp, bound, zero),
+                });
+                let dst = f.fresh_vreg(pty);
+                pre_add.push(IrInst {
+                    dst: Some(dst),
+                    ty: pty,
+                    op: IrOp::LoadLocal(dst_sym),
+                });
+                let src = f.fresh_vreg(pty);
+                pre_add.push(IrInst {
+                    dst: Some(src),
+                    ty: pty,
+                    op: IrOp::LoadLocal(src_sym),
+                });
+                f.blocks[pre].insts.extend(pre_add);
+                let call_blk = f.blocks.len();
+                let mut call_insts = Vec::new();
+                let len_iv = if cmp_op == BinOp::Le {
+                    let one = f.fresh_vreg(iv_ty);
+                    call_insts.push(IrInst {
+                        dst: Some(one),
+                        ty: iv_ty,
+                        op: IrOp::Const(1),
+                    });
+                    let l = f.fresh_vreg(iv_ty);
+                    call_insts.push(IrInst {
+                        dst: Some(l),
+                        ty: iv_ty,
+                        op: IrOp::BinOp(BinOp::Add, bound, one),
+                    });
+                    l
+                } else {
+                    bound
+                };
+                let len = if iv_ty == pty {
+                    len_iv
+                } else {
+                    let l = f.fresh_vreg(pty);
+                    call_insts.push(IrInst {
+                        dst: Some(l),
+                        ty: pty,
+                        op: IrOp::Cast(pty, len_iv),
+                    });
+                    l
+                };
+                call_insts.push(IrInst {
+                    dst: None,
+                    ty: pty,
+                    op: IrOp::Call {
+                        name: "memcpy".into(),
+                        args: vec![dst, src, len],
+                        varargs: false,
+                        ret_void: true,
+                    },
+                });
+                f.blocks.push(BasicBlock {
+                    id: call_blk,
+                    insts: call_insts,
+                    term: IrTerm::Jump(exit),
+                });
+                f.blocks[pre].term = IrTerm::Branch(cond, call_blk, exit);
+                f.has_calls = true;
+                f.loops.retain(|&(p, h)| !(p == pre && h == hdr));
+                let _ = (body, latch);
+                did = true;
+                break;
+            }
+        }
+        if !did {
+            return true;
+        }
+    }
+    true
+}
+
+#[allow(clippy::type_complexity)]
+fn analyze_byte_copy_loop(
+    f: &IrFunc,
+    pre: usize,
+    hdr: usize,
+) -> Option<(usize, usize, usize, SymId, SymId, SymId, SymId, BinOp, IrTy)> {
+    if pre >= f.blocks.len() || hdr >= f.blocks.len() {
+        return None;
+    }
+    if !matches!(f.blocks[pre].term, IrTerm::Jump(t) if t == hdr) {
+        return None;
+    }
+    let (cond, body, exit) = match f.blocks[hdr].term {
+        IrTerm::Branch(c, t, e) => (c, t, e),
+        _ => return None,
+    };
+    let consts = collect_vreg_consts(f);
+    // init iv to 0 in pre
+    let mut iv_sym: Option<SymId> = None;
+    for inst in &f.blocks[pre].insts {
+        if let IrOp::StoreLocal(sym, v) = &inst.op {
+            if consts.get(v) == Some(&0) {
+                iv_sym = Some(*sym);
+            }
+        }
+    }
+    let iv_sym = iv_sym?;
+    // header condition: iv < bound
+    let mut hdr_loads: HashMap<VReg, SymId> = HashMap::new();
+    let mut cmp: Option<(BinOp, SymId, SymId, IrTy)> = None;
+    for inst in &f.blocks[hdr].insts {
+        match &inst.op {
+            IrOp::LoadLocal(sym) => {
+                if let Some(d) = inst.dst {
+                    hdr_loads.insert(d, *sym);
+                }
+            }
+            IrOp::BinOp(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b) => {
+                if let (Some(&sa), Some(&sb)) = (hdr_loads.get(a), hdr_loads.get(b)) {
+                    if sa == iv_sym && inst.dst == Some(cond) {
+                        cmp = Some((*op, sa, sb, inst.ty));
+                    } else if sb == iv_sym && inst.dst == Some(cond) {
+                        let flip = match op {
+                            BinOp::Lt => BinOp::Gt,
+                            BinOp::Le => BinOp::Ge,
+                            BinOp::Gt => BinOp::Lt,
+                            BinOp::Ge => BinOp::Le,
+                            _ => *op,
+                        };
+                        cmp = Some((flip, sb, sa, inst.ty));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (cmp_op, _iv, bound_sym, cmp_ty) = cmp?;
+    if !matches!(cmp_op, BinOp::Lt | BinOp::Le) {
+        return None;
+    }
+    if !matches!(cmp_ty, IrTy::I32 | IrTy::I64) {
+        return None;
+    }
+    // latch: single Jump hdr preceded by step i = i + 1; body linear -> latch.
+    let hdr_preds = collect_preds(f);
+    let body_preds = &hdr_preds[body];
+    if body_preds.len() != 1 || body_preds[0] != hdr {
+        return None;
+    }
+    let latch = match f.blocks[body].term {
+        IrTerm::Jump(t) => t,
+        _ => return None,
+    };
+    if latch >= f.blocks.len() || latch == body || latch == hdr {
+        return None;
+    }
+    if !matches!(f.blocks[latch].term, IrTerm::Jump(t) if t == hdr) {
+        return None;
+    }
+    if hdr_preds[latch].len() != 1 || hdr_preds[latch][0] != body {
+        return None;
+    }
+    // Check latch increments iv by 1 and has no side effects.
+    let mut latch_loads: HashMap<VReg, SymId> = HashMap::new();
+    let mut add_seen: Option<(VReg, VReg, VReg)> = None;
+    for inst in &f.blocks[latch].insts {
+        match &inst.op {
+            IrOp::LoadLocal(sym) => {
+                if let Some(d) = inst.dst {
+                    latch_loads.insert(d, *sym);
+                }
+            }
+            IrOp::Const(_) => {}
+            IrOp::BinOp(BinOp::Add, a, b) => {
+                if let Some(d) = inst.dst {
+                    if (latch_loads.get(a) == Some(&iv_sym) && consts.get(b) == Some(&1))
+                        || (latch_loads.get(b) == Some(&iv_sym) && consts.get(a) == Some(&1))
+                    {
+                        add_seen = Some((d, *a, *b));
+                    }
+                }
+            }
+            IrOp::StoreLocal(sym, v) => {
+                if *sym != iv_sym || Some(*v) != add_seen.map(|x| x.0) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    add_seen?;
+    // Check body: single byte LoadPtr + StorePtr; address = base + iv.
+    if f.blocks[body].insts.iter().any(|i| {
+        matches!(
+            i.op,
+            IrOp::Phi(_) | IrOp::Call { .. } | IrOp::StoreLocal(..)
+        )
+    }) {
+        return None;
+    }
+    // Build symbolic map of body vregs: Base(sym), Iv, Other.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Sym {
+        Base(SymId),
+        Iv,
+        Addr(SymId),
+    }
+    let mut syms: HashMap<VReg, Sym> = HashMap::new();
+    let mut load_iv: HashMap<VReg, bool> = HashMap::new();
+    let mut loaded_val: Option<(VReg, VReg)> = None; // (val dst, src addr)
+    let mut store_idx: Option<(VReg, VReg)> = None; // (dst addr, val)
+    for inst in &f.blocks[body].insts {
+        match &inst.op {
+            IrOp::LoadLocal(sym) => {
+                if let Some(d) = inst.dst {
+                    if *sym == iv_sym && inst.ty == cmp_ty {
+                        // body's own load of iv
+                        load_iv.insert(d, true);
+                        syms.insert(d, Sym::Iv);
+                    } else {
+                        syms.insert(d, Sym::Base(*sym));
+                    }
+                }
+            }
+            IrOp::Cast(_, a) | IrOp::Copy(a) => {
+                if let Some(d) = inst.dst {
+                    if let Some(&s) = syms.get(a) {
+                        syms.insert(d, s);
+                    } else if load_iv.contains_key(a) {
+                        syms.insert(d, Sym::Iv);
+                    }
+                }
+            }
+            IrOp::BinOp(BinOp::Add, a, b) => {
+                if let Some(d) = inst.dst {
+                    match (syms.get(a).copied(), syms.get(b).copied()) {
+                        (Some(Sym::Base(s)), Some(Sym::Iv))
+                        | (Some(Sym::Iv), Some(Sym::Base(s))) => {
+                            syms.insert(d, Sym::Addr(s));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            IrOp::LoadPtr(ty, p) => {
+                if *ty != IrTy::U8 {
+                    return None;
+                }
+                if !matches!(syms.get(p), Some(Sym::Addr(_))) {
+                    return None;
+                }
+                if let Some(d) = inst.dst {
+                    loaded_val = Some((d, *p));
+                }
+            }
+            IrOp::StorePtr(ty, p, v) => {
+                if *ty != IrTy::U8 {
+                    return None;
+                }
+                if !matches!(syms.get(p), Some(Sym::Addr(_))) {
+                    return None;
+                }
+                store_idx = Some((*p, *v));
+            }
+            IrOp::Const(_) => {}
+            _ => return None,
+        }
+    }
+    let (val, src_addr) = loaded_val?;
+    let (dst_addr, stored_val) = store_idx?;
+    if stored_val != val {
+        return None;
+    }
+    let Sym::Addr(dst_sym) = *syms.get(&dst_addr)? else {
+        return None;
+    };
+    let Sym::Addr(src_sym) = *syms.get(&src_addr)? else {
+        return None;
+    };
+    // Ensure base and bound symbols are not modified in the loop and are params/locals.
+    for blk in [hdr, body, latch] {
+        for inst in &f.blocks[blk].insts {
+            if let IrOp::StoreLocal(sym, _) = &inst.op {
+                if *sym == dst_sym || *sym == src_sym || *sym == bound_sym {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((
+        body, latch, exit, iv_sym, bound_sym, dst_sym, src_sym, cmp_op, cmp_ty,
+    ))
+}
+
 pub fn optimize_ir(f: &mut IrFunc) {
     reorder_blocks_rpo(f);
     sroa_pass(f);
+    recognize_memcpy_loops(f);
+    unroll_small_loops(f);
+    prune_unreachable_blocks(f);
+    reorder_blocks_rpo(f);
     mem2reg_ssa(f);
     for _ in 0..3 {
         mem2reg_local(f);
@@ -2671,6 +3919,7 @@ pub fn optimize_ir(f: &mut IrFunc) {
         if_convert_select(f);
         prune_unreachable_blocks(f);
         strength_reduce(f);
+        loop_strength_reduce(f);
         gvn(f);
         cse(f);
         licm(f);
@@ -2678,6 +3927,9 @@ pub fn optimize_ir(f: &mut IrFunc) {
         dce(f);
     }
     eliminate_phis(f);
+    jump_thread(f);
+    tail_duplicate(f);
+    jump_thread(f);
     prune_unreachable_blocks(f);
     reorder_blocks_rpo(f);
 }

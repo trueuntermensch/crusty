@@ -27,8 +27,8 @@
 - [x] **Кросс-TU и агрессивный инлайнинг**:
   - `inline_ir_calls_with_budget` ([src/ir.rs](file:///home/darling/crusty/src/ir.rs)) расширен: более высокий бюджет для LTO (`64` инструкции callee, до `24` инлайнов / `1200` инструкций), приоритет вызовов в циклах (`2x` до `128`), бонус за константные аргументы (`+12` за аргумент) и прямая специализация read-only константных параметров (подстановка `LoadLocal -> Copy(Const)`).
   - Кросс-TU LTO в [src/main.rs](file:///home/darling/crusty/src/main.rs) переведён на многопроходный fixed-point (до `3` проходов) с обновлением `lto_pool` после каждого инлайнинга и `optimize_ir`.
-- [ ] **Общие цикловые оптимизации и широкая векторизация**:
-  - Развёртка циклов (loop unrolling), индукционный анализ (IV strength reduction / SCEV), jump threading, tail duplication и векторизация байтовых/строковых циклов (`memcpy`-паттерны, помимо узких `i32`/`u32` редукций и 4-wide SLP).
+- [x] **Общие цикловые оптимизации и широкая векторизация**:
+  - В [src/ir.rs](file:///home/darling/crusty/src/ir.rs) добавлены проходы `unroll_small_loops` (полная развёртка простых циклов с малым константным числом итераций), `loop_strength_reduce` (SCEV-подобная IV strength reduction, включая `cast`/`shift`/`mul`-формы индукционной переменной), `jump_thread`, `tail_duplicate` и `recognize_memcpy_loops` (байтовые циклы копирования с проверкой `i < n` / `i <= n` заменяются на guarded-вызов `memcpy`, с корректными границами для `n <= 0`); все проходы встроены в `optimize_ir`.
 - [ ] **Instruction selection и peephole на уровне `gcc`**:
   - Прямая генерация сложной адресации `[base + index*scale + disp]` без лишних `addq`, instruction scheduling и замена цепочек `if-else` на таблицы переходов / ветвление с предсказанием.
 
