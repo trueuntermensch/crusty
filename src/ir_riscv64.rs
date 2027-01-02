@@ -143,7 +143,7 @@ fn try_emit_rvv_reduction(f: &IrFunc) -> Option<Vec<String>> {
     out.push(format!(".type {}, @function", f.name));
     out.push(format!("{}:", f.name));
     out.push(format!("li t0, {}", init_val));
-    out.push("vsetvli t1, a1, e32, m1, ta, ma".into());
+    out.push("vsetivli zero, 1, e32, m1, ta, ma".into());
     out.push("vmv.s.x v0, t0".into());
     out.push(format!("blez a1, .Lrvv_done_{}", f.name));
     out.push(format!(".Lrvv_loop_{}:", f.name));
